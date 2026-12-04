@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "codex": {
+      "command": "python",
+      "args": [
+        "-u",
+        "<PLUGIN_DIR>/server.py"
+      ],
+      "cwd": "<PLUGIN_DIR>"
+    }
+  }
+}

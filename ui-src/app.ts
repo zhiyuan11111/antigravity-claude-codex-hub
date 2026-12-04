@@ -1,0 +1,5890 @@
+import {
+  App,
+  applyDocumentTheme,
+  applyHostStyleVariables,
+} from "@modelcontextprotocol/ext-apps";
+
+type Mode = "collab" | "bridge" | "rollout";
+type SenderKind = "panel" | "antigravity" | "claude" | "codex" | "desktop" | "cli" | "exec";
+type BadgeTone = "ready" | "running" | "warn" | "offline";
+
+interface TurnUsage {
+  provider?: string;
+  totalTokens: number;
+  inputTokens?: number;
+  uncachedInputTokens?: number;
+  cachedInputTokens?: number;
+  outputTokens?: number;
+  cacheHitPct?: number;
+  tokPerSec: number;
+  model?: string;
+  estimated?: boolean;
+  running?: boolean;
+  turnId?: string;
+  startedAtMs?: number;
+  durationMs?: number;
+}
+
+interface ModelStatItem {
+  model: string;
+  displayName: string;
+  provider: "codex" | "claude" | string;
+  totalTokens: number;
+  uncachedInputTokens: number;
+  cachedInputTokens: number;
+  outputTokens: number;
+  cacheHitPct: number;
+  avgTokPerSec: number;
+  sharePct: number;
+}
+
+interface TelemetrySummary {
+  session: {
+    totalTokens: number;
+    inputTokens: number;
+    uncachedInputTokens: number;
+    cachedInputTokens: number;
+    outputTokens: number;
+    cacheHitPct: number;
+    contextTokens: number;
+    contextWindow: number;
+    contextUsedPct: number;
+  };
+  currentTokPerSec: number;
+  todayTokens: number;
+  monthTokens: number;
+  quota?: {
+    usedPct: number;
+    remainingPct: number;
+    windowMinutes: number;
+    resetsAt: number;
+    planType?: string;
+    creditsBalance?: number | null;
+  } | null;
+  byModelSession: ModelStatItem[];
+  byModelMonth: ModelStatItem[];
+  liveTurn?: TurnUsage | null;
+  agLiveTurn?: TurnUsage | null;
+}
+
+interface FeedItem {
+  key: string;
+  kind: "user" | "assistant" | "reasoning" | "tool" | "approval_gate" | "relay_notice" | "error";
+  sender: SenderKind;
+  senderName: string;
+  title: string;
+  meta: string;
+  taskId?: string;
+  tsMs: number;
+  text: string;
+  running?: boolean;
+  fromHub?: boolean;
+  turnUsage?: TurnUsage;
+}
+
+interface ThreadSummary {
+  id: string;
+  name?: string;
+  preview?: string;
+  cwd?: string;
+  model?: string;
+  originator?: string | null;
+  source?: unknown;
+  status?: { type?: string };
+  updatedAt?: number;
+}
+
+interface RoomSummary {
+  id: string;
+  name: string;
+  cwd?: string;
+  codexThreadId?: string;
+  tabOpen?: boolean;
+  agModel?: string;
+  agEffort?: string;
+  codexModel?: string;
+  codexEffort?: string;
+  claudeModel?: string;
+  claudeEffort?: string;
+  updatedAtMs?: number;
+}
+
+interface RoomLiveStatus {
+  latestSeq: number;
+  running: boolean;
+  pendingApproval: boolean;
+  runningAgents: string[];
+  activeStartedAtMs?: number | null;
+}
+
+interface RoomPaneCache {
+  roomId: string;
+  roomMeta: Record<string, unknown>;
+  codexThreadId: string;
+  historyLoadedThreadId: string;
+  collabItems: FeedItem[];
+  collabItemIndex: Map<string, number>;
+  collabLastSeq: number;
+  bridgeItems: FeedItem[];
+  bridgeItemIndex: Map<string, number>;
+  liveCodexItems: FeedItem[];
+  liveCodexIndex: Map<string, number>;
+  liveAgItems: FeedItem[];
+  taskTokenMap: Record<string, TurnUsage>;
+  turnUsageByTurnId: Map<string, TurnUsage>;
+  threadMeta: Record<string, unknown>;
+  lastDigest: string;
+  autoScroll: boolean;
+}
+
+interface PendingApproval {
+  requestId: number | string;
+  method: string;
+  threadId?: string | null;
+  turnId?: string | null;
+  params?: Record<string, unknown>;
+}
+
+interface ModelInfo {
+  id: string;
+  displayName: string;
+  description?: string;
+  isDefault?: boolean;
+  defaultEffort?: string;
+  efforts?: string[];
+}
+
+interface AgHealth {
+  ready: boolean;
+  connected: boolean;
+  running: boolean;
+  activeTaskId?: string | null;
+  activeStartedAtMs?: number | null;
+  model: string;
+  effort?: string;
+  conversationId?: string;
+  permMode?: "readonly_commander" | "full_access" | string;
+  orchestrateMode?: "auto_orchestrate" | "confirm_before_dispatch" | string;
+}
+
+interface AgSessionSummary {
+  conversationId: string;
+  roomId?: string;
+  title?: string;
+  model?: string;
+  cwd?: string;
+  updatedAtMs?: number;
+}
+
+interface ClaudeHealth {
+  online: boolean;
+  windowState: "visible" | "tray" | "offline" | string;
+  title: string;
+  standingBy: boolean;
+  pid: number;
+  activeModel?: string;
+  activeEffort?: string;
+}
+
+interface CodexHealth {
+  ready: boolean;
+  connected: boolean;
+  activeTurns: number;
+}
+
+const DEFAULT_AG_MODEL = "gemini-4-neon-high";
+
+const FALLBACK_AG_MODELS: ModelInfo[] = [
+  { id: "gemini-4-neon-high", displayName: "Gemini 4 Neon (High)", isDefault: true, efforts: ["low", "medium", "high", "xhigh", "max"] },
+  { id: "gemini-4-neon-xhigh", displayName: "Gemini 4 Neon (XHigh)", efforts: ["low", "medium", "high", "xhigh", "max"] },
+  { id: "gemini-4-neon-medium", displayName: "Gemini 4 Neon (Medium)", efforts: ["low", "medium", "high", "xhigh", "max"] },
+  { id: "gemini-4-neon-low", displayName: "Gemini 4 Neon (Low)", efforts: ["low", "medium", "high", "xhigh", "max"] },
+  { id: "gemini-4-carbon-high", displayName: "Gemini 4 Carbon (High)", efforts: ["low", "medium", "high", "xhigh", "max"] },
+  { id: "gemini-4-carbon-medium", displayName: "Gemini 4 Carbon (Medium)", efforts: ["low", "medium", "high", "xhigh", "max"] },
+  { id: "gemini-4-carbon-low", displayName: "Gemini 4 Carbon (Low)", efforts: ["low", "medium", "high", "xhigh", "max"] },
+  { id: "gemini-4-hydrogen-xhigh", displayName: "Gemini 4 Hydrogen (XHigh)", efforts: ["low", "medium", "high", "xhigh", "max"] },
+  { id: "gemini-4-hydrogen-high", displayName: "Gemini 4 Hydrogen (High)", efforts: ["low", "medium", "high", "xhigh", "max"] },
+  { id: "gemini-4-hydrogen-medium", displayName: "Gemini 4 Hydrogen (Medium)", efforts: ["low", "medium", "high", "xhigh", "max"] },
+  { id: "gemini-4-hydrogen-low", displayName: "Gemini 4 Hydrogen (Low)", efforts: ["low", "medium", "high", "xhigh", "max"] },
+  { id: "gemini-pro-orchestrator-neon", displayName: "Orchestrator (Neon)", efforts: ["low", "medium", "high", "xhigh", "max"] },
+  { id: "gemini-pro-orchestrator", displayName: "Orchestrator (Carbon)", efforts: ["low", "medium", "high", "xhigh", "max"] },
+  { id: "gemini-pro-orchestrator-argon", displayName: "Orchestrator (Argon)", efforts: ["low", "medium", "high", "xhigh", "max"] },
+  { id: "claude-opus-5-5-high", displayName: "Claude Opus 5.5 (High)", efforts: ["low", "medium", "high", "xhigh", "max"] },
+  { id: "claude-opus-5-5-medium", displayName: "Claude Opus 5.5 (Medium)", efforts: ["low", "medium", "high", "xhigh", "max"] },
+  { id: "claude-opus-5-5-low", displayName: "Claude Opus 5.5 (Low)", efforts: ["low", "medium", "high", "xhigh", "max"] },
+  { id: "claude-sonnet-5-5-high", displayName: "Claude Sonnet 5.5 (High)", efforts: ["low", "medium", "high", "xhigh", "max"] },
+  { id: "claude-sonnet-5-5-medium", displayName: "Claude Sonnet 5.5 (Medium)", efforts: ["low", "medium", "high", "xhigh", "max"] },
+  { id: "claude-sonnet-5-5-low", displayName: "Claude Sonnet 5.5 (Low)", efforts: ["low", "medium", "high", "xhigh", "max"] },
+];
+
+const STANDBY_PROMPT =
+  "请进入协同待命模式：循环调用 collab-hub 的 claude_wait_for_task 等待新任务；收到任务后可调用 claude_read_workspace_file / claude_list_workspace_dir 只读查看代码、调用 claude_report_progress 汇报关键进度，完成后调用 claude_submit_plan 提交完整 Markdown 计划和给 Codex 的交接指令，随后继续调用 claude_wait_for_task 保持待命。";
+
+const FALLBACK_MODELS: ModelInfo[] = [
+  { id: "gpt-6.2-astra", displayName: "GPT-6.2-Astra", efforts: ["low", "medium", "high", "xhigh", "max", "ultra"] },
+  { id: "gpt-6.2-sol", displayName: "GPT-6.2-Sol", efforts: ["low", "medium", "high", "xhigh", "max", "ultra"] },
+  { id: "gpt-6-luna", displayName: "GPT-6-Luna", efforts: ["low", "medium", "high", "xhigh", "max"] },
+];
+
+const EFFORT_LABELS: Record<string, string> = {
+  low: "low · 轻量",
+  medium: "medium · 均衡",
+  high: "high · 深度",
+  xhigh: "xhigh · 超高",
+  max: "max · 极限",
+  ultra: "ultra · Ultra",
+  minimal: "minimal · 极简",
+  none: "none · 关闭",
+};
+
+const app = new App({ name: "多端协同台", version: "2.2.0" }, {});
+
+const els = {
+  appShell: document.querySelector(".app-shell") as HTMLElement,
+  headerTitle: document.getElementById("headerTitle") as HTMLElement,
+  tabStrip: document.getElementById("tabStrip") as HTMLElement,
+  tabList: document.getElementById("tabList") as HTMLElement,
+  tabAddBtn: document.getElementById("tabAddBtn") as HTMLButtonElement,
+  tabAddPopover: document.getElementById("tabAddPopover") as HTMLElement,
+  splitToggleBtn: document.getElementById("splitToggleBtn") as HTMLButtonElement,
+  splitToggleLabel: document.getElementById("splitToggleLabel") as HTMLElement,
+  agTopBadge: document.getElementById("agTopBadge") as HTMLElement,
+  agTopText: document.getElementById("agTopText") as HTMLElement,
+  agTimerLabel: document.getElementById("agTimerLabel") as HTMLElement,
+  claudeTopBadge: document.getElementById("claudeTopBadge") as HTMLElement,
+  claudeTopText: document.getElementById("claudeTopText") as HTMLElement,
+  claudeTimerLabel: document.getElementById("claudeTimerLabel") as HTMLElement,
+  codexTopBadge: document.getElementById("codexTopBadge") as HTMLElement,
+  codexTopText: document.getElementById("codexTopText") as HTMLElement,
+  timerLabel: document.getElementById("timerLabel") as HTMLElement,
+  liveBar: document.getElementById("liveBar") as HTMLElement,
+  headerRefreshBtn: document.getElementById("headerRefreshBtn") as HTMLButtonElement,
+  shareSummaryBtn: document.getElementById("shareSummaryBtn") as HTMLButtonElement,
+  openSettingsBtn: document.getElementById("openSettingsBtn") as HTMLButtonElement,
+  approvalsArea: document.getElementById("approvalsArea") as HTMLElement,
+  feed: document.getElementById("feed") as HTMLElement,
+  splitGrid: document.getElementById("splitGrid") as HTMLElement,
+  scrollBottomBtn: document.getElementById("scrollBottomBtn") as HTMLButtonElement,
+  // Telemetry popover (Image 3) & bottom bar (Image 2)
+  telemetryPopover: document.getElementById("telemetryPopover") as HTMLElement,
+  popQuotaRow: document.getElementById("popQuotaRow") as HTMLElement,
+  popQuotaLabel: document.getElementById("popQuotaLabel") as HTMLElement,
+  popQuotaVal: document.getElementById("popQuotaVal") as HTMLElement,
+  popTotalExact: document.getElementById("popTotalExact") as HTMLElement,
+  popCacheHit: document.getElementById("popCacheHit") as HTMLElement,
+  popUncachedIn: document.getElementById("popUncachedIn") as HTMLElement,
+  popCachedIn: document.getElementById("popCachedIn") as HTMLElement,
+  popOutput: document.getElementById("popOutput") as HTMLElement,
+  popTodayBig: document.getElementById("popTodayBig") as HTMLElement,
+  popMonthBig: document.getElementById("popMonthBig") as HTMLElement,
+  modelScopeSessionBtn: document.getElementById("modelScopeSessionBtn") as HTMLButtonElement,
+  modelScopeMonthBtn: document.getElementById("modelScopeMonthBtn") as HTMLButtonElement,
+  popModelList: document.getElementById("popModelList") as HTMLElement,
+  telemetryBar: document.getElementById("telemetryBar") as HTMLElement,
+  teleSpeedWrap: document.getElementById("teleSpeedWrap") as HTMLElement,
+  teleSpeedVal: document.getElementById("teleSpeedVal") as HTMLElement,
+  teleToggleBtn: document.getElementById("teleToggleBtn") as HTMLButtonElement,
+  teleTotalVal: document.getElementById("teleTotalVal") as HTMLElement,
+  teleCacheVal: document.getElementById("teleCacheVal") as HTMLElement,
+  teleCtxWrap: document.getElementById("teleCtxWrap") as HTMLElement,
+  teleCtxRing: document.getElementById("teleCtxRing") as HTMLElement,
+  teleCtxVal: document.getElementById("teleCtxVal") as HTMLElement,
+  teleQuotaWrap: document.getElementById("teleQuotaWrap") as HTMLElement,
+  teleQuotaVal: document.getElementById("teleQuotaVal") as HTMLElement,
+  promptInput: document.getElementById("promptInput") as HTMLTextAreaElement,
+  routeSummaryBtn: document.getElementById("routeSummaryBtn") as HTMLButtonElement,
+  footerInfo: document.getElementById("footerInfo") as HTMLElement,
+  interruptBtn: document.getElementById("interruptBtn") as HTMLButtonElement,
+  sendBtn: document.getElementById("sendBtn") as HTMLButtonElement,
+  sendBtnLabel: document.getElementById("sendBtnLabel") as HTMLSpanElement,
+  // Settings modal elements
+  settingsModal: document.getElementById("settingsModal") as HTMLElement,
+  settingsBackdrop: document.getElementById("settingsBackdrop") as HTMLElement,
+  closeSettingsBtn: document.getElementById("closeSettingsBtn") as HTMLButtonElement,
+  collabChannelField: document.getElementById("collabChannelField") as HTMLElement,
+  roomSelect: document.getElementById("roomSelect") as HTMLSelectElement,
+  toggleNewRoomBtn: document.getElementById("toggleNewRoomBtn") as HTMLButtonElement,
+  toggleRenameRoomBtn: document.getElementById("toggleRenameRoomBtn") as HTMLButtonElement,
+  clearRoomMsgsBtn: document.getElementById("clearRoomMsgsBtn") as HTMLButtonElement,
+  deleteRoomBtn: document.getElementById("deleteRoomBtn") as HTMLButtonElement,
+  renameRoomDrawer: document.getElementById("renameRoomDrawer") as HTMLElement,
+  renameRoomInput: document.getElementById("renameRoomInput") as HTMLInputElement,
+  saveRenameRoomBtn: document.getElementById("saveRenameRoomBtn") as HTMLButtonElement,
+  newRoomDrawer: document.getElementById("newRoomDrawer") as HTMLElement,
+  newRoomNameInput: document.getElementById("newRoomNameInput") as HTMLInputElement,
+  chkNewAgSession: document.getElementById("chkNewAgSession") as HTMLInputElement,
+  chkNewCodexThread: document.getElementById("chkNewCodexThread") as HTMLInputElement,
+  chkNewClaudeChat: document.getElementById("chkNewClaudeChat") as HTMLInputElement,
+  createRoomBtn: document.getElementById("createRoomBtn") as HTMLButtonElement,
+  agSessionField: document.getElementById("agSessionField") as HTMLElement,
+  agSessionSelect: document.getElementById("agSessionSelect") as HTMLSelectElement,
+  newAgSessionBtn: document.getElementById("newAgSessionBtn") as HTMLButtonElement,
+  claudeSessionField: document.getElementById("claudeSessionField") as HTMLElement,
+  claudeSessionDot: document.getElementById("claudeSessionDot") as HTMLElement,
+  claudeSessionInfo: document.getElementById("claudeSessionInfo") as HTMLElement,
+  focusClaudeBtn: document.getElementById("focusClaudeBtn") as HTMLButtonElement,
+  newClaudeChatBtn: document.getElementById("newClaudeChatBtn") as HTMLButtonElement,
+  threadSelect: document.getElementById("threadSelect") as HTMLSelectElement,
+  toggleNewBtn: document.getElementById("toggleNewBtn") as HTMLButtonElement,
+  newThreadDrawer: document.getElementById("newThreadDrawer") as HTMLElement,
+  newApprovalSelect: document.getElementById("newApprovalSelect") as HTMLSelectElement,
+  newSandboxSelect: document.getElementById("newSandboxSelect") as HTMLSelectElement,
+  createThreadBtn: document.getElementById("createThreadBtn") as HTMLButtonElement,
+  codexPermField: document.getElementById("codexPermField") as HTMLElement,
+  liveApprovalSelect: document.getElementById("liveApprovalSelect") as HTMLSelectElement,
+  liveSandboxSelect: document.getElementById("liveSandboxSelect") as HTMLSelectElement,
+  cwdInput: document.getElementById("cwdInput") as HTMLInputElement,
+  saveCwdBtn: document.getElementById("saveCwdBtn") as HTMLButtonElement,
+  cwdSavedHint: document.getElementById("cwdSavedHint") as HTMLElement,
+  autoFollowRow: document.getElementById("autoFollowRow") as HTMLElement,
+  autoFollowBtn: document.getElementById("autoFollowBtn") as HTMLButtonElement,
+  modeCollabBtn: document.getElementById("modeCollabBtn") as HTMLButtonElement,
+  modeBridgeBtn: document.getElementById("modeBridgeBtn") as HTMLButtonElement,
+  modeRolloutBtn: document.getElementById("modeRolloutBtn") as HTMLButtonElement,
+  defaultTargetField: document.getElementById("defaultTargetField") as HTMLElement,
+  targetAgBtn: document.getElementById("targetAgBtn") as HTMLButtonElement,
+  targetClaudeBtn: document.getElementById("targetClaudeBtn") as HTMLButtonElement,
+  targetCodexBtn: document.getElementById("targetCodexBtn") as HTMLButtonElement,
+  agOrchestrateField: document.getElementById("agOrchestrateField") as HTMLElement,
+  agOrchAutoBtn: document.getElementById("agOrchAutoBtn") as HTMLButtonElement,
+  agOrchConfirmBtn: document.getElementById("agOrchConfirmBtn") as HTMLButtonElement,
+  agPermReadonlyBtn: document.getElementById("agPermReadonlyBtn") as HTMLButtonElement,
+  agPermFullBtn: document.getElementById("agPermFullBtn") as HTMLButtonElement,
+  pipelineField: document.getElementById("pipelineField") as HTMLElement,
+  pipelineSelect: document.getElementById("pipelineSelect") as HTMLSelectElement,
+  swarmRelayField: document.getElementById("swarmRelayField") as HTMLElement,
+  autoMentionAgToggleBtn: document.getElementById("autoMentionAgToggleBtn") as HTMLButtonElement,
+  maxRelayHopsSelect: document.getElementById("maxRelayHopsSelect") as HTMLSelectElement,
+  relayHopStatus: document.getElementById("relayHopStatus") as HTMLElement,
+  tzUtc8Btn: document.getElementById("tzUtc8Btn") as HTMLButtonElement,
+  tzLocalBtn: document.getElementById("tzLocalBtn") as HTMLButtonElement,
+  agModelField: document.getElementById("agModelField") as HTMLElement,
+  agModelSelect: document.getElementById("agModelSelect") as HTMLSelectElement,
+  agEffortField: document.getElementById("agEffortField") as HTMLElement,
+  agEffortSelect: document.getElementById("agEffortSelect") as HTMLSelectElement,
+  agModelDivider: document.getElementById("agModelDivider") as HTMLElement,
+  claudeFoldedHint: document.getElementById("claudeFoldedHint") as HTMLElement,
+  claudeModelField: document.getElementById("claudeModelField") as HTMLElement,
+  claudeModelSelect: document.getElementById("claudeModelSelect") as HTMLSelectElement,
+  claudeEffortField: document.getElementById("claudeEffortField") as HTMLElement,
+  claudeEffortSelect: document.getElementById("claudeEffortSelect") as HTMLSelectElement,
+  claudeModelDivider: document.getElementById("claudeModelDivider") as HTMLElement,
+  codexModelSelect: document.getElementById("codexModelSelect") as HTMLSelectElement,
+  codexEffortSelect: document.getElementById("codexEffortSelect") as HTMLSelectElement,
+  claudeWakeField: document.getElementById("claudeWakeField") as HTMLElement,
+  wakeModeToggleBtn: document.getElementById("wakeModeToggleBtn") as HTMLButtonElement,
+  copyStandbyBtn: document.getElementById("copyStandbyBtn") as HTMLButtonElement,
+  settingsVersionLabel: document.getElementById("settingsVersionLabel") as HTMLElement,
+  forceReloadBtn: document.getElementById("forceReloadBtn") as HTMLButtonElement,
+  imgLightboxModal: document.getElementById("imgLightboxModal") as HTMLElement,
+  imgLightboxBackdrop: document.getElementById("imgLightboxBackdrop") as HTMLElement,
+  imgLightboxTitle: document.getElementById("imgLightboxTitle") as HTMLElement,
+  imgLightboxMeta: document.getElementById("imgLightboxMeta") as HTMLElement,
+  imgLightboxOpenFileBtn: document.getElementById("imgLightboxOpenFileBtn") as HTMLButtonElement,
+  imgLightboxOpenOsBtn: document.getElementById("imgLightboxOpenOsBtn") as HTMLButtonElement,
+  imgLightboxCloseBtn: document.getElementById("imgLightboxCloseBtn") as HTMLButtonElement,
+  imgLightboxImg: document.getElementById("imgLightboxImg") as HTMLImageElement,
+  fileViewerModal: document.getElementById("fileViewerModal") as HTMLElement,
+  fileViewerBackdrop: document.getElementById("fileViewerBackdrop") as HTMLElement,
+  fileViewerTitle: document.getElementById("fileViewerTitle") as HTMLElement,
+  fileViewerMeta: document.getElementById("fileViewerMeta") as HTMLElement,
+  fileViewerCopyPathBtn: document.getElementById("fileViewerCopyPathBtn") as HTMLButtonElement,
+  fileViewerOpenIdeBtn: document.getElementById("fileViewerOpenIdeBtn") as HTMLButtonElement,
+  fileViewerOpenOsBtn: document.getElementById("fileViewerOpenOsBtn") as HTMLButtonElement,
+  fileViewerCloseBtn: document.getElementById("fileViewerCloseBtn") as HTMLButtonElement,
+  fileViewerBody: document.getElementById("fileViewerBody") as HTMLElement,
+};
+
+let mode: Mode = "collab";
+let collabTarget: "antigravity" | "claude" | "codex" = "antigravity";
+let agModel = DEFAULT_AG_MODEL;
+let agEffort = "";
+let agConversationId = "";
+let agOrchestrateMode: "auto_orchestrate" | "confirm_before_dispatch" = "auto_orchestrate";
+let agPermMode: "readonly_commander" | "full_access" = "readonly_commander";
+let wakeMode: "auto" | "manual" = "auto";
+let autoMentionAgOnCodexDone = false;
+let maxRelayHops = 8;
+let relayHopCount = 0;
+let resumedWakeIds = new Set<string>();
+let timeZoneMode: "utc8" | "local" = "utc8";
+let threadPermissions: { approvalPolicy: string; sandbox: string } = {
+  approvalPolicy: "on-request",
+  sandbox: "workspace-write",
+};
+let claudeModel = "";
+let claudeEffort = "";
+let codexModel = "";
+let codexEffort = "";
+let roomCwd = "";
+let autoFollow = true;
+let settingsHydrated = false;
+let explicitThreadArg = false;
+let confirmClearUntil = 0;
+let confirmDeleteUntil = 0;
+let cwdSavedTimer: number | undefined;
+
+let taskTokenMap: Record<string, TurnUsage> = {};
+let turnUsageByTurnId = new Map<string, TurnUsage>();
+let telemetryData: TelemetrySummary | null = null;
+let modelScope: "session" | "month" = "session";
+
+let agModels: ModelInfo[] = [...FALLBACK_AG_MODELS];
+let agSessions: AgSessionSummary[] = [];
+let codexModels: ModelInfo[] = [...FALLBACK_MODELS];
+let configDefaults: { model: string; effort: string } = { model: "", effort: "" };
+
+let rooms: RoomSummary[] = [];
+let roomStatuses: Record<string, RoomLiveStatus> = {};
+let seenRoomSeqs: Record<string, number> = {};
+let seenSeqsInitialized = false;
+let desiredSplitCount: 1 | 2 | 3 = 1;
+let splitRoomIds: string[] = [];
+let paneWidthPx = typeof window !== "undefined" ? window.innerWidth || 640 : 640;
+let paneCaches = new Map<string, RoomPaneCache>();
+let paneHistoryLoading = new Set<string>();
+let multiCodexCursor = 0;
+let renamingTabRoomId = "";
+let renderedSplitKey = "";
+let threads: ThreadSummary[] = [];
+let currentThreadMeta: Record<string, unknown> = {};
+let selectedThreadId = "";
+let activeTurnId: string | null = null;
+let turnStartedAtMs: number | null = null;
+let eventCursor = 0;
+let pendingApprovals: PendingApproval[] = [];
+
+// Live health state
+let agHealth: AgHealth = {
+  ready: true,
+  connected: false,
+  running: false,
+  model: DEFAULT_AG_MODEL,
+  permMode: "readonly_commander",
+  orchestrateMode: "auto_orchestrate",
+};
+let claudeHealth: ClaudeHealth = {
+  online: false,
+  windowState: "offline",
+  title: "",
+  standingBy: false,
+  pid: 0,
+};
+let codexHealth: CodexHealth = {
+  ready: true,
+  connected: false,
+  activeTurns: 0,
+};
+let hasActiveClaudeTask = false;
+let claudeTaskStartedAtMs: number | null = null;
+let codexBridgeError = false;
+
+// Collab room state
+let collabRoomId = "default";
+let collabCodexThreadId = "";
+let collabPipelineMode = "plan_then_exec";
+let collabLastSeq = 0;
+let collabCodexCursor = 0;
+let collabItems: FeedItem[] = [];
+let collabItemIndex = new Map<string, number>();
+let collabLiveCodexItems: FeedItem[] = [];
+let collabLiveCodexIndex = new Map<string, number>();
+let collabLiveAgItems: FeedItem[] = [];
+let approvedTaskIds = new Set<string>();
+let dispatchedTaskIds = new Set<string>();
+
+// Single-client Codex & Rollout states
+let bridgeItems: FeedItem[] = [];
+let bridgeItemIndex = new Map<string, number>();
+let pendingLocalUsers: string[] = [];
+let rolloutItems: FeedItem[] = [];
+let rolloutFile = "";
+let rolloutNextLine: number | undefined;
+let rolloutMeta: Record<string, unknown> = {};
+
+let expandedKeys = new Set<string>();
+let expandedImages = new Set<string>();
+interface CachedImageInfo {
+  dataUrl: string;
+  width?: number;
+  height?: number;
+  sizeBytes?: number;
+  name?: string;
+}
+let imagePreviewCache = new Map<string, CachedImageInfo>();
+let lightboxCurrentPath = "";
+let fileViewerCurrentPath = "";
+let lastRenderDigest = "";
+let lastRenderedCount = 0;
+let pollingBusy = false;
+let pollTimer: number | undefined;
+let footerHintTimer: number | undefined;
+let autoScroll = true;
+let hasUnreadBelow = false;
+let idlePollTicks = 0;
+let lastKnownThreadUpdatedAt = 0;
+
+function parseToolPayload(result: unknown): Record<string, unknown> | null {
+  if (!result || typeof result !== "object") return null;
+  const r = result as {
+    structuredContent?: Record<string, unknown>;
+    content?: Array<{ type?: string; text?: string }>;
+    isError?: boolean;
+  };
+  if (r.structuredContent && typeof r.structuredContent === "object") {
+    return r.structuredContent;
+  }
+  const textBlock = r.content?.find((c) => c.type === "text" && typeof c.text === "string");
+  if (!textBlock?.text) return null;
+  try {
+    return JSON.parse(textBlock.text) as Record<string, unknown>;
+  } catch {
+    return { rawText: textBlock.text, isError: Boolean(r.isError) };
+  }
+}
+
+async function callTool(name: string, args: Record<string, unknown>): Promise<Record<string, unknown>> {
+  const res = await app.callServerTool({ name, arguments: args });
+  const parsed = parseToolPayload(res) ?? {};
+  if ((res as { isError?: boolean })?.isError) {
+    const msg = typeof parsed.rawText === "string" ? parsed.rawText : JSON.stringify(parsed);
+    throw new Error(msg);
+  }
+  return parsed;
+}
+
+function showTransientHint(text: string, ttlMs = 3000): void {
+  els.footerInfo.textContent = text;
+  if (footerHintTimer) window.clearTimeout(footerHintTimer);
+  if (text && ttlMs > 0) {
+    footerHintTimer = window.setTimeout(() => {
+      els.footerInfo.textContent = "";
+    }, ttlMs);
+  }
+}
+
+function setBadge(el: HTMLElement, textEl: HTMLElement, tone: BadgeTone, text: string, title: string): void {
+  el.className = `status-pill ${tone}`;
+  textEl.textContent = text;
+  el.title = title;
+}
+
+function updateTopBadges(): void {
+  // Antigravity Commander badge (shown in collab mode)
+  els.agTopBadge.classList.toggle("hidden", mode !== "collab");
+  if (mode === "collab") {
+    let agTone: BadgeTone = "ready";
+    let agShort = "Antigravity 就绪";
+    let agTitle = effectiveAgTooltip();
+    if (agHealth.running) {
+      agTone = "running";
+      agShort = "Antigravity 指挥中";
+      agTitle = `Antigravity 正在编排执行 · ${effectiveAgTooltip()}`;
+    } else if (!agHealth.ready) {
+      agTone = "offline";
+      agShort = "Antigravity 未就绪";
+      agTitle = "未找到 agy.exe，请检查 Antigravity CLI 安装";
+    }
+    setBadge(els.agTopBadge, els.agTopText, agTone, agShort, agTitle);
+  }
+
+  // Claude badge (only shown in collab mode)
+  els.claudeTopBadge.classList.toggle("hidden", mode !== "collab");
+  let claudeTone: BadgeTone = "offline";
+  let claudeShort = "Claude 未就绪";
+  let claudeTitle = "Claude Desktop 未启动，请通过桌面『Claude 安全联网』打开";
+  let claudeSessionLabel = "未启动（请通过『Claude 安全联网』打开）";
+
+  if (hasActiveClaudeTask) {
+    claudeTone = "running";
+    claudeShort = "Claude 规划中";
+    claudeTitle = "Claude 正在分析并制定方案";
+    claudeSessionLabel = `规划中 · ${claudeHealth.title || "Claude"}`;
+  } else if (!claudeHealth.online) {
+    claudeTone = "offline";
+    claudeShort = "Claude 未就绪";
+  } else if (claudeHealth.windowState === "tray" && !claudeHealth.standingBy) {
+    claudeTone = "warn";
+    claudeShort = "Claude 托盘中";
+    claudeTitle = "Claude 正在系统托盘后台运行，点『唤起窗口』或右下角托盘图标可恢复";
+    claudeSessionLabel = "后台托盘中（窗口已隐藏）";
+  } else {
+    claudeTone = "ready";
+    claudeShort = "Claude 就绪";
+    const modelMeta = [claudeHealth.activeModel || claudeModel, claudeHealth.activeEffort || claudeEffort]
+      .filter(Boolean)
+      .join(" · ");
+    claudeTitle = claudeHealth.standingBy
+      ? `Claude 待命循环在线${modelMeta ? ` · ${modelMeta}` : ""}`
+      : `Claude 已连接 · ${modelMeta || claudeHealth.title || "Claude"}`;
+    claudeSessionLabel = claudeHealth.standingBy
+      ? `在线 · 待命循环中${modelMeta ? ` (${modelMeta})` : ""}`
+      : `在线 · ${modelMeta || claudeHealth.title || "Claude"}`;
+  }
+
+  if (mode === "collab") {
+    setBadge(els.claudeTopBadge, els.claudeTopText, claudeTone, claudeShort, claudeTitle);
+  }
+  els.claudeSessionDot.className = `peer-dot ${claudeTone}`;
+  els.claudeSessionInfo.textContent = claudeSessionLabel;
+  els.claudeSessionInfo.title = claudeTitle;
+
+  // Codex badge
+  let codexTone: BadgeTone = "ready";
+  let codexShort = "Codex 就绪";
+  let codexTitle = effectiveCodexTooltip();
+
+  if (pendingApprovals.length > 0) {
+    codexTone = "warn";
+    codexShort = `Codex 待确认 (${pendingApprovals.length})`;
+    codexTitle = "Codex 有待审批操作";
+  } else if (activeTurnId) {
+    codexTone = "running";
+    codexShort = "Codex 执行中";
+    codexTitle = `Codex 正在执行 · ${effectiveCodexTooltip()}`;
+  } else if (!codexHealth.ready || codexBridgeError) {
+    codexTone = "offline";
+    codexShort = "Codex 未就绪";
+    codexTitle = "Codex 桥接未连接或发生异常";
+  } else {
+    codexTone = "ready";
+    codexShort = "Codex 就绪";
+  }
+
+  setBadge(els.codexTopBadge, els.codexTopText, codexTone, codexShort, codexTitle);
+  els.liveBar.classList.toggle("active", Boolean(activeTurnId || hasActiveClaudeTask || agHealth.running));
+}
+
+function applyHealthBundle(health: unknown): void {
+  if (!health || typeof health !== "object") return;
+  const h = health as Record<string, unknown>;
+  if (h.antigravity && typeof h.antigravity === "object") {
+    const a = h.antigravity as Record<string, unknown>;
+    agHealth = {
+      ready: a.ready !== false,
+      connected: Boolean(a.connected),
+      running: Boolean(a.running),
+      activeTaskId: typeof a.activeTaskId === "string" ? a.activeTaskId : null,
+      activeStartedAtMs: typeof a.activeStartedAtMs === "number" ? a.activeStartedAtMs : null,
+      model: typeof a.model === "string" && a.model ? a.model : agModel || DEFAULT_AG_MODEL,
+      effort: typeof a.effort === "string" ? a.effort : agEffort,
+      conversationId: typeof a.conversationId === "string" ? a.conversationId : agConversationId,
+      permMode: typeof a.permMode === "string" ? a.permMode : agPermMode,
+      orchestrateMode: typeof a.orchestrateMode === "string" ? a.orchestrateMode : agOrchestrateMode,
+    };
+  }
+  if (h.claude && typeof h.claude === "object") {
+    const c = h.claude as Record<string, unknown>;
+    claudeHealth = {
+      online: Boolean(c.online),
+      windowState: typeof c.windowState === "string" ? c.windowState : "offline",
+      title: typeof c.title === "string" ? c.title : "",
+      standingBy: Boolean(c.standingBy),
+      pid: typeof c.pid === "number" ? c.pid : 0,
+      activeModel: typeof c.activeModel === "string" ? c.activeModel : "",
+      activeEffort: typeof c.activeEffort === "string" ? c.activeEffort : "",
+    };
+  }
+  if (h.codex && typeof h.codex === "object") {
+    const x = h.codex as Record<string, unknown>;
+    codexHealth = {
+      ready: Boolean(x.ready),
+      connected: Boolean(x.connected),
+      activeTurns: typeof x.activeTurns === "number" ? x.activeTurns : 0,
+    };
+  }
+  updateTopBadges();
+}
+
+function openSettings(): void {
+  els.settingsModal.classList.remove("hidden");
+  syncSettingsControls();
+}
+
+function closeSettings(): void {
+  els.settingsModal.classList.add("hidden");
+  els.newThreadDrawer.classList.remove("open");
+  els.newRoomDrawer.classList.remove("open");
+  els.renameRoomDrawer.classList.remove("open");
+}
+
+function effectiveAgModelLabel(): string {
+  const id = agModel || DEFAULT_AG_MODEL;
+  const found = agModels.find((m) => m.id === id);
+  const full = found ? found.displayName : id;
+  return full.replace(/^Gemini 4\s+/i, "").replace(/^Claude\s+/i, "");
+}
+
+function effectiveAgTooltip(): string {
+  const id = agModel || DEFAULT_AG_MODEL;
+  const found = agModels.find((m) => m.id === id);
+  const name = found ? found.displayName : id;
+  const perm = agPermMode === "full_access" ? "全权限" : "只读指挥";
+  const orch = agOrchestrateMode === "confirm_before_dispatch" ? "确认后派发" : "全自动总包";
+  return `Antigravity · ${name}${agEffort ? ` · ${agEffort}` : ""} · ${orch} · ${perm}`;
+}
+
+function populateAgModelSelect(): void {
+  const list = agModels.length ? agModels : FALLBACK_AG_MODELS;
+  els.agModelSelect.innerHTML = "";
+  for (const m of list) {
+    const opt = document.createElement("option");
+    opt.value = m.id;
+    opt.textContent = m.displayName === m.id ? m.id : `${m.displayName} (${m.id})`;
+    els.agModelSelect.appendChild(opt);
+  }
+  const activeId = agModel || DEFAULT_AG_MODEL;
+  if (!list.some((m) => m.id === activeId)) {
+    const customOpt = document.createElement("option");
+    customOpt.value = activeId;
+    customOpt.textContent = activeId;
+    els.agModelSelect.appendChild(customOpt);
+  }
+  els.agModelSelect.value = activeId;
+  els.agEffortSelect.value = agEffort;
+}
+
+function populateAgSessionSelect(): void {
+  els.agSessionSelect.innerHTML = "";
+  const freshOpt = document.createElement("option");
+  freshOpt.value = "";
+  freshOpt.textContent = agConversationId ? "（新建空白会话）" : "新会话（发消息自动创建）";
+  els.agSessionSelect.appendChild(freshOpt);
+
+  for (const s of agSessions) {
+    const opt = document.createElement("option");
+    opt.value = s.conversationId;
+    const lbl = s.title || s.conversationId.slice(0, 12);
+    const shortId = s.conversationId.slice(0, 8);
+    opt.textContent = `${lbl} · ${shortId}`;
+    els.agSessionSelect.appendChild(opt);
+  }
+  if (agConversationId && !agSessions.some((s) => s.conversationId === agConversationId)) {
+    const curOpt = document.createElement("option");
+    curOpt.value = agConversationId;
+    curOpt.textContent = `当前会话 · ${agConversationId.slice(0, 8)}`;
+    els.agSessionSelect.appendChild(curOpt);
+  }
+  els.agSessionSelect.value = agConversationId || "";
+}
+
+function effectiveClaudeModelLabel(): string {
+  return claudeModel || claudeHealth.activeModel || "Sonnet 5.5";
+}
+
+function effectiveClaudeTooltip(): string {
+  const m = claudeModel || claudeHealth.activeModel || "窗口当前";
+  const e = claudeEffort || claudeHealth.activeEffort || "默认";
+  return `Claude · 模型: ${m} · 思考: ${e}`;
+}
+
+function effectiveCodexModelLabel(): string {
+  const activeId = codexModel || configDefaults.model || String(currentThreadMeta.model || "");
+  if (!activeId) return "默认模型";
+  const found = codexModels.find((m) => m.id === activeId);
+  return found ? found.displayName : activeId;
+}
+
+function effectiveCodexTooltip(): string {
+  const modelId = codexModel || configDefaults.model || String(currentThreadMeta.model || "默认");
+  const effort = codexEffort || configDefaults.effort || "默认";
+  return `Codex · 模型: ${modelId} · 推理: ${effort}`;
+}
+
+function syncClaudeSelectOptions(): void {
+  const mDef = els.claudeModelSelect.options[0];
+  if (mDef) {
+    mDef.textContent = claudeHealth.activeModel
+      ? `跟随窗口当前 (${claudeHealth.activeModel})`
+      : "跟随窗口当前";
+  }
+  if (
+    claudeModel &&
+    !Array.from(els.claudeModelSelect.options).some((o) => o.value === claudeModel)
+  ) {
+    const opt = document.createElement("option");
+    opt.value = claudeModel;
+    opt.textContent = `Claude ${claudeModel}`;
+    els.claudeModelSelect.appendChild(opt);
+  }
+  els.claudeModelSelect.value = claudeModel;
+
+  const eDef = els.claudeEffortSelect.options[0];
+  if (eDef) {
+    eDef.textContent = claudeHealth.activeEffort
+      ? `跟随窗口当前 (${claudeHealth.activeEffort})`
+      : "跟随窗口当前";
+  }
+  if (
+    claudeEffort &&
+    !Array.from(els.claudeEffortSelect.options).some((o) => o.value === claudeEffort)
+  ) {
+    const opt = document.createElement("option");
+    opt.value = claudeEffort;
+    opt.textContent = claudeEffort;
+    els.claudeEffortSelect.appendChild(opt);
+  }
+  els.claudeEffortSelect.value = claudeEffort;
+}
+
+function populateRoomSelect(): void {
+  const list = rooms.length ? rooms : [{ id: collabRoomId, name: "默认协同频道" }];
+  els.roomSelect.innerHTML = "";
+  for (const r of list) {
+    const opt = document.createElement("option");
+    opt.value = r.id;
+    opt.textContent = r.name || r.id;
+    els.roomSelect.appendChild(opt);
+  }
+  if (list.some((r) => r.id === collabRoomId)) {
+    els.roomSelect.value = collabRoomId;
+  }
+}
+
+function populateEffortSelect(): void {
+  const selectedModelObj = codexModels.find((m) => m.id === codexModel);
+  const efforts = selectedModelObj?.efforts?.length
+    ? selectedModelObj.efforts
+    : ["low", "medium", "high", "xhigh", "max", "ultra"];
+
+  const defaultHint = selectedModelObj?.defaultEffort || configDefaults.effort || "";
+  els.codexEffortSelect.innerHTML = "";
+  const defOpt = document.createElement("option");
+  defOpt.value = "";
+  defOpt.textContent = defaultHint ? `跟随默认 (${defaultHint})` : "跟随默认配置";
+  els.codexEffortSelect.appendChild(defOpt);
+
+  for (const eff of efforts) {
+    const opt = document.createElement("option");
+    opt.value = eff;
+    opt.textContent = EFFORT_LABELS[eff] || eff;
+    els.codexEffortSelect.appendChild(opt);
+  }
+  els.codexEffortSelect.value = efforts.includes(codexEffort) ? codexEffort : "";
+}
+
+function populateModelSelect(): void {
+  const list = codexModels.length ? codexModels : FALLBACK_MODELS;
+  els.codexModelSelect.innerHTML = "";
+  const defOpt = document.createElement("option");
+  defOpt.value = "";
+  defOpt.textContent = configDefaults.model ? `跟随默认配置 (${configDefaults.model})` : "跟随默认配置";
+  els.codexModelSelect.appendChild(defOpt);
+
+  for (const m of list) {
+    const opt = document.createElement("option");
+    opt.value = m.id;
+    opt.textContent = m.displayName === m.id ? m.id : `${m.displayName} (${m.id})`;
+    els.codexModelSelect.appendChild(opt);
+  }
+  if (codexModel && !list.some((m) => m.id === codexModel)) {
+    const customOpt = document.createElement("option");
+    customOpt.value = codexModel;
+    customOpt.textContent = codexModel;
+    els.codexModelSelect.appendChild(customOpt);
+  }
+  els.codexModelSelect.value = codexModel;
+  populateEffortSelect();
+}
+
+function applyThreadPermissions(raw: unknown): void {
+  if (!raw || typeof raw !== "object") return;
+  const p = raw as Record<string, unknown>;
+  if (typeof p.approvalPolicy === "string" && p.approvalPolicy) {
+    threadPermissions.approvalPolicy = p.approvalPolicy;
+  }
+  if (typeof p.sandbox === "string" && p.sandbox) {
+    threadPermissions.sandbox = p.sandbox;
+  }
+}
+
+const APPROVAL_LABELS_ZH: Record<string, string> = {
+  never: "审批: 免审批",
+  "on-request": "审批: 按需询问",
+  untrusted: "审批: 严格审批",
+  "on-failure": "审批: 失败时询问",
+};
+
+const SANDBOX_LABELS_ZH: Record<string, string> = {
+  "danger-full-access": "沙箱: 无沙箱全权限",
+  "workspace-write": "沙箱: 工作区可写",
+  "read-only": "沙箱: 只读",
+};
+
+function syncPermissionSelects(): void {
+  const ensureOpt = (sel: HTMLSelectElement, val: string, label: string) => {
+    if (val && !Array.from(sel.options).some((o) => o.value === val)) {
+      const opt = document.createElement("option");
+      opt.value = val;
+      opt.textContent = label;
+      sel.appendChild(opt);
+    }
+    if (val) sel.value = val;
+  };
+  ensureOpt(
+    els.liveApprovalSelect,
+    threadPermissions.approvalPolicy,
+    APPROVAL_LABELS_ZH[threadPermissions.approvalPolicy] || `审批: ${threadPermissions.approvalPolicy}`
+  );
+  ensureOpt(
+    els.liveSandboxSelect,
+    threadPermissions.sandbox,
+    SANDBOX_LABELS_ZH[threadPermissions.sandbox] || `沙箱: ${threadPermissions.sandbox}`
+  );
+}
+
+function syncSettingsControls(): void {
+  const isCollab = mode === "collab";
+  const isAgTarget = isCollab && collabTarget === "antigravity";
+  const showClaudeControls = isCollab && (collabTarget === "claude" || collabTarget === "antigravity");
+  const showLegacyPipeline = isCollab && collabTarget === "claude";
+
+  els.modeCollabBtn.classList.toggle("active", isCollab);
+  els.modeBridgeBtn.classList.toggle("active", mode === "bridge");
+  els.modeRolloutBtn.classList.toggle("active", mode === "rollout");
+
+  // Context-aware visibility & smart folding by default target
+  els.collabChannelField.classList.toggle("hidden", !isCollab);
+  els.agSessionField.classList.toggle("hidden", !isCollab);
+  els.claudeSessionField.classList.toggle("hidden", !isCollab);
+  els.defaultTargetField.classList.toggle("hidden", !isCollab);
+  els.agOrchestrateField.classList.toggle("hidden", !isAgTarget);
+  els.pipelineField.classList.toggle("hidden", !showLegacyPipeline);
+  els.swarmRelayField.classList.toggle("hidden", !isCollab);
+  els.agModelField.classList.toggle("hidden", !isAgTarget);
+  els.agEffortField.classList.toggle("hidden", !isAgTarget);
+  els.agModelDivider.classList.toggle("hidden", !isAgTarget);
+  els.claudeModelField.classList.toggle("hidden", !showClaudeControls);
+  els.claudeEffortField.classList.toggle("hidden", !showClaudeControls);
+  els.claudeModelDivider.classList.toggle("hidden", !showClaudeControls);
+  els.claudeWakeField.classList.toggle("hidden", !showClaudeControls);
+  els.claudeFoldedHint.classList.toggle("hidden", !(isCollab && collabTarget === "codex"));
+  els.codexPermField.classList.toggle("hidden", mode === "rollout");
+  els.autoFollowRow.classList.toggle("hidden", mode !== "bridge");
+
+  els.targetAgBtn.classList.toggle("active", collabTarget === "antigravity");
+  els.targetClaudeBtn.classList.toggle("active", collabTarget === "claude");
+  els.targetCodexBtn.classList.toggle("active", collabTarget === "codex");
+  els.agOrchAutoBtn.classList.toggle("active", agOrchestrateMode === "auto_orchestrate");
+  els.agOrchConfirmBtn.classList.toggle("active", agOrchestrateMode === "confirm_before_dispatch");
+  els.agPermReadonlyBtn.classList.toggle("active", agPermMode === "readonly_commander");
+  els.agPermFullBtn.classList.toggle("active", agPermMode === "full_access");
+  els.tzUtc8Btn.classList.toggle("active", timeZoneMode === "utc8");
+  els.tzLocalBtn.classList.toggle("active", timeZoneMode === "local");
+  els.pipelineSelect.value = collabPipelineMode;
+  els.cwdInput.value = roomCwd;
+  els.autoFollowBtn.classList.toggle("active", autoFollow);
+  els.autoFollowBtn.textContent = autoFollow ? "开启" : "关闭";
+
+  const isDefaultRoom = collabRoomId === "default";
+  els.deleteRoomBtn.disabled = isDefaultRoom;
+  els.deleteRoomBtn.title = isDefaultRoom
+    ? "默认频道不可删除，可使用「清空消息」"
+    : "删除当前自定义频道并切回默认频道";
+
+  const autoWake = wakeMode !== "manual";
+  els.wakeModeToggleBtn.classList.toggle("active", autoWake);
+  els.wakeModeToggleBtn.textContent = autoWake ? "开启" : "关闭";
+
+  els.autoMentionAgToggleBtn.classList.toggle("active", autoMentionAgOnCodexDone);
+  els.autoMentionAgToggleBtn.textContent = autoMentionAgOnCodexDone ? "开启" : "关闭";
+  const hopStr = String(maxRelayHops);
+  if (!Array.from(els.maxRelayHopsSelect.options).some((o) => o.value === hopStr)) {
+    const opt = document.createElement("option");
+    opt.value = hopStr;
+    opt.textContent = maxRelayHops === 0 ? "无上限（不自动熔断）" : `最多 ${maxRelayHops} 次`;
+    els.maxRelayHopsSelect.appendChild(opt);
+  }
+  els.maxRelayHopsSelect.value = hopStr;
+  els.relayHopStatus.textContent =
+    maxRelayHops === 0 ? `当前已接力 ${relayHopCount} 次 · 无上限` : `当前 ${relayHopCount} / ${maxRelayHops} 次`;
+
+  populateRoomSelect();
+  populateAgSessionSelect();
+  populateAgModelSelect();
+  syncPermissionSelects();
+  syncClaudeSelectOptions();
+  populateModelSelect();
+  updateTopBadges();
+}
+
+function getActiveRoomName(): string {
+  const cur = rooms.find((r) => r.id === collabRoomId);
+  return (cur?.name || collabRoomId || "默认协同频道").trim();
+}
+
+function updateRouteChip(): void {
+  els.routeSummaryBtn.classList.remove("override-ag", "override-claude", "override-codex");
+  const raw = els.promptInput.value.trimStart().toLowerCase();
+  const agLbl = effectiveAgModelLabel();
+  const claudeLbl = effectiveClaudeModelLabel();
+  const inSplit = getEffectiveSplitCount() >= 2;
+  const roomPrefix = inSplit ? `[${getActiveRoomName().slice(0, 12)}] · ` : "";
+
+  if (mode === "collab") {
+    if (/^@(?:ag|antigravity)\b/.test(raw)) {
+      els.routeSummaryBtn.textContent = `${roomPrefix}本次 → @Antigravity · ${agLbl}`;
+      els.routeSummaryBtn.classList.add("override-ag");
+    } else if (raw.startsWith("@claude")) {
+      els.routeSummaryBtn.textContent = `${roomPrefix}本次 → @Claude · ${claudeLbl}`;
+      els.routeSummaryBtn.classList.add("override-claude");
+    } else if (raw.startsWith("@codex")) {
+      els.routeSummaryBtn.textContent = `${roomPrefix}本次 → @Codex · ${effectiveCodexModelLabel()}`;
+      els.routeSummaryBtn.classList.add("override-codex");
+    } else if (collabTarget === "antigravity") {
+      const modeShort = agOrchestrateMode === "confirm_before_dispatch" ? "确认派发" : "全自动";
+      els.routeSummaryBtn.textContent = `${roomPrefix}AG · ${agLbl} → ${modeShort}`;
+    } else if (collabTarget === "codex") {
+      els.routeSummaryBtn.textContent = `${roomPrefix}Codex · ${effectiveCodexModelLabel()}`;
+    } else if (collabPipelineMode === "plan_then_exec") {
+      els.routeSummaryBtn.textContent = `${roomPrefix}Claude · ${claudeLbl} → 确认交 Codex`;
+    } else if (collabPipelineMode === "auto_relay") {
+      els.routeSummaryBtn.textContent = `${roomPrefix}Claude · ${claudeLbl} → 自动交 Codex`;
+    } else {
+      els.routeSummaryBtn.textContent = `${roomPrefix}默认 → Claude · ${claudeLbl}`;
+    }
+    els.promptInput.placeholder = inSplit
+      ? `发送给【${getActiveRoomName()}】（Ctrl+Enter 发送，点击任意分屏栏即可切换焦点）...`
+      : "输入消息（Ctrl+Enter 发送，@ag / @claude / @codex 可临时点名）...";
+  } else if (mode === "bridge") {
+    els.routeSummaryBtn.textContent = `Codex · ${effectiveCodexModelLabel()}`;
+    els.promptInput.placeholder = "输入发给 Codex 的消息（Ctrl+Enter 发送）...";
+  } else {
+    els.routeSummaryBtn.textContent = `桌面日志 · ${effectiveCodexModelLabel()}`;
+    els.promptInput.placeholder = "输入消息以接入 Codex 会话（Ctrl+Enter 发送）...";
+  }
+
+  els.routeSummaryBtn.title = `点击打开设置 · 当前频道: ${getActiveRoomName()} · ${effectiveAgTooltip()} · ${effectiveClaudeTooltip()} · ${effectiveCodexTooltip()} · 目录: ${roomCwd || "默认"}`;
+}
+
+function updateModeChrome(): void {
+  els.headerTitle.textContent =
+    mode === "collab" ? "多端协同台" : mode === "bridge" ? "Codex 会话" : "桌面日志";
+  els.tabStrip.classList.toggle("hidden", mode !== "collab");
+  syncSettingsControls();
+  renderTabBar();
+  syncSplitLayout();
+  updateRouteChip();
+  updateProgressStrip();
+}
+
+function formatElapsedDuration(totalSecs: number): string {
+  const s = Math.max(0, Math.floor(totalSecs));
+  if (s < 60) return `${s}s`;
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const rem = s % 60;
+  const pad = (n: number) => String(n).padStart(2, "0");
+  if (h > 0) return `${h}h ${pad(m)}m ${pad(rem)}s`;
+  return `${m}m ${pad(rem)}s`;
+}
+
+function updateProgressStrip(): void {
+  const canInterrupt =
+    (mode === "collab" && (agHealth.running || Boolean(activeTurnId))) ||
+    (mode === "bridge" && Boolean(activeTurnId));
+  els.interruptBtn.classList.toggle("hidden", !canInterrupt);
+  els.sendBtnLabel.textContent = mode !== "collab" && activeTurnId ? "插话" : "发送";
+
+  if (agHealth.running && agHealth.activeStartedAtMs) {
+    const aSecs = Math.max(0, Math.floor((Date.now() - agHealth.activeStartedAtMs) / 1000));
+    els.agTimerLabel.textContent = formatElapsedDuration(aSecs);
+  } else {
+    els.agTimerLabel.textContent = "";
+  }
+
+  if (turnStartedAtMs && activeTurnId) {
+    const secs = Math.max(0, Math.floor((Date.now() - turnStartedAtMs) / 1000));
+    els.timerLabel.textContent = formatElapsedDuration(secs);
+  } else {
+    els.timerLabel.textContent = "";
+  }
+
+  if (hasActiveClaudeTask && claudeTaskStartedAtMs) {
+    const cSecs = Math.max(0, Math.floor((Date.now() - claudeTaskStartedAtMs) / 1000));
+    els.claudeTimerLabel.textContent = formatElapsedDuration(cSecs);
+  } else {
+    els.claudeTimerLabel.textContent = "";
+  }
+}
+
+async function saveRoomSettings(patch: Record<string, unknown>, quiet = false): Promise<void> {
+  try {
+    const res = await callTool("collab_set_pipeline", { roomId: collabRoomId, ...patch });
+    if (Array.isArray(res.rooms)) rooms = res.rooms as RoomSummary[];
+    if (Array.isArray(res.agSessions)) agSessions = res.agSessions as AgSessionSummary[];
+    if (res.health) applyHealthBundle(res.health);
+    if (res.room && typeof res.room === "object") {
+      applyRoomFields(res.room as Record<string, unknown>, false);
+    }
+    updateModeChrome();
+    if (!quiet) showTransientHint("设置已保存", 2000);
+  } catch (err) {
+    showTransientHint(`保存失败: ${String(err)}`, 4000);
+  }
+}
+
+function applyRoomFields(room: Record<string, unknown>, allowViewSwitch: boolean): void {
+  if (typeof room.id === "string") collabRoomId = room.id;
+  if (typeof room.codexThreadId === "string") collabCodexThreadId = room.codexThreadId;
+  if (typeof room.pipelineMode === "string") collabPipelineMode = room.pipelineMode;
+  if (room.defaultTarget === "antigravity" || room.defaultTarget === "claude" || room.defaultTarget === "codex") {
+    collabTarget = room.defaultTarget;
+  }
+  if (typeof room.agConversationId === "string") agConversationId = room.agConversationId;
+  if (typeof room.agModel === "string" && room.agModel) agModel = room.agModel;
+  if (typeof room.agEffort === "string") agEffort = room.agEffort;
+  if (room.agOrchestrateMode === "auto_orchestrate" || room.agOrchestrateMode === "confirm_before_dispatch") {
+    agOrchestrateMode = room.agOrchestrateMode;
+  }
+  if (room.agPermMode === "readonly_commander" || room.agPermMode === "full_access") {
+    agPermMode = room.agPermMode;
+  }
+  if (room.wakeMode === "auto" || room.wakeMode === "manual") {
+    wakeMode = room.wakeMode;
+  }
+  if (typeof room.autoMentionAgOnCodexDone === "boolean") {
+    autoMentionAgOnCodexDone = room.autoMentionAgOnCodexDone;
+  }
+  if (typeof room.maxRelayHops === "number" && Number.isFinite(room.maxRelayHops)) {
+    maxRelayHops = Math.max(0, Math.floor(room.maxRelayHops));
+  }
+  if (typeof room.relayHopCount === "number" && Number.isFinite(room.relayHopCount)) {
+    relayHopCount = Math.max(0, Math.floor(room.relayHopCount));
+  }
+  if (typeof room.claudeModel === "string") claudeModel = room.claudeModel;
+  if (typeof room.claudeEffort === "string") claudeEffort = room.claudeEffort;
+  if (typeof room.codexModel === "string") codexModel = room.codexModel;
+  if (typeof room.codexEffort === "string") codexEffort = room.codexEffort;
+  if (room.timeZoneMode === "utc8" || room.timeZoneMode === "local") {
+    timeZoneMode = room.timeZoneMode;
+  }
+  if (typeof room.codexApprovalPolicy === "string" && room.codexApprovalPolicy) {
+    threadPermissions.approvalPolicy = room.codexApprovalPolicy;
+  }
+  if (typeof room.codexSandbox === "string" && room.codexSandbox) {
+    threadPermissions.sandbox = room.codexSandbox;
+  }
+  if (typeof room.cwd === "string" && room.cwd) roomCwd = room.cwd;
+  if (
+    allowViewSwitch &&
+    !explicitThreadArg &&
+    (room.viewMode === "collab" || room.viewMode === "bridge" || room.viewMode === "rollout")
+  ) {
+    mode = room.viewMode;
+  }
+}
+
+function formatCompactTokens(n: number): string {
+  if (!Number.isFinite(n) || n <= 0) return "0";
+  if (n >= 1_000_000_000) return `${(n / 1_000_000_000).toFixed(1)}B`;
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`;
+  return String(Math.round(n));
+}
+
+function formatExactInt(n: number): string {
+  if (!Number.isFinite(n) || n <= 0) return "0";
+  return Math.round(n).toLocaleString("en-US");
+}
+
+function formatDurationMs(ms: number): string {
+  if (!Number.isFinite(ms) || ms <= 0) return "";
+  if (ms < 1000) return `${(ms / 1000).toFixed(1)}s`;
+  return formatElapsedDuration(Math.round(ms / 1000));
+}
+
+function parseTurnUsage(raw: unknown): TurnUsage | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const u = raw as Record<string, unknown>;
+  const total = Number(u.totalTokens || 0);
+  const rate = Number(u.tokPerSec || 0);
+  const startedAtMs = typeof u.startedAtMs === "number" && u.startedAtMs > 0 ? u.startedAtMs : undefined;
+  const durationMs = typeof u.durationMs === "number" && u.durationMs > 0 ? u.durationMs : undefined;
+  if (total <= 0 && rate <= 0 && !durationMs && !startedAtMs) return undefined;
+  return {
+    totalTokens: total,
+    inputTokens: typeof u.inputTokens === "number" ? u.inputTokens : undefined,
+    uncachedInputTokens: typeof u.uncachedInputTokens === "number" ? u.uncachedInputTokens : undefined,
+    cachedInputTokens: typeof u.cachedInputTokens === "number" ? u.cachedInputTokens : undefined,
+    outputTokens: typeof u.outputTokens === "number" ? u.outputTokens : undefined,
+    cacheHitPct: typeof u.cacheHitPct === "number" ? u.cacheHitPct : undefined,
+    tokPerSec: rate,
+    model: typeof u.model === "string" ? u.model : undefined,
+    estimated: Boolean(u.estimated),
+    running: Boolean(u.running),
+    turnId: typeof u.turnId === "string" ? u.turnId : undefined,
+    startedAtMs,
+    durationMs,
+  };
+}
+
+function formatTurnUsageTooltip(u: TurnUsage): string {
+  const parts: string[] = [];
+  const prefix = u.estimated ? "~" : "";
+  if (u.totalTokens > 0) {
+    parts.push(`本轮总计: ${prefix}${formatExactInt(u.totalTokens)} tok`);
+  }
+  if (u.inputTokens !== undefined && u.inputTokens > 0) {
+    parts.push(`输入: ${prefix}${formatExactInt(u.inputTokens)}`);
+  }
+  if (u.cachedInputTokens !== undefined && u.cachedInputTokens > 0) {
+    const pct = u.cacheHitPct !== undefined ? ` (${u.cacheHitPct.toFixed(1)}%)` : "";
+    parts.push(`缓存读取: ${formatExactInt(u.cachedInputTokens)}${pct}`);
+  }
+  if (u.outputTokens !== undefined && u.outputTokens > 0) {
+    parts.push(`输出: ${prefix}${formatExactInt(u.outputTokens)}`);
+  }
+  if (u.tokPerSec > 0) {
+    parts.push(`输出速度: ${u.tokPerSec.toFixed(1)} tok/s`);
+  }
+  if (u.running && u.startedAtMs && u.startedAtMs > 0) {
+    parts.push(`已运行: ${formatElapsedDuration(Math.max(0, (Date.now() - u.startedAtMs) / 1000))}`);
+  } else if (u.durationMs && u.durationMs > 0) {
+    parts.push(`本轮耗时: ${formatDurationMs(u.durationMs)}`);
+  }
+  if (u.model) {
+    parts.push(`模型: ${u.model}`);
+  }
+  if (u.estimated) {
+    parts.push("注: Claude Desktop 未暴露底层 API 用量，此为字符估算值");
+  }
+  return parts.join(" · ");
+}
+
+function applyTelemetryData(raw: unknown): void {
+  if (!raw || typeof raw !== "object") return;
+  const t = raw as Record<string, unknown>;
+  if (!t.session || typeof t.session !== "object") return;
+  telemetryData = t as unknown as TelemetrySummary;
+  renderTelemetry();
+}
+
+function renderTelemetry(): void {
+  const s = telemetryData?.session ?? {
+    totalTokens: 0,
+    inputTokens: 0,
+    uncachedInputTokens: 0,
+    cachedInputTokens: 0,
+    outputTokens: 0,
+    cacheHitPct: 0,
+    contextTokens: 0,
+    contextWindow: 0,
+    contextUsedPct: 0,
+  };
+  const speed = telemetryData?.currentTokPerSec ?? 0;
+  const isLiveSpeed = Boolean(telemetryData?.agLiveTurn?.running || telemetryData?.liveTurn?.running);
+  const ctxPct = Math.max(0, Math.min(100, Math.round(s.contextUsedPct ?? 0)));
+
+  // Image 2: Bottom composer telemetry bar (hide 0.0 tok/s cleanly when no speed available)
+  if (speed > 0) {
+    els.teleSpeedWrap.classList.remove("hidden");
+    els.teleSpeedWrap.classList.toggle("is-live", isLiveSpeed);
+    els.teleSpeedVal.textContent = speed.toFixed(1);
+    els.teleSpeedWrap.title = isLiveSpeed ? "实时流式生成速度" : "最近一轮生成均速";
+  } else {
+    els.teleSpeedWrap.classList.add("hidden");
+    els.teleSpeedWrap.classList.remove("is-live");
+  }
+  els.teleTotalVal.textContent = `${formatCompactTokens(s.totalTokens)} tok`;
+  els.teleCacheVal.textContent = `${(s.cacheHitPct ?? 0).toFixed(1)}%`;
+  els.teleCtxVal.textContent = `${ctxPct}%`;
+  els.teleCtxRing.style.setProperty("--pct", `${ctxPct}%`);
+  els.teleCtxWrap.title =
+    s.contextWindow > 0
+      ? `上下文窗口占用: ${formatExactInt(s.contextTokens)} / ${formatExactInt(s.contextWindow)} (${(s.contextUsedPct ?? 0).toFixed(1)}%)`
+      : "当前上下文窗口占用";
+
+  // Image 3: Antigravity-style expandable Token Usage popover
+  const q = telemetryData?.quota;
+  if (q && Number.isFinite(q.remainingPct)) {
+    const winLabel =
+      q.windowMinutes >= 10000
+        ? "7天窗口"
+        : q.windowMinutes >= 240
+          ? "5小时窗口"
+          : q.windowMinutes > 0
+            ? `${q.windowMinutes}m`
+            : "限额";
+    const resetText = q.resetsAt > 0 ? ` · 重置: ${formatFullDateTime(q.resetsAt * 1000)}` : "";
+    const planText = q.planType ? `计划: ${q.planType}` : "Codex";
+    const credText =
+      typeof q.creditsBalance === "number" && Number.isFinite(q.creditsBalance)
+        ? ` · Credits 余额: ${q.creditsBalance.toLocaleString("en-US")}`
+        : "";
+    const tip = `${planText} (${winLabel}) · 剩余 ${q.remainingPct.toFixed(1)}% / 已用 ${q.usedPct.toFixed(1)}%${credText}${resetText}`;
+
+    els.teleQuotaWrap.classList.remove("hidden");
+    els.teleQuotaWrap.classList.toggle("low", q.remainingPct < 20);
+    els.teleQuotaVal.textContent = `${q.remainingPct.toFixed(0)}%`;
+    els.teleQuotaWrap.title = tip;
+
+    els.popQuotaRow.classList.remove("hidden");
+    els.popQuotaLabel.textContent = `Codex 剩余额度 (${winLabel})`;
+    els.popQuotaVal.textContent = `${q.remainingPct.toFixed(1)}% (已用 ${q.usedPct.toFixed(1)}%)`;
+    els.popQuotaVal.classList.toggle("low", q.remainingPct < 20);
+    els.popQuotaRow.title = tip;
+  } else {
+    els.teleQuotaWrap.classList.add("hidden");
+    els.popQuotaRow.classList.add("hidden");
+  }
+
+  els.popTotalExact.textContent = `${formatExactInt(s.totalTokens)} tok`;
+  els.popCacheHit.textContent = `${(s.cacheHitPct ?? 0).toFixed(1)}%`;
+  els.popUncachedIn.textContent = `${formatExactInt(s.uncachedInputTokens)} tok`;
+  els.popCachedIn.textContent = `${formatExactInt(s.cachedInputTokens)} tok`;
+  els.popOutput.textContent = `${formatExactInt(s.outputTokens)} tok`;
+  els.popTodayBig.textContent = formatCompactTokens(telemetryData?.todayTokens ?? 0);
+  els.popMonthBig.textContent = formatCompactTokens(telemetryData?.monthTokens ?? 0);
+
+  els.modelScopeSessionBtn.classList.toggle("active", modelScope === "session");
+  els.modelScopeMonthBtn.classList.toggle("active", modelScope === "month");
+
+  const list =
+    modelScope === "session"
+      ? telemetryData?.byModelSession ?? []
+      : telemetryData?.byModelMonth ?? [];
+
+  els.popModelList.innerHTML = "";
+  if (!list.length) {
+    const empty = document.createElement("div");
+    empty.className = "tele-model-empty";
+    empty.textContent = modelScope === "session" ? "当前会话暂无模型消耗记录" : "本月暂无模型消耗记录";
+    els.popModelList.appendChild(empty);
+    return;
+  }
+
+  for (const m of list) {
+    const isClaude = m.provider === "claude";
+    const isAg = m.provider === "antigravity";
+    const providerCls = isAg ? "antigravity" : isClaude ? "claude" : "codex";
+    const row = document.createElement("div");
+    row.className = "model-stat-row";
+
+    const top = document.createElement("div");
+    top.className = "model-stat-top";
+
+    const nameEl = document.createElement("span");
+    nameEl.className = "model-stat-name";
+    nameEl.title = `${m.displayName} (${m.model})`;
+    const dot = document.createElement("span");
+    dot.className = `model-dot ${providerCls}`;
+    nameEl.appendChild(dot);
+    nameEl.appendChild(document.createTextNode(m.displayName || m.model));
+
+    const totEl = document.createElement("span");
+    totEl.className = "model-stat-total";
+    totEl.textContent = `${isClaude ? "~" : ""}${formatCompactTokens(m.totalTokens)} tok`;
+    totEl.title = `${formatExactInt(m.totalTokens)} tok`;
+
+    top.appendChild(nameEl);
+    top.appendChild(totEl);
+
+    const bar = document.createElement("div");
+    bar.className = "model-stat-bar";
+    const fill = document.createElement("div");
+    fill.className = `model-stat-fill${isAg ? " antigravity" : isClaude ? " claude" : ""}`;
+    fill.style.width = `${Math.max(2, Math.min(100, m.sharePct || 0))}%`;
+    bar.appendChild(fill);
+
+    const sub = document.createElement("div");
+    sub.className = "model-stat-sub";
+    const leftSub = document.createElement("span");
+    leftSub.textContent = `缓存 ${(m.cacheHitPct ?? 0).toFixed(1)}% · 输出 ${formatCompactTokens(m.outputTokens)}`;
+    const rightSub = document.createElement("span");
+    const ratePart = m.avgTokPerSec > 0 ? `${m.avgTokPerSec.toFixed(1)} tok/s · ` : "";
+    rightSub.textContent = `${ratePart}${(m.sharePct ?? 0).toFixed(1)}%`;
+    sub.appendChild(leftSub);
+    sub.appendChild(rightSub);
+
+    row.appendChild(top);
+    row.appendChild(bar);
+    row.appendChild(sub);
+    els.popModelList.appendChild(row);
+  }
+}
+
+function toggleTelemetryPopover(force?: boolean): void {
+  const isHidden = els.telemetryPopover.classList.contains("hidden");
+  const nextOpen = force !== undefined ? force : isHidden;
+  els.telemetryPopover.classList.toggle("hidden", !nextOpen);
+  els.teleToggleBtn.classList.toggle("active", nextOpen);
+  if (nextOpen) {
+    renderTelemetry();
+  }
+}
+
+function normalizeTsMs(raw: unknown, fallback?: number): number {
+  if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) return raw;
+  if (typeof fallback === "number" && Number.isFinite(fallback) && fallback > 0) return fallback;
+  return Date.now();
+}
+
+function getClockParts(tsMs: number): { y: number; mo: number; da: number; h: number; mi: number; s: number } | null {
+  if (timeZoneMode === "utc8") {
+    const d = new Date(tsMs + 8 * 3600_000);
+    if (Number.isNaN(d.getTime())) return null;
+    return {
+      y: d.getUTCFullYear(),
+      mo: d.getUTCMonth() + 1,
+      da: d.getUTCDate(),
+      h: d.getUTCHours(),
+      mi: d.getUTCMinutes(),
+      s: d.getUTCSeconds(),
+    };
+  }
+  const d = new Date(tsMs);
+  if (Number.isNaN(d.getTime())) return null;
+  return {
+    y: d.getFullYear(),
+    mo: d.getMonth() + 1,
+    da: d.getDate(),
+    h: d.getHours(),
+    mi: d.getMinutes(),
+    s: d.getSeconds(),
+  };
+}
+
+function formatTimeClock(tsMs?: number): string {
+  const p = getClockParts(normalizeTsMs(tsMs));
+  if (!p) return "";
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${pad(p.h)}:${pad(p.mi)}:${pad(p.s)}`;
+}
+
+function formatFullDateTime(tsMs?: number): string {
+  const p = getClockParts(normalizeTsMs(tsMs));
+  if (!p) return "";
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const tzTag = timeZoneMode === "utc8" ? " (UTC+8)" : "";
+  return `${p.y}-${pad(p.mo)}-${pad(p.da)} ${pad(p.h)}:${pad(p.mi)}:${pad(p.s)}${tzTag}`;
+}
+
+function formatDividerTime(tsMs: number): string {
+  const p = getClockParts(tsMs);
+  const nowP = getClockParts(Date.now());
+  if (!p || !nowP) return "";
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const hm = `${pad(p.h)}:${pad(p.mi)}`;
+  const sameDay = p.y === nowP.y && p.mo === nowP.mo && p.da === nowP.da;
+  if (sameDay) return `今天 ${hm}`;
+  return `${pad(p.mo)}-${pad(p.da)} ${hm}`;
+}
+
+function getDefaultUserSender(): { sender: SenderKind; senderName: string } {
+  const selected = threads.find((t) => t.id === selectedThreadId);
+  const originator = String(currentThreadMeta.originator || selected?.originator || "").toLowerCase();
+  const source = String(currentThreadMeta.source || selected?.source || "").toLowerCase();
+  if (originator.includes("cli") || source === "cli") {
+    return { sender: "cli", senderName: "用户 (CLI)" };
+  }
+  if (originator.includes("exec") || source === "exec") {
+    return { sender: "exec", senderName: "用户 (Exec)" };
+  }
+  return { sender: "desktop", senderName: "用户 (桌面端)" };
+}
+
+function avatarLabel(sender: SenderKind): string {
+  switch (sender) {
+    case "panel": return "我";
+    case "antigravity": return "AG";
+    case "claude": return "CL";
+    case "codex": return "CX";
+    case "cli": return "CLI";
+    case "exec": return "EX";
+    case "desktop":
+    default: return "桌";
+  }
+}
+
+function normalizeSender(raw: unknown, kind: FeedItem["kind"]): SenderKind {
+  if (
+    raw === "panel" ||
+    raw === "antigravity" ||
+    raw === "claude" ||
+    raw === "codex" ||
+    raw === "desktop" ||
+    raw === "cli" ||
+    raw === "exec"
+  ) {
+    return raw;
+  }
+  return kind === "user" ? getDefaultUserSender().sender : "codex";
+}
+
+function shortenCommandTitle(rawTitle: string): string {
+  let s = rawTitle.replace(/^命令:\s*/, "").trim();
+  s = s.replace(
+    /^["']?(?:[A-Za-z]:\\+windows\\+system32\\+windowspowershell\\+v1\.0\\+powershell\.exe|powershell(?:\.exe)?|pwsh(?:\.exe)?|cmd(?:\.exe)?)["']?\s+(?:-NoProfile\s+)?(?:-Command|-c|\/c)\s+/i,
+    ""
+  );
+  s = s.replace(/^["']|["']$/g, "");
+  return s.length > 86 ? `${s.slice(0, 83)}...` : s;
+}
+
+function cleanLinkTarget(raw: string): string {
+  let s = raw.trim();
+  if (s.startsWith("<") && s.endsWith(">") && s.length > 2) {
+    s = s.slice(1, -1).trim();
+  }
+  return s;
+}
+
+function toFileUri(pathStr: string): string | null {
+  const clean = cleanLinkTarget(pathStr);
+  if (/^file:\/\//i.test(clean)) return encodeURI(clean);
+  if (/^[A-Za-z]:[\\/]/.test(clean)) {
+    const normalized = clean.replace(/\\/g, "/");
+    return `file:///${encodeURI(normalized)}`;
+  }
+  return null;
+}
+
+function openFileInEditor(target: string): void {
+  const clean = cleanLinkTarget(target);
+  if (/^https?:\/\//i.test(clean)) {
+    void app.openLink({ url: clean });
+    return;
+  }
+  const uri = toFileUri(clean);
+  if (uri) {
+    void app
+      .request(
+        { method: "com.google.antigravity/toggle-aux-pane", params: { tabType: "fileView", uri } },
+        // @ts-expect-error passthrough parser
+        { parse: (v: unknown) => v }
+      )
+      .catch(() => {
+        showTransientHint("当前视图无法直接拉起 IDE 侧栏，可点「系统打开」", 3200);
+      });
+  }
+}
+
+async function openLocalPathInOs(target: string): Promise<void> {
+  const clean = cleanLinkTarget(target);
+  if (!clean) return;
+  try {
+    await callTool("codex_open_local_path", { path: clean });
+    showTransientHint("已用系统默认程序打开", 2000);
+  } catch (err) {
+    showTransientHint(`系统打开失败: ${String(err)}`, 4000);
+  }
+}
+
+function closeFileViewerModal(): void {
+  els.fileViewerModal.classList.add("hidden");
+  els.fileViewerBody.innerHTML = "";
+  fileViewerCurrentPath = "";
+}
+
+async function openFileViewerModal(label: string, target: string): Promise<void> {
+  const clean = cleanLinkTarget(target);
+  fileViewerCurrentPath = clean;
+  els.fileViewerTitle.textContent = label || clean.split(/[\\/]/).pop() || "文档预览";
+  els.fileViewerTitle.title = clean;
+  els.fileViewerMeta.textContent = "加载中...";
+  els.fileViewerBody.innerHTML = '<div class="md-img-status">正在读取文件内容...</div>';
+  els.fileViewerModal.classList.remove("hidden");
+
+  try {
+    const res = await callTool("codex_read_local_file", { path: clean, maxBytes: 240000 });
+    if (fileViewerCurrentPath !== clean) return;
+    const sizeBytes = Number(res.sizeBytes || 0);
+    const isDir = Boolean(res.isDir);
+    const sizeStr = isDir
+      ? `${sizeBytes} 项`
+      : sizeBytes >= 1024
+        ? `${(sizeBytes / 1024).toFixed(1)} KB`
+        : `${sizeBytes} B`;
+    els.fileViewerMeta.textContent = `${String(res.name || "")} · ${sizeStr}`;
+    els.fileViewerBody.innerHTML = "";
+
+    const content = String(res.content || "");
+    if (res.isMarkdown) {
+      const md = renderMarkdown(content, `file:${clean}`);
+      els.fileViewerBody.appendChild(md.root);
+    } else {
+      const pre = document.createElement("pre");
+      pre.className = "file-viewer-code";
+      pre.textContent = content;
+      els.fileViewerBody.appendChild(pre);
+    }
+    if (res.truncated) {
+      const note = document.createElement("div");
+      note.className = "file-viewer-note";
+      note.textContent = "注：文件较大，预览已截断至前 240 KB，点击右上角「系统打开」或「IDE 打开」查看完整内容。";
+      els.fileViewerBody.appendChild(note);
+    }
+  } catch (err) {
+    if (fileViewerCurrentPath !== clean) return;
+    els.fileViewerMeta.textContent = "读取失败";
+    els.fileViewerBody.innerHTML = "";
+    const errDiv = document.createElement("div");
+    errDiv.className = "md-img-status error";
+    errDiv.textContent = `无法预览该文件：${String(err)}`;
+    els.fileViewerBody.appendChild(errDiv);
+  }
+}
+
+function formatImageMeta(info: CachedImageInfo): string {
+  const parts: string[] = [];
+  if (info.width && info.height) parts.push(`${info.width}×${info.height}`);
+  if (info.sizeBytes && info.sizeBytes > 0) {
+    const kb = info.sizeBytes / 1024;
+    parts.push(kb >= 1024 ? `${(kb / 1024).toFixed(1)} MB` : `${Math.round(kb)} KB`);
+  }
+  return parts.join(" · ");
+}
+
+async function fetchImagePreview(target: string, maxWidth = 1600): Promise<CachedImageInfo> {
+  const clean = cleanLinkTarget(target);
+  const cacheKey = `${clean}::${maxWidth}`;
+  const cached = imagePreviewCache.get(cacheKey);
+  if (cached) return cached;
+  const res = await callTool("codex_read_local_image", { path: clean, maxWidth });
+  const dataUrl = typeof res.dataUrl === "string" ? res.dataUrl : "";
+  if (!dataUrl) throw new Error("未返回图片数据");
+  const info: CachedImageInfo = {
+    dataUrl,
+    width: typeof res.width === "number" ? res.width : undefined,
+    height: typeof res.height === "number" ? res.height : undefined,
+    sizeBytes: typeof res.sizeBytes === "number" ? res.sizeBytes : undefined,
+    name: typeof res.name === "string" ? res.name : undefined,
+  };
+  imagePreviewCache.set(cacheKey, info);
+  return info;
+}
+
+function openImageLightbox(label: string, target: string, info: CachedImageInfo): void {
+  lightboxCurrentPath = cleanLinkTarget(target);
+  els.imgLightboxTitle.textContent = label || info.name || "图片预览";
+  els.imgLightboxMeta.textContent = formatImageMeta(info);
+  els.imgLightboxImg.src = info.dataUrl;
+  els.imgLightboxModal.classList.remove("hidden");
+}
+
+function closeImageLightbox(): void {
+  els.imgLightboxModal.classList.add("hidden");
+  els.imgLightboxImg.src = "";
+  lightboxCurrentPath = "";
+}
+
+interface MarkdownImageEntry {
+  label: string;
+  target: string;
+  imgKey: string;
+  chipEl: HTMLAnchorElement;
+}
+
+interface MarkdownRenderContext {
+  scopeKey: string;
+  images: MarkdownImageEntry[];
+  onToggleImage: (entry: MarkdownImageEntry) => void;
+}
+
+function appendInlineMarkdown(parent: HTMLElement, text: string, ctx?: MarkdownRenderContext): void {
+  const tokenRe = /(!?\[[^\]]+\]\([^)]+\)|`[^`]+`|\*\*[^*]+\*\*|\*[^*]+\*)/g;
+  let lastIndex = 0;
+  let match: RegExpExecArray | null;
+
+  while ((match = tokenRe.exec(text)) !== null) {
+    if (match.index > lastIndex) {
+      parent.appendChild(document.createTextNode(text.slice(lastIndex, match.index)));
+    }
+    const token = match[0];
+    if (token.startsWith("`") && token.endsWith("`")) {
+      const code = document.createElement("code");
+      code.className = "md-inline-code";
+      code.textContent = token.slice(1, -1);
+      parent.appendChild(code);
+    } else if (token.startsWith("**") && token.endsWith("**")) {
+      const strong = document.createElement("strong");
+      appendInlineMarkdown(strong, token.slice(2, -2), ctx);
+      parent.appendChild(strong);
+    } else if (token.startsWith("*") && token.endsWith("*")) {
+      const em = document.createElement("em");
+      appendInlineMarkdown(em, token.slice(1, -1), ctx);
+      parent.appendChild(em);
+    } else {
+      const isImg = token.startsWith("!");
+      const inner = token.slice(isImg ? 2 : 1, -1);
+      const sep = inner.indexOf("](");
+      if (sep !== -1) {
+        const label = inner.slice(0, sep);
+        const target = cleanLinkTarget(inner.slice(sep + 2));
+        const looksImage = isImg || /\.(png|jpe?g|webp|gif|bmp)(?:[?#].*)?$/i.test(target);
+        const isLocalImg = looksImage && !/^https?:\/\//i.test(target) && Boolean(toFileUri(target));
+
+        const chip = document.createElement("a");
+        chip.href = "#";
+        chip.title = isLocalImg ? `${target}（点击展开/收起图片）` : target;
+
+        if (isLocalImg && ctx) {
+          const imgKey = `${ctx.scopeKey}::${target}`;
+          const isOpen = expandedImages.has(imgKey);
+          chip.className = isOpen ? "md-file-chip is-image expanded" : "md-file-chip is-image";
+          chip.textContent = `🖼 ${label} ${isOpen ? "▾" : "▸"}`;
+          const entry: MarkdownImageEntry = { label, target, imgKey, chipEl: chip };
+          ctx.images.push(entry);
+          chip.onclick = (ev) => {
+            ev.preventDefault();
+            ctx.onToggleImage(entry);
+          };
+        } else {
+          const isLocalFile = !/^https?:\/\//i.test(target) && Boolean(toFileUri(target));
+          chip.className = looksImage ? "md-file-chip is-image" : "md-file-chip";
+          chip.textContent = looksImage ? `🖼 ${label}` : label;
+          chip.onclick = (ev) => {
+            ev.preventDefault();
+            if (isLocalFile && !looksImage) {
+              void openFileViewerModal(label, target);
+            } else {
+              openFileInEditor(target);
+            }
+          };
+        }
+        parent.appendChild(chip);
+      } else {
+        parent.appendChild(document.createTextNode(token));
+      }
+    }
+    lastIndex = tokenRe.lastIndex;
+  }
+  if (lastIndex < text.length) {
+    parent.appendChild(document.createTextNode(text.slice(lastIndex)));
+  }
+}
+
+function isTableSeparatorLine(line: string): boolean {
+  const trimmed = line.trim();
+  if (!trimmed.includes("|") || !trimmed.includes("-")) return false;
+  const cells = trimmed.replace(/^\|/, "").replace(/\|$/, "").split("|").map((c) => c.trim());
+  return cells.length >= 2 && cells.every((c) => /^:?-{2,}:?$/.test(c));
+}
+
+function splitTableRow(line: string): string[] {
+  return line.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map((c) => c.trim());
+}
+
+function renderMarkdown(text: string, scopeKey = "md"): { root: HTMLElement; bindFooterToggle: (slot: HTMLElement) => void } {
+  const root = document.createElement("div");
+  root.className = "md-body";
+  const shelf = document.createElement("div");
+  shelf.className = "md-img-shelf";
+  const cardByKey = new Map<string, HTMLElement>();
+  let footerToggleBtn: HTMLButtonElement | null = null;
+
+  const updateFooterToggleLabel = () => {
+    if (!footerToggleBtn) return;
+    const uniqueEntries = dedupImages();
+    if (uniqueEntries.length < 2) {
+      footerToggleBtn.classList.add("hidden");
+      return;
+    }
+    const allOpen = uniqueEntries.every((e) => expandedImages.has(e.imgKey));
+    footerToggleBtn.classList.remove("hidden");
+    footerToggleBtn.textContent = allOpen
+      ? `🖼 收起全部图片 (${uniqueEntries.length})`
+      : `🖼 展开全部图片 (${uniqueEntries.length})`;
+  };
+
+  const dedupImages = (): MarkdownImageEntry[] => {
+    const seen = new Set<string>();
+    const out: MarkdownImageEntry[] = [];
+    for (const e of ctx.images) {
+      if (seen.has(e.imgKey)) continue;
+      seen.add(e.imgKey);
+      out.push(e);
+    }
+    return out;
+  };
+
+  const syncChipState = (imgKey: string, open: boolean) => {
+    for (const e of ctx.images) {
+      if (e.imgKey === imgKey) {
+        e.chipEl.classList.toggle("expanded", open);
+        e.chipEl.textContent = `🖼 ${e.label} ${open ? "▾" : "▸"}`;
+      }
+    }
+  };
+
+  const mountImageCard = (entry: MarkdownImageEntry) => {
+    if (cardByKey.has(entry.imgKey)) return;
+    const card = document.createElement("div");
+    card.className = "md-img-card";
+
+    const head = document.createElement("div");
+    head.className = "md-img-card-head";
+
+    const titleWrap = document.createElement("div");
+    titleWrap.className = "md-img-card-title";
+    titleWrap.textContent = entry.label;
+    titleWrap.title = entry.target;
+    const metaSpan = document.createElement("span");
+    metaSpan.className = "md-img-card-meta";
+    titleWrap.appendChild(metaSpan);
+
+    const actions = document.createElement("div");
+    actions.className = "md-img-card-actions";
+
+    const zoomBtn = document.createElement("button");
+    zoomBtn.type = "button";
+    zoomBtn.className = "md-img-btn";
+    zoomBtn.textContent = "放大";
+    zoomBtn.disabled = true;
+
+    const openBtn = document.createElement("button");
+    openBtn.type = "button";
+    openBtn.className = "md-img-btn";
+    openBtn.textContent = "原图";
+    openBtn.onclick = () => openFileInEditor(entry.target);
+
+    const hideBtn = document.createElement("button");
+    hideBtn.type = "button";
+    hideBtn.className = "md-img-btn";
+    hideBtn.textContent = "收起";
+    hideBtn.onclick = () => toggleImage(entry, false);
+
+    actions.appendChild(zoomBtn);
+    actions.appendChild(openBtn);
+    actions.appendChild(hideBtn);
+    head.appendChild(titleWrap);
+    head.appendChild(actions);
+
+    const body = document.createElement("div");
+    body.className = "md-img-body";
+    const statusEl = document.createElement("div");
+    statusEl.className = "md-img-status";
+    statusEl.textContent = "加载图片中...";
+    body.appendChild(statusEl);
+
+    card.appendChild(head);
+    card.appendChild(body);
+    cardByKey.set(entry.imgKey, card);
+    shelf.appendChild(card);
+
+    void fetchImagePreview(entry.target, 1600)
+      .then((info) => {
+        if (!card.isConnected) return;
+        metaSpan.textContent = formatImageMeta(info);
+        body.innerHTML = "";
+        const img = document.createElement("img");
+        img.className = "md-img-preview";
+        img.src = info.dataUrl;
+        img.alt = entry.label;
+        img.title = "点击放大查看";
+        img.onclick = () => openImageLightbox(entry.label, entry.target, info);
+        zoomBtn.disabled = false;
+        zoomBtn.onclick = () => openImageLightbox(entry.label, entry.target, info);
+        body.appendChild(img);
+      })
+      .catch((err) => {
+        if (!card.isConnected) return;
+        statusEl.className = "md-img-status error";
+        statusEl.textContent = `图片加载失败（如刚升级请先重载 MCP 服务）: ${String(err)}`;
+      });
+  };
+
+  const toggleImage = (entry: MarkdownImageEntry, force?: boolean) => {
+    const nextOpen = force !== undefined ? force : !expandedImages.has(entry.imgKey);
+    if (nextOpen) {
+      expandedImages.add(entry.imgKey);
+      mountImageCard(entry);
+    } else {
+      expandedImages.delete(entry.imgKey);
+      const oldCard = cardByKey.get(entry.imgKey);
+      if (oldCard) {
+        oldCard.remove();
+        cardByKey.delete(entry.imgKey);
+      }
+    }
+    syncChipState(entry.imgKey, nextOpen);
+    updateFooterToggleLabel();
+  };
+
+  const ctx: MarkdownRenderContext = {
+    scopeKey,
+    images: [],
+    onToggleImage: (entry) => toggleImage(entry),
+  };
+
+  const lines = text.replace(/\r\n/g, "\n").split("\n");
+  let i = 0;
+
+  while (i < lines.length) {
+    const line = lines[i];
+
+    if (line.trimStart().startsWith("```")) {
+      const rawLang = line.trimStart().slice(3).trim().toLowerCase();
+      const codeLines: string[] = [];
+      i++;
+      while (i < lines.length && !lines[i].trimStart().startsWith("```")) {
+        codeLines.push(lines[i]);
+        i++;
+      }
+      if (i < lines.length) i++;
+      const block = document.createElement("div");
+      block.className = "md-code-block";
+      const head = document.createElement("div");
+      head.className = "md-code-head";
+      const langSpan = document.createElement("span");
+      langSpan.className = "md-code-lang";
+      langSpan.textContent = rawLang;
+      const copyBtn = document.createElement("button");
+      copyBtn.type = "button";
+      copyBtn.className = "md-code-copy";
+      const copyIconSvg =
+        '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>';
+      const checkIconSvg =
+        '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"></polyline></svg>';
+      copyBtn.innerHTML = `${copyIconSvg}<span>复制</span>`;
+      const codeStr = codeLines.join("\n");
+      copyBtn.onclick = () => {
+        void navigator.clipboard?.writeText(codeStr).then(() => {
+          copyBtn.classList.add("copied");
+          copyBtn.innerHTML = `${checkIconSvg}<span>已复制</span>`;
+          setTimeout(() => {
+            copyBtn.classList.remove("copied");
+            copyBtn.innerHTML = `${copyIconSvg}<span>复制</span>`;
+          }, 1200);
+        });
+      };
+      head.appendChild(langSpan);
+      head.appendChild(copyBtn);
+      const pre = document.createElement("pre");
+      pre.textContent = codeStr;
+      block.appendChild(head);
+      block.appendChild(pre);
+      root.appendChild(block);
+      continue;
+    }
+
+    if (!line.trim()) {
+      i++;
+      continue;
+    }
+
+    // GFM Markdown Table
+    if (line.includes("|") && i + 1 < lines.length && isTableSeparatorLine(lines[i + 1])) {
+      const headers = splitTableRow(line);
+      const sepCells = splitTableRow(lines[i + 1]);
+      const aligns = sepCells.map((c) => {
+        const left = c.startsWith(":");
+        const right = c.endsWith(":");
+        if (left && right) return "center";
+        if (right) return "right";
+        return "left";
+      });
+      i += 2;
+      const bodyRows: string[][] = [];
+      while (i < lines.length && lines[i].trim() && lines[i].includes("|")) {
+        bodyRows.push(splitTableRow(lines[i]));
+        i++;
+      }
+      const wrap = document.createElement("div");
+      wrap.className = "md-table-wrap";
+      const table = document.createElement("table");
+      table.className = "md-table";
+      const thead = document.createElement("thead");
+      const htr = document.createElement("tr");
+      headers.forEach((hc, colIdx) => {
+        const th = document.createElement("th");
+        if (aligns[colIdx] && aligns[colIdx] !== "left") th.style.textAlign = aligns[colIdx];
+        appendInlineMarkdown(th, hc, ctx);
+        htr.appendChild(th);
+      });
+      thead.appendChild(htr);
+      table.appendChild(thead);
+
+      const tbody = document.createElement("tbody");
+      for (const rCells of bodyRows) {
+        const tr = document.createElement("tr");
+        headers.forEach((_, colIdx) => {
+          const td = document.createElement("td");
+          if (aligns[colIdx] && aligns[colIdx] !== "left") td.style.textAlign = aligns[colIdx];
+          appendInlineMarkdown(td, rCells[colIdx] ?? "", ctx);
+          tr.appendChild(td);
+        });
+        tbody.appendChild(tr);
+      }
+      table.appendChild(tbody);
+      wrap.appendChild(table);
+      root.appendChild(wrap);
+      continue;
+    }
+
+    const headingMatch = /^(#{1,4})\s+(.+)$/.exec(line);
+    if (headingMatch) {
+      const level = Math.min(4, headingMatch[1].length);
+      const h = document.createElement(`h${level}`);
+      appendInlineMarkdown(h, headingMatch[2], ctx);
+      root.appendChild(h);
+      i++;
+      continue;
+    }
+
+    if (line.trimStart().startsWith("> ")) {
+      const bq = document.createElement("blockquote");
+      const quoteLines: string[] = [];
+      while (i < lines.length && lines[i].trimStart().startsWith("> ")) {
+        quoteLines.push(lines[i].trimStart().slice(2));
+        i++;
+      }
+      appendInlineMarkdown(bq, quoteLines.join("\n"), ctx);
+      root.appendChild(bq);
+      continue;
+    }
+
+    if (/^\s*[-*•]\s+/.test(line)) {
+      const ul = document.createElement("ul");
+      while (i < lines.length && /^\s*[-*•]\s+/.test(lines[i])) {
+        const li = document.createElement("li");
+        appendInlineMarkdown(li, lines[i].replace(/^\s*[-*•]\s+/, ""), ctx);
+        ul.appendChild(li);
+        i++;
+      }
+      root.appendChild(ul);
+      continue;
+    }
+
+    if (/^\s*\d+\.\s+/.test(line)) {
+      const ol = document.createElement("ol");
+      while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
+        const li = document.createElement("li");
+        appendInlineMarkdown(li, lines[i].replace(/^\s*\d+\.\s+/, ""), ctx);
+        ol.appendChild(li);
+        i++;
+      }
+      root.appendChild(ol);
+      continue;
+    }
+
+    const paraLines: string[] = [];
+    while (
+      i < lines.length &&
+      lines[i].trim() &&
+      !lines[i].trimStart().startsWith("```") &&
+      !/^(#{1,4})\s+/.test(lines[i]) &&
+      !lines[i].trimStart().startsWith("> ") &&
+      !/^\s*[-*•]\s+/.test(lines[i]) &&
+      !/^\s*\d+\.\s+/.test(lines[i]) &&
+      !(lines[i].includes("|") && i + 1 < lines.length && isTableSeparatorLine(lines[i + 1]))
+    ) {
+      paraLines.push(lines[i]);
+      i++;
+    }
+    const p = document.createElement("p");
+    paraLines.forEach((pl, idx) => {
+      if (idx > 0) p.appendChild(document.createElement("br"));
+      appendInlineMarkdown(p, pl, ctx);
+    });
+    root.appendChild(p);
+  }
+
+  root.appendChild(shelf);
+  // Restore any images the user already expanded before re-render
+  for (const entry of dedupImages()) {
+    if (expandedImages.has(entry.imgKey)) {
+      mountImageCard(entry);
+    }
+  }
+
+  const bindFooterToggle = (slot: HTMLElement) => {
+    const uniqueEntries = dedupImages();
+    if (uniqueEntries.length < 2) return;
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "wx-expand-imgs-btn";
+    footerToggleBtn = btn;
+    updateFooterToggleLabel();
+    btn.onclick = () => {
+      const list = dedupImages();
+      const allOpen = list.every((e) => expandedImages.has(e.imgKey));
+      for (const e of list) {
+        toggleImage(e, !allOpen);
+      }
+    };
+    slot.appendChild(btn);
+  };
+
+  return { root, bindFooterToggle };
+}
+
+function upsertItemInStore(
+  list: FeedItem[],
+  index: Map<string, number>,
+  itemData: Omit<FeedItem, "text">,
+  deltaText: string,
+  replace = false
+): void {
+  const idx = index.get(itemData.key);
+  if (idx === undefined) {
+    index.set(itemData.key, list.length);
+    list.push({ ...itemData, tsMs: normalizeTsMs(itemData.tsMs), text: deltaText });
+  } else {
+    const item = list[idx];
+    item.sender = itemData.sender || item.sender;
+    item.senderName = itemData.senderName || item.senderName;
+    item.title = itemData.title || item.title;
+    item.meta = itemData.meta || item.meta;
+    if (itemData.taskId) item.taskId = itemData.taskId;
+    if (itemData.tsMs && Number.isFinite(itemData.tsMs)) item.tsMs = itemData.tsMs;
+    if (itemData.running !== undefined) item.running = itemData.running;
+    if (itemData.fromHub !== undefined) item.fromHub = itemData.fromHub;
+    if (itemData.turnUsage) item.turnUsage = itemData.turnUsage;
+    item.text = replace ? deltaText : item.text + deltaText;
+  }
+}
+
+function upsertBridgeItem(
+  key: string,
+  kind: FeedItem["kind"],
+  sender: SenderKind,
+  senderName: string,
+  title: string,
+  meta: string,
+  deltaText: string,
+  replace = false,
+  tsMs?: number,
+  running?: boolean,
+  fromHub?: boolean,
+  turnUsage?: TurnUsage
+): void {
+  upsertItemInStore(
+    bridgeItems,
+    bridgeItemIndex,
+    { key, kind, sender, senderName, title, meta, tsMs: normalizeTsMs(tsMs), running, fromHub, turnUsage },
+    deltaText,
+    replace
+  );
+}
+
+function extractCodexTurnId(raw?: string): string {
+  if (!raw) return "";
+  const m = /^(?:msg|cmd|file|reason|rsn|plan|mcp|summary|turnerr|clive:(?:msg|cmd|rsn)):([^:]+)(?::|$)/.exec(raw);
+  return m ? m[1] : "";
+}
+
+function loadHistoryItems(items: Array<Record<string, unknown>>): void {
+  bridgeItems = [];
+  bridgeItemIndex.clear();
+  turnUsageByTurnId.clear();
+  for (const it of items) {
+    const key = String(it.key || `hist:${bridgeItems.length}`);
+    const kindRaw = String(it.kind || "assistant");
+    const kind: FeedItem["kind"] =
+      kindRaw === "user" || kindRaw === "reasoning" || kindRaw === "tool" || kindRaw === "error"
+        ? kindRaw
+        : "assistant";
+    const sender = normalizeSender(it.sender, kind);
+    const senderName =
+      sender === "codex"
+        ? "Codex"
+        : String(it.senderName || (kind === "user" ? getDefaultUserSender().senderName : "Codex"));
+    const tsMs = normalizeTsMs(it.tsMs);
+    const fromHub = Boolean(it.fromHub);
+    const turnUsage = parseTurnUsage(it.turnUsage);
+    if (turnUsage) {
+      const tid = extractCodexTurnId(key);
+      if (tid) turnUsageByTurnId.set(tid, turnUsage);
+    }
+    upsertBridgeItem(
+      key,
+      kind,
+      sender,
+      senderName,
+      String(it.title || senderName),
+      String(it.meta || ""),
+      String(it.text || ""),
+      true,
+      tsMs,
+      false,
+      fromHub,
+      turnUsage
+    );
+  }
+}
+
+function extractUserInputText(content: unknown): string {
+  if (!Array.isArray(content)) return "";
+  const parts: string[] = [];
+  for (const c of content) {
+    if (!c || typeof c !== "object") continue;
+    const obj = c as Record<string, unknown>;
+    if (obj.type === "text" && typeof obj.text === "string") {
+      parts.push(obj.text);
+    } else if (obj.type === "image" || obj.type === "localImage") {
+      parts.push(`[image: ${String(obj.path || obj.url || obj.fileId || "")}]`);
+    } else if (obj.type === "skill" || obj.type === "mention") {
+      parts.push(`[${String(obj.type)}: ${String(obj.name || obj.path || "")}]`);
+    }
+  }
+  return parts.join("\n");
+}
+
+function handleStructuredItem(
+  turnId: string,
+  item: Record<string, unknown>,
+  completed: boolean,
+  fallbackTsMs?: number
+): void {
+  const itype = String(item.type || "");
+  const id = String(item.id || "");
+  const turnShort = turnId.slice(0, 8);
+  const itemTsMs = normalizeTsMs(item.completedAtMs ?? item.startedAtMs, fallbackTsMs);
+
+  if (itype === "userMessage") {
+    const text = extractUserInputText(item.content);
+    if (!text) return;
+    const clientId = String(item.clientId || "");
+    const localIdx = pendingLocalUsers.indexOf(text);
+    if (localIdx !== -1) {
+      pendingLocalUsers.splice(localIdx, 1);
+      return;
+    }
+    if (clientId.startsWith("panel:")) {
+      upsertBridgeItem(`user:${turnId}:${id}`, "user", "panel", "我", "我", turnShort, text, true, itemTsMs, false);
+      return;
+    }
+    upsertBridgeItem(`user:${turnId}:${id}`, "user", "antigravity", "Antigravity", "Antigravity", turnShort, text, true, itemTsMs, false);
+  } else if (itype === "commandExecution") {
+    const cmd = Array.isArray(item.command) ? item.command.join(" ") : String(item.command || "");
+    const exitCode =
+      item.exitCode !== undefined && item.exitCode !== null ? `exit=${item.exitCode}` : completed ? "done" : "running";
+    const output = typeof item.aggregatedOutput === "string" ? item.aggregatedOutput : "";
+    upsertBridgeItem(`cmd:${turnId}:${id}`, "tool", "codex", "Codex", cmd ? `命令: ${cmd}` : `命令: ${id}`, exitCode, output, completed && Boolean(output), itemTsMs, !completed);
+  } else if (itype === "fileChange") {
+    const changes = Array.isArray(item.changes) ? item.changes : [];
+    const lines = changes
+      .slice(0, 15)
+      .map((ch) => {
+        if (!ch || typeof ch !== "object") return "";
+        const c = ch as Record<string, unknown>;
+        return `${String(c.kind || "")} ${String(c.path || "")}`.trim();
+      })
+      .filter(Boolean);
+    upsertBridgeItem(`file:${turnId}:${id}`, "tool", "codex", "Codex", `文件变更 (${changes.length})`, String(item.status || (completed ? "done" : "running")), lines.join("\n"), completed && lines.length > 0, itemTsMs, !completed);
+  } else if (itype === "agentMessage" && completed && typeof item.text === "string" && item.text) {
+    upsertBridgeItem(`msg:${turnId}:${id}`, "assistant", "codex", "Codex", "Codex", turnShort, item.text, true, itemTsMs, false);
+  } else if (itype === "reasoning" && completed) {
+    const summary = Array.isArray(item.summary) ? item.summary.filter((s) => typeof s === "string").join("\n") : "";
+    if (summary) {
+      upsertBridgeItem(`reason:${turnId}:${id}`, "reasoning", "codex", "Codex", "思考过程", turnShort, summary, true, itemTsMs, false);
+    }
+  } else if (itype === "plan" && typeof item.text === "string" && item.text) {
+    upsertBridgeItem(`plan:${turnId}:${id}`, "reasoning", "codex", "Codex", "计划", turnShort, item.text, completed, itemTsMs, !completed);
+  } else if (itype === "mcpToolCall" || itype === "dynamicToolCall") {
+    const label = [item.server || item.namespace, item.tool || item.name].filter(Boolean).join(".");
+    upsertBridgeItem(`mcp:${turnId}:${id}`, "tool", "codex", "Codex", `工具: ${label || itype}`, String(item.status || (completed ? "done" : "running")), JSON.stringify(item.arguments ?? {}), completed, itemTsMs, !completed);
+  }
+}
+
+function applyIncomingEvents(events: Array<Record<string, unknown>>): void {
+  for (const ev of events) {
+    const method = String(ev.method || "");
+    const evThreadId = typeof ev.threadId === "string" ? ev.threadId : "";
+    if (selectedThreadId && evThreadId && evThreadId !== selectedThreadId) {
+      continue;
+    }
+    const turnId = String(ev.turnId || "");
+    const params = (ev.params && typeof ev.params === "object" ? ev.params : {}) as Record<string, unknown>;
+    const itemId = String(params.itemId || ev.seq || "");
+    const evTsMs = typeof ev.ts === "number" ? Math.round(ev.ts * 1000) : Date.now();
+
+    if (method === "turn/started") {
+      activeTurnId = turnId || activeTurnId;
+      if (!turnStartedAtMs) turnStartedAtMs = Date.now();
+      codexBridgeError = false;
+    } else if (method === "turn/completed") {
+      activeTurnId = null;
+      turnStartedAtMs = null;
+      for (const item of bridgeItems) {
+        if (item.running) item.running = false;
+      }
+      if (selectedThreadId) void loadThreadHistory(selectedThreadId);
+    } else if (method === "item/agentMessage/delta") {
+      upsertBridgeItem(`msg:${turnId}:${itemId}`, "assistant", "codex", "Codex", "Codex", turnId.slice(0, 8), String(params.delta || ""), false, evTsMs, true);
+    } else if (method === "item/reasoning/summaryTextDelta" || method === "item/reasoning/textDelta") {
+      upsertBridgeItem(`reason:${turnId}:${itemId}`, "reasoning", "codex", "Codex", "思考过程", turnId.slice(0, 8), String(params.delta || ""), false, evTsMs, true);
+    } else if (method === "item/commandExecution/outputDelta") {
+      upsertBridgeItem(`cmd:${turnId}:${itemId}`, "tool", "codex", "Codex", "命令输出", turnId.slice(0, 8), String(params.delta || ""), false, evTsMs, true);
+    } else if (method === "item/fileChange/outputDelta") {
+      upsertBridgeItem(`file:${turnId}:${itemId}`, "tool", "codex", "Codex", "文件变更", turnId.slice(0, 8), String(params.delta || ""), false, evTsMs, true);
+    } else if (method === "item/plan/delta") {
+      upsertBridgeItem(`plan:${turnId}:${itemId}`, "reasoning", "codex", "Codex", "计划", turnId.slice(0, 8), String(params.delta || ""), false, evTsMs, true);
+    } else if (method === "item/started" && params.item && typeof params.item === "object") {
+      handleStructuredItem(turnId, params.item as Record<string, unknown>, false, evTsMs);
+    } else if (method === "item/completed" && params.item && typeof params.item === "object") {
+      handleStructuredItem(turnId, params.item as Record<string, unknown>, true, evTsMs);
+    } else if (method === "error" || method === "bridge/disconnected") {
+      const errMsg = String(params.message || JSON.stringify(params));
+      codexBridgeError = true;
+      upsertBridgeItem(`err:${ev.seq}`, "error", "codex", "Codex", "错误", "", errMsg, true, evTsMs, false);
+    }
+  }
+  updateTopBadges();
+}
+
+function clearCollabLiveItems(): void {
+  collabLiveCodexItems = [];
+  collabLiveCodexIndex.clear();
+}
+
+function removeCollabLiveItem(turnId: string, itemId: string): void {
+  if (!turnId || !itemId || !collabLiveCodexItems.length) return;
+  const targets = new Set([
+    `clive:msg:${turnId}:${itemId}`,
+    `clive:cmd:${turnId}:${itemId}`,
+    `clive:rsn:${turnId}:${itemId}`,
+  ]);
+  const next = collabLiveCodexItems.filter((it) => !targets.has(it.key));
+  if (next.length !== collabLiveCodexItems.length) {
+    collabLiveCodexItems = next;
+    collabLiveCodexIndex.clear();
+    collabLiveCodexItems.forEach((it, idx) => collabLiveCodexIndex.set(it.key, idx));
+  }
+}
+
+function applyRoomStatuses(raw: unknown): void {
+  if (!raw || typeof raw !== "object") return;
+  const obj = raw as Record<string, unknown>;
+  const next: Record<string, RoomLiveStatus> = {};
+  for (const [rid, val] of Object.entries(obj)) {
+    if (!val || typeof val !== "object") continue;
+    const v = val as Record<string, unknown>;
+    const latestSeq = Number(v.latestSeq || 0);
+    next[rid] = {
+      latestSeq,
+      running: Boolean(v.running),
+      pendingApproval: Boolean(v.pendingApproval),
+      runningAgents: Array.isArray(v.runningAgents) ? (v.runningAgents as string[]) : [],
+      activeStartedAtMs: typeof v.activeStartedAtMs === "number" && v.activeStartedAtMs > 0 ? v.activeStartedAtMs : null,
+    };
+    if (!seenSeqsInitialized || seenRoomSeqs[rid] === undefined) {
+      seenRoomSeqs[rid] = latestSeq;
+    }
+  }
+  seenSeqsInitialized = true;
+  roomStatuses = next;
+  markVisibleRoomsSeen();
+}
+
+function applyCollabRoomState(data: Record<string, unknown>, reset = false): void {
+  if (Array.isArray(data.rooms)) {
+    rooms = data.rooms as RoomSummary[];
+  }
+  if (Array.isArray(data.agSessions)) {
+    agSessions = data.agSessions as AgSessionSummary[];
+  }
+  const room = (data.room && typeof data.room === "object" ? data.room : {}) as Record<string, unknown>;
+  applyRoomFields(room, !settingsHydrated);
+  settingsHydrated = true;
+  if (data.roomStatuses) {
+    applyRoomStatuses(data.roomStatuses);
+  }
+
+  if (data.health) {
+    applyHealthBundle(data.health);
+  } else if (typeof data.claudeStandingBy === "boolean") {
+    claudeHealth.standingBy = data.claudeStandingBy;
+  }
+
+  if (data.taskTokenMap && typeof data.taskTokenMap === "object") {
+    const rawMap = data.taskTokenMap as Record<string, unknown>;
+    const nextMap: Record<string, TurnUsage> = {};
+    for (const [k, v] of Object.entries(rawMap)) {
+      const parsed = parseTurnUsage(v);
+      if (parsed) nextMap[k] = parsed;
+    }
+    taskTokenMap = nextMap;
+  }
+
+  if (data.threadPermissions) {
+    applyThreadPermissions(data.threadPermissions);
+  }
+
+  if (data.telemetry) {
+    applyTelemetryData(data.telemetry);
+  }
+
+  const tasks = Array.isArray(data.tasks) ? (data.tasks as Array<Record<string, unknown>>) : [];
+  hasActiveClaudeTask = false;
+  let activeClaudeStart: number | null = null;
+  for (const t of tasks) {
+    const tid = String(t.id || "");
+    const hs = String(t.handoffStatus || "");
+    if (tid && (hs === "queued_for_codex" || hs === "dispatched_to_codex" || hs === "dispatched_to_claude" || hs === "completed")) {
+      dispatchedTaskIds.add(tid);
+    }
+    if (t.target === "claude" && (t.status === "pending" || t.status === "in_progress")) {
+      hasActiveClaudeTask = true;
+      const cAt = Number(t.createdAtMs || 0);
+      if (cAt > 0 && (activeClaudeStart === null || cAt < activeClaudeStart)) {
+        activeClaudeStart = cAt;
+      }
+    }
+  }
+  claudeTaskStartedAtMs = hasActiveClaudeTask ? (activeClaudeStart ?? claudeTaskStartedAtMs ?? Date.now()) : null;
+
+  if (reset) {
+    collabItems = [];
+    collabItemIndex.clear();
+    collabLastSeq = 0;
+  }
+
+  const msgs = Array.isArray(data.messages) ? (data.messages as Array<Record<string, unknown>>) : [];
+  for (const m of msgs) {
+    const seq = Number(m.seq || 0);
+    if (seq > collabLastSeq) collabLastSeq = seq;
+    const kindRaw = String(m.kind || "assistant");
+    const kind: FeedItem["kind"] =
+      kindRaw === "user" ||
+      kindRaw === "reasoning" ||
+      kindRaw === "tool" ||
+      kindRaw === "approval_gate" ||
+      kindRaw === "relay_notice" ||
+      kindRaw === "error"
+        ? kindRaw
+        : "assistant";
+    const sender = normalizeSender(m.sender, kind);
+    const senderName =
+      sender === "codex"
+        ? "Codex"
+        : String(m.senderName || (sender === "claude" ? "Claude" : sender));
+    upsertItemInStore(
+      collabItems,
+      collabItemIndex,
+      {
+        key: `hub:${seq}`,
+        kind,
+        sender,
+        senderName,
+        title: String(m.title || senderName),
+        meta: String(m.meta || ""),
+        taskId: typeof m.taskId === "string" ? m.taskId : undefined,
+        tsMs: normalizeTsMs(m.tsMs),
+        running: false,
+      },
+      String(m.text || ""),
+      true
+    );
+  }
+
+  const evBundle = (data.codexEvents && typeof data.codexEvents === "object"
+    ? data.codexEvents
+    : {}) as Record<string, unknown>;
+  if (typeof evBundle.nextCursor === "number") {
+    collabCodexCursor = evBundle.nextCursor;
+  }
+  const activeCodexTurn = typeof evBundle.activeTurnId === "string" ? evBundle.activeTurnId : null;
+  const serverStartedMs =
+    (typeof evBundle.activeTurnStartedAtMs === "number" && evBundle.activeTurnStartedAtMs > 0
+      ? evBundle.activeTurnStartedAtMs
+      : 0) ||
+    (telemetryData?.liveTurn?.startedAtMs && telemetryData.liveTurn.startedAtMs > 0
+      ? telemetryData.liveTurn.startedAtMs
+      : 0);
+  if (activeCodexTurn) {
+    activeTurnId = activeCodexTurn;
+    if (serverStartedMs > 0) {
+      turnStartedAtMs = serverStartedMs;
+    } else if (!turnStartedAtMs) {
+      turnStartedAtMs = Date.now();
+    }
+  } else if (mode === "collab") {
+    activeTurnId = null;
+    turnStartedAtMs = null;
+  }
+
+  if (reset || !activeCodexTurn) {
+    clearCollabLiveItems();
+  }
+
+  const evs = Array.isArray(evBundle.events) ? (evBundle.events as Array<Record<string, unknown>>) : [];
+  let sawCollabTurnCompleted = false;
+  for (const ev of evs) {
+    const method = String(ev.method || "");
+    const turnId = String(ev.turnId || "");
+    const params = (ev.params && typeof ev.params === "object" ? ev.params : {}) as Record<string, unknown>;
+    const itemId = String(params.itemId || ev.seq || "");
+    const evTsMs = typeof ev.ts === "number" ? Math.round(ev.ts * 1000) : Date.now();
+
+    if (method === "turn/completed") {
+      clearCollabLiveItems();
+      sawCollabTurnCompleted = true;
+    } else if (method === "item/completed" && params.item && typeof params.item === "object") {
+      const doneId = String((params.item as Record<string, unknown>).id || itemId);
+      if (doneId) removeCollabLiveItem(turnId, doneId);
+    } else if (method === "item/agentMessage/delta") {
+      upsertItemInStore(
+        collabLiveCodexItems,
+        collabLiveCodexIndex,
+        { key: `clive:msg:${turnId}:${itemId}`, kind: "assistant", sender: "codex", senderName: "Codex", title: "Codex", meta: "streaming", tsMs: evTsMs, running: true },
+        String(params.delta || ""),
+        false
+      );
+    } else if (method === "item/commandExecution/outputDelta") {
+      upsertItemInStore(
+        collabLiveCodexItems,
+        collabLiveCodexIndex,
+        { key: `clive:cmd:${turnId}:${itemId}`, kind: "tool", sender: "codex", senderName: "Codex", title: "命令输出 (实时)", meta: "running", tsMs: evTsMs, running: true },
+        String(params.delta || ""),
+        false
+      );
+    } else if (method === "item/reasoning/summaryTextDelta") {
+      upsertItemInStore(
+        collabLiveCodexItems,
+        collabLiveCodexIndex,
+        { key: `clive:rsn:${turnId}:${itemId}`, kind: "reasoning", sender: "codex", senderName: "Codex", title: "Codex 思考中", meta: "running", tsMs: evTsMs, running: true },
+        String(params.delta || ""),
+        false
+      );
+    }
+  }
+
+  const agEv = (data.agEvents && typeof data.agEvents === "object"
+    ? data.agEvents
+    : null) as Record<string, unknown> | null;
+  if (agEv && agEv.running && Array.isArray(agEv.liveItems)) {
+    const parsedLive: FeedItem[] = [];
+    for (const raw of agEv.liveItems as Array<Record<string, unknown>>) {
+      const kRaw = String(raw.kind || "assistant");
+      const k: FeedItem["kind"] =
+        kRaw === "tool" || kRaw === "reasoning" || kRaw === "error" ? kRaw : "assistant";
+      parsedLive.push({
+        key: String(raw.key || `aglive:${parsedLive.length}`),
+        kind: k,
+        sender: "antigravity",
+        senderName: "Antigravity",
+        title: String(raw.title || "Antigravity"),
+        meta: String(raw.meta || "streaming"),
+        taskId: typeof raw.taskId === "string" ? raw.taskId : undefined,
+        tsMs: normalizeTsMs(raw.tsMs),
+        text: String(raw.text || ""),
+        running: raw.running !== false,
+      });
+    }
+    collabLiveAgItems = parsedLive;
+  } else {
+    collabLiveAgItems = [];
+  }
+
+  pendingApprovals = Array.isArray(evBundle.pendingApprovalRequests)
+    ? (evBundle.pendingApprovalRequests as PendingApproval[])
+    : [];
+  renderApprovals();
+  updateModeChrome();
+  if (sawCollabTurnCompleted && (collabCodexThreadId || selectedThreadId)) {
+    void loadThreadHistory(collabCodexThreadId || selectedThreadId);
+  }
+}
+
+function renderApprovals(): void {
+  if (!pendingApprovals.length) {
+    els.approvalsArea.classList.add("empty");
+    els.approvalsArea.innerHTML = "";
+    updateTopBadges();
+    return;
+  }
+
+  els.approvalsArea.classList.remove("empty");
+  els.approvalsArea.innerHTML = "";
+  updateTopBadges();
+
+  for (const req of pendingApprovals) {
+    const card = document.createElement("div");
+    card.className = "approval-card";
+
+    const title = document.createElement("div");
+    title.className = "approval-title";
+    title.textContent = `需要确认: ${req.method}`;
+    card.appendChild(title);
+
+    const detail = document.createElement("pre");
+    detail.className = "approval-detail";
+    detail.textContent = JSON.stringify(req.params ?? {}, null, 2);
+    card.appendChild(detail);
+
+    const actions = document.createElement("div");
+    actions.className = "approval-actions";
+
+    const makeActionBtn = (label: string, cls: string, decision: string) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = `icon-btn ${cls}`;
+      btn.textContent = label;
+      btn.onclick = async () => {
+        btn.disabled = true;
+        try {
+          await callTool("codex_respond_approval", { requestId: req.requestId, decision });
+          pendingApprovals = pendingApprovals.filter((p) => p.requestId !== req.requestId);
+          renderApprovals();
+          await pollOnce();
+        } catch (err) {
+          showTransientHint(`审批失败: ${String(err)}`, 4000);
+          btn.disabled = false;
+        }
+      };
+      return btn;
+    };
+
+    if (req.method === "item/tool/requestUserInput") {
+      const note = document.createElement("span");
+      note.style.fontSize = "11.5px";
+      note.textContent = "该请求需要回答问题，请在对话中告知 AI 处理。";
+      actions.appendChild(note);
+    } else {
+      actions.appendChild(makeActionBtn("允许本次", "success", "accept"));
+      actions.appendChild(makeActionBtn("本会话允许", "", "acceptForSession"));
+      actions.appendChild(makeActionBtn("拒绝", "danger", "decline"));
+    }
+
+    card.appendChild(actions);
+    els.approvalsArea.appendChild(card);
+  }
+}
+
+function shouldInsertDivider(prevTs: number | undefined, currTs: number | undefined): boolean {
+  if (!currTs || !Number.isFinite(currTs)) return false;
+  if (!prevTs || !Number.isFinite(prevTs)) return true;
+  if (currTs - prevTs >= 5 * 60 * 1000) return true;
+  const a = getClockParts(prevTs);
+  const b = getClockParts(currTs);
+  if (!a || !b) return false;
+  return a.y !== b.y || a.mo !== b.mo || a.da !== b.da;
+}
+
+function buildMergedCollabItems(
+  bridgeList: FeedItem[],
+  bridgeIdx: Map<string, number>,
+  collabList: FeedItem[],
+  liveCodexList: FeedItem[],
+  liveAgList: FeedItem[]
+): FeedItem[] {
+  const merged: Array<{ item: FeedItem; order: number; ts: number }> = [];
+  const seenKeys = new Set<string>();
+  let ord = 0;
+  for (const bi of bridgeList) {
+    if (bi.fromHub) continue;
+    seenKeys.add(bi.key);
+    merged.push({ item: bi, order: ord++, ts: bi.tsMs });
+  }
+  for (const ci of collabList) {
+    if (ci.sender === "codex" && ci.taskId && bridgeIdx.has(ci.taskId)) {
+      continue;
+    }
+    if (ci.taskId) {
+      seenKeys.add(ci.taskId);
+      if (ci.taskId.startsWith("reason:")) {
+        seenKeys.add(`rsn:${ci.taskId.slice(7)}`);
+      }
+    }
+    merged.push({ item: ci, order: ord++, ts: ci.tsMs });
+  }
+  for (const li of liveCodexList) {
+    const bare = li.key.replace(/^clive:/, "");
+    const alt = bare.startsWith("rsn:") ? `reason:${bare.slice(4)}` : bare;
+    if (seenKeys.has(bare) || seenKeys.has(alt)) continue;
+    merged.push({ item: li, order: ord++, ts: li.tsMs });
+  }
+  for (const ai of liveAgList) {
+    if (ai.taskId && seenKeys.has(ai.taskId)) continue;
+    merged.push({ item: ai, order: ord++, ts: ai.tsMs });
+  }
+  merged.sort((a, b) => (a.ts !== b.ts ? a.ts - b.ts : a.order - b.order));
+  return merged.map((m) => m.item);
+}
+
+function activeFeedItems(): FeedItem[] {
+  if (mode === "collab") {
+    return buildMergedCollabItems(
+      bridgeItems,
+      bridgeItemIndex,
+      collabItems,
+      collabLiveCodexItems,
+      collabLiveAgItems
+    );
+  }
+  return mode === "bridge" ? bridgeItems : rolloutItems;
+}
+
+function computeDigest(items: FeedItem[]): string {
+  const lt = telemetryData?.liveTurn;
+  const alt = telemetryData?.agLiveTurn;
+  const liveSig = `${lt ? `${lt.turnId || ""}:${lt.totalTokens}:${lt.tokPerSec}` : ""}/${alt ? `${alt.turnId || ""}:${alt.totalTokens}:${alt.tokPerSec}` : ""}/${activeTurnId ? 1 : 0}/${agHealth.running ? 1 : 0}`;
+  const modelSig = `${agModel}:${agEffort}:${codexModel}:${codexEffort}:${claudeModel}:${claudeEffort}:${claudeHealth.activeModel || ""}:${claudeHealth.activeEffort || ""}:${configDefaults.model}:${configDefaults.effort}`;
+  return `${mode}:${collabRoomId}:${timeZoneMode}:${items.length}:${dispatchedTaskIds.size}:${approvedTaskIds.size}:${Object.keys(taskTokenMap).length}:${liveSig}:${modelSig}:${items
+    .map((i) => `${i.key}:${i.text.length}:${i.meta}:${i.running ? 1 : 0}:${i.sender}:${i.turnUsage?.totalTokens || 0}:${i.turnUsage?.durationMs || 0}:${i.turnUsage?.running ? 1 : 0}`)
+    .join("|")}`;
+}
+
+function updateScrollButtonUI(): void {
+  if (autoScroll) {
+    hasUnreadBelow = false;
+    els.scrollBottomBtn.classList.add("hidden");
+    els.scrollBottomBtn.classList.remove("has-unread");
+    els.scrollBottomBtn.textContent = "↓ 回到底部";
+  } else {
+    els.scrollBottomBtn.classList.remove("hidden");
+    els.scrollBottomBtn.classList.toggle("has-unread", hasUnreadBelow);
+    els.scrollBottomBtn.textContent = hasUnreadBelow ? "↓ 有新消息" : "↓ 回到底部";
+  }
+}
+
+function buildStepItemEl(item: FeedItem): HTMLElement {
+  const row = document.createElement("div");
+  row.className = "wx-op-item";
+  // STRICTLY collapsed by default — only expanded when user manually clicks!
+  const isExpanded = expandedKeys.has(item.key);
+
+  const headerBtn = document.createElement("button");
+  headerBtn.type = "button";
+  headerBtn.className = "wx-op-header";
+
+  const left = document.createElement("span");
+  left.className = "wx-op-left";
+
+  const tag = document.createElement("span");
+  tag.className = "wx-op-tag";
+  const isCmd = item.title.startsWith("命令");
+  const isFile = item.title.startsWith("文件");
+  tag.textContent = item.kind === "reasoning" ? "进展" : isCmd ? "终端" : isFile ? "文件" : "操作";
+
+  const titleSpan = document.createElement("span");
+  titleSpan.className = "wx-op-title";
+  titleSpan.textContent = isCmd ? shortenCommandTitle(item.title) : item.title;
+
+  left.appendChild(tag);
+  left.appendChild(titleSpan);
+  headerBtn.appendChild(left);
+
+  const rightSpan = document.createElement("span");
+  rightSpan.className = "wx-op-right";
+  const timeStr = formatTimeClock(item.tsMs);
+  const badgeText = item.meta && !/^[0-9a-f]{8}$/i.test(item.meta) && !item.meta.startsWith("task_") ? item.meta : "";
+  if (badgeText) {
+    const statusBadge = document.createElement("span");
+    statusBadge.className =
+      badgeText === "exit=0" || badgeText === "done" || badgeText === "completed"
+        ? "badge-exit-ok"
+        : badgeText.startsWith("exit=")
+          ? "badge-exit-err"
+          : badgeText === "running"
+            ? "badge-exit-run"
+            : "";
+    statusBadge.textContent = badgeText === "exit=0" ? "✓ 0" : badgeText;
+    rightSpan.appendChild(statusBadge);
+  }
+  if (timeStr) {
+    const tSpan = document.createElement("span");
+    tSpan.textContent = timeStr;
+    tSpan.title = formatFullDateTime(item.tsMs);
+    rightSpan.appendChild(tSpan);
+  }
+  const arrowSpan = document.createElement("span");
+  arrowSpan.textContent = isExpanded ? "▾" : "▸";
+  rightSpan.appendChild(arrowSpan);
+  headerBtn.appendChild(rightSpan);
+
+  const bodyWrap = document.createElement("div");
+  bodyWrap.className = isExpanded ? "wx-op-body" : "wx-op-body hidden";
+  const body = document.createElement("pre");
+  body.className = "msg-body mono";
+  body.textContent = item.title.startsWith("命令:") ? `$ ${item.title.replace(/^命令:\s*/, "")}\n\n${item.text}` : item.text || "(等待输出...)";
+  bodyWrap.appendChild(body);
+
+  headerBtn.onclick = () => {
+    const open = !bodyWrap.classList.contains("hidden");
+    if (open) {
+      expandedKeys.delete(item.key);
+      bodyWrap.classList.add("hidden");
+      arrowSpan.textContent = "▸";
+    } else {
+      expandedKeys.add(item.key);
+      bodyWrap.classList.remove("hidden");
+      arrowSpan.textContent = "▾";
+    }
+  };
+
+  row.appendChild(headerBtn);
+  row.appendChild(bodyWrap);
+  return row;
+}
+
+function buildStepGroupEl(steps: FeedItem[]): HTMLElement {
+  if (steps.length === 1) {
+    const box = document.createElement("div");
+    box.className = "wx-step-group";
+    box.appendChild(buildStepItemEl(steps[0]));
+    return box;
+  }
+
+  const groupKey = `grp:${steps[0].key}`;
+  const hasRunning = steps.some((s) => s.running);
+  // STRICTLY collapsed by default — only expanded when user manually clicks!
+  const isOpen = expandedKeys.has(groupKey);
+  const cmdCount = steps.filter((s) => s.kind === "tool").length;
+  const reasonCount = steps.filter((s) => s.kind === "reasoning").length;
+  const parts: string[] = [];
+  if (cmdCount) parts.push(`${cmdCount} 项操作`);
+  if (reasonCount) parts.push(`${reasonCount} 条进展`);
+
+  const latestStepTs = steps[steps.length - 1]?.tsMs ?? steps[0].tsMs;
+
+  const box = document.createElement("div");
+  box.className = "wx-step-group";
+
+  const head = document.createElement("button");
+  head.type = "button";
+  head.className = "wx-step-group-head";
+
+  const left = document.createElement("span");
+  left.className = "wx-step-group-left";
+  const title = document.createElement("span");
+  title.className = "wx-step-group-title";
+  title.textContent = hasRunning ? `正在执行 (${parts.join(" · ")})...` : `已完成 ${steps.length} 个步骤 (${parts.join(" · ")})`;
+  left.appendChild(title);
+
+  const right = document.createElement("span");
+  right.className = "wx-step-group-right";
+  const clk = document.createElement("span");
+  clk.textContent = formatTimeClock(latestStepTs);
+  clk.title = formatFullDateTime(latestStepTs);
+  right.appendChild(clk);
+  const arrow = document.createElement("span");
+  arrow.textContent = isOpen ? "收起 ▾" : "展开 ▸";
+  right.appendChild(arrow);
+
+  head.appendChild(left);
+  head.appendChild(right);
+
+  const list = document.createElement("div");
+  list.className = isOpen ? "wx-step-list" : "wx-step-list hidden";
+  for (const s of steps) {
+    list.appendChild(buildStepItemEl(s));
+  }
+
+  head.onclick = () => {
+    const open = !list.classList.contains("hidden");
+    if (open) {
+      expandedKeys.delete(groupKey);
+      list.classList.add("hidden");
+      arrow.textContent = "展开 ▸";
+    } else {
+      expandedKeys.add(groupKey);
+      list.classList.remove("hidden");
+      arrow.textContent = "收起 ▾";
+    }
+  };
+
+  box.appendChild(head);
+  box.appendChild(list);
+  return box;
+}
+
+function buildApprovalGateCard(item: FeedItem): HTMLElement {
+  const isRelayPause = item.meta.startsWith("relay_pause:");
+  const isDirectorDispatch = item.meta.startsWith("dispatch:");
+  const metaParts = item.meta.split(":");
+  const relayWakeId = isRelayPause ? metaParts[1] || item.taskId || "" : "";
+  const relayTarget = isRelayPause ? metaParts[2] || "antigravity" : "";
+  const relayTargetName =
+    relayTarget === "claude" ? "Claude" : relayTarget === "codex" ? "Codex" : "Antigravity";
+  const dispatchTarget = isDirectorDispatch ? metaParts[1] || "codex" : "codex";
+  const targetName = dispatchTarget === "claude" ? "Claude 规划" : "Codex 实施";
+
+  const card = document.createElement("div");
+  card.className = isRelayPause
+    ? "wx-gate-card relay-pause"
+    : isDirectorDispatch
+      ? "wx-gate-card ag-gate"
+      : "wx-gate-card";
+
+  const title = document.createElement("div");
+  title.className = "wx-gate-title";
+  title.textContent =
+    item.title ||
+    (isRelayPause
+      ? `已达自动接力上限 · 暂停唤醒 @${relayTargetName}`
+      : isDirectorDispatch
+        ? `拆单待确认 · 派发给 ${targetName}`
+        : "计划已就绪 · 等待确认交给 Codex 实施");
+  card.appendChild(title);
+
+  const gateMd = renderMarkdown(item.text || "", `gate:${item.key}`);
+  card.appendChild(gateMd.root);
+
+  const taskId = item.taskId || (isDirectorDispatch ? metaParts[2] || "" : item.meta);
+  const alreadyDone = isRelayPause
+    ? Boolean(relayWakeId && resumedWakeIds.has(relayWakeId))
+    : Boolean(taskId && (approvedTaskIds.has(taskId) || dispatchedTaskIds.has(taskId)));
+
+  const actions = document.createElement("div");
+  actions.className = "wx-gate-actions";
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = alreadyDone ? "icon-btn success" : "icon-btn primary";
+  btn.textContent = isRelayPause
+    ? alreadyDone
+      ? `✓ 已恢复唤醒 @${relayTargetName}`
+      : `↻ 重置计数并继续唤醒 @${relayTargetName}`
+    : alreadyDone
+      ? `✓ 已派发给 ${targetName}`
+      : isDirectorDispatch
+        ? `✓ 批准并派发给 ${targetName}`
+        : "✓ 批准计划并交给 Codex 实施";
+  btn.disabled = alreadyDone || (isRelayPause ? !relayWakeId : !taskId);
+  btn.onclick = async () => {
+    if (isRelayPause) {
+      if (!relayWakeId) return;
+      btn.disabled = true;
+      btn.textContent = `正在唤醒 @${relayTargetName}...`;
+      try {
+        await callTool("collab_set_pipeline", {
+          action: "resume_relay",
+          roomId: collabRoomId,
+          wakeId: relayWakeId,
+        });
+        resumedWakeIds.add(relayWakeId);
+        btn.className = "icon-btn success";
+        btn.textContent = `✓ 已恢复唤醒 @${relayTargetName}`;
+        await pollOnce();
+      } catch (err) {
+        btn.disabled = false;
+        btn.textContent = `重试唤醒 @${relayTargetName}`;
+        showTransientHint(`恢复唤醒失败: ${String(err)}`, 4000);
+      }
+      return;
+    }
+    if (!taskId) return;
+    btn.disabled = true;
+    btn.textContent = `正在派发给 ${targetName}...`;
+    try {
+      await callTool(isDirectorDispatch ? "collab_approve_dispatch" : "collab_approve_handoff", { taskId });
+      approvedTaskIds.add(taskId);
+      btn.className = "icon-btn success";
+      btn.textContent = `✓ 已派发给 ${targetName}`;
+      await pollOnce();
+    } catch (err) {
+      btn.disabled = false;
+      btn.textContent = `重试派发给 ${targetName}`;
+      showTransientHint(`派发失败: ${String(err)}`, 4000);
+    }
+  };
+  actions.appendChild(btn);
+
+  const timeSpan = document.createElement("span");
+  timeSpan.className = "wx-item-time";
+  timeSpan.textContent = formatTimeClock(item.tsMs);
+  timeSpan.title = formatFullDateTime(item.tsMs);
+  actions.appendChild(timeSpan);
+
+  card.appendChild(actions);
+  return card;
+}
+
+interface SenderGroup {
+  sender: SenderKind;
+  senderName: string;
+  firstTs: number;
+  lastTs: number;
+  items: FeedItem[];
+}
+
+function normalizeAgentTaskId(raw?: string): string {
+  if (!raw) return "";
+  const m = /^(?:agmsg|agstep|agint):([^:]+)(?::|$)/.exec(raw);
+  return m ? m[1] : raw;
+}
+
+function getGroupCodexTurnId(grp: SenderGroup): string {
+  for (let i = grp.items.length - 1; i >= 0; i--) {
+    const tid = extractCodexTurnId(grp.items[i].key) || extractCodexTurnId(grp.items[i].taskId);
+    if (tid) return tid;
+  }
+  return "";
+}
+
+function getGroupTaskId(grp: SenderGroup): string {
+  for (let i = grp.items.length - 1; i >= 0; i--) {
+    const it = grp.items[i];
+    const t1 = normalizeAgentTaskId(it.taskId);
+    if (t1) return t1;
+    const t2 = normalizeAgentTaskId(it.meta);
+    if (t2 && t2.startsWith("task_")) return t2;
+  }
+  return "";
+}
+
+interface FeedRenderContext {
+  roomId: string;
+  isActiveRoom: boolean;
+  taskTokens: Record<string, TurnUsage>;
+  turnUsages: Map<string, TurnUsage>;
+  roomModelHints?: {
+    agModel?: string;
+    agEffort?: string;
+    codexModel?: string;
+    codexEffort?: string;
+    claudeModel?: string;
+    claudeEffort?: string;
+  };
+}
+
+function resolveGroupUsage(
+  grp: SenderGroup,
+  grpIdx: number,
+  lastIdxByCodexTurn: Map<string, number>,
+  lastIdxByTask: Map<string, number>,
+  ctx?: FeedRenderContext
+): { usage: TurnUsage; isLive: boolean } | null {
+  const isActive = !ctx || ctx.isActiveRoom;
+  const activeTaskTokens = ctx ? ctx.taskTokens : taskTokenMap;
+  const activeTurnUsages = ctx ? ctx.turnUsages : turnUsageByTurnId;
+
+  if (grp.sender === "codex") {
+    const turnId = getGroupCodexTurnId(grp);
+    if (turnId && lastIdxByCodexTurn.get(turnId) !== grpIdx) {
+      return null;
+    }
+    if (isActive) {
+      const lt = telemetryData?.liveTurn;
+      const isCodexLive = Boolean(
+        lt &&
+          lt.provider !== "antigravity" &&
+          (lt.totalTokens > 0 || lt.tokPerSec > 0 || (lt.startedAtMs && lt.startedAtMs > 0))
+      );
+      const hasRunning = grp.items.some((i) => i.running);
+      const matchesLiveTurn = Boolean(isCodexLive && lt?.turnId && turnId === lt.turnId);
+      if (isCodexLive && lt && (hasRunning || matchesLiveTurn)) {
+        return { usage: lt, isLive: true };
+      }
+    }
+    for (let i = grp.items.length - 1; i >= 0; i--) {
+      const u = grp.items[i].turnUsage;
+      if (u && (u.totalTokens > 0 || u.tokPerSec > 0 || (u.durationMs && u.durationMs > 0) || (u.running && u.startedAtMs))) {
+        return { usage: u, isLive: Boolean(u.running && u.startedAtMs) };
+      }
+    }
+    if (turnId) {
+      const mapped = activeTurnUsages.get(turnId);
+      if (mapped && (mapped.totalTokens > 0 || mapped.tokPerSec > 0 || (mapped.durationMs && mapped.durationMs > 0) || (mapped.running && mapped.startedAtMs))) {
+        return { usage: mapped, isLive: Boolean(mapped.running && mapped.startedAtMs) };
+      }
+    }
+    return null;
+  }
+  if (grp.sender === "antigravity") {
+    const taskId = getGroupTaskId(grp);
+    if (taskId && lastIdxByTask.get(`antigravity:${taskId}`) !== grpIdx) {
+      return null;
+    }
+    if (isActive) {
+      const agLt = telemetryData?.agLiveTurn;
+      const hasRunning = grp.items.some((i) => i.running);
+      const matchesAgLive = Boolean(agLt && agLt.turnId && taskId === agLt.turnId);
+      if (
+        (hasRunning || matchesAgLive) &&
+        agLt &&
+        (agLt.totalTokens > 0 || agLt.tokPerSec > 0 || (agLt.startedAtMs && agLt.startedAtMs > 0))
+      ) {
+        return { usage: agLt, isLive: true };
+      }
+    }
+    for (let i = grp.items.length - 1; i >= 0; i--) {
+      const it = grp.items[i];
+      if (it.turnUsage && (it.turnUsage.totalTokens > 0 || it.turnUsage.tokPerSec > 0 || (it.turnUsage.durationMs && it.turnUsage.durationMs > 0))) {
+        return { usage: it.turnUsage, isLive: false };
+      }
+      const normTid = normalizeAgentTaskId(it.taskId) || normalizeAgentTaskId(it.meta);
+      if (normTid && activeTaskTokens[normTid]) {
+        return { usage: activeTaskTokens[normTid], isLive: false };
+      }
+    }
+    return null;
+  }
+  if (grp.sender === "claude") {
+    const taskId = getGroupTaskId(grp);
+    if (taskId && lastIdxByTask.get(`claude:${taskId}`) !== grpIdx) {
+      return null;
+    }
+    for (let i = grp.items.length - 1; i >= 0; i--) {
+      const it = grp.items[i];
+      if (it.turnUsage && (it.turnUsage.totalTokens > 0 || it.turnUsage.tokPerSec > 0 || (it.turnUsage.durationMs && it.turnUsage.durationMs > 0))) {
+        return { usage: it.turnUsage, isLive: false };
+      }
+      if (it.taskId && activeTaskTokens[it.taskId]) {
+        return { usage: activeTaskTokens[it.taskId], isLive: false };
+      }
+    }
+  }
+  return null;
+}
+
+function resolveSenderModelTag(sender: SenderKind, usage?: TurnUsage, ctx?: FeedRenderContext): string {
+  const hints = ctx?.roomModelHints;
+  if (sender === "codex") {
+    const rawModel = usage?.model || hints?.codexModel || "";
+    const matched = rawModel ? codexModels.find((m) => m.id === rawModel) : undefined;
+    const modelLbl = matched ? matched.displayName : rawModel || effectiveCodexModelLabel();
+    const effort = (ctx && !ctx.isActiveRoom ? hints?.codexEffort : codexEffort) || configDefaults.effort || "";
+    return [modelLbl, effort].filter(Boolean).join(" · ");
+  }
+  if (sender === "antigravity") {
+    const rawId = usage?.model || (ctx && !ctx.isActiveRoom ? hints?.agModel : agModel) || DEFAULT_AG_MODEL;
+    const found = agModels.find((m) => m.id === rawId);
+    const fullName = found ? found.displayName : rawId;
+    const shortName = fullName.replace(/^Gemini 4\s+/i, "").replace(/^Claude\s+/i, "");
+    const eff = ctx && !ctx.isActiveRoom ? hints?.agEffort || "" : agEffort;
+    const hasEffortInName = eff && shortName.toLowerCase().includes(`(${eff.toLowerCase()})`);
+    return eff && !hasEffortInName ? `${shortName} · ${eff}` : shortName;
+  }
+  if (sender === "claude") {
+    const rawM = usage?.model || (ctx && !ctx.isActiveRoom ? hints?.claudeModel : claudeModel) || claudeHealth.activeModel || "Sonnet 5.5";
+    const cleanM = rawM.replace(/^Claude\s+/i, "").trim();
+    const eff = (ctx && !ctx.isActiveRoom ? hints?.claudeEffort : claudeEffort) || claudeHealth.activeEffort || "";
+    return [cleanM, eff].filter(Boolean).join(" · ");
+  }
+  return "";
+}
+
+function renderFeedItemsToEl(
+  containerEl: HTMLElement,
+  items: FeedItem[],
+  ctx: FeedRenderContext
+): void {
+  const groups: SenderGroup[] = [];
+  for (const item of items) {
+    if (item.kind === "relay_notice") {
+      groups.push({
+        sender: item.sender,
+        senderName: item.senderName,
+        firstTs: item.tsMs,
+        lastTs: item.tsMs,
+        items: [item],
+      });
+      continue;
+    }
+    const prevGroup = groups[groups.length - 1];
+    const prevIsNotice = prevGroup?.items.length === 1 && prevGroup.items[0].kind === "relay_notice";
+    const gapOverTwoMin = prevGroup ? Math.abs(item.tsMs - prevGroup.lastTs) >= 2 * 60 * 1000 : false;
+    const needDivider = prevGroup ? shouldInsertDivider(prevGroup.lastTs, item.tsMs) : false;
+    if (prevGroup && !prevIsNotice && prevGroup.sender === item.sender && !needDivider && !gapOverTwoMin) {
+      prevGroup.items.push(item);
+      prevGroup.lastTs = item.tsMs;
+    } else {
+      groups.push({
+        sender: item.sender,
+        senderName: item.senderName,
+        firstTs: item.tsMs,
+        lastTs: item.tsMs,
+        items: [item],
+      });
+    }
+  }
+
+  const lastIdxByCodexTurn = new Map<string, number>();
+  const lastIdxByTask = new Map<string, number>();
+  groups.forEach((g, idx) => {
+    if (g.sender === "codex") {
+      const tid = getGroupCodexTurnId(g);
+      if (tid) lastIdxByCodexTurn.set(tid, idx);
+    } else if (g.sender === "antigravity" || g.sender === "claude") {
+      const tid = getGroupTaskId(g);
+      if (tid) lastIdxByTask.set(`${g.sender}:${tid}`, idx);
+    }
+  });
+
+  const frag = document.createDocumentFragment();
+  let prevDividerTs: number | undefined;
+
+  for (let grpIdx = 0; grpIdx < groups.length; grpIdx++) {
+    const grp = groups[grpIdx];
+    if (shouldInsertDivider(prevDividerTs, grp.firstTs)) {
+      const divider = document.createElement("div");
+      divider.className = "wx-time-divider";
+      divider.textContent = formatDividerTime(grp.firstTs);
+      divider.title = formatFullDateTime(grp.firstTs);
+      frag.appendChild(divider);
+    }
+    prevDividerTs = grp.lastTs;
+
+    if (grp.items.length === 1 && grp.items[0].kind === "relay_notice") {
+      const noticeItem = grp.items[0];
+      const pill = document.createElement("div");
+      pill.className = "wx-relay-notice";
+      const lbl = document.createElement("span");
+      lbl.textContent = `⚡ ${noticeItem.title || noticeItem.text || "已自动 @ 唤醒"}`;
+      pill.appendChild(lbl);
+      if (noticeItem.meta) {
+        const metaTag = document.createElement("span");
+        metaTag.className = "wx-relay-notice-meta";
+        metaTag.textContent = noticeItem.meta;
+        pill.appendChild(metaTag);
+      }
+      const tm = document.createElement("span");
+      tm.className = "wx-relay-notice-time";
+      tm.textContent = formatTimeClock(noticeItem.tsMs);
+      tm.title = formatFullDateTime(noticeItem.tsMs);
+      pill.appendChild(tm);
+      frag.appendChild(pill);
+      continue;
+    }
+
+    const isRight = grp.sender === "panel";
+    const row = document.createElement("div");
+    row.className = `wx-row ${isRight ? "right" : "left"}`;
+
+    const avatar = document.createElement("div");
+    avatar.className = `wx-avatar ${grp.sender}`;
+    avatar.textContent = avatarLabel(grp.sender);
+    avatar.title =
+      grp.sender === "codex"
+        ? effectiveCodexTooltip()
+        : grp.sender === "antigravity"
+          ? effectiveAgTooltip()
+          : grp.sender === "claude"
+            ? effectiveClaudeTooltip()
+            : grp.senderName;
+    row.appendChild(avatar);
+
+    const col = document.createElement("div");
+    col.className = "wx-col";
+
+    const metaRow = document.createElement("div");
+    metaRow.className = "wx-meta";
+    const nameSpan = document.createElement("span");
+    nameSpan.className = "wx-name";
+    nameSpan.textContent = grp.senderName;
+    if (grp.sender === "codex") nameSpan.title = effectiveCodexTooltip();
+    else if (grp.sender === "antigravity") nameSpan.title = effectiveAgTooltip();
+    else if (grp.sender === "claude") nameSpan.title = effectiveClaudeTooltip();
+    metaRow.appendChild(nameSpan);
+
+    const grpUsage = resolveGroupUsage(grp, grpIdx, lastIdxByCodexTurn, lastIdxByTask, ctx);
+    const modelTag = resolveSenderModelTag(grp.sender, grpUsage?.usage, ctx);
+    if (modelTag) {
+      const mBadge = document.createElement("span");
+      mBadge.className = `wx-model-badge ${grp.sender}`;
+      mBadge.textContent = modelTag;
+      mBadge.title =
+        grp.sender === "codex"
+          ? effectiveCodexTooltip()
+          : grp.sender === "antigravity"
+            ? effectiveAgTooltip()
+            : effectiveClaudeTooltip();
+      metaRow.appendChild(mBadge);
+    }
+
+    const timeSpan = document.createElement("span");
+    timeSpan.className = "wx-time";
+    timeSpan.textContent = formatTimeClock(grp.firstTs);
+    timeSpan.title = formatFullDateTime(grp.firstTs);
+    metaRow.appendChild(timeSpan);
+
+    if (grpUsage) {
+      const { usage, isLive } = grpUsage;
+      const prefix = usage.estimated ? "~" : "";
+      const staticParts: string[] = [];
+      if (usage.totalTokens > 0) {
+        staticParts.push(`${prefix}${formatCompactTokens(usage.totalTokens)} tok`);
+      }
+      if (usage.tokPerSec > 0) {
+        staticParts.push(`${usage.tokPerSec.toFixed(1)} tok/s`);
+      }
+      const liveStartMs = isLive ? (usage.startedAtMs && usage.startedAtMs > 0 ? usage.startedAtMs : grp.firstTs) : 0;
+      const doneDurText = !isLive && usage.durationMs && usage.durationMs > 0 ? formatDurationMs(usage.durationMs) : "";
+
+      if (staticParts.length > 0 || liveStartMs > 0 || doneDurText) {
+        const tokBadge = document.createElement("span");
+        tokBadge.className = isLive ? "wx-tok-badge live" : "wx-tok-badge";
+        tokBadge.title = formatTurnUsageTooltip(usage);
+
+        if (staticParts.length > 0) {
+          tokBadge.appendChild(document.createTextNode(staticParts.join(" · ")));
+        }
+        if (liveStartMs > 0) {
+          if (staticParts.length > 0) {
+            tokBadge.appendChild(document.createTextNode(" · "));
+          }
+          const durSpan = document.createElement("span");
+          durSpan.className = "wx-live-dur";
+          durSpan.dataset.liveStartMs = String(liveStartMs);
+          durSpan.textContent = formatElapsedDuration(Math.max(0, (Date.now() - liveStartMs) / 1000));
+          tokBadge.appendChild(durSpan);
+        } else if (doneDurText) {
+          tokBadge.appendChild(document.createTextNode(staticParts.length > 0 ? ` · ${doneDurText}` : doneDurText));
+        }
+        metaRow.appendChild(tokBadge);
+      }
+    }
+
+    col.appendChild(metaRow);
+
+    let stepBuffer: FeedItem[] = [];
+    const flushSteps = () => {
+      if (!stepBuffer.length) return;
+      col.appendChild(buildStepGroupEl(stepBuffer));
+      stepBuffer = [];
+    };
+
+    for (const item of grp.items) {
+      if (item.kind === "tool" || item.kind === "reasoning") {
+        stepBuffer.push(item);
+      } else if (item.kind === "approval_gate") {
+        flushSteps();
+        col.appendChild(buildApprovalGateCard(item));
+      } else {
+        flushSteps();
+        const bubble = document.createElement("div");
+        bubble.className = `wx-bubble ${item.kind === "error" ? "error" : item.sender}`;
+        const mdRes = renderMarkdown(item.text || "(等待输出...)", `${ctx.roomId}:${item.key}`);
+        bubble.appendChild(mdRes.root);
+        const foot = document.createElement("div");
+        foot.className = "wx-bubble-foot";
+        const footLeft = document.createElement("div");
+        footLeft.className = "wx-bubble-foot-left";
+        mdRes.bindFooterToggle(footLeft);
+        foot.appendChild(footLeft);
+        const itemTime = document.createElement("span");
+        itemTime.className = "wx-item-time";
+        itemTime.textContent = formatTimeClock(item.tsMs);
+        itemTime.title = formatFullDateTime(item.tsMs);
+        foot.appendChild(itemTime);
+        bubble.appendChild(foot);
+        col.appendChild(bubble);
+      }
+    }
+    flushSteps();
+
+    row.appendChild(col);
+    frag.appendChild(row);
+  }
+
+  containerEl.innerHTML = "";
+  containerEl.appendChild(frag);
+}
+
+// ===== Multi-Conversation Tab Bar & Wide Split-Screen Engine (v2.1.0) =====
+
+function getOrCreatePaneCache(roomId: string): RoomPaneCache {
+  let c = paneCaches.get(roomId);
+  if (!c) {
+    const r = rooms.find((x) => x.id === roomId);
+    c = {
+      roomId,
+      roomMeta: r ? { ...r } : { id: roomId },
+      codexThreadId: r?.codexThreadId || "",
+      historyLoadedThreadId: "",
+      collabItems: [],
+      collabItemIndex: new Map<string, number>(),
+      collabLastSeq: 0,
+      bridgeItems: [],
+      bridgeItemIndex: new Map<string, number>(),
+      liveCodexItems: [],
+      liveCodexIndex: new Map<string, number>(),
+      liveAgItems: [],
+      taskTokenMap: {},
+      turnUsageByTurnId: new Map<string, TurnUsage>(),
+      threadMeta: {},
+      lastDigest: "",
+      autoScroll: true,
+    };
+    paneCaches.set(roomId, c);
+  }
+  return c;
+}
+
+function syncActiveRoomToCache(): void {
+  if (!collabRoomId) return;
+  const c = getOrCreatePaneCache(collabRoomId);
+  c.codexThreadId = collabCodexThreadId;
+  if (collabCodexThreadId && bridgeItems.length > 0) {
+    c.historyLoadedThreadId = collabCodexThreadId;
+  }
+  c.collabItems = collabItems;
+  c.collabItemIndex = collabItemIndex;
+  c.collabLastSeq = collabLastSeq;
+  c.bridgeItems = bridgeItems;
+  c.bridgeItemIndex = bridgeItemIndex;
+  c.liveCodexItems = collabLiveCodexItems;
+  c.liveCodexIndex = collabLiveCodexIndex;
+  c.liveAgItems = collabLiveAgItems;
+  c.taskTokenMap = taskTokenMap;
+  c.turnUsageByTurnId = turnUsageByTurnId;
+  c.threadMeta = currentThreadMeta;
+  c.roomMeta = {
+    ...(c.roomMeta || {}),
+    id: collabRoomId,
+    agModel,
+    agEffort,
+    codexModel,
+    codexEffort,
+    claudeModel,
+    claudeEffort,
+    codexThreadId: collabCodexThreadId,
+  };
+}
+
+function restoreRoomFromCache(roomId: string): boolean {
+  const c = paneCaches.get(roomId);
+  if (!c) {
+    collabItems = [];
+    collabItemIndex = new Map<string, number>();
+    collabLastSeq = 0;
+    bridgeItems = [];
+    bridgeItemIndex = new Map<string, number>();
+    collabLiveCodexItems = [];
+    collabLiveCodexIndex = new Map<string, number>();
+    collabLiveAgItems = [];
+    taskTokenMap = {};
+    turnUsageByTurnId = new Map<string, TurnUsage>();
+    currentThreadMeta = {};
+    return false;
+  }
+  collabItems = c.collabItems;
+  collabItemIndex = c.collabItemIndex;
+  collabLastSeq = c.collabLastSeq;
+  bridgeItems = c.bridgeItems;
+  bridgeItemIndex = c.bridgeItemIndex;
+  collabLiveCodexItems = c.liveCodexItems;
+  collabLiveCodexIndex = c.liveCodexIndex;
+  collabLiveAgItems = c.liveAgItems;
+  taskTokenMap = c.taskTokenMap;
+  turnUsageByTurnId = c.turnUsageByTurnId;
+  currentThreadMeta = c.threadMeta;
+  if (c.codexThreadId) {
+    collabCodexThreadId = c.codexThreadId;
+    selectedThreadId = c.codexThreadId;
+  }
+  return c.collabLastSeq > 0 || c.bridgeItems.length > 0;
+}
+
+function getOpenRooms(): RoomSummary[] {
+  const open = rooms.filter((r) => r.tabOpen !== false);
+  if (open.length) return open;
+  if (rooms.length) return [rooms[0]];
+  return [{ id: collabRoomId || "default", name: "默认协同频道", tabOpen: true }];
+}
+
+function getEffectiveSplitCount(): 1 | 2 | 3 {
+  if (mode !== "collab") return 1;
+  if (desiredSplitCount === 1) return 1;
+  if (paneWidthPx <= 720) return 1;
+  if (desiredSplitCount === 3 && paneWidthPx <= 960) return 2;
+  return desiredSplitCount;
+}
+
+function getVisibleRoomIds(): string[] {
+  const eff = getEffectiveSplitCount();
+  if (eff >= 2) {
+    ensureSplitRoomIds(eff);
+    return splitRoomIds.slice(0, eff).filter((id) => id && id !== "__empty__");
+  }
+  return [collabRoomId];
+}
+
+function markVisibleRoomsSeen(): void {
+  const visible = getVisibleRoomIds();
+  for (const rid of visible) {
+    const st = roomStatuses[rid];
+    if (st && st.latestSeq > (seenRoomSeqs[rid] || 0)) {
+      seenRoomSeqs[rid] = st.latestSeq;
+    }
+  }
+}
+
+function ensureSplitRoomIds(count: number): void {
+  const validRoomIds = new Set(rooms.map((r) => r.id));
+  const openRooms = getOpenRooms();
+  // Filter out deleted rooms and deduplicate
+  const cleaned: string[] = [];
+  for (const id of splitRoomIds) {
+    if (id === "__empty__") continue;
+    if (validRoomIds.size && !validRoomIds.has(id)) continue;
+    if (!cleaned.includes(id)) cleaned.push(id);
+  }
+  // Ensure active collabRoomId is present
+  if (collabRoomId && !cleaned.includes(collabRoomId)) {
+    cleaned.unshift(collabRoomId);
+  }
+  // Fill remaining slots from other open rooms first, then hidden rooms
+  for (const r of openRooms) {
+    if (cleaned.length >= count) break;
+    if (!cleaned.includes(r.id)) cleaned.push(r.id);
+  }
+  for (const r of rooms) {
+    if (cleaned.length >= count) break;
+    if (!cleaned.includes(r.id)) cleaned.push(r.id);
+  }
+  while (cleaned.length < count) {
+    cleaned.push("__empty__");
+  }
+  splitRoomIds = cleaned.slice(0, count);
+}
+
+function getRoomDotState(rid: string): { cls: string; tip: string } {
+  const st = roomStatuses[rid];
+  if (st?.running) {
+    const who = st.runningAgents.length ? st.runningAgents.join(" / ") : "AI";
+    return { cls: "running", tip: `运行中 (${who})` };
+  }
+  if (st?.pendingApproval) {
+    return { cls: "warn", tip: "有待确认审批" };
+  }
+  const visible = getVisibleRoomIds();
+  if (st && !visible.includes(rid) && st.latestSeq > (seenRoomSeqs[rid] || 0)) {
+    return { cls: "unread", tip: "有未读新消息" };
+  }
+  return { cls: "idle", tip: "空闲" };
+}
+
+function renderTabBar(): void {
+  if (mode !== "collab") {
+    els.tabStrip.classList.add("hidden");
+    return;
+  }
+  els.tabStrip.classList.remove("hidden");
+  const openRooms = getOpenRooms();
+  const effSplit = getEffectiveSplitCount();
+  const visibleSet = new Set(getVisibleRoomIds());
+
+  // Update split toggle button state
+  els.splitToggleBtn.classList.toggle("active", desiredSplitCount > 1);
+  if (effSplit >= 2) {
+    els.splitToggleLabel.textContent = `${effSplit} 栏`;
+  } else if (desiredSplitCount > 1 && paneWidthPx <= 720) {
+    els.splitToggleLabel.textContent = `分屏 (窄)`;
+  } else {
+    els.splitToggleLabel.textContent = "分屏";
+  }
+  els.splitToggleBtn.title =
+    paneWidthPx <= 720
+      ? "当前宽度 ≤720px，拉宽或切至全屏侧栏视图即可展开 2～3 栏分屏"
+      : `切换多栏分屏视图（当前 ${effSplit} 栏，点击在 1 / 2 / 3 栏间循环）`;
+
+  // Skip rebuilding DOM if inline rename input is active inside tabList
+  if (renamingTabRoomId && els.tabList.querySelector(".tab-rename-input")) {
+    return;
+  }
+
+  els.tabList.innerHTML = "";
+  const canCloseTab = openRooms.length > 1;
+
+  for (const r of openRooms) {
+    const isActive = r.id === collabRoomId;
+    const isInSplit = effSplit >= 2 && visibleSet.has(r.id) && !isActive;
+    const tab = document.createElement("div");
+    tab.className = `room-tab${isActive ? " active" : ""}${isInSplit ? " in-split" : ""}`;
+    tab.setAttribute("role", "tab");
+    tab.setAttribute("aria-selected", String(isActive));
+
+    const dotState = getRoomDotState(r.id);
+    const dot = document.createElement("span");
+    dot.className = `tab-dot ${dotState.cls}`;
+    dot.title = dotState.tip;
+    tab.appendChild(dot);
+
+    if (renamingTabRoomId === r.id) {
+      const inp = document.createElement("input");
+      inp.type = "text";
+      inp.className = "tab-rename-input";
+      inp.value = r.name || r.id;
+      let committed = false;
+      const finishRename = async (save: boolean) => {
+        if (committed) return;
+        committed = true;
+        const val = inp.value.trim();
+        renamingTabRoomId = "";
+        if (save && val && val !== r.name) {
+          try {
+            const res = await callTool("collab_set_pipeline", {
+              action: "rename_room",
+              roomId: r.id,
+              roomName: val,
+            });
+            if (Array.isArray(res.rooms)) rooms = res.rooms as RoomSummary[];
+            populateRoomSelect();
+            updateRouteChip();
+            showTransientHint("已重命名对话标签", 1800);
+          } catch (err) {
+            showTransientHint(`重命名失败: ${String(err)}`, 3500);
+          }
+        }
+        renderTabBar();
+        if (getEffectiveSplitCount() >= 2) renderSplitPanes(true);
+      };
+      inp.onclick = (ev) => ev.stopPropagation();
+      inp.onkeydown = (ev) => {
+        if (ev.key === "Enter") {
+          ev.preventDefault();
+          void finishRename(true);
+        } else if (ev.key === "Escape") {
+          ev.preventDefault();
+          void finishRename(false);
+        }
+      };
+      inp.onblur = () => void finishRename(true);
+      tab.appendChild(inp);
+      window.setTimeout(() => {
+        inp.focus();
+        inp.select();
+      }, 0);
+    } else {
+      const title = document.createElement("span");
+      title.className = "tab-title";
+      title.textContent = r.name || r.id;
+      title.title = `${r.name || r.id} · ${dotState.tip}（双击改名）`;
+      title.ondblclick = (ev) => {
+        ev.stopPropagation();
+        renamingTabRoomId = r.id;
+        renderTabBar();
+      };
+      tab.appendChild(title);
+    }
+
+    const rmSt = roomStatuses[r.id];
+    if (rmSt?.running && rmSt.activeStartedAtMs && rmSt.activeStartedAtMs > 0) {
+      const tSpan = document.createElement("span");
+      tSpan.className = "tab-timer wx-live-dur";
+      tSpan.dataset.liveStartMs = String(rmSt.activeStartedAtMs);
+      tSpan.textContent = formatElapsedDuration(Math.max(0, (Date.now() - rmSt.activeStartedAtMs) / 1000));
+      tSpan.title = `当前对话已运行时间（起始于 ${formatFullDateTime(rmSt.activeStartedAtMs)}）`;
+      tab.appendChild(tSpan);
+    }
+
+    if (isInSplit) {
+      const sp = document.createElement("span");
+      sp.className = "tab-split-tag";
+      sp.textContent = "分屏";
+      tab.appendChild(sp);
+    }
+
+    if (canCloseTab) {
+      const closeBtn = document.createElement("button");
+      closeBtn.type = "button";
+      closeBtn.className = "tab-close-btn";
+      closeBtn.textContent = "×";
+      closeBtn.title = "收起此标签页（保留历史记录，点 + 可重新打开）";
+      closeBtn.onclick = (ev) => {
+        ev.stopPropagation();
+        void hideRoomTab(r.id);
+      };
+      tab.appendChild(closeBtn);
+    }
+
+    tab.onclick = () => {
+      if (renamingTabRoomId === r.id) return;
+      if (getEffectiveSplitCount() >= 2 && !splitRoomIds.includes(r.id)) {
+        const curIdx = splitRoomIds.indexOf(collabRoomId);
+        if (curIdx !== -1) {
+          splitRoomIds[curIdx] = r.id;
+        } else if (splitRoomIds.length) {
+          splitRoomIds[0] = r.id;
+        }
+      }
+      void switchRoom(r.id);
+    };
+
+    els.tabList.appendChild(tab);
+  }
+}
+
+function toggleTabAddPopover(force?: boolean): void {
+  const isHidden = els.tabAddPopover.classList.contains("hidden");
+  const nextOpen = force !== undefined ? force : isHidden;
+  els.tabAddPopover.classList.toggle("hidden", !nextOpen);
+  els.tabAddBtn.classList.toggle("active", nextOpen);
+  if (nextOpen) {
+    renderTabAddPopover();
+  }
+}
+
+function renderTabAddPopover(): void {
+  els.tabAddPopover.innerHTML = "";
+
+  // 1. Create blank room
+  const newBtn = document.createElement("button");
+  newBtn.type = "button";
+  newBtn.className = "tab-add-item primary-item";
+  newBtn.innerHTML = '<span class="tab-add-item-main"><span class="tab-add-item-title">+ 新建空白协同对话</span><span class="tab-add-item-sub">独立 Antigravity + Codex 会话标签</span></span>';
+  newBtn.onclick = () => {
+    toggleTabAddPopover(false);
+    void quickCreateRoomTab();
+  };
+  els.tabAddPopover.appendChild(newBtn);
+
+  // 2. Hidden rooms to reopen
+  const hiddenRooms = rooms.filter((r) => r.tabOpen === false);
+  if (hiddenRooms.length) {
+    const div1 = document.createElement("div");
+    div1.className = "tab-add-divider";
+    els.tabAddPopover.appendChild(div1);
+
+    const sec1 = document.createElement("div");
+    sec1.className = "tab-add-section";
+    sec1.textContent = `重新打开已收起的频道 (${hiddenRooms.length})`;
+    els.tabAddPopover.appendChild(sec1);
+
+    for (const hr of hiddenRooms) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "tab-add-item";
+      const main = document.createElement("span");
+      main.className = "tab-add-item-main";
+      const t = document.createElement("span");
+      t.className = "tab-add-item-title";
+      t.textContent = hr.name || hr.id;
+      const sub = document.createElement("span");
+      sub.className = "tab-add-item-sub";
+      sub.textContent = hr.cwd || "协同频道";
+      main.appendChild(t);
+      main.appendChild(sub);
+      btn.appendChild(main);
+      btn.onclick = () => {
+        toggleTabAddPopover(false);
+        void reopenRoomTab(hr.id);
+      };
+      els.tabAddPopover.appendChild(btn);
+    }
+  }
+
+  // 3. Pull existing local Codex thread into a tab
+  const openBoundThreads = new Set(
+    getOpenRooms()
+      .map((r) => r.codexThreadId || "")
+      .filter(Boolean)
+  );
+  const availThreads = threads.filter((t) => t.id && !openBoundThreads.has(t.id)).slice(0, 10);
+  const div2 = document.createElement("div");
+  div2.className = "tab-add-divider";
+  els.tabAddPopover.appendChild(div2);
+
+  const sec2 = document.createElement("div");
+  sec2.className = "tab-add-section";
+  sec2.textContent = "从已有 Codex 会话拉成标签页";
+  els.tabAddPopover.appendChild(sec2);
+
+  if (!availThreads.length) {
+    const emp = document.createElement("div");
+    emp.className = "tab-add-empty";
+    emp.textContent = "当前所有近期 Codex 会话均已打开";
+    els.tabAddPopover.appendChild(emp);
+  } else {
+    for (const th of availThreads) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "tab-add-item";
+      const main = document.createElement("span");
+      main.className = "tab-add-item-main";
+      const t = document.createElement("span");
+      t.className = "tab-add-item-title";
+      t.textContent = th.name || (th.preview || "").replace(/\s+/g, " ").slice(0, 32) || th.id.slice(0, 12);
+      const sub = document.createElement("span");
+      sub.className = "tab-add-item-sub";
+      const cwdShort = th.cwd ? th.cwd.split(/[\\/]/).filter(Boolean).pop() : "";
+      sub.textContent = [cwdShort, th.id.slice(0, 8)].filter(Boolean).join(" · ");
+      main.appendChild(t);
+      main.appendChild(sub);
+      btn.appendChild(main);
+      btn.onclick = () => {
+        toggleTabAddPopover(false);
+        void openThreadAsTab(th.id);
+      };
+      els.tabAddPopover.appendChild(btn);
+    }
+  }
+}
+
+async function quickCreateRoomTab(placeInSlot?: number): Promise<void> {
+  try {
+    showTransientHint("正在新建协同对话标签...", 3000);
+    const res = await callTool("collab_set_pipeline", {
+      action: "create_room",
+      roomId: collabRoomId,
+      roomName: "",
+      newAgSession: true,
+      newCodexThread: true,
+      newClaudeChat: false,
+      cwd: roomCwd,
+    });
+    if (Array.isArray(res.rooms)) rooms = res.rooms as RoomSummary[];
+    if (Array.isArray(res.agSessions)) agSessions = res.agSessions as AgSessionSummary[];
+    const newRoom = (res.room && typeof res.room === "object" ? res.room : null) as Record<string, unknown> | null;
+    const newId = newRoom && typeof newRoom.id === "string" ? newRoom.id : "";
+    await refreshThreads();
+    if (newId) {
+      if (placeInSlot !== undefined && placeInSlot >= 0) {
+        splitRoomIds[placeInSlot] = newId;
+      } else if (getEffectiveSplitCount() >= 2) {
+        const emptyIdx = splitRoomIds.indexOf("__empty__");
+        if (emptyIdx !== -1) splitRoomIds[emptyIdx] = newId;
+        else splitRoomIds[0] = newId;
+      }
+      await switchRoom(newId);
+      showTransientHint("✓ 已新建对话标签页", 2000);
+    }
+  } catch (err) {
+    showTransientHint(`新建标签失败: ${String(err)}`, 4000);
+  }
+}
+
+async function openThreadAsTab(threadId: string, placeInSlot?: number): Promise<void> {
+  if (!threadId) return;
+  try {
+    showTransientHint("正在将 Codex 会话打开为标签页...", 2500);
+    const res = await callTool("collab_set_pipeline", {
+      action: "open_thread_as_room",
+      roomId: collabRoomId,
+      threadId,
+    });
+    if (Array.isArray(res.rooms)) rooms = res.rooms as RoomSummary[];
+    if (res.roomStatuses) applyRoomStatuses(res.roomStatuses);
+    const rm = (res.room && typeof res.room === "object" ? res.room : null) as Record<string, unknown> | null;
+    const rid = rm && typeof rm.id === "string" ? rm.id : "";
+    if (rid) {
+      if (placeInSlot !== undefined && placeInSlot >= 0) {
+        splitRoomIds[placeInSlot] = rid;
+      } else if (getEffectiveSplitCount() >= 2 && !splitRoomIds.includes(rid)) {
+        const emptyIdx = splitRoomIds.indexOf("__empty__");
+        if (emptyIdx !== -1) splitRoomIds[emptyIdx] = rid;
+        else {
+          const curIdx = splitRoomIds.indexOf(collabRoomId);
+          splitRoomIds[curIdx !== -1 ? curIdx : 0] = rid;
+        }
+      }
+      await switchRoom(rid);
+      showTransientHint("✓ 已在新标签页打开该 Codex 会话", 2200);
+    }
+  } catch (err) {
+    showTransientHint(`打开会话标签失败: ${String(err)}`, 4000);
+  }
+}
+
+async function reopenRoomTab(roomId: string): Promise<void> {
+  try {
+    const res = await callTool("collab_set_pipeline", {
+      action: "set_tab_open",
+      roomId,
+      tabOpen: true,
+    });
+    if (Array.isArray(res.rooms)) rooms = res.rooms as RoomSummary[];
+    if (res.roomStatuses) applyRoomStatuses(res.roomStatuses);
+    if (getEffectiveSplitCount() >= 2 && !splitRoomIds.includes(roomId)) {
+      const emptyIdx = splitRoomIds.indexOf("__empty__");
+      if (emptyIdx !== -1) splitRoomIds[emptyIdx] = roomId;
+    }
+    await switchRoom(roomId);
+  } catch (err) {
+    showTransientHint(`重新打开失败: ${String(err)}`, 4000);
+  }
+}
+
+async function hideRoomTab(roomId: string): Promise<void> {
+  const openRooms = getOpenRooms();
+  if (openRooms.length <= 1) {
+    showTransientHint("至少保留一个对话标签页", 2000);
+    return;
+  }
+  try {
+    const res = await callTool("collab_set_pipeline", {
+      action: "set_tab_open",
+      roomId,
+      tabOpen: false,
+    });
+    if (Array.isArray(res.rooms)) rooms = res.rooms as RoomSummary[];
+    if (res.roomStatuses) applyRoomStatuses(res.roomStatuses);
+    splitRoomIds = splitRoomIds.filter((id) => id !== roomId);
+    if (collabRoomId === roomId) {
+      const nextOpen = getOpenRooms()[0];
+      if (nextOpen && nextOpen.id !== roomId) {
+        await switchRoom(nextOpen.id);
+      }
+    } else {
+      renderTabBar();
+      syncSplitLayout(true);
+    }
+    showTransientHint("已收起标签页（点 + 可随时重新打开）", 2200);
+  } catch (err) {
+    showTransientHint(`收起失败: ${String(err)}`, 4000);
+  }
+}
+
+function getPaneFeedItems(roomId: string): FeedItem[] {
+  if (roomId === collabRoomId) {
+    return activeFeedItems();
+  }
+  const c = getOrCreatePaneCache(roomId);
+  return buildMergedCollabItems(
+    c.bridgeItems,
+    c.bridgeItemIndex,
+    c.collabItems,
+    c.liveCodexItems,
+    c.liveAgItems
+  );
+}
+
+function getPaneRenderContext(roomId: string): FeedRenderContext {
+  if (roomId === collabRoomId) {
+    return {
+      roomId,
+      isActiveRoom: true,
+      taskTokens: taskTokenMap,
+      turnUsages: turnUsageByTurnId,
+    };
+  }
+  const c = getOrCreatePaneCache(roomId);
+  const r = rooms.find((x) => x.id === roomId);
+  const rm = c.roomMeta || {};
+  return {
+    roomId,
+    isActiveRoom: false,
+    taskTokens: c.taskTokenMap,
+    turnUsages: c.turnUsageByTurnId,
+    roomModelHints: {
+      agModel: String(rm.agModel || r?.agModel || DEFAULT_AG_MODEL),
+      agEffort: String(rm.agEffort || r?.agEffort || ""),
+      codexModel: String(rm.codexModel || r?.codexModel || ""),
+      codexEffort: String(rm.codexEffort || r?.codexEffort || ""),
+      claudeModel: String(rm.claudeModel || r?.claudeModel || ""),
+      claudeEffort: String(rm.claudeEffort || r?.claudeEffort || ""),
+    },
+  };
+}
+
+function computePaneDigest(roomId: string, items: FeedItem[]): string {
+  if (roomId === collabRoomId) {
+    return computeDigest(items);
+  }
+  const c = getOrCreatePaneCache(roomId);
+  const st = roomStatuses[roomId];
+  return `pane:${roomId}:${timeZoneMode}:${items.length}:${Object.keys(c.taskTokenMap).length}:${st?.running ? 1 : 0}:${items
+    .map((i) => `${i.key}:${i.text.length}:${i.meta}:${i.running ? 1 : 0}:${i.turnUsage?.totalTokens || 0}:${i.turnUsage?.durationMs || 0}:${i.turnUsage?.running ? 1 : 0}`)
+    .join("|")}`;
+}
+
+function buildSplitPaneStructure(effCount: 2 | 3): void {
+  ensureSplitRoomIds(effCount);
+  els.splitGrid.className = `split-grid cols-${effCount}`;
+  els.splitGrid.innerHTML = "";
+
+  for (let slotIdx = 0; slotIdx < effCount; slotIdx++) {
+    const rid = splitRoomIds[slotIdx] || "__empty__";
+    const isFocused = rid === collabRoomId;
+    const pane = document.createElement("section");
+    pane.className = `split-pane${isFocused ? " focused" : ""}`;
+    pane.dataset.slot = String(slotIdx);
+    pane.dataset.roomId = rid;
+
+    const head = document.createElement("div");
+    head.className = "split-pane-head";
+
+    const dot = document.createElement("span");
+    const dState = rid === "__empty__" ? { cls: "idle", tip: "空栏" } : getRoomDotState(rid);
+    dot.className = `tab-dot ${dState.cls}`;
+    dot.title = dState.tip;
+    head.appendChild(dot);
+
+    const sel = document.createElement("select");
+    sel.className = "split-pane-select";
+    sel.title = "切换此分屏栏显示的对话频道";
+    if (rid === "__empty__") {
+      const optEmpty = document.createElement("option");
+      optEmpty.value = "__empty__";
+      optEmpty.textContent = "选择频道或新建...";
+      sel.appendChild(optEmpty);
+    }
+    for (const r of rooms) {
+      const opt = document.createElement("option");
+      opt.value = r.id;
+      opt.textContent = r.tabOpen === false ? `${r.name || r.id} (已收起)` : r.name || r.id;
+      sel.appendChild(opt);
+    }
+    const optNew = document.createElement("option");
+    optNew.value = "__new__";
+    optNew.textContent = "+ 新建空白协同频道...";
+    sel.appendChild(optNew);
+    sel.value = rid;
+
+    sel.onclick = (ev) => ev.stopPropagation();
+    sel.onchange = () => {
+      const chosen = sel.value;
+      if (chosen === "__new__") {
+        void quickCreateRoomTab(slotIdx);
+        return;
+      }
+      if (!chosen || chosen === "__empty__") return;
+      const existingIdx = splitRoomIds.indexOf(chosen);
+      if (existingIdx !== -1 && existingIdx !== slotIdx) {
+        // Swap columns cleanly so no duplicate room panes appear
+        const prev = splitRoomIds[slotIdx];
+        splitRoomIds[slotIdx] = chosen;
+        splitRoomIds[existingIdx] = prev;
+      } else {
+        splitRoomIds[slotIdx] = chosen;
+      }
+      renderedSplitKey = "";
+      void switchRoom(chosen);
+    };
+    head.appendChild(sel);
+
+    const badge = document.createElement("span");
+    badge.className = "split-pane-badge hidden";
+    head.appendChild(badge);
+
+    const closeBtn = document.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.className = "split-pane-close";
+    closeBtn.textContent = "×";
+    closeBtn.title = "关闭此分屏栏";
+    closeBtn.onclick = (ev) => {
+      ev.stopPropagation();
+      const nextCount = (effCount - 1) as 1 | 2;
+      splitRoomIds.splice(slotIdx, 1);
+      desiredSplitCount = nextCount;
+      if (rid === collabRoomId && splitRoomIds[0] && splitRoomIds[0] !== "__empty__") {
+        renderedSplitKey = "";
+        void switchRoom(splitRoomIds[0]);
+      } else {
+        renderedSplitKey = "";
+        syncSplitLayout(true);
+        renderTabBar();
+        updateRouteChip();
+      }
+    };
+    head.appendChild(closeBtn);
+    pane.appendChild(head);
+
+    const feedEl = document.createElement("div");
+    feedEl.className = "split-pane-feed";
+    feedEl.addEventListener("scroll", () => {
+      if (rid === "__empty__") return;
+      const dist = feedEl.scrollHeight - feedEl.scrollTop - feedEl.clientHeight;
+      const c = getOrCreatePaneCache(rid);
+      c.autoScroll = dist < 90;
+    });
+    pane.appendChild(feedEl);
+
+    pane.addEventListener("mousedown", () => {
+      if (rid && rid !== "__empty__" && rid !== collabRoomId) {
+        void switchRoom(rid);
+      }
+    });
+
+    els.splitGrid.appendChild(pane);
+  }
+}
+
+function renderSplitPanes(force = false): void {
+  const eff = getEffectiveSplitCount();
+  if (eff < 2) return;
+  ensureSplitRoomIds(eff);
+
+  const structKey = `${eff}:${splitRoomIds.join(",")}:${rooms.map((r) => `${r.id}=${r.name}`).join("|")}`;
+  if (structKey !== renderedSplitKey) {
+    renderedSplitKey = structKey;
+    buildSplitPaneStructure(eff as 2 | 3);
+    force = true;
+  }
+
+  const paneNodes = Array.from(els.splitGrid.querySelectorAll(".split-pane")) as HTMLElement[];
+  for (let i = 0; i < paneNodes.length; i++) {
+    const pane = paneNodes[i];
+    const rid = pane.dataset.roomId || "__empty__";
+    const isFocused = rid === collabRoomId;
+    pane.classList.toggle("focused", isFocused);
+
+    // Refresh header status dot & badge
+    const dot = pane.querySelector(".split-pane-head .tab-dot") as HTMLElement | null;
+    const badge = pane.querySelector(".split-pane-badge") as HTMLElement | null;
+    if (dot) {
+      const ds = rid === "__empty__" ? { cls: "idle", tip: "空栏" } : getRoomDotState(rid);
+      dot.className = `tab-dot ${ds.cls}`;
+      dot.title = ds.tip;
+    }
+    if (badge) {
+      const st = rid !== "__empty__" ? roomStatuses[rid] : undefined;
+      if (st?.running) {
+        badge.className = "split-pane-badge running";
+        const who = st.runningAgents.length
+          ? st.runningAgents
+              .map((a) => (a === "antigravity" ? "AG" : a === "codex" ? "Codex" : a === "claude" ? "Claude" : a))
+              .join("/")
+          : "AI";
+        badge.innerHTML = "";
+        if (st.activeStartedAtMs && st.activeStartedAtMs > 0) {
+          badge.appendChild(document.createTextNode(`${who} `));
+          const durEl = document.createElement("span");
+          durEl.className = "wx-live-dur";
+          durEl.dataset.liveStartMs = String(st.activeStartedAtMs);
+          durEl.textContent = formatElapsedDuration(Math.max(0, (Date.now() - st.activeStartedAtMs) / 1000));
+          badge.appendChild(durEl);
+        } else {
+          badge.textContent = `${who} 运行中`;
+        }
+      } else if (st?.pendingApproval) {
+        badge.className = "split-pane-badge warn";
+        badge.textContent = "待确认";
+      } else if (isFocused) {
+        badge.className = "split-pane-badge focused-tag";
+        badge.textContent = "当前输入";
+      } else {
+        badge.className = "split-pane-badge hidden";
+        badge.textContent = "";
+      }
+    }
+
+    const feedEl = pane.querySelector(".split-pane-feed") as HTMLElement | null;
+    if (!feedEl) continue;
+
+    if (rid === "__empty__") {
+      if (!feedEl.querySelector(".empty-state")) {
+        feedEl.innerHTML = "";
+        const emptyDiv = document.createElement("div");
+        emptyDiv.className = "empty-state";
+        emptyDiv.textContent = "当前只有 1 个对话频道，可新建空白对话或从顶部 + 拉入 Codex 会话。";
+        const createBtn = document.createElement("button");
+        createBtn.type = "button";
+        createBtn.className = "icon-btn primary";
+        createBtn.style.marginTop = "10px";
+        createBtn.textContent = "+ 新建对话放入此栏";
+        createBtn.onclick = (ev) => {
+          ev.stopPropagation();
+          void quickCreateRoomTab(i);
+        };
+        emptyDiv.appendChild(document.createElement("br"));
+        emptyDiv.appendChild(createBtn);
+        feedEl.appendChild(emptyDiv);
+      }
+      continue;
+    }
+
+    const items = getPaneFeedItems(rid);
+    const cache = getOrCreatePaneCache(rid);
+    const digest = computePaneDigest(rid, items);
+    if (!force && cache.lastDigest === digest && feedEl.childElementCount > 0) {
+      continue;
+    }
+    const prevDist = feedEl.scrollHeight - feedEl.scrollTop - feedEl.clientHeight;
+    const shouldStickBottom = feedEl.childElementCount === 0 || prevDist < 90 || cache.autoScroll;
+    cache.lastDigest = digest;
+
+    if (!items.length) {
+      feedEl.innerHTML = '<div class="empty-state">暂无消息，点击此栏后在下方输入即可开始协作。</div>';
+    } else {
+      renderFeedItemsToEl(feedEl, items, getPaneRenderContext(rid));
+    }
+    if (shouldStickBottom) {
+      feedEl.scrollTop = feedEl.scrollHeight;
+    }
+  }
+}
+
+function syncSplitLayout(force = false): void {
+  const eff = getEffectiveSplitCount();
+  const inSplit = eff >= 2;
+  els.feed.classList.toggle("hidden", inSplit);
+  els.splitGrid.classList.toggle("hidden", !inSplit);
+  if (inSplit) {
+    els.scrollBottomBtn.classList.add("hidden");
+    renderSplitPanes(force);
+  } else {
+    renderedSplitKey = "";
+    if (force) {
+      lastRenderDigest = "";
+      renderFeed(true);
+    }
+  }
+}
+
+async function loadSecondaryPaneHistory(roomId: string, threadId: string): Promise<void> {
+  if (!roomId || !threadId) return;
+  const loadKey = `${roomId}:${threadId}`;
+  if (paneHistoryLoading.has(loadKey)) return;
+  paneHistoryLoading.add(loadKey);
+  try {
+    const data = await callTool("codex_thread_history", { threadId, limit: 8 });
+    const cache = getOrCreatePaneCache(roomId);
+    cache.codexThreadId = threadId;
+    cache.historyLoadedThreadId = threadId;
+    if (data.threadMeta && typeof data.threadMeta === "object") {
+      cache.threadMeta = data.threadMeta as Record<string, unknown>;
+    }
+    const items = Array.isArray(data.historyItems) ? (data.historyItems as Array<Record<string, unknown>>) : [];
+    cache.bridgeItems = [];
+    cache.bridgeItemIndex.clear();
+    cache.turnUsageByTurnId.clear();
+    for (const it of items) {
+      const key = String(it.key || `hist:${cache.bridgeItems.length}`);
+      const kindRaw = String(it.kind || "assistant");
+      const kind: FeedItem["kind"] =
+        kindRaw === "user" || kindRaw === "reasoning" || kindRaw === "tool" || kindRaw === "error"
+          ? kindRaw
+          : "assistant";
+      const sender = normalizeSender(it.sender, kind);
+      const senderName = sender === "codex" ? "Codex" : String(it.senderName || "用户");
+      const turnUsage = parseTurnUsage(it.turnUsage);
+      if (turnUsage) {
+        const tid = extractCodexTurnId(key);
+        if (tid) cache.turnUsageByTurnId.set(tid, turnUsage);
+      }
+      upsertItemInStore(
+        cache.bridgeItems,
+        cache.bridgeItemIndex,
+        {
+          key,
+          kind,
+          sender,
+          senderName,
+          title: String(it.title || senderName),
+          meta: String(it.meta || ""),
+          tsMs: normalizeTsMs(it.tsMs),
+          running: false,
+          fromHub: Boolean(it.fromHub),
+          turnUsage,
+        },
+        String(it.text || ""),
+        true
+      );
+    }
+    cache.lastDigest = "";
+    if (getEffectiveSplitCount() >= 2) {
+      renderSplitPanes();
+    }
+  } catch {
+    // Ignore transient secondary history error
+  } finally {
+    paneHistoryLoading.delete(loadKey);
+  }
+}
+
+async function pollSecondarySplitRooms(): Promise<void> {
+  const eff = getEffectiveSplitCount();
+  if (eff < 2) return;
+  ensureSplitRoomIds(eff);
+  const secondaryIds = splitRoomIds
+    .slice(0, eff)
+    .filter((id) => id && id !== "__empty__" && id !== collabRoomId);
+  if (!secondaryIds.length) return;
+
+  const afterSeqs: Record<string, number> = {};
+  for (const rid of secondaryIds) {
+    afterSeqs[rid] = getOrCreatePaneCache(rid).collabLastSeq;
+  }
+
+  try {
+    const res = await callTool("collab_read_multi_rooms", {
+      roomIds: secondaryIds,
+      afterSeqs,
+      codexCursor: multiCodexCursor,
+    });
+    if (Array.isArray(res.rooms)) rooms = res.rooms as RoomSummary[];
+    if (res.roomStatuses) applyRoomStatuses(res.roomStatuses);
+
+    const panesObj = (res.panes && typeof res.panes === "object" ? res.panes : {}) as Record<string, Record<string, unknown>>;
+    const roomByThread = new Map<string, RoomPaneCache>();
+
+    for (const rid of secondaryIds) {
+      const p = panesObj[rid];
+      if (!p) continue;
+      const cache = getOrCreatePaneCache(rid);
+      if (p.room && typeof p.room === "object") {
+        cache.roomMeta = p.room as Record<string, unknown>;
+        const nextTid = typeof cache.roomMeta.codexThreadId === "string" ? cache.roomMeta.codexThreadId : "";
+        if (nextTid) {
+          cache.codexThreadId = nextTid;
+          roomByThread.set(nextTid, cache);
+          if (cache.historyLoadedThreadId !== nextTid) {
+            void loadSecondaryPaneHistory(rid, nextTid);
+          }
+        }
+      }
+      if (p.taskTokenMap && typeof p.taskTokenMap === "object") {
+        const nextMap: Record<string, TurnUsage> = {};
+        for (const [k, v] of Object.entries(p.taskTokenMap as Record<string, unknown>)) {
+          const parsed = parseTurnUsage(v);
+          if (parsed) nextMap[k] = parsed;
+        }
+        cache.taskTokenMap = nextMap;
+      }
+      const pTasks = Array.isArray(p.tasks) ? (p.tasks as Array<Record<string, unknown>>) : [];
+      for (const t of pTasks) {
+        const tid = String(t.id || "");
+        const hs = String(t.handoffStatus || "");
+        if (tid && (hs === "queued_for_codex" || hs === "dispatched_to_codex" || hs === "dispatched_to_claude" || hs === "completed")) {
+          dispatchedTaskIds.add(tid);
+        }
+      }
+      const msgs = Array.isArray(p.messages) ? (p.messages as Array<Record<string, unknown>>) : [];
+      for (const m of msgs) {
+        const seq = Number(m.seq || 0);
+        if (seq > cache.collabLastSeq) cache.collabLastSeq = seq;
+        const kindRaw = String(m.kind || "assistant");
+        const kind: FeedItem["kind"] =
+          kindRaw === "user" || kindRaw === "reasoning" || kindRaw === "tool" || kindRaw === "approval_gate" || kindRaw === "relay_notice" || kindRaw === "error"
+            ? kindRaw
+            : "assistant";
+        const sender = normalizeSender(m.sender, kind);
+        const senderName = sender === "codex" ? "Codex" : String(m.senderName || (sender === "claude" ? "Claude" : sender));
+        upsertItemInStore(
+          cache.collabItems,
+          cache.collabItemIndex,
+          {
+            key: `hub:${seq}`,
+            kind,
+            sender,
+            senderName,
+            title: String(m.title || senderName),
+            meta: String(m.meta || ""),
+            taskId: typeof m.taskId === "string" ? m.taskId : undefined,
+            tsMs: normalizeTsMs(m.tsMs),
+            running: false,
+          },
+          String(m.text || ""),
+          true
+        );
+      }
+      const agEv = (p.agEvents && typeof p.agEvents === "object" ? p.agEvents : null) as Record<string, unknown> | null;
+      if (agEv && agEv.running && Array.isArray(agEv.liveItems)) {
+        const parsedLive: FeedItem[] = [];
+        for (const raw of agEv.liveItems as Array<Record<string, unknown>>) {
+          const kRaw = String(raw.kind || "assistant");
+          const k: FeedItem["kind"] = kRaw === "tool" || kRaw === "reasoning" || kRaw === "error" ? kRaw : "assistant";
+          parsedLive.push({
+            key: String(raw.key || `aglive:${parsedLive.length}`),
+            kind: k,
+            sender: "antigravity",
+            senderName: "Antigravity",
+            title: String(raw.title || "Antigravity"),
+            meta: String(raw.meta || "streaming"),
+            taskId: typeof raw.taskId === "string" ? raw.taskId : undefined,
+            tsMs: normalizeTsMs(raw.tsMs),
+            text: String(raw.text || ""),
+            running: raw.running !== false,
+          });
+        }
+        cache.liveAgItems = parsedLive;
+      } else {
+        cache.liveAgItems = [];
+      }
+    }
+
+    // Route shared live Codex events to matching secondary split panes
+    const evBundle = (res.codexEvents && typeof res.codexEvents === "object" ? res.codexEvents : {}) as Record<string, unknown>;
+    if (typeof evBundle.nextCursor === "number") {
+      multiCodexCursor = evBundle.nextCursor;
+    }
+    const allActive = (evBundle.allActiveTurns && typeof evBundle.allActiveTurns === "object"
+      ? evBundle.allActiveTurns
+      : {}) as Record<string, string>;
+    for (const [tid, cache] of roomByThread.entries()) {
+      if (!allActive[tid]) {
+        cache.liveCodexItems = [];
+        cache.liveCodexIndex.clear();
+      }
+    }
+    const evs = Array.isArray(evBundle.events) ? (evBundle.events as Array<Record<string, unknown>>) : [];
+    for (const ev of evs) {
+      const evTid = typeof ev.threadId === "string" ? ev.threadId : "";
+      const cache = evTid ? roomByThread.get(evTid) : undefined;
+      if (!cache) continue;
+      const method = String(ev.method || "");
+      const turnId = String(ev.turnId || "");
+      const params = (ev.params && typeof ev.params === "object" ? ev.params : {}) as Record<string, unknown>;
+      const itemId = String(params.itemId || ev.seq || "");
+      const evTsMs = typeof ev.ts === "number" ? Math.round(ev.ts * 1000) : Date.now();
+      if (method === "turn/completed") {
+        cache.liveCodexItems = [];
+        cache.liveCodexIndex.clear();
+        void loadSecondaryPaneHistory(cache.roomId, evTid);
+      } else if (method === "item/agentMessage/delta") {
+        upsertItemInStore(
+          cache.liveCodexItems,
+          cache.liveCodexIndex,
+          { key: `clive:msg:${turnId}:${itemId}`, kind: "assistant", sender: "codex", senderName: "Codex", title: "Codex", meta: "streaming", tsMs: evTsMs, running: true },
+          String(params.delta || ""),
+          false
+        );
+      } else if (method === "item/commandExecution/outputDelta") {
+        upsertItemInStore(
+          cache.liveCodexItems,
+          cache.liveCodexIndex,
+          { key: `clive:cmd:${turnId}:${itemId}`, kind: "tool", sender: "codex", senderName: "Codex", title: "命令输出 (实时)", meta: "running", tsMs: evTsMs, running: true },
+          String(params.delta || ""),
+          false
+        );
+      } else if (method === "item/reasoning/summaryTextDelta") {
+        upsertItemInStore(
+          cache.liveCodexItems,
+          cache.liveCodexIndex,
+          { key: `clive:rsn:${turnId}:${itemId}`, kind: "reasoning", sender: "codex", senderName: "Codex", title: "Codex 思考中", meta: "running", tsMs: evTsMs, running: true },
+          String(params.delta || ""),
+          false
+        );
+      }
+    }
+
+    renderTabBar();
+    renderSplitPanes();
+  } catch {
+    // Ignore transient multi-room poll errors
+  }
+}
+
+function renderFeed(force = false): void {
+  syncActiveRoomToCache();
+  if (getEffectiveSplitCount() >= 2) {
+    syncSplitLayout(force);
+    updateProgressStrip();
+    return;
+  }
+  syncSplitLayout(false);
+
+  const items = activeFeedItems();
+  if (!items.length) {
+    const emptyMsg =
+      mode === "collab"
+        ? "当前频道暂无消息，直接发消息或在右上角「设置」切换频道与会话。"
+        : mode === "bridge"
+          ? "当前会话暂无消息，直接发消息或在「设置」中切换历史会话。"
+          : "正在等待桌面端日志记录...";
+    const emptyDigest = `empty:${mode}:${collabRoomId}:${emptyMsg}`;
+    if (!force && lastRenderDigest === emptyDigest) {
+      updateProgressStrip();
+      return;
+    }
+    lastRenderDigest = emptyDigest;
+    lastRenderedCount = 0;
+    els.feed.innerHTML = `<div class="empty-state">${emptyMsg}</div>`;
+    updateProgressStrip();
+    return;
+  }
+
+  const digest = computeDigest(items);
+  if (!force && digest === lastRenderDigest) {
+    updateProgressStrip();
+    return;
+  }
+  const hasNewArrivals = items.length > lastRenderedCount && lastRenderedCount > 0;
+  lastRenderDigest = digest;
+  lastRenderedCount = items.length;
+
+  const prevScrollBottom = els.feed.scrollHeight - els.feed.scrollTop - els.feed.clientHeight;
+  autoScroll = prevScrollBottom < 90;
+  if (!autoScroll && hasNewArrivals) {
+    hasUnreadBelow = true;
+  }
+
+  renderFeedItemsToEl(els.feed, items, {
+    roomId: collabRoomId,
+    isActiveRoom: true,
+    taskTokens: taskTokenMap,
+    turnUsages: turnUsageByTurnId,
+  });
+
+  if (autoScroll) {
+    els.feed.scrollTop = els.feed.scrollHeight;
+  }
+  updateScrollButtonUI();
+  updateProgressStrip();
+}
+
+function populateThreadSelect(): void {
+  const current = mode === "collab" ? collabCodexThreadId || selectedThreadId : selectedThreadId;
+  els.threadSelect.innerHTML = "";
+  if (!threads.length) {
+    const opt = document.createElement("option");
+    opt.value = "";
+    opt.textContent = "(暂无本地会话)";
+    els.threadSelect.appendChild(opt);
+    return;
+  }
+  for (const t of threads) {
+    const opt = document.createElement("option");
+    opt.value = t.id;
+    const label = t.name || (t.preview || "").replace(/\s+/g, " ").slice(0, 36) || t.id.slice(0, 12);
+    const cwdShort = t.cwd ? ` · ${t.cwd.split(/[\\/]/).filter(Boolean).pop()}` : "";
+    opt.textContent = `${label}${cwdShort}`;
+    els.threadSelect.appendChild(opt);
+  }
+  if (current && threads.some((t) => t.id === current)) {
+    els.threadSelect.value = current;
+  } else if (threads[0]) {
+    selectedThreadId = threads[0].id;
+    els.threadSelect.value = selectedThreadId;
+  }
+}
+
+async function refreshThreads(): Promise<void> {
+  try {
+    const data = await callTool("codex_thread_list", { limit: 25, sortKey: "updated_at" });
+    threads = Array.isArray(data.data) ? (data.data as ThreadSummary[]) : [];
+    populateThreadSelect();
+  } catch (err) {
+    showTransientHint(`加载会话失败: ${String(err)}`, 4000);
+  }
+}
+
+async function loadThreadHistory(threadId: string): Promise<void> {
+  if (!threadId) {
+    bridgeItems = [];
+    bridgeItemIndex.clear();
+    renderFeed(true);
+    return;
+  }
+  try {
+    const data = await callTool("codex_thread_history", { threadId, limit: 8 });
+    if (data.threadMeta && typeof data.threadMeta === "object") {
+      currentThreadMeta = data.threadMeta as Record<string, unknown>;
+      const upd = Number((currentThreadMeta as { updatedAt?: number }).updatedAt || 0);
+      if (upd > lastKnownThreadUpdatedAt) lastKnownThreadUpdatedAt = upd;
+    }
+    if (data.threadPermissions) {
+      applyThreadPermissions(data.threadPermissions);
+      syncPermissionSelects();
+    }
+    const items = Array.isArray(data.historyItems) ? (data.historyItems as Array<Record<string, unknown>>) : [];
+    loadHistoryItems(items);
+    updateRouteChip();
+    renderFeed(true);
+  } catch (err) {
+    showTransientHint(`读取历史失败: ${String(err)}`, 4000);
+  }
+}
+
+async function switchActiveThread(newThreadId: string): Promise<void> {
+  if (!newThreadId || newThreadId === selectedThreadId) return;
+  selectedThreadId = newThreadId;
+  if (!threads.some((t) => t.id === newThreadId)) {
+    await refreshThreads();
+  }
+  els.threadSelect.value = selectedThreadId;
+  activeTurnId = null;
+  turnStartedAtMs = null;
+  currentThreadMeta = {};
+  await loadThreadHistory(selectedThreadId);
+}
+
+async function pollCollabOnce(reset = false): Promise<void> {
+  const data = await callTool("collab_read_room", {
+    roomId: collabRoomId,
+    afterSeq: reset ? 0 : collabLastSeq,
+    codexCursor: collabCodexCursor,
+  });
+  codexBridgeError = false;
+  applyCollabRoomState(data, reset);
+  renderFeed();
+  if (getEffectiveSplitCount() >= 2) {
+    await pollSecondarySplitRooms();
+  }
+}
+
+async function pollBridgeOnce(): Promise<void> {
+  const args: Record<string, unknown> = {
+    cursor: eventCursor,
+    wait_ms: 0,
+    aggregate_deltas: true,
+    max_events: 200,
+  };
+  if (!autoFollow && selectedThreadId) {
+    args.threadId = selectedThreadId;
+  }
+  const data = await callTool("codex_read_events", args);
+  codexBridgeError = false;
+  if (data.threadPermissions) {
+    applyThreadPermissions(data.threadPermissions);
+  }
+
+  if (data.telemetry) {
+    applyTelemetryData(data.telemetry);
+  }
+  if (typeof data.nextCursor === "number") {
+    eventCursor = data.nextCursor;
+  }
+
+  const events = Array.isArray(data.events) ? (data.events as Array<Record<string, unknown>>) : [];
+  const lastActiveTid = typeof data.lastActiveThreadId === "string" ? data.lastActiveThreadId : "";
+
+  if (autoFollow && lastActiveTid && lastActiveTid !== selectedThreadId) {
+    await switchActiveThread(lastActiveTid);
+  }
+
+  const allActive = (data.allActiveTurns && typeof data.allActiveTurns === "object"
+    ? data.allActiveTurns
+    : {}) as Record<string, string>;
+  const threadActiveTurn = selectedThreadId ? allActive[selectedThreadId] : undefined;
+  const bridgeStartedMs =
+    (typeof data.activeTurnStartedAtMs === "number" && data.activeTurnStartedAtMs > 0
+      ? data.activeTurnStartedAtMs
+      : 0) ||
+    (telemetryData?.liveTurn?.startedAtMs && telemetryData.liveTurn.startedAtMs > 0
+      ? telemetryData.liveTurn.startedAtMs
+      : 0);
+  if (threadActiveTurn) {
+    activeTurnId = threadActiveTurn;
+    if (bridgeStartedMs > 0) {
+      turnStartedAtMs = bridgeStartedMs;
+    } else if (!turnStartedAtMs) {
+      turnStartedAtMs = Date.now();
+    }
+  }
+
+  if (events.length) {
+    applyIncomingEvents(events);
+  }
+  pendingApprovals = Array.isArray(data.pendingApprovalRequests)
+    ? (data.pendingApprovalRequests as PendingApproval[])
+    : [];
+  renderApprovals();
+  if (events.length || pendingApprovals.length) {
+    renderFeed();
+  } else {
+    updateTopBadges();
+    updateProgressStrip();
+  }
+}
+
+async function pollRolloutOnce(): Promise<void> {
+  const args: Record<string, unknown> = { limit: 50 };
+  if (selectedThreadId) args.threadId = selectedThreadId;
+  if (rolloutNextLine !== undefined) args.from_line = rolloutNextLine;
+  const data = await callTool("codex_tail_rollout", args);
+  codexBridgeError = false;
+  const file = String(data.file || "");
+  if (file && file !== rolloutFile) {
+    rolloutFile = file;
+    rolloutItems = [];
+  }
+  if (data.sessionMeta && typeof data.sessionMeta === "object") {
+    rolloutMeta = data.sessionMeta as Record<string, unknown>;
+  }
+  if (typeof data.nextLine === "number") {
+    rolloutNextLine = data.nextLine;
+  }
+
+  const originator = String(rolloutMeta.originator || "").toLowerCase();
+  const userName = originator.includes("cli") ? "用户 (CLI)" : "用户 (桌面端)";
+  const userSender: SenderKind = originator.includes("cli") ? "cli" : "desktop";
+
+  const items = Array.isArray(data.items) ? (data.items as Array<Record<string, unknown>>) : [];
+  for (const it of items) {
+    const line = String(it.line || "");
+    const itemType = String(it.itemType || it.eventType || it.type || "");
+    const role = String(it.role || "");
+    const text = String(it.text || it.message || it.output || it.arguments || "");
+    const parsedTs = typeof it.timestamp === "string" ? Date.parse(it.timestamp) : NaN;
+    const tsMs = normalizeTsMs(Number.isFinite(parsedTs) ? parsedTs : undefined);
+    if (!text) continue;
+    const isUser = role === "user";
+    const isTool = !isUser && (itemType.includes("function_call") || itemType.includes("command"));
+    rolloutItems.push({
+      key: `ro:${line}`,
+      kind: isUser ? "user" : isTool ? "tool" : "assistant",
+      sender: isUser ? userSender : "codex",
+      senderName: isUser ? userName : "Codex",
+      title: isUser ? userName : isTool ? `命令: ${it.name || itemType}` : "Codex",
+      meta: `行 ${line}`,
+      tsMs,
+      text,
+    });
+  }
+  if (rolloutItems.length > 160) rolloutItems = rolloutItems.slice(-160);
+  updateTopBadges();
+  renderFeed();
+}
+
+async function syncExternalThreadUpdatesIfNeeded(): Promise<void> {
+  if (activeTurnId || mode === "rollout") return;
+  idlePollTicks += 1;
+  if (idlePollTicks % 6 !== 0) return;
+  const boundTid = mode === "collab" ? collabCodexThreadId || selectedThreadId : selectedThreadId;
+  if (!boundTid) return;
+  try {
+    const data = await callTool("codex_thread_list", { limit: 10, sortKey: "updated_at" });
+    const latest = Array.isArray(data.data) ? (data.data as ThreadSummary[]) : [];
+    const match = latest.find((t) => t.id === boundTid);
+    const upd = Number(match?.updatedAt || 0);
+    if (upd && upd > lastKnownThreadUpdatedAt) {
+      lastKnownThreadUpdatedAt = upd;
+      await loadThreadHistory(boundTid);
+    }
+  } catch {
+    // Ignore transient list errors during background check
+  }
+}
+
+async function pollOnce(): Promise<void> {
+  if (pollingBusy) return;
+  pollingBusy = true;
+  try {
+    if (mode === "collab") {
+      await pollCollabOnce(false);
+    } else if (mode === "bridge") {
+      await pollBridgeOnce();
+    } else {
+      await pollRolloutOnce();
+    }
+    await syncExternalThreadUpdatesIfNeeded();
+  } catch (err) {
+    codexBridgeError = true;
+    updateTopBadges();
+    showTransientHint(`同步异常: ${String(err)}`, 4000);
+  } finally {
+    pollingBusy = false;
+  }
+}
+
+function schedulePolling(): void {
+  if (pollTimer) window.clearTimeout(pollTimer);
+  const interval = activeTurnId || agHealth.running || pendingApprovals.length ? 450 : 1200;
+  pollTimer = window.setTimeout(async () => {
+    await pollOnce();
+    schedulePolling();
+  }, interval);
+}
+
+function autoResizeComposer(): void {
+  els.promptInput.style.height = "auto";
+  els.promptInput.style.height = `${Math.min(130, Math.max(32, els.promptInput.scrollHeight))}px`;
+  updateRouteChip();
+}
+
+async function handleSend(): Promise<void> {
+  const rawText = els.promptInput.value.trim();
+  if (!rawText) return;
+
+  if (mode === "collab") {
+    els.sendBtn.disabled = true;
+    try {
+      let target: "antigravity" | "claude" | "codex" = collabTarget;
+      let prompt = rawText;
+      if (/^@(?:ag|antigravity)\b/i.test(rawText)) {
+        target = "antigravity";
+        prompt = rawText.replace(/^@(?:ag|antigravity)\b[:：\s]*/i, "").trim() || rawText;
+      } else if (/^@claude\b/i.test(rawText)) {
+        target = "claude";
+        prompt = rawText.replace(/^@claude\b[:：\s]*/i, "").trim() || rawText;
+      } else if (/^@codex\b/i.test(rawText)) {
+        target = "codex";
+        prompt = rawText.replace(/^@codex\b[:：\s]*/i, "").trim() || rawText;
+      }
+      const assignArgs: Record<string, unknown> = {
+        target,
+        prompt,
+        roomId: collabRoomId,
+        pipelineMode: collabPipelineMode,
+        kind: target === "antigravity" ? "orchestrate" : target === "claude" ? "plan" : "implement",
+        wakeClaude: wakeMode !== "manual",
+        sender: "panel",
+        wait_ms: 0,
+      };
+      if (target === "codex") {
+        if (codexModel) assignArgs.model = codexModel;
+        if (codexEffort) assignArgs.effort = codexEffort;
+      }
+      const res = await callTool("collab_assign_task", assignArgs);
+      els.promptInput.value = "";
+      autoResizeComposer();
+      const wake = res.wakeup as Record<string, unknown> | undefined;
+      if (target === "claude" && wake && wake.woke === false && wake.hint) {
+        showTransientHint(String(wake.hint), 4500);
+      } else if (target === "antigravity") {
+        showTransientHint("已发给 Antigravity 总指挥", 2500);
+      } else {
+        showTransientHint(target === "claude" ? "已派给 Claude" : "已派给 Codex", 2500);
+      }
+      autoScroll = true;
+      await pollCollabOnce(false);
+    } catch (err) {
+      showTransientHint(`发送失败: ${String(err)}`, 4500);
+    } finally {
+      els.sendBtn.disabled = false;
+    }
+    return;
+  }
+
+  if (!selectedThreadId) {
+    showTransientHint("请先在「设置」中选择或新建一个会话", 3500);
+    return;
+  }
+
+  els.sendBtn.disabled = true;
+  try {
+    if (mode === "rollout") {
+      mode = "bridge";
+      updateModeChrome();
+    }
+
+    if (activeTurnId) {
+      pendingLocalUsers.push(rawText);
+      await callTool("codex_steer_turn", {
+        threadId: selectedThreadId,
+        expectedTurnId: activeTurnId,
+        text: rawText,
+        sender: "panel",
+      });
+      upsertBridgeItem(`user:${Date.now()}`, "user", "panel", "我", "我", activeTurnId.slice(0, 8), rawText, true, Date.now(), false);
+    } else {
+      pendingLocalUsers.push(rawText);
+      upsertBridgeItem(`user:${Date.now()}`, "user", "panel", "我", "我", selectedThreadId.slice(0, 8), rawText, true, Date.now(), false);
+      turnStartedAtMs = Date.now();
+      const turnArgs: Record<string, unknown> = {
+        threadId: selectedThreadId,
+        text: rawText,
+        sender: "panel",
+        wait_ms: 0,
+      };
+      if (codexModel) turnArgs.model = codexModel;
+      if (codexEffort) turnArgs.effort = codexEffort;
+      const res = await callTool("codex_send_turn", turnArgs);
+      const turnObj = (res.turn && typeof res.turn === "object" ? res.turn : {}) as Record<string, unknown>;
+      const turn = (turnObj.turn && typeof turnObj.turn === "object" ? turnObj.turn : {}) as Record<string, unknown>;
+      if (typeof turn.id === "string") activeTurnId = turn.id;
+    }
+    els.promptInput.value = "";
+    autoResizeComposer();
+    autoScroll = true;
+    updateTopBadges();
+    renderFeed(true);
+    await pollOnce();
+  } catch (err) {
+    upsertBridgeItem(`err:${Date.now()}`, "error", "codex", "Codex", "发送失败", "", String(err), true, Date.now(), false);
+    renderFeed(true);
+  } finally {
+    els.sendBtn.disabled = false;
+  }
+}
+
+async function handleCreateThread(): Promise<void> {
+  els.createThreadBtn.disabled = true;
+  try {
+    const cwd = els.cwdInput.value.trim() || roomCwd;
+    const args: Record<string, unknown> = {
+      approvalPolicy: els.newApprovalSelect.value,
+      sandbox: els.newSandboxSelect.value,
+    };
+    if (cwd) args.cwd = cwd;
+    if (codexModel) args.model = codexModel;
+    const res = await callTool("codex_thread_start", args);
+    const thread = (res.thread && typeof res.thread === "object" ? res.thread : {}) as Record<string, unknown>;
+    if (typeof thread.id === "string") {
+      selectedThreadId = thread.id;
+      currentThreadMeta = thread;
+      lastKnownThreadUpdatedAt = 0;
+      bridgeItems = [];
+      bridgeItemIndex.clear();
+      activeTurnId = null;
+      els.newThreadDrawer.classList.remove("open");
+      if (mode === "collab") {
+        await saveRoomSettings({ codexThreadId: thread.id, cwd }, true);
+      }
+      await refreshThreads();
+      updateTopBadges();
+      showTransientHint("已创建并绑定新 Codex 会话", 2500);
+      renderFeed(true);
+    }
+  } catch (err) {
+    showTransientHint(`新建失败: ${String(err)}`, 4000);
+  } finally {
+    els.createThreadBtn.disabled = false;
+  }
+}
+
+async function handleCreateRoom(): Promise<void> {
+  els.createRoomBtn.disabled = true;
+  try {
+    const roomName = els.newRoomNameInput.value.trim();
+    const newAgSession = Boolean(els.chkNewAgSession.checked);
+    const newCodexThread = Boolean(els.chkNewCodexThread.checked);
+    const newClaudeChat = Boolean(els.chkNewClaudeChat.checked);
+    const res = await callTool("collab_set_pipeline", {
+      action: "create_room",
+      roomId: collabRoomId,
+      roomName,
+      newAgSession,
+      newCodexThread,
+      newClaudeChat,
+      cwd: els.cwdInput.value.trim() || roomCwd,
+    });
+    if (Array.isArray(res.rooms)) rooms = res.rooms as RoomSummary[];
+    if (Array.isArray(res.agSessions)) agSessions = res.agSessions as AgSessionSummary[];
+    if (res.health) applyHealthBundle(res.health);
+    if (res.room && typeof res.room === "object") {
+      const r = res.room as Record<string, unknown>;
+      applyRoomFields(r, false);
+      selectedThreadId = collabCodexThreadId;
+    }
+    els.newRoomNameInput.value = "";
+    els.newRoomDrawer.classList.remove("open");
+    collabItems = [];
+    collabItemIndex.clear();
+    collabLiveCodexItems = [];
+    collabLiveCodexIndex.clear();
+    collabLiveAgItems = [];
+    collabLastSeq = 0;
+    lastKnownThreadUpdatedAt = 0;
+    await refreshThreads();
+    await loadThreadHistory(collabCodexThreadId);
+    await pollCollabOnce(true);
+    const ca = res.claudeAction as Record<string, unknown> | undefined;
+    if (newClaudeChat && ca && ca.ok === false && !ca.skipped && ca.hint) {
+      showTransientHint(`频道已建，Claude 提示: ${String(ca.hint)}`, 4500);
+    } else {
+      showTransientHint("已创建并切换到新协同频道", 2500);
+    }
+  } catch (err) {
+    showTransientHint(`新建频道失败: ${String(err)}`, 4000);
+  } finally {
+    els.createRoomBtn.disabled = false;
+  }
+}
+
+async function switchRoom(nextRoomId: string): Promise<void> {
+  if (!nextRoomId || nextRoomId === collabRoomId) return;
+  syncActiveRoomToCache();
+  collabRoomId = nextRoomId;
+  const hadCache = restoreRoomFromCache(nextRoomId);
+  lastKnownThreadUpdatedAt = 0;
+  lastRenderedCount = 0;
+  lastRenderDigest = "";
+  markVisibleRoomsSeen();
+  renderTabBar();
+  updateRouteChip();
+  renderFeed(true);
+  await pollCollabOnce(!hadCache);
+  selectedThreadId = collabCodexThreadId;
+  populateThreadSelect();
+  const activeCache = getOrCreatePaneCache(collabRoomId);
+  if (collabCodexThreadId && activeCache.historyLoadedThreadId !== collabCodexThreadId) {
+    await loadThreadHistory(collabCodexThreadId);
+  }
+  syncActiveRoomToCache();
+  renderTabBar();
+  renderFeed(true);
+}
+
+function hydrateFromSnapshot(data: Record<string, unknown>): void {
+  if (Array.isArray(data.models) && data.models.length) {
+    codexModels = data.models as ModelInfo[];
+  }
+  if (Array.isArray(data.agModels) && data.agModels.length) {
+    agModels = data.agModels as ModelInfo[];
+  }
+  if (Array.isArray(data.agSessions)) {
+    agSessions = data.agSessions as AgSessionSummary[];
+  }
+  if (Array.isArray(data.rooms)) {
+    rooms = data.rooms as RoomSummary[];
+  }
+  if (data.roomStatuses) {
+    applyRoomStatuses(data.roomStatuses);
+  }
+  if (data.health) {
+    applyHealthBundle(data.health);
+  }
+  if (data.configDefaults && typeof data.configDefaults === "object") {
+    const cd = data.configDefaults as Record<string, unknown>;
+    configDefaults = {
+      model: typeof cd.model === "string" ? cd.model : "",
+      effort: typeof cd.effort === "string" ? cd.effort : "",
+    };
+  }
+  if (Array.isArray(data.threads)) {
+    threads = data.threads as ThreadSummary[];
+  }
+  if (typeof data.selectedThreadId === "string" && data.selectedThreadId) {
+    selectedThreadId = data.selectedThreadId;
+  }
+  if (data.threadMeta && typeof data.threadMeta === "object") {
+    currentThreadMeta = data.threadMeta as Record<string, unknown>;
+  }
+  if (data.threadPermissions) {
+    applyThreadPermissions(data.threadPermissions);
+  }
+  if (Array.isArray(data.historyItems)) {
+    loadHistoryItems(data.historyItems as Array<Record<string, unknown>>);
+  }
+  const evData = data.events as Record<string, unknown> | undefined;
+  if (evData && typeof evData === "object") {
+    if (typeof evData.nextCursor === "number") eventCursor = evData.nextCursor;
+    if (typeof evData.activeTurnId === "string" && mode !== "collab") {
+      activeTurnId = evData.activeTurnId;
+      if (typeof evData.activeTurnStartedAtMs === "number" && evData.activeTurnStartedAtMs > 0) {
+        turnStartedAtMs = evData.activeTurnStartedAtMs;
+      } else if (!turnStartedAtMs) {
+        turnStartedAtMs = Date.now();
+      }
+    }
+    if (Array.isArray(evData.events)) {
+      applyIncomingEvents(evData.events as Array<Record<string, unknown>>);
+    }
+    if (Array.isArray(evData.pendingApprovalRequests)) {
+      pendingApprovals = evData.pendingApprovalRequests as PendingApproval[];
+    }
+  }
+  if (data.collab && typeof data.collab === "object") {
+    applyCollabRoomState(data.collab as Record<string, unknown>, true);
+  } else {
+    updateModeChrome();
+  }
+  if (data.threadPermissions) {
+    applyThreadPermissions(data.threadPermissions);
+  }
+
+  if (data.telemetry) {
+    applyTelemetryData(data.telemetry);
+  }
+  const activeTid = mode === "collab" ? collabCodexThreadId || selectedThreadId : selectedThreadId;
+  const matchedThread = threads.find((t) => t.id === activeTid);
+  if (matchedThread?.updatedAt) {
+    lastKnownThreadUpdatedAt = Math.max(lastKnownThreadUpdatedAt, Number(matchedThread.updatedAt));
+  }
+  if (!explicitThreadArg && collabCodexThreadId && collabCodexThreadId !== selectedThreadId) {
+    selectedThreadId = collabCodexThreadId;
+    void loadThreadHistory(selectedThreadId);
+  }
+  populateThreadSelect();
+  renderApprovals();
+  renderFeed(true);
+}
+
+app.ontoolinput = ({ arguments: args }) => {
+  if (args && typeof args === "object" && typeof (args as Record<string, unknown>).threadId === "string") {
+    selectedThreadId = String((args as Record<string, unknown>).threadId);
+    explicitThreadArg = true;
+    mode = "bridge";
+    updateModeChrome();
+  }
+};
+
+app.ontoolresult = (result) => {
+  const payload = parseToolPayload(result);
+  if (payload) {
+    hydrateFromSnapshot(payload);
+  }
+};
+
+app.ontoolcancelled = () => {
+  codexBridgeError = true;
+  updateTopBadges();
+};
+
+app.onhostcontextchanged = (ctx) => {
+  if (ctx.theme) {
+    applyDocumentTheme(ctx.theme);
+    document.documentElement.dataset.theme = ctx.theme;
+  }
+  if (ctx.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
+};
+
+// Feed scroll listener for floating "Scroll to Bottom" button
+els.feed.addEventListener("scroll", () => {
+  const distBottom = els.feed.scrollHeight - els.feed.scrollTop - els.feed.clientHeight;
+  autoScroll = distBottom < 90;
+  updateScrollButtonUI();
+});
+
+els.scrollBottomBtn.onclick = () => {
+  autoScroll = true;
+  hasUnreadBelow = false;
+  els.feed.scrollTo({ top: els.feed.scrollHeight, behavior: "smooth" });
+  updateScrollButtonUI();
+};
+
+// Multi-Conversation Tab Bar & Split-Screen Interactions (v2.1.0)
+els.tabAddBtn.onclick = (ev) => {
+  ev.stopPropagation();
+  toggleTelemetryPopover(false);
+  toggleTabAddPopover();
+};
+els.tabAddPopover.onclick = (ev) => {
+  ev.stopPropagation();
+};
+els.splitToggleBtn.onclick = () => {
+  toggleTabAddPopover(false);
+  if (paneWidthPx <= 720) {
+    desiredSplitCount = desiredSplitCount === 1 ? 2 : 1;
+    renderTabBar();
+    showTransientHint(
+      desiredSplitCount > 1
+        ? "已预设分屏：当前面板较窄（≤720px），拉宽或在全屏侧栏视图下将自动展开"
+        : "已切回单栏视图",
+      3200
+    );
+    return;
+  }
+  if (paneWidthPx <= 960) {
+    desiredSplitCount = desiredSplitCount === 1 ? 2 : 1;
+  } else {
+    desiredSplitCount = desiredSplitCount === 1 ? 2 : desiredSplitCount === 2 ? 3 : 1;
+  }
+  renderedSplitKey = "";
+  markVisibleRoomsSeen();
+  renderTabBar();
+  syncSplitLayout(true);
+  updateRouteChip();
+  if (getEffectiveSplitCount() >= 2) {
+    void pollSecondarySplitRooms();
+    showTransientHint(`已开启 ${getEffectiveSplitCount()} 栏并排分屏（点击任意栏切换底部输入焦点）`, 2600);
+  } else {
+    showTransientHint("已切回单栏标签视图", 1800);
+  }
+};
+
+if (typeof ResizeObserver !== "undefined" && els.appShell) {
+  const ro = new ResizeObserver((entries) => {
+    for (const entry of entries) {
+      const nextW = Math.round(entry.contentRect.width);
+      if (nextW > 0 && Math.abs(nextW - paneWidthPx) >= 4) {
+        const prevEff = getEffectiveSplitCount();
+        paneWidthPx = nextW;
+        const nextEff = getEffectiveSplitCount();
+        if (prevEff !== nextEff) {
+          renderedSplitKey = "";
+          markVisibleRoomsSeen();
+          renderTabBar();
+          syncSplitLayout(true);
+          updateRouteChip();
+          if (nextEff >= 2) {
+            void pollSecondarySplitRooms();
+          }
+        }
+      }
+    }
+  });
+  ro.observe(els.appShell);
+}
+
+// Telemetry popover interactions (Image 2 & 3)
+els.teleToggleBtn.onclick = (ev) => {
+  ev.stopPropagation();
+  toggleTabAddPopover(false);
+  toggleTelemetryPopover();
+};
+els.telemetryPopover.onclick = (ev) => {
+  ev.stopPropagation();
+};
+els.modelScopeSessionBtn.onclick = () => {
+  modelScope = "session";
+  renderTelemetry();
+};
+els.modelScopeMonthBtn.onclick = () => {
+  modelScope = "month";
+  renderTelemetry();
+};
+document.addEventListener("click", (ev) => {
+  const target = ev.target as Node | null;
+  if (
+    !els.tabAddPopover.classList.contains("hidden") &&
+    target &&
+    !els.tabAddPopover.contains(target) &&
+    !els.tabAddBtn.contains(target)
+  ) {
+    toggleTabAddPopover(false);
+  }
+  if (
+    !els.telemetryPopover.classList.contains("hidden") &&
+    target &&
+    !els.telemetryPopover.contains(target) &&
+    !els.teleToggleBtn.contains(target)
+  ) {
+    toggleTelemetryPopover(false);
+  }
+});
+
+// Header & Settings open/close
+els.openSettingsBtn.onclick = () => {
+  toggleTelemetryPopover(false);
+  openSettings();
+};
+els.routeSummaryBtn.onclick = () => {
+  toggleTelemetryPopover(false);
+  openSettings();
+};
+els.closeSettingsBtn.onclick = () => closeSettings();
+els.settingsBackdrop.onclick = () => closeSettings();
+els.imgLightboxCloseBtn.onclick = () => closeImageLightbox();
+els.imgLightboxBackdrop.onclick = () => closeImageLightbox();
+els.imgLightboxOpenFileBtn.onclick = () => {
+  if (lightboxCurrentPath) openFileInEditor(lightboxCurrentPath);
+};
+els.imgLightboxOpenOsBtn.onclick = () => {
+  if (lightboxCurrentPath) void openLocalPathInOs(lightboxCurrentPath);
+};
+els.fileViewerCloseBtn.onclick = () => closeFileViewerModal();
+els.fileViewerBackdrop.onclick = () => closeFileViewerModal();
+els.fileViewerCopyPathBtn.onclick = () => {
+  if (!fileViewerCurrentPath) return;
+  void navigator.clipboard?.writeText(fileViewerCurrentPath).then(() => {
+    showTransientHint("已复制文件路径", 1800);
+  });
+};
+els.fileViewerOpenIdeBtn.onclick = () => {
+  if (fileViewerCurrentPath) openFileInEditor(fileViewerCurrentPath);
+};
+els.fileViewerOpenOsBtn.onclick = () => {
+  if (fileViewerCurrentPath) void openLocalPathInOs(fileViewerCurrentPath);
+};
+window.addEventListener("keydown", (ev) => {
+  if (ev.key === "Escape") {
+    if (!els.imgLightboxModal.classList.contains("hidden")) {
+      closeImageLightbox();
+    } else if (!els.fileViewerModal.classList.contains("hidden")) {
+      closeFileViewerModal();
+    } else if (!els.tabAddPopover.classList.contains("hidden")) {
+      toggleTabAddPopover(false);
+    } else if (!els.telemetryPopover.classList.contains("hidden")) {
+      toggleTelemetryPopover(false);
+    } else if (!els.settingsModal.classList.contains("hidden")) {
+      closeSettings();
+    }
+  }
+});
+
+els.headerRefreshBtn.onclick = async () => {
+  await refreshThreads();
+  if (mode === "collab") {
+    const tid = collabCodexThreadId || selectedThreadId;
+    if (tid) await loadThreadHistory(tid);
+    await pollCollabOnce(true);
+  } else if (mode === "bridge" && selectedThreadId) {
+    await loadThreadHistory(selectedThreadId);
+    await pollOnce();
+  } else {
+    await pollOnce();
+  }
+  showTransientHint("已刷新", 1500);
+};
+
+// Settings controls
+async function switchViewMode(nextMode: Mode): Promise<void> {
+  mode = nextMode;
+  updateModeChrome();
+  void saveRoomSettings({ viewMode: nextMode }, true);
+  if (nextMode === "collab") {
+    await pollCollabOnce(false);
+    renderFeed(true);
+  } else if (nextMode === "bridge") {
+    if (selectedThreadId && !bridgeItems.length) {
+      await loadThreadHistory(selectedThreadId);
+    } else {
+      renderFeed(true);
+    }
+    await pollOnce();
+  } else {
+    rolloutNextLine = undefined;
+    rolloutItems = [];
+    await pollOnce();
+  }
+}
+
+els.modeCollabBtn.onclick = () => void switchViewMode("collab");
+els.modeBridgeBtn.onclick = () => void switchViewMode("bridge");
+els.modeRolloutBtn.onclick = () => void switchViewMode("rollout");
+
+els.roomSelect.onchange = () => void switchRoom(els.roomSelect.value);
+els.toggleNewRoomBtn.onclick = () => {
+  els.renameRoomDrawer.classList.remove("open");
+  els.newRoomDrawer.classList.toggle("open");
+};
+els.createRoomBtn.onclick = () => void handleCreateRoom();
+
+els.toggleRenameRoomBtn.onclick = () => {
+  els.newRoomDrawer.classList.remove("open");
+  const opened = els.renameRoomDrawer.classList.toggle("open");
+  if (opened) {
+    const cur = rooms.find((r) => r.id === collabRoomId);
+    els.renameRoomInput.value = cur?.name || "";
+    els.renameRoomInput.focus();
+  }
+};
+
+async function handleRenameRoom(): Promise<void> {
+  const nextName = els.renameRoomInput.value.trim();
+  if (!nextName) {
+    showTransientHint("频道名称不能为空", 2500);
+    return;
+  }
+  els.saveRenameRoomBtn.disabled = true;
+  try {
+    const res = await callTool("collab_set_pipeline", {
+      action: "rename_room",
+      roomId: collabRoomId,
+      roomName: nextName,
+    });
+    if (Array.isArray(res.rooms)) rooms = res.rooms as RoomSummary[];
+    if (res.room && typeof res.room === "object") {
+      applyRoomFields(res.room as Record<string, unknown>, false);
+    }
+    els.renameRoomDrawer.classList.remove("open");
+    populateRoomSelect();
+    renderTabBar();
+    updateRouteChip();
+    if (getEffectiveSplitCount() >= 2) {
+      renderedSplitKey = "";
+      renderSplitPanes(true);
+    }
+    showTransientHint("频道已重命名", 2200);
+  } catch (err) {
+    showTransientHint(`重命名失败: ${String(err)}`, 4000);
+  } finally {
+    els.saveRenameRoomBtn.disabled = false;
+  }
+}
+
+els.saveRenameRoomBtn.onclick = () => void handleRenameRoom();
+els.renameRoomInput.addEventListener("keydown", (ev) => {
+  if (ev.key === "Enter") {
+    ev.preventDefault();
+    void handleRenameRoom();
+  }
+});
+
+els.clearRoomMsgsBtn.onclick = async () => {
+  const now = Date.now();
+  if (now > confirmClearUntil) {
+    confirmClearUntil = now + 3500;
+    els.clearRoomMsgsBtn.textContent = "确认清空?";
+    window.setTimeout(() => {
+      if (Date.now() >= confirmClearUntil) {
+        els.clearRoomMsgsBtn.textContent = "清空消息";
+      }
+    }, 3600);
+    return;
+  }
+  confirmClearUntil = 0;
+  els.clearRoomMsgsBtn.disabled = true;
+  els.clearRoomMsgsBtn.textContent = "清空中...";
+  try {
+    const res = await callTool("collab_set_pipeline", {
+      action: "clear_room_messages",
+      roomId: collabRoomId,
+    });
+    collabItems = [];
+    collabItemIndex.clear();
+    collabLastSeq = 0;
+    lastRenderedCount = 0;
+    renderFeed(true);
+    const cnt = Number(res.cleared || 0);
+    showTransientHint(`已清空当前频道 ${cnt} 条协同消息`, 2600);
+  } catch (err) {
+    showTransientHint(`清空失败: ${String(err)}`, 4000);
+  } finally {
+    els.clearRoomMsgsBtn.disabled = false;
+    els.clearRoomMsgsBtn.textContent = "清空消息";
+  }
+};
+
+els.deleteRoomBtn.onclick = async () => {
+  if (collabRoomId === "default") return;
+  const now = Date.now();
+  if (now > confirmDeleteUntil) {
+    confirmDeleteUntil = now + 3500;
+    els.deleteRoomBtn.textContent = "确认删除?";
+    window.setTimeout(() => {
+      if (Date.now() >= confirmDeleteUntil) {
+        els.deleteRoomBtn.textContent = "删除频道";
+      }
+    }, 3600);
+    return;
+  }
+  confirmDeleteUntil = 0;
+  els.deleteRoomBtn.disabled = true;
+  els.deleteRoomBtn.textContent = "删除中...";
+  try {
+    const deletedId = collabRoomId;
+    const res = await callTool("collab_set_pipeline", {
+      action: "delete_room",
+      roomId: collabRoomId,
+    });
+    paneCaches.delete(deletedId);
+    splitRoomIds = splitRoomIds.filter((id) => id !== deletedId);
+    renderedSplitKey = "";
+    collabItems = [];
+    collabItemIndex.clear();
+    collabLiveCodexItems = [];
+    collabLiveCodexIndex.clear();
+    collabLastSeq = 0;
+    lastKnownThreadUpdatedAt = 0;
+    lastRenderedCount = 0;
+    applyCollabRoomState(res, true);
+    selectedThreadId = collabCodexThreadId;
+    populateThreadSelect();
+    await loadThreadHistory(collabCodexThreadId);
+    renderFeed(true);
+    showTransientHint("已删除频道并切回默认频道", 2600);
+  } catch (err) {
+    showTransientHint(`删除失败: ${String(err)}`, 4000);
+  } finally {
+    els.deleteRoomBtn.disabled = collabRoomId === "default";
+    els.deleteRoomBtn.textContent = "删除频道";
+  }
+};
+
+async function syncCodexPermissions(): Promise<void> {
+  const tid = mode === "collab" ? collabCodexThreadId || selectedThreadId : selectedThreadId;
+  const approval = els.liveApprovalSelect.value;
+  const sandbox = els.liveSandboxSelect.value;
+  els.liveApprovalSelect.disabled = true;
+  els.liveSandboxSelect.disabled = true;
+  try {
+    const res = await callTool("collab_set_pipeline", {
+      action: "set_codex_permissions",
+      roomId: collabRoomId,
+      threadId: tid,
+      codexApprovalPolicy: approval,
+      codexSandbox: sandbox,
+    });
+    if (res.room && typeof res.room === "object") {
+      applyRoomFields(res.room as Record<string, unknown>, false);
+    }
+    if (res.threadPermissions) {
+      applyThreadPermissions(res.threadPermissions);
+    }
+    syncPermissionSelects();
+    if (res.warning) {
+      showTransientHint(`偏好已存，热更新提示: ${String(res.warning)}`, 4000);
+    } else {
+      showTransientHint("当前会话权限已实时生效", 2400);
+    }
+  } catch (err) {
+    showTransientHint(`权限切换失败: ${String(err)}`, 4000);
+  } finally {
+    els.liveApprovalSelect.disabled = false;
+    els.liveSandboxSelect.disabled = false;
+  }
+}
+
+els.liveApprovalSelect.onchange = () => void syncCodexPermissions();
+els.liveSandboxSelect.onchange = () => void syncCodexPermissions();
+
+els.tzUtc8Btn.onclick = () => {
+  if (timeZoneMode === "utc8") return;
+  timeZoneMode = "utc8";
+  syncSettingsControls();
+  renderFeed(true);
+  void saveRoomSettings({ timeZoneMode: "utc8" }, true).then(() => pollOnce());
+  showTransientHint("已切换为北京时间 (UTC+8)", 2200);
+};
+
+els.tzLocalBtn.onclick = () => {
+  if (timeZoneMode === "local") return;
+  timeZoneMode = "local";
+  syncSettingsControls();
+  renderFeed(true);
+  void saveRoomSettings({ timeZoneMode: "local" }, true).then(() => pollOnce());
+  showTransientHint("已切换为系统本地时区", 2200);
+};
+
+els.forceReloadBtn.onclick = async () => {
+  els.forceReloadBtn.disabled = true;
+  const prevText = els.forceReloadBtn.textContent;
+  els.forceReloadBtn.textContent = "重载中...";
+  try {
+    paneCaches.clear();
+    renderedSplitKey = "";
+    const snap = await callTool("codex_ui_snapshot", {
+      roomId: collabRoomId,
+      threadId: mode !== "collab" ? selectedThreadId : undefined,
+      turnLimit: 8,
+    });
+    hydrateFromSnapshot(snap);
+    if (getEffectiveSplitCount() >= 2) {
+      await pollSecondarySplitRooms();
+    }
+    showTransientHint("✓ 已完整重载多端协同台 v2.2.0", 2500);
+  } catch (err) {
+    showTransientHint(`重载失败: ${String(err)}`, 4000);
+  } finally {
+    els.forceReloadBtn.disabled = false;
+    els.forceReloadBtn.textContent = prevText || "↻ 强制重载数据";
+  }
+};
+
+els.focusClaudeBtn.onclick = async () => {
+  els.focusClaudeBtn.disabled = true;
+  try {
+    const res = await callTool("collab_set_pipeline", { action: "focus_claude", roomId: collabRoomId });
+    if (res.health) applyHealthBundle(res.health);
+    const ca = res.claudeAction as Record<string, unknown> | undefined;
+    showTransientHint(ca?.ok ? "已唤起 Claude 窗口" : String(ca?.hint || "无法唤起 Claude 窗口"), 3500);
+  } catch (err) {
+    showTransientHint(`唤起失败: ${String(err)}`, 4000);
+  } finally {
+    els.focusClaudeBtn.disabled = false;
+  }
+};
+
+els.newClaudeChatBtn.onclick = async () => {
+  els.newClaudeChatBtn.disabled = true;
+  try {
+    const res = await callTool("collab_set_pipeline", { action: "new_claude_chat", roomId: collabRoomId });
+    if (res.health) applyHealthBundle(res.health);
+    const ca = res.claudeAction as Record<string, unknown> | undefined;
+    showTransientHint(ca?.ok ? "已在 Claude 新开空白对话" : String(ca?.hint || "无法新开对话"), 3500);
+  } catch (err) {
+    showTransientHint(`新开对话失败: ${String(err)}`, 4000);
+  } finally {
+    els.newClaudeChatBtn.disabled = false;
+  }
+};
+
+els.agSessionSelect.onchange = () => {
+  const nextCid = els.agSessionSelect.value;
+  agConversationId = nextCid;
+  void saveRoomSettings({ agConversationId: nextCid }, true).then(() => {
+    showTransientHint(nextCid ? "已切换 Antigravity 会话" : "下条消息将创建新 Antigravity 会话", 2200);
+  });
+};
+
+els.newAgSessionBtn.onclick = async () => {
+  els.newAgSessionBtn.disabled = true;
+  try {
+    const res = await callTool("collab_set_pipeline", {
+      action: "new_ag_session",
+      roomId: collabRoomId,
+    });
+    if (Array.isArray(res.rooms)) rooms = res.rooms as RoomSummary[];
+    if (Array.isArray(res.agSessions)) agSessions = res.agSessions as AgSessionSummary[];
+    if (res.health) applyHealthBundle(res.health);
+    if (res.room && typeof res.room === "object") {
+      applyRoomFields(res.room as Record<string, unknown>, false);
+    }
+    collabLiveAgItems = [];
+    updateModeChrome();
+    showTransientHint("已开启新的 Antigravity 总指挥会话", 2400);
+  } catch (err) {
+    showTransientHint(`新建会话失败: ${String(err)}`, 4000);
+  } finally {
+    els.newAgSessionBtn.disabled = false;
+  }
+};
+
+els.targetAgBtn.onclick = () => {
+  collabTarget = "antigravity";
+  void saveRoomSettings({ defaultTarget: "antigravity" });
+};
+
+els.targetClaudeBtn.onclick = () => {
+  collabTarget = "claude";
+  void saveRoomSettings({ defaultTarget: "claude" });
+};
+
+els.targetCodexBtn.onclick = () => {
+  collabTarget = "codex";
+  void saveRoomSettings({ defaultTarget: "codex" });
+};
+
+els.agOrchAutoBtn.onclick = () => {
+  agOrchestrateMode = "auto_orchestrate";
+  void saveRoomSettings({ agOrchestrateMode: "auto_orchestrate" });
+};
+
+els.agOrchConfirmBtn.onclick = () => {
+  agOrchestrateMode = "confirm_before_dispatch";
+  void saveRoomSettings({ agOrchestrateMode: "confirm_before_dispatch" });
+};
+
+els.agPermReadonlyBtn.onclick = () => {
+  agPermMode = "readonly_commander";
+  void saveRoomSettings({ agPermMode: "readonly_commander" });
+};
+
+els.agPermFullBtn.onclick = () => {
+  agPermMode = "full_access";
+  void saveRoomSettings({ agPermMode: "full_access" });
+};
+
+els.agModelSelect.onchange = () => {
+  agModel = els.agModelSelect.value || DEFAULT_AG_MODEL;
+  void saveRoomSettings({ agModel });
+};
+
+els.agEffortSelect.onchange = () => {
+  agEffort = els.agEffortSelect.value;
+  void saveRoomSettings({ agEffort });
+};
+
+els.pipelineSelect.onchange = () => {
+  collabPipelineMode = els.pipelineSelect.value;
+  void saveRoomSettings({ pipelineMode: collabPipelineMode });
+};
+
+els.autoMentionAgToggleBtn.onclick = () => {
+  autoMentionAgOnCodexDone = !autoMentionAgOnCodexDone;
+  syncSettingsControls();
+  void saveRoomSettings({ autoMentionAgOnCodexDone }, true).then(() => {
+    showTransientHint(
+      autoMentionAgOnCodexDone
+        ? "已开启：Codex 完成后将自动 @Antigravity 验收"
+        : "已关闭自动验收（Codex 回复写 @ag 时仍会唤醒）",
+      2600
+    );
+  });
+};
+
+els.maxRelayHopsSelect.onchange = () => {
+  const nextVal = Math.max(0, parseInt(els.maxRelayHopsSelect.value || "8", 10) || 0);
+  maxRelayHops = nextVal;
+  syncSettingsControls();
+  void saveRoomSettings({ maxRelayHops }, true).then(() => {
+    showTransientHint(
+      maxRelayHops === 0
+        ? "AI 自动接力上限已设为无上限"
+        : `AI 自动接力上限已设为最多 ${maxRelayHops} 次`,
+      2200
+    );
+  });
+};
+
+async function syncClaudeModelSetting(): Promise<void> {
+  els.claudeModelSelect.disabled = true;
+  els.claudeEffortSelect.disabled = true;
+  try {
+    const res = await callTool("collab_set_pipeline", {
+      action: "set_claude_model",
+      roomId: collabRoomId,
+      claudeModel,
+      claudeEffort,
+    });
+    if (Array.isArray(res.rooms)) rooms = res.rooms as RoomSummary[];
+    if (res.room && typeof res.room === "object") {
+      applyRoomFields(res.room as Record<string, unknown>, false);
+    }
+    if (res.health) applyHealthBundle(res.health);
+    updateModeChrome();
+    const ca = res.claudeAction as Record<string, unknown> | undefined;
+    if (ca && ca.ok === false && ca.hint) {
+      showTransientHint(String(ca.hint), 4500);
+    } else if (!claudeModel && !claudeEffort) {
+      showTransientHint("Claude 已设为跟随窗口当前", 2200);
+    } else {
+      const label = [claudeModel, claudeEffort].filter(Boolean).join(" · ");
+      showTransientHint(`Claude 已切换为 ${label}`, 2600);
+    }
+  } catch (err) {
+    showTransientHint(`Claude 模型切换失败: ${String(err)}`, 4000);
+  } finally {
+    els.claudeModelSelect.disabled = false;
+    els.claudeEffortSelect.disabled = false;
+  }
+}
+
+els.claudeModelSelect.onchange = () => {
+  claudeModel = els.claudeModelSelect.value;
+  void syncClaudeModelSetting();
+};
+
+els.claudeEffortSelect.onchange = () => {
+  claudeEffort = els.claudeEffortSelect.value;
+  void syncClaudeModelSetting();
+};
+
+els.codexModelSelect.onchange = () => {
+  codexModel = els.codexModelSelect.value;
+  populateEffortSelect();
+  if (els.codexEffortSelect.value !== codexEffort) {
+    codexEffort = els.codexEffortSelect.value;
+  }
+  void saveRoomSettings({ codexModel, codexEffort });
+};
+
+els.codexEffortSelect.onchange = () => {
+  codexEffort = els.codexEffortSelect.value;
+  void saveRoomSettings({ codexEffort });
+};
+
+els.wakeModeToggleBtn.onclick = () => {
+  wakeMode = wakeMode === "manual" ? "auto" : "manual";
+  void saveRoomSettings({ wakeMode });
+};
+
+els.copyStandbyBtn.onclick = () => {
+  void navigator.clipboard?.writeText(STANDBY_PROMPT).then(() => {
+    els.copyStandbyBtn.textContent = "已复制";
+    setTimeout(() => {
+      els.copyStandbyBtn.textContent = "复制待命口令";
+    }, 1500);
+  });
+};
+
+async function handleSaveCwd(): Promise<void> {
+  const nextCwd = els.cwdInput.value.trim();
+  if (!nextCwd) return;
+  roomCwd = nextCwd;
+  els.saveCwdBtn.disabled = true;
+  try {
+    await saveRoomSettings({ cwd: roomCwd }, true);
+    els.cwdSavedHint.classList.remove("hidden");
+    if (cwdSavedTimer) window.clearTimeout(cwdSavedTimer);
+    cwdSavedTimer = window.setTimeout(() => {
+      els.cwdSavedHint.classList.add("hidden");
+    }, 2400);
+    showTransientHint("工作目录已保存", 2000);
+  } finally {
+    els.saveCwdBtn.disabled = false;
+  }
+}
+
+els.saveCwdBtn.onclick = () => void handleSaveCwd();
+els.cwdInput.addEventListener("keydown", (ev) => {
+  if (ev.key === "Enter") {
+    ev.preventDefault();
+    void handleSaveCwd();
+  }
+});
+els.cwdInput.onchange = () => {
+  const nextCwd = els.cwdInput.value.trim();
+  if (nextCwd && nextCwd !== roomCwd) {
+    void handleSaveCwd();
+  }
+};
+
+els.autoFollowBtn.onclick = () => {
+  autoFollow = !autoFollow;
+  syncSettingsControls();
+};
+
+// Auto-bind and load on select (no redundant Attach button!)
+els.threadSelect.onchange = async () => {
+  const tid = els.threadSelect.value;
+  if (!tid) return;
+  selectedThreadId = tid;
+  lastKnownThreadUpdatedAt = 0;
+  if (mode === "collab") {
+    await saveRoomSettings({ codexThreadId: tid }, true);
+    await loadThreadHistory(tid);
+    showTransientHint("已切换并绑定 Codex 会话", 2000);
+    return;
+  }
+  activeTurnId = null;
+  turnStartedAtMs = null;
+  currentThreadMeta = {};
+  if (mode === "rollout") {
+    rolloutNextLine = undefined;
+    rolloutItems = [];
+    await pollOnce();
+  } else {
+    try {
+      const res = await callTool("codex_thread_resume", { threadId: tid });
+      if (res.thread && typeof res.thread === "object") {
+        currentThreadMeta = res.thread as Record<string, unknown>;
+      }
+      if (res.threadPermissions) {
+        applyThreadPermissions(res.threadPermissions);
+        syncPermissionSelects();
+      }
+      const hist = Array.isArray(res.historyItems) ? (res.historyItems as Array<Record<string, unknown>>) : [];
+      if (hist.length) {
+        loadHistoryItems(hist);
+        renderFeed(true);
+      } else {
+        await loadThreadHistory(tid);
+      }
+      showTransientHint("已切换会话", 2000);
+    } catch {
+      await loadThreadHistory(tid);
+    }
+  }
+};
+
+els.toggleNewBtn.onclick = () => {
+  els.newThreadDrawer.classList.toggle("open");
+};
+els.createThreadBtn.onclick = () => void handleCreateThread();
+
+els.sendBtn.onclick = () => void handleSend();
+els.promptInput.addEventListener("input", autoResizeComposer);
+els.promptInput.addEventListener("keydown", (ev) => {
+  if (ev.key === "Enter" && (ev.ctrlKey || ev.metaKey)) {
+    ev.preventDefault();
+    void handleSend();
+  }
+});
+
+els.interruptBtn.onclick = async () => {
+  let interruptedAny = false;
+  try {
+    if (mode === "collab" && agHealth.running) {
+      const res = await callTool("collab_set_pipeline", {
+        action: "interrupt_ag",
+        roomId: collabRoomId,
+      });
+      if (res.health) applyHealthBundle(res.health);
+      collabLiveAgItems = [];
+      interruptedAny = true;
+    }
+    const tid = mode === "collab" ? collabCodexThreadId : selectedThreadId;
+    if (tid && activeTurnId) {
+      await callTool("codex_interrupt_turn", { threadId: tid, turnId: activeTurnId });
+      interruptedAny = true;
+    }
+    if (interruptedAny) {
+      showTransientHint("已请求中断", 2000);
+      updateProgressStrip();
+      await pollOnce();
+    }
+  } catch (err) {
+    showTransientHint(`中断失败: ${String(err)}`, 4000);
+  }
+};
+
+els.shareSummaryBtn.onclick = async () => {
+  const items = activeFeedItems();
+  const lastAssistant = [...items].reverse().find((i) => i.kind === "assistant");
+  if (!lastAssistant) return;
+  await app.sendMessage({
+    role: "user",
+    content: [{ type: "text", text: `${lastAssistant.senderName} 最新输出：\n\n${lastAssistant.text}` }],
+  });
+};
+
+async function boot(): Promise<void> {
+  updateModeChrome();
+  await app.connect();
+  const ctx = app.getHostContext();
+  if (ctx?.theme) {
+    applyDocumentTheme(ctx.theme);
+    document.documentElement.dataset.theme = ctx.theme;
+  }
+  if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
+
+  const caps = app.getHostCapabilities();
+  if (caps?.message) {
+    els.shareSummaryBtn.classList.remove("hidden");
+  }
+
+  try {
+    const snap = await callTool("codex_ui_snapshot", {
+      threadId: selectedThreadId || undefined,
+      roomId: collabRoomId,
+      cursor: eventCursor,
+      turnLimit: 8,
+    });
+    hydrateFromSnapshot(snap);
+  } catch {
+    await refreshThreads();
+    await pollCollabOnce(true);
+  }
+
+  window.setInterval(() => {
+    const now = Date.now();
+    const liveNodes = document.querySelectorAll<HTMLElement>(".wx-live-dur[data-live-start-ms]");
+    for (const el of liveNodes) {
+      const startMs = Number(el.dataset.liveStartMs || 0);
+      if (startMs > 0) {
+        el.textContent = formatElapsedDuration(Math.max(0, (now - startMs) / 1000));
+      }
+    }
+    if (
+      (activeTurnId && turnStartedAtMs) ||
+      (hasActiveClaudeTask && claudeTaskStartedAtMs) ||
+      (agHealth.running && agHealth.activeStartedAtMs)
+    ) {
+      updateProgressStrip();
+    }
+  }, 1000);
+  schedulePolling();
+}
+
+void boot();

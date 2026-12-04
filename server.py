@@ -1,0 +1,3503 @@
+#!/usr/bin/env python3
+"""Zero-dependency MCP stdio server + MCP App UI bridging Antigravity to `codex app-server`."""
+
+from __future__ import annotations
+
+import base64
+from collections import deque
+import io
+import json
+import mimetypes
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import tomllib
+from typing import Any
+from urllib.parse import unquote
+import uuid
+
+_HERE = Path(__file__).resolve().parent
+if str(_HERE) not in sys.path:
+    sys.path.insert(0, str(_HERE))
+
+from agy_bridge import AgyBridgeManager, DEFAULT_AG_MODEL, list_agy_models  # noqa: E402
+from claude_wakeup import (  # noqa: E402
+    focus_claude_desktop,
+    inspect_claude_window,
+    new_claude_chat,
+    read_claude_model_state,
+    set_claude_model_state,
+    wake_claude_desktop,
+)
+from hub_store import DEFAULT_CWD, DEFAULT_ROOM_ID, HubStore, estimate_text_tokens, extract_mentions  # noqa: E402
+from token_telemetry import TokenTelemetryCollector  # noqa: E402
+
+
+CODEX_HOME = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex"))
+DISALLOWED_SERVICE_TIERS = {"fast", "priority"}
+DEFAULT_PROTOCOL_VERSION = "2024-11-05"
+MAX_EVENT_BUFFER = 5000
+MAX_HISTORY_TEXT_LEN = 6000
+
+MONITOR_APP_URI = "ui://codex-app-bridge/monitor.html"
+MONITOR_MIME_TYPE = "text/html;profile=mcp-app"
+DEFAULT_MONITOR_HTML = Path(__file__).with_name("monitor.html")
+
+
+def log_err(msg: str) -> None:
+    """Write diagnostics to stderr without polluting MCP stdout."""
+    sys.stderr.write(f"[codex-app-bridge] {msg}\n")
+    sys.stderr.flush()
+
+
+def validate_codex_config() -> None:
+    """Enforce the global rule forbidding fast/ultrafast/priority modes in config.toml."""
+    config_path = CODEX_HOME / "config.toml"
+    if not config_path.is_file():
+        return
+    with config_path.open("rb") as fh:
+        data = tomllib.load(fh)
+
+    service_tier = str(data.get("service_tier", "")).strip().lower()
+    if service_tier in DISALLOWED_SERVICE_TIERS:
+        raise RuntimeError(
+            f"Blocked: {config_path} sets service_tier={service_tier!r}, which is forbidden."
+        )
+
+    features = data.get("features") or {}
+    if isinstance(features, dict):
+        for flag in ("fast_mode", "ultrafast_mode"):
+            if features.get(flag) is True:
+                raise RuntimeError(
+                    f"Blocked: {config_path} enables features.{flag}=true, which is forbidden."
+                )
+
+
+def read_codex_config_defaults() -> dict[str, str]:
+    """Read default model and reasoning effort from ~/.codex/config.toml safely."""
+    config_path = CODEX_HOME / "config.toml"
+    if not config_path.is_file():
+        return {"model": "", "effort": ""}
+    try:
+        with config_path.open("rb") as fh:
+            data = tomllib.load(fh)
+        return {
+            "model": str(data.get("model") or "").strip(),
+            "effort": str(data.get("model_reasoning_effort") or "").strip(),
+        }
+    except Exception as exc:
+        log_err(f"Failed to read config defaults: {exc}")
+        return {"model": "", "effort": ""}
+
+
+def resolve_codex_binary() -> str:
+    """Locate the Codex CLI executable/shim safely."""
+    env_bin = os.environ.get("CODEX_CLI_PATH")
+    if env_bin and Path(env_bin).exists():
+        return env_bin
+    for name in ("codex.cmd", "codex.exe", "codex"):
+        found = shutil.which(name)
+        if found:
+            return found
+    npm_cmd = Path.home() / "AppData" / "Roaming" / "npm" / "codex.cmd"
+    if npm_cmd.exists():
+        return str(npm_cmd)
+    raise FileNotFoundError(
+        "Cannot locate `codex` CLI on PATH or in AppData\\Roaming\\npm\\codex.cmd."
+    )
+
+
+def _extract_thread_turn(params: Any) -> tuple[str | None, str | None]:
+    if not isinstance(params, dict):
+        return None, None
+    thread_id = params.get("threadId")
+    if not thread_id and isinstance(params.get("thread"), dict):
+        thread_id = params["thread"].get("id")
+    turn_id = params.get("turnId")
+    if not turn_id and isinstance(params.get("turn"), dict):
+        turn_id = params["turn"].get("id")
+    return thread_id, turn_id
+
+
+def _truncate_text(text: str, limit: int = MAX_HISTORY_TEXT_LEN) -> str:
+    if len(text) <= limit:
+        return text
+    return text[:limit] + f"\n... (truncated {len(text) - limit} chars)"
+
+
+def _extract_user_inputs_text(content: Any) -> str:
+    if not isinstance(content, list):
+        return ""
+    parts: list[str] = []
+    for c in content:
+        if not isinstance(c, dict):
+            continue
+        ctype = c.get("type")
+        if ctype == "text" and isinstance(c.get("text"), str):
+            parts.append(c["text"])
+        elif ctype in ("image", "localImage"):
+            parts.append(f"[image: {c.get('path') or c.get('url') or c.get('fileId') or ''}]")
+        elif ctype in ("skill", "mention"):
+            parts.append(f"[{ctype}: {c.get('name') or c.get('path') or ''}]")
+    return "\n".join(p for p in parts if p)
+
+
+def _resolve_codex_sender_name(thread_meta: dict[str, Any] | None) -> str:
+    return "Codex"
+
+
+def _resolve_default_user_sender(thread_meta: dict[str, Any] | None) -> tuple[str, str]:
+    if isinstance(thread_meta, dict):
+        originator = str(thread_meta.get("originator") or "").lower()
+        source = str(thread_meta.get("source") or "").lower()
+        if "cli" in originator or source == "cli":
+            return "cli", "用户 (CLI)"
+        if "exec" in originator or source == "exec":
+            return "exec", "用户 (Exec)"
+    return "desktop", "用户 (桌面端)"
+
+
+def _compact_cmd_title(cmd: str, fallback: str) -> str:
+    one_line = " ".join(cmd.split())
+    if not one_line:
+        return fallback
+    if len(one_line) > 160:
+        one_line = one_line[:157] + "..."
+    return f"命令: {one_line}"
+
+
+def normalize_turn_items(
+    turns: list[dict[str, Any]],
+    thread_meta: dict[str, Any] | None = None,
+    turn_senders: dict[str, str] | None = None,
+    turns_usage: dict[str, dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """Convert raw app-server Turn objects into compact UI feed items."""
+    out: list[dict[str, Any]] = []
+    codex_name = _resolve_codex_sender_name(thread_meta)
+    default_sender, default_sender_name = _resolve_default_user_sender(thread_meta)
+
+    for turn in turns:
+        if not isinstance(turn, dict):
+            continue
+        turn_id = str(turn.get("id") or "")
+        turn_short = turn_id[:8] if turn_id else ""
+        turn_ts_s = turn.get("completedAt") or turn.get("startedAt")
+        turn_ts_ms = int(turn_ts_s * 1000) if isinstance(turn_ts_s, (int, float)) else None
+        recorded_sender = (turn_senders or {}).get(turn_id)
+        items = turn.get("items") or []
+        turn_entries: list[dict[str, Any]] = []
+        for idx, item in enumerate(items):
+            if not isinstance(item, dict):
+                continue
+            itype = str(item.get("type") or "")
+            item_id = str(item.get("id") or f"{turn_id}:{idx}")
+            item_ts = item.get("completedAtMs") or item.get("startedAtMs") or turn_ts_ms
+
+            if itype == "userMessage":
+                text = _extract_user_inputs_text(item.get("content"))
+                if text:
+                    client_id = str(item.get("clientId") or "")
+                    if client_id.startswith("panel:") or recorded_sender == "panel":
+                        sender, sender_name = "panel", "我"
+                    elif client_id.startswith("antigravity:") or recorded_sender == "antigravity":
+                        sender, sender_name = "antigravity", "Antigravity"
+                    else:
+                        sender, sender_name = default_sender, default_sender_name
+                    entry: dict[str, Any] = {
+                        "key": f"user:{turn_id}:{item_id}",
+                        "kind": "user",
+                        "sender": sender,
+                        "senderName": sender_name,
+                        "title": sender_name,
+                        "meta": turn_short,
+                        "tsMs": item_ts,
+                        "text": _truncate_text(text),
+                    }
+                    if ":hub_" in client_id or ":handoff_" in client_id:
+                        entry["fromHub"] = True
+                    turn_entries.append(entry)
+            elif itype == "reasoning":
+                summary_parts = [s for s in (item.get("summary") or []) if isinstance(s, str)]
+                content_parts = [c for c in (item.get("content") or []) if isinstance(c, str)]
+                text = "\n".join(summary_parts or content_parts)
+                if text.strip():
+                    turn_entries.append({
+                        "key": f"reason:{turn_id}:{item_id}",
+                        "kind": "reasoning",
+                        "sender": "codex",
+                        "senderName": codex_name,
+                        "title": "思考过程",
+                        "meta": turn_short,
+                        "tsMs": item_ts,
+                        "text": _truncate_text(text, 800),
+                    })
+            elif itype == "agentMessage":
+                text = str(item.get("text") or "")
+                if text:
+                    turn_entries.append({
+                        "key": f"msg:{turn_id}:{item_id}",
+                        "kind": "assistant",
+                        "sender": "codex",
+                        "senderName": codex_name,
+                        "title": codex_name,
+                        "meta": turn_short,
+                        "tsMs": item_ts,
+                        "text": _truncate_text(text),
+                    })
+            elif itype == "commandExecution":
+                cmd = str(item.get("command") or "")
+                output = str(item.get("aggregatedOutput") or "")
+                exit_code = item.get("exitCode")
+                status = str(item.get("status") or "")
+                meta = f"exit={exit_code}" if exit_code is not None else status or turn_short
+                turn_entries.append({
+                    "key": f"cmd:{turn_id}:{item_id}",
+                    "kind": "tool",
+                    "sender": "codex",
+                    "senderName": codex_name,
+                    "title": _compact_cmd_title(cmd, f"命令: {item_id}"),
+                    "meta": meta,
+                    "tsMs": item_ts,
+                    "text": _truncate_text(output, 600) if output else f"cwd: {item.get('cwd') or ''}",
+                })
+            elif itype == "fileChange":
+                changes = item.get("changes") or []
+                lines: list[str] = []
+                for ch in changes[:15]:
+                    if isinstance(ch, dict):
+                        lines.append(f"{ch.get('kind', '')} {ch.get('path', '')}".strip())
+                turn_entries.append({
+                    "key": f"file:{turn_id}:{item_id}",
+                    "kind": "tool",
+                    "sender": "codex",
+                    "senderName": codex_name,
+                    "title": f"文件变更 ({len(changes)})",
+                    "meta": str(item.get("status") or turn_short),
+                    "tsMs": item_ts,
+                    "text": "\n".join(lines) if lines else "file changes",
+                })
+            elif itype == "plan":
+                text = str(item.get("text") or "")
+                if text:
+                    turn_entries.append({
+                        "key": f"plan:{turn_id}:{item_id}",
+                        "kind": "reasoning",
+                        "sender": "codex",
+                        "senderName": codex_name,
+                        "title": "计划",
+                        "meta": turn_short,
+                        "tsMs": item_ts,
+                        "text": _truncate_text(text, 2000),
+                    })
+            elif itype in ("mcpToolCall", "dynamicToolCall"):
+                tool_name = str(item.get("tool") or item.get("name") or itype)
+                server = str(item.get("server") or item.get("namespace") or "")
+                label = f"{server}.{tool_name}" if server else tool_name
+                turn_entries.append({
+                    "key": f"mcp:{turn_id}:{item_id}",
+                    "kind": "tool",
+                    "sender": "codex",
+                    "senderName": codex_name,
+                    "title": f"工具: {label}",
+                    "meta": str(item.get("status") or turn_short),
+                    "tsMs": item_ts,
+                    "text": _truncate_text(json.dumps(item.get("arguments", {}), ensure_ascii=False), 800),
+                })
+
+        if turn.get("error"):
+            turn_entries.append({
+                "key": f"turnerr:{turn_id}",
+                "kind": "error",
+                "sender": "codex",
+                "senderName": codex_name,
+                "title": "轮次错误",
+                "meta": turn_short,
+                "tsMs": turn_ts_ms,
+                "text": _truncate_text(json.dumps(turn["error"], ensure_ascii=False), 2000),
+            })
+
+        # Attach exact per-turn token usage & speed to all Codex assistant bubbles of this turn
+        t_usage = (turns_usage or {}).get(turn_id)
+        if t_usage and turn_entries:
+            attached = False
+            for e in turn_entries:
+                if e.get("sender") == "codex" and e.get("kind") == "assistant":
+                    e["turnUsage"] = t_usage
+                    attached = True
+            if not attached:
+                for e in reversed(turn_entries):
+                    if e.get("sender") == "codex":
+                        e["turnUsage"] = t_usage
+                        break
+
+        # Cap intermediate tool/reasoning steps per turn to latest 15 while preserving 100% of user/assistant/error bubbles.
+        step_idxs = [i for i, e in enumerate(turn_entries) if e.get("kind") in ("tool", "reasoning")]
+        if len(step_idxs) > 15:
+            drop_set = set(step_idxs[:-15])
+            first_kept_idx = step_idxs[-15]
+            dropped = len(drop_set)
+            summary_entry = {
+                "key": f"summary:{turn_id}",
+                "kind": "reasoning",
+                "sender": "codex",
+                "senderName": codex_name,
+                "title": f"已折叠更早的 {dropped} 项中间操作",
+                "meta": turn_short,
+                "tsMs": turn_entries[first_kept_idx].get("tsMs") or turn_ts_ms,
+                "text": f"本轮共执行 {len(step_idxs)} 项命令/思考步骤，已保留最近 15 项详情。",
+            }
+            for i, e in enumerate(turn_entries):
+                if i in drop_set:
+                    continue
+                if i == first_kept_idx:
+                    out.append(summary_entry)
+                out.append(e)
+        else:
+            out.extend(turn_entries)
+    return out
+
+
+class AppServerBridge:
+    """Thread-safe JSONL client managing a persistent `codex app-server --stdio` child."""
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._write_lock = threading.Lock()
+        self._event_cond = threading.Condition()
+        self._proc: subprocess.Popen[str] | None = None
+        self._reader_thread: threading.Thread | None = None
+        self._initialized = False
+        self._next_id = 0
+        self._pending: dict[int, dict[str, Any]] = {}
+        self._events: deque[dict[str, Any]] = deque(maxlen=MAX_EVENT_BUFFER)
+        self._seq = 0
+        self._pending_server_requests: dict[str, dict[str, Any]] = {}
+        self._active_turns: dict[str, str] = {}
+        self._last_active_thread_id: str | None = None
+        self._last_activity_seq: int = 0
+        self._turn_senders: dict[str, str] = {}
+        self._cached_models: list[dict[str, Any]] | None = None
+        self._claude_probe_cache: tuple[float, dict[str, Any]] = (0.0, {})
+        self._claude_model_cache: tuple[float, dict[str, str]] = (0.0, {"model": "", "effort": ""})
+        self._live_stream_stats: dict[str, dict[str, Any]] = {}
+        self.hub = HubStore()
+        self.agy = AgyBridgeManager(self.hub)
+        self.telemetry = TokenTelemetryCollector(CODEX_HOME)
+        self._is_ui_host = False
+        self._codex_turn_to_task: dict[str, str] = {}
+        self._codex_turn_texts: dict[str, list[str]] = {}
+        self._codex_turn_steps: dict[str, list[str]] = {}
+        self._all_codex_turn_texts: dict[str, list[str]] = {}
+        self._seen_completed_codex_turns: dict[str, str] = {}
+        self._last_ext_check_mono: float = 0.0
+        self._handoff_orphan_since: float = 0.0
+        self._handoff_stop = threading.Event()
+        self._handoff_thread: threading.Thread | None = None
+
+    def mark_ui_host(self) -> None:
+        self._is_ui_host = True
+        try:
+            self.hub.touch_ui_bridge_heartbeat(os.getpid(), ttl_ms=6000)
+        except Exception:
+            pass
+
+    def get_claude_health(self, room_id: str = DEFAULT_ROOM_ID) -> dict[str, Any]:
+        st = self.hub.get_claude_status()
+        standby = self.hub.is_claude_standing_by(room_id)
+        active_model = str(st.get("activeModel") or "")
+        active_effort = str(st.get("activeEffort") or "")
+
+        if st.get("online"):
+            online = True
+            win_state = str(st.get("windowState") or "visible")
+            title = str(st.get("title") or "Claude")
+            pid = int(st.get("pid") or 0)
+            hwnd = 0
+        else:
+            now = time.monotonic()
+            cached_ts, cached_info = self._claude_probe_cache
+            if now - cached_ts > 3.0 or not cached_info:
+                try:
+                    cached_info = inspect_claude_window()
+                except Exception as exc:
+                    log_err(f"inspect_claude_window failed: {exc}")
+                    cached_info = {"online": False, "windowState": "offline", "pid": 0, "title": "", "hwnd": 0}
+                self._claude_probe_cache = (now, cached_info)
+            online = bool(cached_info.get("online"))
+            win_state = str(cached_info.get("windowState") or "offline")
+            title = str(cached_info.get("title") or "")
+            pid = int(cached_info.get("pid") or 0)
+            hwnd = int(cached_info.get("hwnd") or 0)
+
+        if online and win_state == "visible" and not active_model:
+            now_m = time.monotonic()
+            m_ts, m_val = self._claude_model_cache
+            if now_m - m_ts > 15.0:
+                try:
+                    m_val = read_claude_model_state(hwnd)
+                except Exception:
+                    m_val = {"model": "", "effort": ""}
+                self._claude_model_cache = (now_m, m_val)
+            active_model = m_val.get("model") or ""
+            active_effort = m_val.get("effort") or ""
+
+        return {
+            "online": online,
+            "windowState": win_state,
+            "title": title,
+            "standingBy": standby,
+            "pid": pid,
+            "activeModel": active_model,
+            "activeEffort": active_effort,
+        }
+
+    @staticmethod
+    def _new_live_stat(baseline_total: int = 0) -> dict[str, Any]:
+        return {
+            "started_ts": time.monotonic(),
+            "started_wall_ms": int(time.time() * 1000),
+            "first_delta_ts": 0.0,
+            "last_delta_ts": 0.0,
+            "burst_start_ts": 0.0,
+            "burst_cjk_chars": 0,
+            "burst_other_chars": 0,
+            "cjk_chars": 0,
+            "other_chars": 0,
+            "baseline_total": int(baseline_total or 0),
+            "rpc_turn_total": 0,
+            "rpc_last_total": 0,
+        }
+
+    def get_live_turn_override(self, thread_id: str | None) -> dict[str, Any] | None:
+        if not thread_id:
+            return None
+        with self._event_cond:
+            active_turn = self._active_turns.get(thread_id)
+            stat = dict(self._live_stream_stats.get(active_turn) or {}) if active_turn else {}
+
+        ext_info: dict[str, Any] | None = None
+        if not active_turn:
+            ext_info = self.telemetry.get_external_active_turn(thread_id)
+            if not ext_info:
+                return None
+            active_turn = str(ext_info["turnId"])
+
+        tail = self.telemetry.get_rollout_tail_info(thread_id)
+        cjk = int(stat.get("cjk_chars") or 0)
+        other = int(stat.get("other_chars") or 0)
+        est_out = int(round(cjk * 0.72 + other / 3.6))
+
+        rtu = tail.get("latestTurnUsage") if tail.get("latestTurnId") == active_turn else None
+        if not isinstance(rtu, dict):
+            rtu = None
+
+        if rtu and int(rtu.get("total_tokens") or 0) > 0:
+            total_tokens = int(rtu["total_tokens"])
+        elif int(stat.get("rpc_turn_total") or 0) > 0:
+            total_tokens = int(stat["rpc_turn_total"])
+        elif int(stat.get("rpc_last_total") or 0) > 0:
+            total_tokens = int(stat["rpc_last_total"])
+        elif est_out >= 10:
+            total_tokens = est_out
+        else:
+            total_tokens = 0
+
+        # Use current uninterrupted text burst for live streaming rate so minutes of tool/command
+        # execution inside a long turn never dilute tok/s down to 0.7 tok/s.
+        now_mono = time.monotonic()
+        burst_start = float(stat.get("burst_start_ts") or 0.0)
+        last_ts = float(stat.get("last_delta_ts") or 0.0)
+        burst_cjk = int(stat.get("burst_cjk_chars") or 0)
+        burst_other = int(stat.get("burst_other_chars") or 0)
+        burst_toks = int(round(burst_cjk * 0.72 + burst_other / 3.6))
+        tail_rate = float(tail.get("recentTokPerSec") or 0.0)
+
+        rate = 0.0
+        if burst_toks >= 18 and burst_start > 0 and (now_mono - last_ts) <= 3.0:
+            burst_dt = last_ts - burst_start
+            if burst_dt >= 0.45:
+                cand = round(burst_toks / burst_dt, 1)
+                if 2.0 <= cand <= 350.0:
+                    rate = cand
+        if rate <= 0:
+            rate = tail_rate
+        if rate <= 0:
+            rate = self.telemetry.get_last_rate(thread_id)
+
+        wall_ms = int(stat.get("started_wall_ms") or 0)
+        db_start_ms = int(ext_info["startedAtMs"]) if ext_info else self.telemetry.get_turn_start_ms(thread_id, active_turn)
+        if db_start_ms > 0 and (wall_ms <= 0 or db_start_ms < wall_ms):
+            started_ms = db_start_ms
+        else:
+            started_ms = wall_ms
+
+        inp = int(rtu.get("input_tokens") or 0) if rtu else 0
+        cached = int(rtu.get("cached_input_tokens") or 0) if rtu else 0
+        out_toks = int(rtu.get("output_tokens") or 0) if rtu else est_out
+        return {
+            "provider": "codex",
+            "turnId": active_turn,
+            "totalTokens": total_tokens,
+            "inputTokens": inp,
+            "uncachedInputTokens": max(0, inp - cached),
+            "cachedInputTokens": cached,
+            "outputTokens": out_toks,
+            "cacheHitPct": round(cached / inp * 100.0, 1) if inp > 0 else 0.0,
+            "tokPerSec": rate,
+            "startedAtMs": started_ms,
+            "running": True,
+        }
+
+    def get_thread_permissions(self, thread_id: str | None, room: dict[str, Any] | None = None) -> dict[str, str]:
+        base = self.telemetry.get_thread_permissions(thread_id or "")
+        if room:
+            if room.get("codexApprovalPolicy"):
+                base["approvalPolicy"] = str(room["codexApprovalPolicy"])
+            if room.get("codexSandbox"):
+                base["sandbox"] = str(room["codexSandbox"])
+        return base
+
+    def get_telemetry_summary(
+        self,
+        thread_id: str | None,
+        room_id: str = DEFAULT_ROOM_ID,
+        tz_mode: str = "utc8",
+    ) -> dict[str, Any]:
+        room = self.hub.get_or_create_room(room_id)
+        ag_live_raw = self.agy.get_live_state(room_id).get("liveTurnUsage")
+        ag_live = ag_live_raw if isinstance(ag_live_raw, dict) else None
+        codex_live = self.get_live_turn_override(thread_id)
+        try:
+            return self.telemetry.get_summary(
+                active_thread_id=thread_id or "",
+                room_id=room_id,
+                hub_store=self.hub,
+                live_override=codex_live,
+                ag_live_override=ag_live,
+                tz_mode=tz_mode or "utc8",
+                room=room,
+            )
+        except Exception as exc:
+            log_err(f"Telemetry summary failed: {exc}")
+            return {}
+
+    def get_codex_health(self) -> dict[str, Any]:
+        with self._lock:
+            proc_alive = self._proc is not None and self._proc.poll() is None and self._initialized
+            active_turns = len(self._active_turns)
+        if proc_alive:
+            return {"ready": True, "connected": True, "activeTurns": active_turns}
+        try:
+            resolve_codex_binary()
+            return {"ready": True, "connected": False, "activeTurns": active_turns}
+        except Exception:
+            return {"ready": False, "connected": False, "activeTurns": 0}
+
+    def get_rooms_live_status(self) -> dict[str, dict[str, Any]]:
+        """Compute lightweight live running / pending-approval / latestSeq / activeStartedAtMs indicators for all rooms."""
+        rooms = self.hub.list_rooms()
+        meta_map = self.hub.get_rooms_summary_meta()
+        with self._event_cond:
+            active_turns = dict(self._active_turns)
+            live_stats = {k: int((v or {}).get("started_wall_ms") or 0) for k, v in self._live_stream_stats.items()}
+            pending_reqs = list(self._pending_server_requests.values())
+        pending_tids = {str(r.get("threadId") or "") for r in pending_reqs if r.get("threadId")}
+
+        out: dict[str, dict[str, Any]] = {}
+        for rm in rooms:
+            rid = rm["id"]
+            ctid = str(rm.get("codexThreadId") or "")
+            m = meta_map.get(rid) or {}
+            ag_h = self.agy.get_health(rid)
+            running_agents: list[str] = []
+            start_candidates: list[int] = []
+            if ag_h.get("running"):
+                running_agents.append("antigravity")
+                ag_start = int(ag_h.get("activeStartedAtMs") or 0)
+                if ag_start > 0:
+                    start_candidates.append(ag_start)
+            if m.get("hasActiveClaude"):
+                running_agents.append("claude")
+                cl_start = int(m.get("activeClaudeStartedAtMs") or 0)
+                if cl_start > 0:
+                    start_candidates.append(cl_start)
+            if ctid:
+                if ctid in active_turns:
+                    running_agents.append("codex")
+                    t_id = active_turns[ctid]
+                    s_wall = live_stats.get(t_id, 0)
+                    s_db = self.telemetry.get_turn_start_ms(ctid, t_id)
+                    cx_start = s_db if (s_db > 0 and (s_wall <= 0 or s_db < s_wall)) else s_wall
+                    if cx_start > 0:
+                        start_candidates.append(cx_start)
+                else:
+                    ext = self.telemetry.get_external_active_turn(ctid)
+                    if ext:
+                        running_agents.append("codex")
+                        if int(ext.get("startedAtMs") or 0) > 0:
+                            start_candidates.append(int(ext["startedAtMs"]))
+            pending_app = bool(m.get("hasPendingApproval")) or (bool(ctid) and ctid in pending_tids)
+            out[rid] = {
+                "latestSeq": int(m.get("latestSeq") or 0),
+                "running": len(running_agents) > 0,
+                "pendingApproval": pending_app,
+                "runningAgents": running_agents,
+                "activeStartedAtMs": min(start_candidates) if start_candidates else None,
+            }
+        return out
+
+    def list_available_models(self, force_refresh: bool = False) -> list[dict[str, Any]]:
+        with self._lock:
+            if self._cached_models is not None and not force_refresh:
+                return list(self._cached_models)
+        try:
+            res = self.request("model/list", {})
+            raw_models = res.get("data", []) if isinstance(res, dict) else []
+            out: list[dict[str, Any]] = []
+            for m in raw_models:
+                if not isinstance(m, dict) or m.get("hidden"):
+                    continue
+                mid = str(m.get("id") or m.get("model") or "").strip()
+                if not mid:
+                    continue
+                raw_efforts = m.get("supportedReasoningEfforts") or []
+                efforts = [
+                    str(e.get("reasoningEffort")).strip()
+                    for e in raw_efforts
+                    if isinstance(e, dict) and e.get("reasoningEffort")
+                ]
+                out.append(
+                    {
+                        "id": mid,
+                        "displayName": str(m.get("displayName") or mid),
+                        "description": str(m.get("description") or ""),
+                        "isDefault": bool(m.get("isDefault")),
+                        "defaultEffort": str(m.get("defaultReasoningEffort") or ""),
+                        "efforts": efforts,
+                    }
+                )
+            with self._lock:
+                self._cached_models = out
+            return list(out)
+        except Exception as exc:
+            log_err(f"model/list failed: {exc}")
+            return []
+
+    def start_handoff_watcher(self) -> None:
+        with self._lock:
+            if self._handoff_thread is not None and self._handoff_thread.is_alive():
+                return
+            self._handoff_stop.clear()
+            self._handoff_thread = threading.Thread(
+                target=self._codex_handoff_loop,
+                daemon=True,
+                name="collab-codex-handoff",
+            )
+            self._handoff_thread.start()
+
+    def ensure_room_codex_thread(self, room_id: str = DEFAULT_ROOM_ID, cwd: str | None = None) -> tuple[dict[str, Any], str]:
+        room = self.hub.get_or_create_room(room_id, cwd=cwd)
+        tid = str(room.get("codexThreadId") or "").strip()
+        effective_cwd = cwd or room.get("cwd") or DEFAULT_CWD
+        start_params: dict[str, Any] = {
+            "cwd": effective_cwd,
+            "approvalPolicy": room.get("codexApprovalPolicy") or "on-request",
+            "sandbox": room.get("codexSandbox") or "workspace-write",
+        }
+        if room.get("codexModel"):
+            start_params["model"] = room["codexModel"]
+        if not tid:
+            started = self.request("thread/start", start_params)
+            if isinstance(started, dict) and isinstance(started.get("thread"), dict):
+                tid = str(started["thread"].get("id") or "")
+            if tid:
+                room = self.hub.update_room(room_id, codexThreadId=tid, cwd=effective_cwd)
+        else:
+            try:
+                self.request("thread/resume", {"threadId": tid})
+            except Exception as exc:
+                log_err(f"Resume room Codex thread {tid} failed, starting fresh: {exc}")
+                started = self.request("thread/start", start_params)
+                if isinstance(started, dict) and isinstance(started.get("thread"), dict):
+                    tid = str(started["thread"].get("id") or "")
+                if tid:
+                    room = self.hub.update_room(room_id, codexThreadId=tid, cwd=effective_cwd)
+        return room, tid
+
+    def _dispatch_handoff_item(self, item: dict[str, Any]) -> None:
+        task = item["task"]
+        room_id = task["roomId"]
+        room_info = self.hub.get_or_create_room(room_id)
+        cwd = room_info.get("cwd") or DEFAULT_CWD
+        is_director_codex = str(task.get("target") or "") == "codex"
+        try:
+            _, tid = self.ensure_room_codex_thread(room_id, cwd=cwd)
+            if not tid:
+                raise RuntimeError("Failed to obtain a Codex threadId for handoff")
+
+            if is_director_codex:
+                combined_prompt = str(task.get("prompt") or "").strip()
+                if task.get("handoffPrompt"):
+                    combined_prompt = (combined_prompt + "\n\n补充说明：\n" + str(task["handoffPrompt"])).strip()
+                client_msg_id = f"antigravity:hub_{task['id']}"
+            else:
+                parts = [
+                    "请严格按以下 Claude 制定的实施计划执行任务并验证：",
+                    "",
+                    f"## 原始需求\n{task['prompt']}",
+                    "",
+                    f"## Claude 实施计划\n{task['resultText']}",
+                ]
+                if task.get("handoffPrompt"):
+                    parts.append(f"\n## 交接执行说明\n{task['handoffPrompt']}")
+                combined_prompt = "\n".join(parts)
+                client_msg_id = f"antigravity:handoff_{task['id']}"
+                self.hub.add_message(
+                    room_id,
+                    "antigravity",
+                    "协同调度",
+                    "user",
+                    "已交棒给 Codex 实施",
+                    f"已将任务 `{task['id']}` 的 Claude 计划自动派发给 Codex（会话 `{tid[:8]}`）。",
+                    meta=task["id"],
+                    task_id=task["id"],
+                )
+
+            self.note_thread_activity(tid)
+            turn_params: dict[str, Any] = {
+                "threadId": tid,
+                "clientUserMessageId": client_msg_id,
+                "input": [{"type": "text", "text": combined_prompt, "text_elements": []}],
+            }
+            if room_info.get("codexModel"):
+                turn_params["model"] = room_info["codexModel"]
+            if room_info.get("codexEffort"):
+                turn_params["effort"] = room_info["codexEffort"]
+            if room_info.get("codexApprovalPolicy"):
+                turn_params["approvalPolicy"] = room_info["codexApprovalPolicy"]
+            turn_res = self.request("turn/start", turn_params)
+            if isinstance(turn_res, dict) and isinstance(turn_res.get("turn"), dict):
+                turn_id = str(turn_res["turn"].get("id") or "")
+                self.record_turn_sender(turn_id, "antigravity")
+                if turn_id and is_director_codex:
+                    with self._event_cond:
+                        self._codex_turn_to_task[turn_id] = task["id"]
+                        self._codex_turn_texts[turn_id] = []
+                        self._codex_turn_steps[turn_id] = []
+                    self.hub.mark_task_in_progress(task["id"])
+        except Exception as exc:
+            log_err(f"Codex handoff dispatch failed for {task.get('id')}: {exc}")
+            if is_director_codex and task.get("id"):
+                self.hub.fail_task(str(task["id"]), str(exc))
+            self.hub.add_message(
+                room_id,
+                "codex",
+                "Codex",
+                "error",
+                "派发 Codex 失败",
+                str(exc),
+                meta=task.get("id", ""),
+                task_id=task.get("id"),
+            )
+
+    def _agent_display_name(self, agent: str) -> str:
+        low = (agent or "").strip().lower()
+        if low in ("ag", "antigravity", "antigravity_director"):
+            return "Antigravity"
+        if low == "claude":
+            return "Claude"
+        if low == "codex":
+            return "Codex"
+        return agent or "AI"
+
+    def _on_codex_turn_completed_wakes(
+        self,
+        thread_id: str,
+        turn_id: str,
+        linked_task_id: str | None,
+        final_text: str,
+        turn_err: Any = None,
+    ) -> None:
+        """Enqueue zero-poll @mention wake events when a Codex turn completes."""
+        try:
+            room = self.hub.find_room_by_codex_thread(thread_id)
+            if not room:
+                return
+            room_id = room["id"]
+            if turn_id:
+                self._seen_completed_codex_turns[thread_id] = turn_id
+
+            linked_task = self.hub.get_task(linked_task_id) if linked_task_id else None
+            sender = str((linked_task or {}).get("sender") or "")
+            summary_body = final_text.strip()[:1600] if final_text else "Codex 已完成本轮执行。"
+            if turn_err:
+                err_s = json.dumps(turn_err, ensure_ascii=False) if not isinstance(turn_err, str) else turn_err
+                summary_body = f"Codex 本轮执行发生错误：\n{err_s[:800]}\n\n{summary_body}"
+
+            enqueued: set[str] = set()
+            # 1) Auto-notify dispatcher (e.g., Antigravity Commander) when its dispatched task finishes
+            if sender == "antigravity_director":
+                ev = self.hub.enqueue_wake_event(
+                    room_id,
+                    "codex",
+                    "antigravity",
+                    reason="task_completed",
+                    summary_text=f"Codex 已完成你派发的任务（`{linked_task_id or turn_id[:8]}`）：\n\n{summary_body}",
+                    task_id=linked_task_id or turn_id,
+                    dedup_key=f"codex_done:{turn_id or linked_task_id}",
+                )
+                if ev:
+                    enqueued.add("antigravity")
+
+            # 2) Explicit @ag / @claude mentions in Codex's final reply
+            for tgt in extract_mentions(final_text or "", exclude_sender="codex"):
+                if tgt in enqueued:
+                    continue
+                ev = self.hub.enqueue_wake_event(
+                    room_id,
+                    "codex",
+                    tgt,
+                    reason="explicit_mention",
+                    summary_text=f"Codex 在本轮回复（`{turn_id[:8]}`）中 @ 了你：\n\n{summary_body}",
+                    task_id=linked_task_id or turn_id,
+                    dedup_key=f"codex_mention:{turn_id}:{tgt}",
+                )
+                if ev:
+                    enqueued.add(tgt)
+
+            # 3) Optional room toggle: auto @Antigravity to review every Codex completion
+            if room.get("autoMentionAgOnCodexDone") and "antigravity" not in enqueued:
+                self.hub.enqueue_wake_event(
+                    room_id,
+                    "codex",
+                    "antigravity",
+                    reason="auto_review",
+                    summary_text=f"Codex 已完成一轮执行（`{turn_id[:8]}`，已开启自动验收提醒）：\n\n{summary_body}",
+                    task_id=linked_task_id or turn_id,
+                    dedup_key=f"codex_done:{turn_id}",
+                )
+        except Exception as exc:
+            log_err(f"Codex completion wake enqueue failed: {exc}")
+
+    def _dispatch_wake_event(self, item: dict[str, Any]) -> None:
+        ev = item["event"]
+        room = item["room"]
+        room_id = room["id"]
+        src_lbl = self._agent_display_name(ev["sourceAgent"])
+        tgt = str(ev["targetAgent"])
+        tgt_lbl = self._agent_display_name(tgt)
+        hop_num = int(item.get("hopNumber") or 0)
+        max_hops = int(item.get("maxRelayHops") or 0)
+        hop_tag = f"第 {hop_num}/{max_hops} 跳" if max_hops > 0 else f"第 {hop_num} 跳 · 无上限"
+        reason = str(ev.get("reason") or "task_completed")
+        action_verb = (
+            "完成任务"
+            if reason == "task_completed"
+            else "完成（自动验收）"
+            if reason == "auto_review"
+            else "回复中提及"
+        )
+
+        if item.get("hopLimitReached"):
+            self.hub.add_message(
+                room_id,
+                "antigravity",
+                "协同路由",
+                "approval_gate",
+                f"已达自动接力上限 ({hop_num}/{max_hops} 次) · 已暂停唤醒 @{tgt_lbl}",
+                f"来源：{src_lbl} {action_verb} → 待唤醒 @{tgt_lbl}。\n\n为防止 AI 互相 @ 陷入循环消耗额度，已自动暂停。你可以点击下方按钮重置计数并继续，或直接发新消息接管。",
+                meta=f"relay_pause:{ev['id']}:{tgt}",
+                task_id=ev["id"],
+            )
+            return
+
+        # Record a sleek Swarm-style @mention routing notice on the room board
+        self.hub.add_message(
+            room_id,
+            ev["sourceAgent"] if ev["sourceAgent"] in ("antigravity", "claude", "codex") else "antigravity",
+            src_lbl,
+            "relay_notice",
+            f"{src_lbl} {action_verb} → 已自动 @{tgt_lbl} 唤醒",
+            "",
+            meta=hop_tag,
+            task_id=ev["id"],
+        )
+
+        summary = str(ev.get("summaryText") or "").strip()
+        try:
+            if tgt == "antigravity":
+                wake_prompt = (
+                    f"[Swarm 自动唤醒通知 · 来源: {src_lbl} · {hop_tag}]\n"
+                    f"{summary}\n\n"
+                    "请验收上述进展：若仍需追派返工，请调用 `director_dispatch_task(..., wait=false)` 后立刻结束本轮休眠；"
+                    "若已全部达标可向用户结项，请简明中文总结且回复中**不要**写 `@codex` 或 `@claude`。"
+                )
+                task = self.hub.create_task(
+                    room_id=room_id,
+                    target="antigravity",
+                    kind="review",
+                    sender=f"wake:{ev['sourceAgent']}",
+                    prompt=wake_prompt,
+                )
+                cl_h = self.get_claude_health(room_id)
+                self.agy.send_prompt(
+                    room_id=room_id,
+                    prompt=wake_prompt,
+                    task_id=task["id"],
+                    claude_online=bool(cl_h.get("online")),
+                )
+            elif tgt == "claude":
+                task = self.hub.create_task(
+                    room_id=room_id,
+                    target="claude",
+                    kind="review",
+                    sender=f"wake:{ev['sourceAgent']}",
+                    prompt=f"[{src_lbl} @Claude 唤醒 · {hop_tag}]\n\n{summary}",
+                )
+                standby = self.hub.is_claude_standing_by(room_id)
+                if not standby and room.get("wakeMode") != "manual":
+                    trigger = (
+                        f"请立即调用 collab-hub 的 claude_get_pending_task（roomId=\"{room_id}\"）"
+                        f"读取 {src_lbl} 发来的 @Claude 唤醒任务 {task['id']}，处理完成后调用 claude_submit_plan 或 claude_post_message 回复并结束休眠。"
+                    )
+                    wake_claude_desktop(trigger)
+            elif tgt == "codex":
+                task = self.hub.create_task(
+                    room_id=room_id,
+                    target="codex",
+                    kind="implement",
+                    sender=f"wake:{ev['sourceAgent']}",
+                    prompt=f"[{src_lbl} @Codex 唤醒 · {hop_tag}]\n\n{summary}",
+                    status="pending",
+                    handoff_status="queued_for_codex",
+                )
+                self._dispatch_handoff_item({"task": task, "room": room})
+        except Exception as exc:
+            log_err(f"Dispatch wake event {ev.get('id')} to {tgt} failed: {exc}")
+
+    def _check_external_codex_completions(self) -> None:
+        """Detect completed Codex Desktop turns (started outside this bridge) and fire @mention / auto-review wakes."""
+        now_m = time.monotonic()
+        if now_m - self._last_ext_check_mono < 2.2:
+            return
+        self._last_ext_check_mono = now_m
+        try:
+            rooms = self.hub.list_rooms()
+            for rm in rooms:
+                ctid = str(rm.get("codexThreadId") or "").strip()
+                if not ctid:
+                    continue
+                latest_done = self.telemetry.get_latest_completed_turn(ctid)
+                if not latest_done:
+                    continue
+                prev_seen = self._seen_completed_codex_turns.get(ctid)
+                if prev_seen is None:
+                    # First observation after boot: record baseline only, never wake on historical turns!
+                    self._seen_completed_codex_turns[ctid] = latest_done
+                    continue
+                if latest_done == prev_seen:
+                    continue
+                self._seen_completed_codex_turns[ctid] = latest_done
+                # Fetch the completed turn's assistant text for @mention / auto-review evaluation
+                hist_items = _fetch_history_items(self, ctid, limit=1, max_items=30)
+                reply_parts = [
+                    str(it.get("text") or "").strip()
+                    for it in hist_items
+                    if it.get("kind") == "assistant" and str(it.get("key") or "").startswith(f"msg:{latest_done}:")
+                ]
+                final_txt = "\n\n".join(p for p in reply_parts if p)
+                if final_txt or rm.get("autoMentionAgOnCodexDone"):
+                    self._on_codex_turn_completed_wakes(ctid, latest_done, None, final_txt)
+        except Exception as exc:
+            log_err(f"External Codex completion check error: {exc}")
+
+    def _codex_handoff_loop(self) -> None:
+        my_pid = os.getpid()
+        while not self._handoff_stop.wait(0.6):
+            try:
+                if self._is_ui_host:
+                    self.hub.touch_ui_bridge_heartbeat(my_pid, ttl_ms=6000)
+                else:
+                    # Non-UI child MCP server (e.g. spawned by agy.exe): yield to live UI bridge
+                    # so Codex turns execute and stream live in the user's panel!
+                    if self.hub.is_ui_bridge_alive(exclude_pid=my_pid):
+                        self._handoff_orphan_since = 0.0
+                        continue
+                    now_m = time.monotonic()
+                    if not self._handoff_orphan_since:
+                        self._handoff_orphan_since = now_m
+                        continue
+                    if now_m - self._handoff_orphan_since < 2.0:
+                        continue
+                queued = self.hub.pop_queued_codex_handoffs()
+                for item in queued:
+                    self._dispatch_handoff_item(item)
+                self._check_external_codex_completions()
+                wakes = self.hub.pop_next_wake_events()
+                for w_item in wakes:
+                    self._dispatch_wake_event(w_item)
+            except Exception as exc:
+                log_err(f"Handoff loop error: {exc}")
+
+    def record_turn_sender(self, turn_id: str | None, sender: str) -> None:
+        if not turn_id:
+            return
+        with self._event_cond:
+            self._turn_senders[turn_id] = sender
+
+    def get_turn_senders(self) -> dict[str, str]:
+        with self._event_cond:
+            return dict(self._turn_senders)
+
+    def note_thread_activity(self, thread_id: str | None) -> None:
+        if not thread_id:
+            return
+        with self._event_cond:
+            self._last_active_thread_id = thread_id
+            self._last_activity_seq = self._seq
+
+    def get_last_active_thread_id(self) -> str | None:
+        with self._event_cond:
+            return self._last_active_thread_id
+
+    def ensure_started(self) -> None:
+        """Start and initialize `codex app-server --stdio` if not already running."""
+        with self._lock:
+            if self._proc is not None and self._proc.poll() is None and self._initialized:
+                return
+            self._close_unlocked()
+            validate_codex_config()
+            binary = resolve_codex_binary()
+            cmd = [
+                binary,
+                "app-server",
+                "--stdio",
+                "--disable",
+                "fast_mode",
+                "--disable",
+                "ultrafast_mode",
+            ]
+            popen_kwargs: dict[str, Any] = {
+                "stdin": subprocess.PIPE,
+                "stdout": subprocess.PIPE,
+                "stderr": subprocess.PIPE,
+                "text": True,
+                "encoding": "utf-8",
+                "errors": "replace",
+                "bufsize": 1,
+            }
+            if os.name == "nt":
+                popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            self._proc = subprocess.Popen(cmd, **popen_kwargs)
+            self._reader_thread = threading.Thread(
+                target=self._read_stdout_loop,
+                args=(self._proc,),
+                daemon=True,
+                name="codex-app-server-stdout",
+            )
+            self._reader_thread.start()
+            threading.Thread(
+                target=self._drain_stderr_loop,
+                args=(self._proc,),
+                daemon=True,
+                name="codex-app-server-stderr",
+            ).start()
+
+        self.request(
+            "initialize",
+            {
+                "clientInfo": {
+                    "name": "codex-app-bridge",
+                    "title": "Codex App Bridge MCP",
+                    "version": "1.2.0",
+                },
+                "capabilities": None,
+            },
+            ensure=False,
+        )
+        self.notify("initialized", ensure=False)
+        with self._lock:
+            self._initialized = True
+
+    def close(self) -> None:
+        """Terminate managed `codex app-server` and `agy` subprocesses."""
+        self._handoff_stop.set()
+        try:
+            self.agy.close_all()
+        except Exception:
+            pass
+        with self._lock:
+            self._close_unlocked()
+
+    def _close_unlocked(self) -> None:
+        self._initialized = False
+        proc = self._proc
+        self._proc = None
+        if proc is not None and proc.poll() is None:
+            try:
+                if proc.stdin:
+                    proc.stdin.close()
+            except OSError:
+                pass
+            try:
+                proc.terminate()
+                proc.wait(timeout=3)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+        for waiter in list(self._pending.values()):
+            waiter["error"] = {"code": -32000, "message": "codex app-server closed"}
+            waiter["event"].set()
+        self._pending.clear()
+
+    def _drain_stderr_loop(self, proc: subprocess.Popen[str]) -> None:
+        if not proc.stderr:
+            return
+        for line in proc.stderr:
+            text = line.rstrip()
+            if text:
+                log_err(f"[app-server] {text}")
+
+    def _read_stdout_loop(self, proc: subprocess.Popen[str]) -> None:
+        if not proc.stdout:
+            return
+        try:
+            for raw_line in proc.stdout:
+                line = raw_line.strip()
+                if not line:
+                    continue
+                try:
+                    msg = json.loads(line)
+                except json.JSONDecodeError as exc:
+                    log_err(f"Malformed JSON from app-server: {exc}: {line[:200]}")
+                    continue
+                self._handle_message(msg)
+        finally:
+            with self._event_cond:
+                self._seq += 1
+                self._events.append(
+                    {
+                        "seq": self._seq,
+                        "ts": time.time(),
+                        "kind": "bridge/disconnected",
+                        "method": "bridge/disconnected",
+                        "threadId": None,
+                        "turnId": None,
+                        "params": {"returncode": proc.poll()},
+                    }
+                )
+                self._event_cond.notify_all()
+            with self._lock:
+                if self._proc is proc:
+                    self._initialized = False
+                for waiter in list(self._pending.values()):
+                    if not waiter["event"].is_set():
+                        waiter["error"] = {"code": -32000, "message": "app-server exited"}
+                        waiter["event"].set()
+
+    def _handle_message(self, msg: dict[str, Any]) -> None:
+        has_id = "id" in msg and msg["id"] is not None
+        has_method = "method" in msg and isinstance(msg["method"], str)
+
+        if has_id and not has_method:
+            req_id = msg["id"]
+            with self._lock:
+                waiter = self._pending.pop(req_id, None)
+            if waiter is not None:
+                waiter["response"] = msg
+                waiter["event"].set()
+            return
+
+        method = msg.get("method", "")
+        params = msg.get("params")
+        thread_id, turn_id = _extract_thread_turn(params)
+
+        completed_task_payload: tuple[str, str, str] | None = None
+        completed_turn_wake_payload: tuple[str, str, str | None, str, Any] | None = None
+        with self._event_cond:
+            self._seq += 1
+            entry: dict[str, Any] = {
+                "seq": self._seq,
+                "ts": time.time(),
+                "kind": "server_request" if has_id else "notification",
+                "method": method,
+                "threadId": thread_id,
+                "turnId": turn_id,
+                "params": params,
+            }
+            if thread_id and method in ("thread/started", "turn/started", "item/started"):
+                self._last_active_thread_id = thread_id
+                self._last_activity_seq = self._seq
+            if has_id:
+                req_key = str(msg["id"])
+                entry["requestId"] = msg["id"]
+                self._pending_server_requests[req_key] = {
+                    "requestId": msg["id"],
+                    "method": method,
+                    "threadId": thread_id,
+                    "turnId": turn_id,
+                    "params": params,
+                    "createdAt": entry["ts"],
+                }
+            elif method == "turn/started" and thread_id and turn_id:
+                tail_now = self.telemetry.get_rollout_tail_info(thread_id)
+                base_tot = int((tail_now.get("total") or {}).get("total_tokens") or 0)
+                self._active_turns[thread_id] = turn_id
+                self._live_stream_stats[turn_id] = self._new_live_stat(base_tot)
+            elif method == "turn/completed" and thread_id:
+                old_tid = self._active_turns.pop(thread_id, None)
+                if old_tid:
+                    self._live_stream_stats.pop(old_tid, None)
+                done_tid = turn_id or old_tid or ""
+                linked_task_id = self._codex_turn_to_task.pop(done_tid, None) if done_tid else None
+                all_texts = self._all_codex_turn_texts.pop(done_tid, []) if done_tid else []
+                turn_err = None
+                if isinstance(params, dict):
+                    turn_err = params.get("error") or (
+                        params.get("turn", {}).get("error")
+                        if isinstance(params.get("turn"), dict)
+                        else None
+                    )
+                final_txt_for_wake = "\n\n".join(t for t in all_texts if t.strip()).strip()
+                if linked_task_id:
+                    texts = self._codex_turn_texts.pop(done_tid, [])
+                    steps = self._codex_turn_steps.pop(done_tid, [])
+                    if turn_err:
+                        err_str = (
+                            json.dumps(turn_err, ensure_ascii=False)
+                            if not isinstance(turn_err, str)
+                            else turn_err
+                        )
+                        completed_task_payload = (linked_task_id, "failed", err_str)
+                    else:
+                        final_txt = "\n\n".join(t for t in texts if t.strip()).strip() or final_txt_for_wake
+                        if steps:
+                            step_block = "\n".join(f"- {s}" for s in steps[-20:])
+                            final_txt = (
+                                f"{final_txt}\n\n[执行步骤摘要]\n{step_block}"
+                                if final_txt
+                                else f"[执行步骤摘要]\n{step_block}"
+                            )
+                        final_txt_for_wake = final_txt or final_txt_for_wake
+                        completed_task_payload = (
+                            linked_task_id,
+                            "completed",
+                            final_txt or "Codex 已完成本轮执行。",
+                        )
+                if done_tid:
+                    completed_turn_wake_payload = (
+                        thread_id,
+                        done_tid,
+                        linked_task_id,
+                        final_txt_for_wake,
+                        turn_err,
+                    )
+            elif method in ("item/agentMessage/delta", "item/reasoning/summaryTextDelta", "item/reasoning/textDelta") and turn_id:
+                stat = self._live_stream_stats.setdefault(turn_id, self._new_live_stat(0))
+                now_mono = time.monotonic()
+                prev_last = float(stat.get("last_delta_ts") or 0.0)
+                if not stat["first_delta_ts"]:
+                    stat["first_delta_ts"] = now_mono
+                if not stat.get("burst_start_ts") or (prev_last > 0 and now_mono - prev_last > 2.5):
+                    stat["burst_start_ts"] = now_mono
+                    stat["burst_cjk_chars"] = 0
+                    stat["burst_other_chars"] = 0
+                stat["last_delta_ts"] = now_mono
+                if isinstance(params, dict) and isinstance(params.get("delta"), str):
+                    delta_str = params["delta"]
+                    cjk_n = sum(1 for ch in delta_str if "\u4e00" <= ch <= "\u9fff")
+                    other_n = len(delta_str) - cjk_n
+                    stat["cjk_chars"] = int(stat.get("cjk_chars") or 0) + cjk_n
+                    stat["other_chars"] = int(stat.get("other_chars") or 0) + other_n
+                    stat["burst_cjk_chars"] = int(stat.get("burst_cjk_chars") or 0) + cjk_n
+                    stat["burst_other_chars"] = int(stat.get("burst_other_chars") or 0) + other_n
+            elif method == "thread/tokenUsage/updated" and isinstance(params, dict):
+                tu_tid = turn_id or (self._active_turns.get(thread_id) if thread_id else None)
+                if thread_id and tu_tid:
+                    self._active_turns.setdefault(thread_id, tu_tid)
+                    stat = self._live_stream_stats.setdefault(tu_tid, self._new_live_stat(0))
+                    usage_obj = params.get("tokenUsage") or params.get("usage") or {}
+                    if isinstance(usage_obj, dict):
+                        tot_u = usage_obj.get("total")
+                        last_u = usage_obj.get("last")
+                        if isinstance(tot_u, dict) and tot_u.get("totalTokens"):
+                            tot_val = int(tot_u["totalTokens"])
+                            base_val = int(stat.get("baseline_total") or 0)
+                            if base_val > 0 and tot_val > base_val:
+                                stat["rpc_turn_total"] = tot_val - base_val
+                        if isinstance(last_u, dict) and last_u.get("totalTokens"):
+                            stat["rpc_last_total"] = int(last_u["totalTokens"])
+            elif method == "serverRequest/resolved" and isinstance(params, dict):
+                resolved_id = params.get("requestId")
+                if resolved_id is not None:
+                    self._pending_server_requests.pop(str(resolved_id), None)
+
+            self._events.append(entry)
+            self._event_cond.notify_all()
+
+        # Mirror completed Codex replies / tool steps into bound collaboration room.
+        if method == "item/completed" and thread_id and isinstance(params, dict) and isinstance(params.get("item"), dict):
+            self._mirror_codex_item_to_hub(thread_id, turn_id or "", params["item"])
+
+        if completed_task_payload is not None:
+            lt_id, lt_status, lt_text = completed_task_payload
+            try:
+                if lt_status == "failed":
+                    self.hub.fail_task(lt_id, lt_text)
+                else:
+                    self.hub.complete_task(lt_id, lt_text)
+            except Exception as exc:
+                log_err(f"Complete linked Codex task {lt_id} failed: {exc}")
+
+        if completed_turn_wake_payload is not None:
+            wt_tid, wt_turn, wt_task_id, wt_text, wt_err = completed_turn_wake_payload
+            self._on_codex_turn_completed_wakes(wt_tid, wt_turn, wt_task_id, wt_text, wt_err)
+
+    def _mirror_codex_item_to_hub(self, thread_id: str, turn_id: str, item: dict[str, Any]) -> None:
+        try:
+            itype = str(item.get("type") or "")
+            if turn_id:
+                with self._event_cond:
+                    if itype == "agentMessage":
+                        t_val_any = str(item.get("text") or "").strip()
+                        if t_val_any:
+                            self._all_codex_turn_texts.setdefault(turn_id, []).append(t_val_any)
+                    if turn_id in self._codex_turn_texts:
+                        if itype == "agentMessage":
+                            t_val = str(item.get("text") or "").strip()
+                            if t_val:
+                                self._codex_turn_texts[turn_id].append(t_val)
+                        elif itype == "commandExecution":
+                            cmd_s = " ".join(str(item.get("command") or "").split())[:90]
+                            ec = item.get("exitCode")
+                            self._codex_turn_steps[turn_id].append(f"命令 `{cmd_s}` (exit={ec})")
+                        elif itype == "fileChange":
+                            chs = item.get("changes") or []
+                            paths = [str(c.get("path") or "") for c in chs[:8] if isinstance(c, dict) and c.get("path")]
+                            self._codex_turn_steps[turn_id].append(f"文件变更 ({len(chs)}): {', '.join(paths)}")
+
+            room = self.hub.find_room_by_codex_thread(thread_id)
+            if not room:
+                return
+            item_id = str(item.get("id") or "")
+            ts_ms = item.get("completedAtMs") or item.get("startedAtMs")
+            turn_short = turn_id[:8] if turn_id else ""
+            if itype == "agentMessage":
+                text = str(item.get("text") or "").strip()
+                if text:
+                    self.hub.add_message(
+                        room["id"],
+                        "codex",
+                        "Codex",
+                        "assistant",
+                        "Codex 回复",
+                        _truncate_text(text),
+                        meta=turn_short,
+                        task_id=f"msg:{turn_id}:{item_id}" if item_id else None,
+                        ts_ms=ts_ms if isinstance(ts_ms, int) else None,
+                    )
+            elif itype == "commandExecution":
+                cmd = str(item.get("command") or "")
+                output = str(item.get("aggregatedOutput") or "")
+                exit_code = item.get("exitCode")
+                meta = f"exit={exit_code}" if exit_code is not None else str(item.get("status") or turn_short)
+                self.hub.add_message(
+                    room["id"],
+                    "codex",
+                    "Codex",
+                    "tool",
+                    _compact_cmd_title(cmd, "命令执行"),
+                    _truncate_text(output, 700) if output else f"cwd: {item.get('cwd') or ''}",
+                    meta=meta,
+                    task_id=f"cmd:{turn_id}:{item_id}" if item_id else None,
+                    ts_ms=ts_ms if isinstance(ts_ms, int) else None,
+                )
+            elif itype == "fileChange":
+                changes = item.get("changes") or []
+                lines = [
+                    f"{ch.get('kind', '')} {ch.get('path', '')}".strip()
+                    for ch in changes[:15]
+                    if isinstance(ch, dict)
+                ]
+                self.hub.add_message(
+                    room["id"],
+                    "codex",
+                    "Codex",
+                    "tool",
+                    f"文件变更 ({len(changes)})",
+                    "\n".join(lines) if lines else "file changes",
+                    meta=str(item.get("status") or turn_short),
+                    task_id=f"file:{turn_id}:{item_id}" if item_id else None,
+                    ts_ms=ts_ms if isinstance(ts_ms, int) else None,
+                )
+        except Exception as exc:
+            log_err(f"Hub mirror failed: {exc}")
+
+    def _write_json(self, payload: dict[str, Any]) -> None:
+        with self._lock:
+            proc = self._proc
+            if proc is None or proc.poll() is not None or proc.stdin is None:
+                raise RuntimeError("codex app-server process is not running")
+        line = json.dumps(payload, ensure_ascii=False) + "\n"
+        with self._write_lock:
+            proc.stdin.write(line)
+            proc.stdin.flush()
+
+    def notify(self, method: str, params: dict[str, Any] | None = None, *, ensure: bool = True) -> None:
+        if ensure:
+            self.ensure_started()
+        payload: dict[str, Any] = {"method": method}
+        if params is not None:
+            payload["params"] = params
+        self._write_json(payload)
+
+    def request(
+        self,
+        method: str,
+        params: dict[str, Any] | None = None,
+        *,
+        timeout: float = 30.0,
+        ensure: bool = True,
+    ) -> Any:
+        if ensure:
+            self.ensure_started()
+        with self._lock:
+            self._next_id += 1
+            req_id = self._next_id
+            waiter: dict[str, Any] = {"event": threading.Event(), "response": None, "error": None}
+            self._pending[req_id] = waiter
+
+        payload: dict[str, Any] = {"method": method, "id": req_id}
+        if params is not None:
+            payload["params"] = params
+        try:
+            self._write_json(payload)
+        except Exception:
+            with self._lock:
+                self._pending.pop(req_id, None)
+            raise
+
+        if not waiter["event"].wait(timeout=timeout):
+            with self._lock:
+                self._pending.pop(req_id, None)
+            raise TimeoutError(f"codex app-server request {method!r} timed out after {timeout}s")
+
+        if waiter["error"] is not None:
+            raise RuntimeError(str(waiter["error"]))
+        resp = waiter["response"] or {}
+        if "error" in resp and resp["error"] is not None:
+            raise RuntimeError(f"app-server error for {method}: {json.dumps(resp['error'], ensure_ascii=False)}")
+        return resp.get("result")
+
+    def respond_server_request(self, request_id: int | str, result: dict[str, Any]) -> dict[str, Any]:
+        self.ensure_started()
+        with self._event_cond:
+            pending = self._pending_server_requests.get(str(request_id))
+            raw_id = pending["requestId"] if pending else request_id
+        self._write_json({"id": raw_id, "result": result})
+        with self._event_cond:
+            self._pending_server_requests.pop(str(request_id), None)
+        return {"ok": True, "requestId": raw_id, "result": result}
+
+    def current_seq(self) -> int:
+        with self._event_cond:
+            return self._seq
+
+    def read_events(
+        self,
+        *,
+        cursor: int = 0,
+        thread_id: str | None = None,
+        wait_ms: int = 0,
+        wait_for_turn_end: bool = False,
+        target_turn_id: str | None = None,
+        aggregate_deltas: bool = True,
+        max_events: int = 200,
+    ) -> dict[str, Any]:
+        deadline = time.monotonic() + max(0, min(wait_ms, 120_000)) / 1000.0
+        with self._event_cond:
+            while True:
+                matched = [
+                    ev
+                    for ev in self._events
+                    if ev["seq"] > cursor and (thread_id is None or ev.get("threadId") == thread_id)
+                ]
+                has_terminal = any(
+                    (
+                        ev["method"] in ("turn/completed", "error", "bridge/disconnected")
+                        and (target_turn_id is None or ev.get("turnId") == target_turn_id or ev["method"] != "turn/completed")
+                    )
+                    or ev["kind"] == "server_request"
+                    for ev in matched
+                )
+                if wait_for_turn_end:
+                    if has_terminal:
+                        break
+                elif matched:
+                    break
+
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                self._event_cond.wait(timeout=remaining)
+
+            next_cursor = matched[-1]["seq"] if matched else max(cursor, self._seq)
+            if len(matched) > max_events:
+                matched = matched[-max_events:]
+            pending_reqs = [
+                req
+                for req in self._pending_server_requests.values()
+                if thread_id is None or req.get("threadId") == thread_id
+            ]
+            active_turn = self._active_turns.get(thread_id) if thread_id else None
+            active_started_ms = (
+                int((self._live_stream_stats.get(active_turn) or {}).get("started_wall_ms") or 0)
+                if active_turn
+                else 0
+            )
+            all_active_turns = dict(self._active_turns)
+            last_active_tid = self._last_active_thread_id
+            last_activity_seq = self._last_activity_seq
+
+        if thread_id:
+            if active_turn:
+                db_start = self.telemetry.get_turn_start_ms(thread_id, active_turn)
+                if db_start > 0 and (active_started_ms <= 0 or db_start < active_started_ms):
+                    active_started_ms = db_start
+            else:
+                ext = self.telemetry.get_external_active_turn(thread_id)
+                if ext:
+                    active_turn = str(ext["turnId"])
+                    active_started_ms = int(ext.get("startedAtMs") or 0)
+                    all_active_turns[thread_id] = active_turn
+
+        events_out = _aggregate_delta_events(matched) if aggregate_deltas else matched
+        agent_text = "".join(
+            ev["params"].get("delta", "")
+            for ev in events_out
+            if ev.get("method") == "item/agentMessage/delta" and isinstance(ev.get("params"), dict)
+        )
+        command_output = "".join(
+            ev["params"].get("delta", "")
+            for ev in events_out
+            if ev.get("method") == "item/commandExecution/outputDelta" and isinstance(ev.get("params"), dict)
+        )
+        return {
+            "cursor": cursor,
+            "nextCursor": next_cursor,
+            "activeTurnId": active_turn,
+            "activeTurnStartedAtMs": active_started_ms or None,
+            "allActiveTurns": all_active_turns,
+            "lastActiveThreadId": last_active_tid,
+            "lastActivitySeq": last_activity_seq,
+            "pendingApprovalRequests": pending_reqs,
+            "agentText": agent_text,
+            "commandOutput": command_output,
+            "eventCount": len(events_out),
+            "events": events_out,
+        }
+
+
+DELTA_METHODS = {
+    "item/agentMessage/delta",
+    "item/commandExecution/outputDelta",
+    "item/fileChange/outputDelta",
+    "item/reasoning/summaryTextDelta",
+    "item/reasoning/textDelta",
+    "item/plan/delta",
+}
+
+
+def _aggregate_delta_events(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Coalesce adjacent delta notifications sharing the same method/thread/turn/item."""
+    result: list[dict[str, Any]] = []
+    for ev in events:
+        method = ev.get("method")
+        params = ev.get("params")
+        if (
+            method in DELTA_METHODS
+            and isinstance(params, dict)
+            and isinstance(params.get("delta"), str)
+            and result
+        ):
+            prev = result[-1]
+            prev_params = prev.get("params")
+            if (
+                prev.get("method") == method
+                and prev.get("threadId") == ev.get("threadId")
+                and prev.get("turnId") == ev.get("turnId")
+                and isinstance(prev_params, dict)
+                and prev_params.get("itemId") == params.get("itemId")
+            ):
+                merged = dict(prev)
+                merged_params = dict(prev_params)
+                merged_params["delta"] = prev_params.get("delta", "") + params["delta"]
+                merged["params"] = merged_params
+                merged["seq"] = ev["seq"]
+                merged["ts"] = ev["ts"]
+                result[-1] = merged
+                continue
+        result.append(ev)
+    return result
+
+
+def _summarize_rollout_entry(line_no: int, raw: str) -> dict[str, Any]:
+    try:
+        obj = json.loads(raw)
+    except json.JSONDecodeError:
+        return {"line": line_no, "raw": raw[:500]}
+
+    entry_type = obj.get("type")
+    payload = obj.get("payload") if isinstance(obj.get("payload"), dict) else {}
+    summary: dict[str, Any] = {
+        "line": line_no,
+        "timestamp": obj.get("timestamp"),
+        "type": entry_type,
+    }
+    if entry_type == "response_item":
+        summary["itemType"] = payload.get("type")
+        summary["role"] = payload.get("role")
+        content = payload.get("content")
+        if isinstance(content, list):
+            texts = [
+                c.get("text", "")
+                for c in content
+                if isinstance(c, dict) and isinstance(c.get("text"), str)
+            ]
+            if texts:
+                summary["text"] = "\n".join(texts)
+        for key in ("name", "call_id", "arguments", "output"):
+            if key in payload:
+                val = payload[key]
+                summary[key] = val[:1500] if isinstance(val, str) and len(val) > 1500 else val
+    elif entry_type == "event_msg":
+        summary["eventType"] = payload.get("type")
+        for key in ("message", "text", "delta", "reason"):
+            if key in payload:
+                summary[key] = payload[key]
+    elif entry_type == "session_meta":
+        summary["id"] = payload.get("id")
+        summary["cwd"] = payload.get("cwd")
+        summary["source"] = payload.get("source")
+    else:
+        summary["payloadKeys"] = list(payload.keys())[:10]
+    return summary
+
+
+def tail_rollout(thread_id: str | None = None, from_line: int | None = None, limit: int = 30) -> dict[str, Any]:
+    """Read recent records from a Codex Desktop/CLI rollout JSONL file."""
+    sessions_dir = CODEX_HOME / "sessions"
+    if not sessions_dir.is_dir():
+        raise FileNotFoundError(f"Sessions directory not found: {sessions_dir}")
+
+    pattern = f"*{thread_id}.jsonl" if thread_id else "rollout-*.jsonl"
+    candidates = sorted(
+        sessions_dir.rglob(pattern),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    if not candidates:
+        raise FileNotFoundError(f"No rollout file matching {pattern} under {sessions_dir}")
+
+    target = candidates[0]
+    with target.open("r", encoding="utf-8", errors="replace") as fh:
+        lines = fh.readlines()
+
+    total = len(lines)
+    if from_line is not None and from_line >= 0:
+        start = min(from_line, total)
+        end = min(total, start + max(1, min(limit, 200)))
+    else:
+        count = max(1, min(limit, 200))
+        start = max(0, total - count)
+        end = total
+
+    items = [_summarize_rollout_entry(idx + 1, lines[idx].rstrip("\r\n")) for idx in range(start, end)]
+    session_meta: dict[str, Any] = {}
+    for raw_head in lines[:10]:
+        try:
+            head_obj = json.loads(raw_head)
+            if head_obj.get("type") == "session_meta" and isinstance(head_obj.get("payload"), dict):
+                session_meta = head_obj["payload"]
+                break
+        except json.JSONDecodeError:
+            continue
+    return {
+        "file": str(target),
+        "totalLines": total,
+        "nextLine": end,
+        "sessionMeta": {
+            "id": session_meta.get("id"),
+            "originator": session_meta.get("originator"),
+            "source": session_meta.get("source"),
+            "model": session_meta.get("model"),
+        },
+        "items": items,
+    }
+
+
+def load_monitor_html() -> str:
+    """Read the self-contained MCP App HTML bundle from CODEX_APP_HTML or sibling monitor.html."""
+    html_path = Path(os.environ.get("CODEX_APP_HTML", DEFAULT_MONITOR_HTML))
+    if not html_path.is_file():
+        raise FileNotFoundError(f"MCP App HTML bundle not found: {html_path}")
+    return html_path.read_text(encoding="utf-8")
+
+
+IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}
+
+
+def _normalize_local_path(raw_path: str) -> Path:
+    clean = str(raw_path or "").strip()
+    if clean.startswith("<") and clean.endswith(">"):
+        clean = clean[1:-1].strip()
+    if clean.lower().startswith("file:///"):
+        clean = unquote(clean[8:])
+    elif clean.lower().startswith("file://"):
+        clean = unquote(clean[7:])
+    if len(clean) >= 3 and clean[0] == "/" and clean[2] == ":":
+        clean = clean[1:]
+    # Strip optional #L10-L20 line anchor suffix
+    if "#" in clean and not Path(clean).exists():
+        base_part = clean.split("#", 1)[0]
+        if base_part:
+            clean = base_part
+    if not clean:
+        raise ValueError("Path is empty")
+    return Path(clean)
+
+
+def read_local_text_file(raw_path: str, max_bytes: int = 240_000) -> dict[str, Any]:
+    """Read a local text/markdown/code file for in-app preview modal."""
+    p = _normalize_local_path(raw_path)
+    if not p.exists():
+        raise FileNotFoundError(f"找不到文件: {p}")
+    if p.is_dir():
+        entries = [
+            {"name": c.name, "type": "dir" if c.is_dir() else "file", "size": c.stat().st_size if c.is_file() else 0}
+            for c in sorted(p.iterdir(), key=lambda x: (not x.is_dir(), x.name.lower()))[:200]
+        ]
+        listing = "\n".join(
+            f"- {'📁 ' if e['type'] == 'dir' else '📄 '}`{e['name']}`"
+            + (f" ({e['size']:,} B)" if e["type"] == "file" else "")
+            for e in entries
+        )
+        return {
+            "ok": True,
+            "path": str(p),
+            "name": p.name or str(p),
+            "ext": "",
+            "isDir": True,
+            "isMarkdown": True,
+            "sizeBytes": len(entries),
+            "truncated": False,
+            "content": f"### 目录列表：`{p}`\n\n{listing or '(空目录)'}",
+        }
+    cap = max(4096, min(int(max_bytes or 240_000), 600_000))
+    size_bytes = p.stat().st_size
+    with p.open("rb") as fh:
+        raw = fh.read(cap + 1)
+    truncated = len(raw) > cap
+    if truncated:
+        raw = raw[:cap]
+    if b"\x00" in raw[:4096]:
+        raise ValueError(f"二进制文件 ({p.name}, {size_bytes // 1024} KB)，请点击「系统打开」查看。")
+    text = raw.decode("utf-8", errors="replace")
+    ext = p.suffix.lower()
+    return {
+        "ok": True,
+        "path": str(p),
+        "name": p.name,
+        "ext": ext,
+        "isDir": False,
+        "isMarkdown": ext in (".md", ".markdown", ".mdx"),
+        "sizeBytes": size_bytes,
+        "truncated": truncated,
+        "content": text,
+    }
+
+
+def open_local_path_os(raw_path: str) -> dict[str, Any]:
+    """Open a local file or directory with the OS default application (Windows os.startfile)."""
+    p = _normalize_local_path(raw_path)
+    if not p.exists():
+        raise FileNotFoundError(f"找不到路径: {p}")
+    if os.name == "nt" and hasattr(os, "startfile"):
+        os.startfile(str(p))  # type: ignore[attr-defined]
+        return {"ok": True, "path": str(p)}
+    raise RuntimeError("System open is only supported on Windows.")
+
+
+def read_local_image_data_url(raw_path: str, max_width: int = 1600) -> dict[str, Any]:
+    """Read a local image file and return a compact base64 data URL for inline MCP App preview."""
+    p = _normalize_local_path(raw_path)
+    if not p.is_file():
+        raise FileNotFoundError(f"找不到图片文件: {p}")
+    ext = p.suffix.lower()
+    if ext not in IMAGE_EXTS:
+        raise ValueError(f"不支持的图片格式: {ext or '(none)'}")
+
+    raw_bytes = p.read_bytes()
+    orig_size = len(raw_bytes)
+    width = 0
+    height = 0
+    out_bytes = raw_bytes
+    mime = mimetypes.guess_type(str(p))[0] or "image/png"
+    max_w = max(320, min(int(max_width or 1600), 3200))
+
+    try:
+        from PIL import Image  # type: ignore
+
+        with Image.open(io.BytesIO(raw_bytes)) as img:
+            width, height = img.size
+            need_resize = width > max_w
+            need_compress = orig_size > 480_000 and ext != ".gif"
+            if need_resize or need_compress:
+                work = img
+                if need_resize:
+                    new_h = max(1, int(round(height * (max_w / float(width)))))
+                    work = img.resize((max_w, new_h), Image.Resampling.LANCZOS)
+                buf = io.BytesIO()
+                if work.mode in ("RGBA", "LA", "P"):
+                    work.save(buf, format="WEBP", quality=86, method=4)
+                    mime = "image/webp"
+                else:
+                    work.convert("RGB").save(buf, format="JPEG", quality=88, optimize=True)
+                    mime = "image/jpeg"
+                compressed = buf.getvalue()
+                if len(compressed) < orig_size or need_resize:
+                    out_bytes = compressed
+    except Exception:
+        if orig_size > 8 * 1024 * 1024:
+            raise ValueError(f"图片过大 ({orig_size // 1024} KB)，请点击「原文件」直接打开。")
+
+    b64 = base64.b64encode(out_bytes).decode("ascii")
+    return {
+        "ok": True,
+        "path": str(p),
+        "name": p.name,
+        "width": width,
+        "height": height,
+        "sizeBytes": orig_size,
+        "encodedBytes": len(out_bytes),
+        "dataUrl": f"data:{mime};base64,{b64}",
+    }
+
+
+RESOURCES: list[dict[str, Any]] = [
+    {
+        "uri": MONITOR_APP_URI,
+        "name": "多端协同台",
+        "description": "多端协同监控与指令台（Antigravity + Claude Desktop + Codex）。",
+        "mimeType": MONITOR_MIME_TYPE,
+        "_meta": {"ui": {"prefersBorder": False}},
+    }
+]
+
+
+TOOLS: list[dict[str, Any]] = [
+    {
+        "name": "codex_open_monitor",
+        "title": "多端协同台",
+        "description": "打开多端协同台面板（Antigravity + Claude + Codex 实时对话、模型选择、审批与 Token 用量监控）。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "threadId": {"type": "string", "description": "Optional Codex threadId to focus on."},
+            },
+        },
+        "_meta": {
+            "ui": {"resourceUri": MONITOR_APP_URI},
+            "com.google.antigravity/ui": {
+                "entrypoints": [
+                    {"type": "aux_pane", "title": "多端协同台"},
+                    {"type": "global", "title": "多端协同台"},
+                ]
+            },
+        },
+    },
+    {
+        "name": "codex_ui_snapshot",
+        "description": "Fetch initial threads, recent turn history, and buffered events for the Codex Monitor MCP App.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "threadId": {"type": "string"},
+                "roomId": {"type": "string"},
+                "cursor": {"type": "integer", "minimum": 0, "default": 0},
+                "turnLimit": {"type": "integer", "minimum": 1, "maximum": 30, "default": 8},
+            },
+        },
+        "_meta": {"ui": {"visibility": ["app"]}},
+    },
+    {
+        "name": "codex_read_local_image",
+        "description": "Read a local workspace image file as a base64 data URL for inline expansion inside the MCP App.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "maxWidth": {"type": "integer", "minimum": 320, "maximum": 3200, "default": 1600},
+            },
+            "required": ["path"],
+        },
+        "_meta": {"ui": {"visibility": ["app"]}},
+    },
+    {
+        "name": "codex_read_local_file",
+        "description": "Read a local Markdown/text/code file or directory listing for the built-in MCP App viewer modal.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "maxBytes": {"type": "integer", "minimum": 4096, "maximum": 600000, "default": 240000},
+            },
+            "required": ["path"],
+        },
+        "_meta": {"ui": {"visibility": ["app"]}},
+    },
+    {
+        "name": "codex_open_local_path",
+        "description": "Open a local file or folder with the OS default application when the user clicks System Open in the MCP App.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+            },
+            "required": ["path"],
+        },
+        "_meta": {"ui": {"visibility": ["app"]}},
+    },
+    {
+        "name": "codex_thread_history",
+        "description": "Read historical turns and messages for a Codex thread using thread/turns/list.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "threadId": {"type": "string"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 30, "default": 10},
+            },
+            "required": ["threadId"],
+        },
+    },
+    {
+        "name": "codex_thread_list",
+        "description": "List local Codex threads/sessions (including Desktop and CLI history).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 25},
+                "cursor": {"type": "string"},
+                "sortKey": {"type": "string", "enum": ["created_at", "updated_at"], "default": "updated_at"},
+            },
+        },
+    },
+    {
+        "name": "codex_thread_start",
+        "description": "Start a new Codex thread via app-server and return its thread metadata.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "cwd": {"type": "string", "description": "Working directory for the thread."},
+                "model": {"type": "string", "description": "Optional model override."},
+                "approvalPolicy": {
+                    "type": "string",
+                    "enum": ["untrusted", "on-request", "never"],
+                    "default": "on-request",
+                },
+                "sandbox": {
+                    "type": "string",
+                    "enum": ["read-only", "workspace-write", "danger-full-access"],
+                    "default": "workspace-write",
+                },
+                "developerInstructions": {"type": "string"},
+                "ephemeral": {"type": "boolean", "default": False},
+            },
+        },
+    },
+    {
+        "name": "codex_thread_resume",
+        "description": "Resume/attach to an existing Codex thread by threadId and hydrate recent history.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "threadId": {"type": "string"},
+                "cwd": {"type": "string"},
+                "approvalPolicy": {"type": "string", "enum": ["untrusted", "on-request", "never"]},
+                "sandbox": {"type": "string", "enum": ["read-only", "workspace-write", "danger-full-access"]},
+            },
+            "required": ["threadId"],
+        },
+    },
+    {
+        "name": "codex_send_turn",
+        "description": "Send a text prompt to a thread (turn/start). Optionally wait up to wait_ms to collect streaming output.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "threadId": {"type": "string"},
+                "text": {"type": "string", "description": "Prompt text to send into the Codex conversation."},
+                "cwd": {"type": "string"},
+                "model": {"type": "string"},
+                "effort": {"type": "string", "enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]},
+                "sender": {
+                    "type": "string",
+                    "enum": ["antigravity", "panel"],
+                    "default": "antigravity",
+                    "description": "Origin tag for UI attribution.",
+                },
+                "wait_ms": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 120000,
+                    "default": 15000,
+                    "description": "Wait up to this many ms for turn completion or approval request; 0 returns immediately with cursor.",
+                },
+            },
+            "required": ["threadId", "text"],
+        },
+    },
+    {
+        "name": "codex_steer_turn",
+        "description": "Steer an active running turn by injecting follow-up text mid-flight (turn/steer).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "threadId": {"type": "string"},
+                "expectedTurnId": {"type": "string"},
+                "text": {"type": "string"},
+                "sender": {"type": "string", "enum": ["antigravity", "panel"], "default": "antigravity"},
+            },
+            "required": ["threadId", "expectedTurnId", "text"],
+        },
+    },
+    {
+        "name": "codex_interrupt_turn",
+        "description": "Interrupt an active turn (turn/interrupt).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "threadId": {"type": "string"},
+                "turnId": {"type": "string"},
+            },
+            "required": ["threadId", "turnId"],
+        },
+    },
+    {
+        "name": "codex_read_events",
+        "description": "Read real-time streaming deltas, tool outputs, turn completion, and pending approval requests since cursor.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "cursor": {"type": "integer", "minimum": 0, "default": 0},
+                "threadId": {"type": "string"},
+                "wait_ms": {"type": "integer", "minimum": 0, "maximum": 120000, "default": 0},
+                "wait_for_turn_end": {"type": "boolean", "default": False},
+                "aggregate_deltas": {"type": "boolean", "default": True},
+                "max_events": {"type": "integer", "minimum": 1, "maximum": 500, "default": 200},
+            },
+        },
+    },
+    {
+        "name": "codex_respond_approval",
+        "description": "Respond to a pending server approval request (command execution, file change, or requestUserInput).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "requestId": {"type": ["integer", "string"]},
+                "decision": {
+                    "type": "string",
+                    "enum": ["accept", "acceptForSession", "decline", "cancel"],
+                    "description": "Used for commandExecution / fileChange approval requests.",
+                },
+                "answers": {
+                    "type": "object",
+                    "description": "Optional question-id -> {answers: [...]} map for item/tool/requestUserInput.",
+                },
+            },
+            "required": ["requestId"],
+        },
+    },
+    {
+        "name": "codex_tail_rollout",
+        "description": "Read recent messages/events directly from a Codex Desktop/CLI rollout-*.jsonl file on disk.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "threadId": {"type": "string", "description": "Optional thread UUID suffix; defaults to latest modified rollout file."},
+                "from_line": {"type": "integer", "minimum": 0, "description": "0-based line offset; omit to tail latest entries."},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 30},
+            },
+        },
+    },
+    {
+        "name": "collab_assign_task",
+        "description": "Assign a task to embedded Antigravity Commander, Claude Desktop (via local collab-hub MCP), or Codex (via app-server) inside the shared multi-agent room.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "target": {
+                    "type": "string",
+                    "enum": ["antigravity", "claude", "codex"],
+                    "description": "Which agent should handle this task.",
+                },
+                "prompt": {"type": "string", "description": "Task requirements or instructions."},
+                "roomId": {"type": "string", "default": DEFAULT_ROOM_ID},
+                "cwd": {"type": "string", "description": "Workspace directory, e.g. D:\\Projects\\my-app."},
+                "contextFiles": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional file paths to preload as read-only context for Claude.",
+                },
+                "kind": {"type": "string", "enum": ["orchestrate", "plan", "review", "implement", "custom"], "default": "plan"},
+                "pipelineMode": {"type": "string", "enum": ["free", "plan_then_exec", "auto_relay"]},
+                "model": {"type": "string", "description": "Optional model override."},
+                "effort": {"type": "string", "enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]},
+                "wakeClaude": {"type": "boolean", "description": "If target is claude and Claude is not in standby loop, gently paste a trigger into the already-open Claude window."},
+                "sender": {"type": "string", "enum": ["antigravity", "panel"], "default": "antigravity"},
+                "wait_ms": {"type": "integer", "minimum": 0, "maximum": 120000, "default": 0},
+            },
+            "required": ["target", "prompt"],
+        },
+    },
+    {
+        "name": "director_get_team_state",
+        "description": "For the embedded Antigravity Commander: inspect collaboration room settings, Claude/Codex online health, recent tasks, and recent messages.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "roomId": {"type": "string", "default": DEFAULT_ROOM_ID},
+                "msgLimit": {"type": "integer", "minimum": 1, "maximum": 60, "default": 20},
+            },
+        },
+    },
+    {
+        "name": "director_dispatch_task",
+        "description": "For the embedded Antigravity Commander: dispatch a task to Claude (planning) or Codex (implementation/verification), respecting room orchestrateMode (auto_orchestrate vs confirm_before_dispatch) and optionally waiting for the finished output.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "roomId": {"type": "string", "default": DEFAULT_ROOM_ID},
+                "target": {"type": "string", "enum": ["claude", "codex"], "description": "Subordinate AI to command."},
+                "prompt": {"type": "string", "description": "Concrete instructions, acceptance criteria, or planning brief."},
+                "kind": {"type": "string", "enum": ["plan", "review", "implement", "custom"], "default": "implement"},
+                "contextFiles": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional file paths for Claude to read.",
+                },
+                "wait": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Default false (Swarm zero-poll sleep: return immediately and end your turn to sleep at 0 quota; host auto-wakes you with @Antigravity when done). Only set true for very short blocking steps.",
+                },
+                "timeoutSec": {"type": "integer", "minimum": 10, "maximum": 1800, "default": 600},
+            },
+            "required": ["target", "prompt"],
+        },
+    },
+    {
+        "name": "collab_approve_dispatch",
+        "description": "Approve an Antigravity Commander confirm_before_dispatch task card and immediately dispatch it to Claude or Codex.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "taskId": {"type": "string"},
+                "extraNote": {"type": "string", "default": ""},
+            },
+            "required": ["taskId"],
+        },
+    },
+    {
+        "name": "collab_approve_handoff",
+        "description": "Approve a completed Claude plan task and dispatch it to Codex for implementation.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "taskId": {"type": "string"},
+                "extraNote": {"type": "string", "default": ""},
+            },
+            "required": ["taskId"],
+        },
+    },
+    {
+        "name": "collab_set_pipeline",
+        "description": "Update collaboration room settings, create a new collab room (with optional Antigravity/Codex/Claude sync), control Antigravity session/interrupt, or trigger Claude window focus / new chat.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": [
+                        "update",
+                        "create_room",
+                        "focus_claude",
+                        "new_claude_chat",
+                        "set_claude_model",
+                        "set_codex_permissions",
+                        "new_ag_session",
+                        "interrupt_ag",
+                        "resume_relay",
+                        "set_tab_open",
+                        "open_thread_as_room",
+                        "rename_room",
+                        "clear_room_messages",
+                        "delete_room",
+                    ],
+                    "default": "update",
+                },
+                "roomId": {"type": "string", "default": DEFAULT_ROOM_ID},
+                "roomName": {"type": "string"},
+                "threadId": {"type": "string"},
+                "wakeId": {"type": "string"},
+                "tabOpen": {"type": "boolean"},
+                "autoMentionAgOnCodexDone": {"type": "boolean"},
+                "maxRelayHops": {"type": "integer", "minimum": 0},
+                "newAgSession": {"type": "boolean", "default": True},
+                "newCodexThread": {"type": "boolean", "default": True},
+                "newClaudeChat": {"type": "boolean", "default": True},
+                "syncClaudeWindow": {"type": "boolean", "default": False},
+                "pipelineMode": {"type": "string", "enum": ["free", "plan_then_exec", "auto_relay"]},
+                "defaultTarget": {"type": "string", "enum": ["antigravity", "claude", "codex"]},
+                "agModel": {"type": "string"},
+                "agEffort": {"type": "string", "enum": ["", "low", "medium", "high", "xhigh", "max"]},
+                "agConversationId": {"type": "string"},
+                "agOrchestrateMode": {"type": "string", "enum": ["auto_orchestrate", "confirm_before_dispatch"]},
+                "agPermMode": {"type": "string", "enum": ["readonly_commander", "full_access"]},
+                "codexModel": {"type": "string"},
+                "codexEffort": {"type": "string", "enum": ["", "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]},
+                "codexApprovalPolicy": {"type": "string", "enum": ["", "never", "on-request", "untrusted", "on-failure"]},
+                "codexSandbox": {"type": "string", "enum": ["", "danger-full-access", "workspace-write", "read-only"]},
+                "claudeModel": {"type": "string"},
+                "claudeEffort": {"type": "string"},
+                "wakeMode": {"type": "string", "enum": ["auto", "manual"]},
+                "viewMode": {"type": "string", "enum": ["collab", "bridge", "rollout"]},
+                "timeZoneMode": {"type": "string", "enum": ["utc8", "local"]},
+                "cwd": {"type": "string"},
+                "codexThreadId": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "collab_read_room",
+        "description": "Read the unified 4-party collaboration room (messages, tasks, Claude standby state, and live Codex streaming events).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "roomId": {"type": "string", "default": DEFAULT_ROOM_ID},
+                "afterSeq": {"type": "integer", "minimum": 0, "default": 0},
+                "codexCursor": {"type": "integer", "minimum": 0, "default": 0},
+            },
+        },
+    },
+    {
+        "name": "collab_read_multi_rooms",
+        "description": "Batch-read multiple open split-pane collaboration rooms in one RPC for multi-pane live monitoring.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "roomIds": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                },
+                "afterSeqs": {
+                    "type": "object",
+                    "description": "Map of roomId -> last seen message seq.",
+                },
+                "codexCursor": {"type": "integer", "minimum": 0, "default": 0},
+            },
+            "required": ["roomIds"],
+        },
+        "_meta": {"ui": {"visibility": ["app"]}},
+    },
+]
+
+
+def _check_service_tier(args: dict[str, Any]) -> None:
+    for key in ("serviceTier", "serviceTierForTurn"):
+        val = args.get(key)
+        if isinstance(val, str) and val.strip().lower() in DISALLOWED_SERVICE_TIERS:
+            raise ValueError(f"Parameter {key}={val!r} is forbidden by user policy.")
+
+
+def _resolve_thread_meta(bridge: AppServerBridge, thread_id: str, threads: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    if threads:
+        for t in threads:
+            if isinstance(t, dict) and t.get("id") == thread_id:
+                return t
+    try:
+        res = bridge.request("thread/read", {"threadId": thread_id, "includeTurns": False})
+        if isinstance(res, dict) and isinstance(res.get("thread"), dict):
+            return res["thread"]
+    except Exception:
+        pass
+    return {}
+
+
+def _fetch_history_items(
+    bridge: AppServerBridge,
+    thread_id: str,
+    limit: int = 8,
+    max_items: int = 200,
+    thread_meta: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    if not thread_id:
+        return []
+    try:
+        meta = thread_meta if thread_meta is not None else _resolve_thread_meta(bridge, thread_id)
+        res = bridge.request(
+            "thread/turns/list",
+            {
+                "threadId": thread_id,
+                "limit": max(1, min(limit, 30)),
+                "sortDirection": "desc",
+                "itemsView": "full",
+            },
+        )
+        raw_turns = res.get("data", []) if isinstance(res, dict) else []
+        # sortDirection="desc" returns newest first; reverse for chronological display.
+        turns_chrono = list(reversed(raw_turns))
+        turns_usage = bridge.telemetry.get_turns_usage(thread_id, turns_chrono)
+        items = normalize_turn_items(
+            turns_chrono,
+            thread_meta=meta,
+            turn_senders=bridge.get_turn_senders(),
+            turns_usage=turns_usage,
+        )
+        if len(items) > max_items:
+            excess = len(items) - max_items
+            drop_indices: set[int] = set()
+            for idx, it in enumerate(items):
+                if excess <= 0:
+                    break
+                if it.get("kind") in ("tool", "reasoning"):
+                    drop_indices.add(idx)
+                    excess -= 1
+            items = [it for idx, it in enumerate(items) if idx not in drop_indices]
+            if len(items) > max_items:
+                items = items[-max_items:]
+        return items
+    except Exception as exc:
+        log_err(f"History fetch failed for {thread_id}: {exc}")
+        return []
+
+
+def _build_collab_room_state(
+    bridge: AppServerBridge,
+    room_id: str = DEFAULT_ROOM_ID,
+    after_seq: int = 0,
+    codex_cursor: int = 0,
+    msg_limit: int = 80,
+) -> dict[str, Any]:
+    bridge.mark_ui_host()
+    room = bridge.hub.get_or_create_room(room_id)
+    standing_by = bridge.hub.is_claude_standing_by(room_id)
+    messages = bridge.hub.read_messages(room_id, after_seq=after_seq, limit=msg_limit)
+    tasks = bridge.hub.list_recent_tasks(room_id, limit=15)
+    codex_tid = room.get("codexThreadId") or None
+    codex_events = bridge.read_events(
+        cursor=codex_cursor,
+        thread_id=codex_tid,
+        wait_ms=0,
+        aggregate_deltas=True,
+        max_events=120,
+    )
+    tz_mode = str(room.get("timeZoneMode") or "utc8")
+    return {
+        "room": room,
+        "rooms": bridge.hub.list_rooms(),
+        "roomStatuses": bridge.get_rooms_live_status(),
+        "agSessions": bridge.hub.list_ag_sessions(limit=25),
+        "claudeStandingBy": standing_by,
+        "health": {
+            "antigravity": bridge.agy.get_health(room_id),
+            "claude": bridge.get_claude_health(room_id),
+            "codex": bridge.get_codex_health(),
+        },
+        "threadPermissions": bridge.get_thread_permissions(codex_tid, room),
+        "telemetry": bridge.get_telemetry_summary(codex_tid, room_id, tz_mode=tz_mode),
+        "taskTokenMap": bridge.hub.get_task_token_map(room_id),
+        "messages": messages,
+        "tasks": tasks,
+        "codexEvents": codex_events,
+        "agEvents": bridge.agy.get_live_state(room_id),
+    }
+
+
+def _norm_cwd(path_str: str | None) -> str:
+    return (path_str or "").strip().replace("/", "\\").rstrip("\\").lower()
+
+
+def _build_snapshot(
+    bridge: AppServerBridge,
+    thread_id: str | None = None,
+    room_id: str | None = None,
+    cursor: int = 0,
+    turn_limit: int = 8,
+    max_items: int = 200,
+) -> dict[str, Any]:
+    bridge.mark_ui_host()
+    thread_res = bridge.request("thread/list", {"limit": 25, "sortKey": "updated_at"})
+    threads = thread_res.get("data", []) if isinstance(thread_res, dict) else []
+
+    active_room_id = (room_id or DEFAULT_ROOM_ID).strip() or DEFAULT_ROOM_ID
+    room = bridge.hub.get_or_create_room(active_room_id)
+    if not room.get("codexThreadId") and threads and active_room_id == DEFAULT_ROOM_ID:
+        room_cwd_norm = _norm_cwd(room.get("cwd"))
+        matched = next(
+            (t for t in threads if isinstance(t, dict) and room_cwd_norm and _norm_cwd(t.get("cwd")) == room_cwd_norm),
+            None,
+        )
+        chosen = matched or threads[0]
+        if isinstance(chosen, dict) and chosen.get("id"):
+            room = bridge.hub.update_room(active_room_id, codexThreadId=str(chosen["id"]))
+
+    selected = (
+        thread_id
+        or str(room.get("codexThreadId") or "")
+        or bridge.get_last_active_thread_id()
+        or (threads[0].get("id") if threads else "")
+    )
+    thread_meta = _resolve_thread_meta(bridge, selected, threads=threads) if selected else {}
+    history_items = (
+        _fetch_history_items(bridge, selected, limit=turn_limit, max_items=max_items, thread_meta=thread_meta)
+        if selected
+        else []
+    )
+    events = bridge.read_events(
+        cursor=cursor,
+        thread_id=selected or None,
+        wait_ms=0,
+        aggregate_deltas=True,
+        max_events=200,
+    )
+    collab = _build_collab_room_state(bridge, active_room_id, after_seq=0, codex_cursor=cursor, msg_limit=50)
+    tz_mode = str(room.get("timeZoneMode") or "utc8")
+    telemetry = collab.get("telemetry") or bridge.get_telemetry_summary(selected, active_room_id, tz_mode=tz_mode)
+    if selected and selected != room.get("codexThreadId"):
+        telemetry = bridge.get_telemetry_summary(selected, active_room_id, tz_mode=tz_mode)
+    return {
+        "selectedThreadId": selected,
+        "threadMeta": thread_meta,
+        "threadPermissions": bridge.get_thread_permissions(selected, room),
+        "threads": threads,
+        "historyItems": history_items,
+        "events": events,
+        "collab": collab,
+        "rooms": collab.get("rooms") or [],
+        "roomStatuses": collab.get("roomStatuses") or {},
+        "agSessions": collab.get("agSessions") or [],
+        "health": collab.get("health") or {},
+        "telemetry": telemetry,
+        "models": bridge.list_available_models(),
+        "agModels": list_agy_models(),
+        "configDefaults": read_codex_config_defaults(),
+    }
+
+
+def dispatch_tool(bridge: AppServerBridge, name: str, args: dict[str, Any]) -> Any:
+    _check_service_tier(args)
+
+    if name == "codex_open_monitor":
+        return _build_snapshot(
+            bridge,
+            thread_id=args.get("threadId"),
+            room_id=args.get("roomId"),
+            cursor=int(args.get("cursor", 0)),
+            turn_limit=int(args.get("turnLimit", 6)),
+            max_items=150,
+        )
+
+    if name == "codex_ui_snapshot":
+        return _build_snapshot(
+            bridge,
+            thread_id=args.get("threadId"),
+            room_id=args.get("roomId"),
+            cursor=int(args.get("cursor", 0)),
+            turn_limit=int(args.get("turnLimit", 8)),
+            max_items=200,
+        )
+
+    if name == "codex_read_local_image":
+        return read_local_image_data_url(
+            str(args.get("path") or ""),
+            max_width=int(args.get("maxWidth", 1600)),
+        )
+
+    if name == "codex_read_local_file":
+        return read_local_text_file(
+            str(args.get("path") or ""),
+            max_bytes=int(args.get("maxBytes", 240_000)),
+        )
+
+    if name == "codex_open_local_path":
+        return open_local_path_os(str(args.get("path") or ""))
+
+    if name == "codex_thread_history":
+        thread_id = args["threadId"]
+        meta = _resolve_thread_meta(bridge, thread_id)
+        items = _fetch_history_items(
+            bridge,
+            thread_id,
+            limit=int(args.get("limit", 8)),
+            max_items=200,
+            thread_meta=meta,
+        )
+        return {
+            "threadId": thread_id,
+            "threadMeta": meta,
+            "threadPermissions": bridge.get_thread_permissions(thread_id),
+            "historyItems": items,
+        }
+
+    if name == "codex_thread_list":
+        params: dict[str, Any] = {
+            "limit": args.get("limit", 25),
+            "sortKey": args.get("sortKey") or "updated_at",
+        }
+        if args.get("cursor"):
+            params["cursor"] = args["cursor"]
+        return bridge.request("thread/list", params)
+
+    if name == "codex_thread_start":
+        params = {
+            k: args[k]
+            for k in ("cwd", "model", "approvalPolicy", "sandbox", "developerInstructions", "ephemeral")
+            if k in args and args[k] is not None
+        }
+        res = bridge.request("thread/start", params)
+        if isinstance(res, dict) and isinstance(res.get("thread"), dict):
+            bridge.note_thread_activity(res["thread"].get("id"))
+        return res
+
+    if name == "codex_thread_resume":
+        params = {
+            k: args[k]
+            for k in ("threadId", "cwd", "approvalPolicy", "sandbox")
+            if k in args and args[k] is not None
+        }
+        res = bridge.request("thread/resume", params)
+        bridge.note_thread_activity(args.get("threadId"))
+        if isinstance(res, dict) and isinstance(res.get("thread"), dict):
+            thread_obj = res["thread"]
+            turns = thread_obj.get("turns") or []
+            recent_turns = turns[-5:]
+            t_usage_map = bridge.telemetry.get_turns_usage(str(args.get("threadId") or ""), recent_turns)
+            res["historyItems"] = normalize_turn_items(
+                recent_turns,
+                thread_meta=thread_obj,
+                turn_senders=bridge.get_turn_senders(),
+                turns_usage=t_usage_map,
+            )[-120:]
+            # Avoid sending huge uncropped turns arrays back over MCP tool result.
+            res["thread"] = {k: v for k, v in thread_obj.items() if k != "turns"}
+            res["threadPermissions"] = bridge.get_thread_permissions(str(args.get("threadId") or ""))
+        return res
+
+    if name == "codex_send_turn":
+        cursor = bridge.current_seq()
+        thread_id = args["threadId"]
+        sender = str(args.get("sender") or "antigravity")
+        bridge.note_thread_activity(thread_id)
+        default_room = bridge.hub.get_or_create_room(DEFAULT_ROOM_ID)
+        params: dict[str, Any] = {
+            "threadId": thread_id,
+            "clientUserMessageId": f"{sender}:{uuid.uuid4().hex[:12]}",
+            "input": [{"type": "text", "text": args["text"], "text_elements": []}],
+        }
+        if args.get("cwd"):
+            params["cwd"] = args["cwd"]
+        eff_model = args.get("model") if args.get("model") else default_room.get("codexModel")
+        eff_effort = args.get("effort") if args.get("effort") else default_room.get("codexEffort")
+        if eff_model:
+            params["model"] = eff_model
+        if eff_effort:
+            params["effort"] = eff_effort
+        if default_room.get("codexApprovalPolicy"):
+            params["approvalPolicy"] = default_room["codexApprovalPolicy"]
+        turn_result = bridge.request("turn/start", params)
+        turn_id = None
+        if isinstance(turn_result, dict) and isinstance(turn_result.get("turn"), dict):
+            turn_id = turn_result["turn"].get("id")
+        bridge.record_turn_sender(turn_id, sender)
+        wait_ms = int(args.get("wait_ms", 15000))
+        if wait_ms <= 0:
+            return {"turn": turn_result, "cursor": cursor}
+        events_bundle = bridge.read_events(
+            cursor=cursor,
+            thread_id=thread_id,
+            wait_ms=wait_ms,
+            wait_for_turn_end=True,
+            target_turn_id=turn_id,
+            aggregate_deltas=True,
+        )
+        return {"turn": turn_result, **events_bundle}
+
+    if name == "codex_steer_turn":
+        thread_id = args["threadId"]
+        sender = str(args.get("sender") or "antigravity")
+        bridge.note_thread_activity(thread_id)
+        params = {
+            "threadId": thread_id,
+            "expectedTurnId": args["expectedTurnId"],
+            "clientUserMessageId": f"{sender}:{uuid.uuid4().hex[:12]}",
+            "input": [{"type": "text", "text": args["text"], "text_elements": []}],
+        }
+        return bridge.request("turn/steer", params)
+
+    if name == "codex_interrupt_turn":
+        tid = str(args["threadId"])
+        rm = bridge.hub.find_room_by_codex_thread(tid)
+        if rm:
+            bridge.hub.cancel_queued_wakes(rm["id"])
+        return bridge.request(
+            "turn/interrupt",
+            {"threadId": tid, "turnId": args["turnId"]},
+        )
+
+    if name == "codex_read_events":
+        ev_res = bridge.read_events(
+            cursor=int(args.get("cursor", 0)),
+            thread_id=args.get("threadId"),
+            wait_ms=int(args.get("wait_ms", 0)),
+            wait_for_turn_end=bool(args.get("wait_for_turn_end", False)),
+            aggregate_deltas=bool(args.get("aggregate_deltas", True)),
+            max_events=int(args.get("max_events", 200)),
+        )
+        tid_for_tele = args.get("threadId") or bridge.get_last_active_thread_id()
+        if tid_for_tele:
+            def_room = bridge.hub.get_or_create_room(DEFAULT_ROOM_ID)
+            ev_res["telemetry"] = bridge.get_telemetry_summary(
+                tid_for_tele,
+                DEFAULT_ROOM_ID,
+                tz_mode=str(def_room.get("timeZoneMode") or "utc8"),
+            )
+        return ev_res
+
+    if name == "codex_respond_approval":
+        req_id = args["requestId"]
+        if "answers" in args and args["answers"] is not None:
+            result_payload: dict[str, Any] = {"answers": args["answers"]}
+        elif "decision" in args and args["decision"] is not None:
+            result_payload = {"decision": args["decision"]}
+        else:
+            raise ValueError("Provide either `decision` or `answers`.")
+        return bridge.respond_server_request(req_id, result_payload)
+
+    if name == "codex_tail_rollout":
+        return tail_rollout(
+            thread_id=args.get("threadId"),
+            from_line=args.get("from_line"),
+            limit=int(args.get("limit", 30)),
+        )
+
+    if name == "collab_assign_task":
+        room_id = str(args.get("roomId") or DEFAULT_ROOM_ID)
+        target = str(args["target"]).strip().lower()
+        prompt = str(args["prompt"]).strip()
+        if not prompt:
+            raise ValueError("prompt cannot be empty")
+        cwd = args.get("cwd")
+        pipeline_mode = args.get("pipelineMode")
+        sender = str(args.get("sender") or "antigravity")
+        sender_name = "我" if sender == "panel" else "Antigravity"
+        kind = str(
+            args.get("kind")
+            or ("orchestrate" if target == "antigravity" else "plan" if target == "claude" else "implement")
+        )
+        context_files = args.get("contextFiles") if isinstance(args.get("contextFiles"), list) else []
+
+        room = bridge.hub.update_room(room_id, cwd=cwd, pipelineMode=pipeline_mode)
+        if sender == "panel":
+            bridge.hub.reset_relay_hops(room_id)
+
+        if target == "antigravity":
+            task = bridge.hub.create_task(
+                room_id=room_id,
+                target="antigravity",
+                kind=kind,
+                sender=sender,
+                prompt=prompt,
+                context_files=[str(p) for p in context_files],
+            )
+            bridge.hub.add_message(
+                room_id,
+                sender,
+                sender_name,
+                "user",
+                sender_name,
+                prompt,
+                meta=task["id"],
+                task_id=task["id"],
+            )
+            cl_health = bridge.get_claude_health(room_id)
+            ag_res = bridge.agy.send_prompt(
+                room_id=room_id,
+                prompt=prompt,
+                task_id=task["id"],
+                claude_online=bool(cl_health.get("online")),
+            )
+            wait_ms = int(args.get("wait_ms", 0))
+            if wait_ms > 0:
+                done = bridge.hub.wait_for_task(task["id"], timeout_sec=wait_ms / 1000.0)
+                return {
+                    "ok": bool(done and done.get("status") == "completed"),
+                    "target": "antigravity",
+                    "room": bridge.hub.get_or_create_room(room_id),
+                    "task": done or task,
+                    "ag": ag_res,
+                }
+            return {
+                "ok": True,
+                "target": "antigravity",
+                "room": bridge.hub.get_or_create_room(room_id),
+                "task": task,
+                "ag": ag_res,
+            }
+
+        prefix = "@Claude " if target == "claude" else "@Codex "
+        display_text = prompt if prompt.lower().startswith(("@claude", "@codex")) else f"{prefix}{prompt}"
+
+        if target == "claude":
+            task = bridge.hub.create_task(
+                room_id=room_id,
+                target="claude",
+                kind=kind,
+                sender=sender,
+                prompt=prompt,
+                context_files=[str(p) for p in context_files],
+            )
+            bridge.hub.add_message(
+                room_id,
+                sender,
+                sender_name,
+                "user",
+                sender_name,
+                display_text,
+                meta=task["id"],
+                task_id=task["id"],
+            )
+            standby = bridge.hub.is_claude_standing_by(room_id)
+            should_wake = bool(args["wakeClaude"]) if "wakeClaude" in args else (room.get("wakeMode") != "manual")
+            wake_res: dict[str, Any] = {"woke": False, "reason": "claude_in_standby_loop" if standby else "manual_wake_mode"}
+            if not standby and should_wake:
+                trigger = (
+                    f"请立即调用 collab-hub 的 claude_get_pending_task（roomId=\"{room_id}\"）"
+                    f"读取任务 {task['id']}，分析后调用 claude_submit_plan 提交方案。"
+                )
+                wake_res = wake_claude_desktop(trigger)
+            return {
+                "ok": True,
+                "target": "claude",
+                "room": room,
+                "task": task,
+                "claudeStandingBy": standby,
+                "wakeup": wake_res,
+            }
+
+        if target == "codex":
+            room, tid = bridge.ensure_room_codex_thread(room_id, cwd=cwd or room.get("cwd"))
+            if not tid:
+                raise RuntimeError("Could not start or resume Codex thread for room")
+            task = bridge.hub.create_task(
+                room_id=room_id,
+                target="codex",
+                kind=kind,
+                sender=sender,
+                prompt=prompt,
+                context_files=[str(p) for p in context_files],
+            )
+            bridge.hub.add_message(
+                room_id,
+                sender,
+                sender_name,
+                "user",
+                sender_name,
+                display_text,
+                meta=task["id"],
+                task_id=task["id"],
+            )
+            cursor = bridge.current_seq()
+            bridge.note_thread_activity(tid)
+            turn_params: dict[str, Any] = {
+                "threadId": tid,
+                "clientUserMessageId": f"{sender}:hub_{task['id']}",
+                "input": [{"type": "text", "text": prompt, "text_elements": []}],
+            }
+            eff_model = args.get("model") or room.get("codexModel")
+            eff_effort = args.get("effort") or room.get("codexEffort")
+            if eff_model:
+                turn_params["model"] = eff_model
+            if eff_effort:
+                turn_params["effort"] = eff_effort
+            if room.get("codexApprovalPolicy"):
+                turn_params["approvalPolicy"] = room["codexApprovalPolicy"]
+            turn_result = bridge.request("turn/start", turn_params)
+            turn_id = None
+            if isinstance(turn_result, dict) and isinstance(turn_result.get("turn"), dict):
+                turn_id = turn_result["turn"].get("id")
+            bridge.record_turn_sender(turn_id, sender)
+            wait_ms = int(args.get("wait_ms", 0))
+            if wait_ms > 0:
+                ev_bundle = bridge.read_events(
+                    cursor=cursor,
+                    thread_id=tid,
+                    wait_ms=wait_ms,
+                    wait_for_turn_end=True,
+                    target_turn_id=turn_id,
+                    aggregate_deltas=True,
+                )
+                return {"ok": True, "target": "codex", "room": room, "task": task, "turn": turn_result, **ev_bundle}
+            return {"ok": True, "target": "codex", "room": room, "task": task, "turn": turn_result, "cursor": cursor}
+
+        raise ValueError(f"Unsupported target: {target!r}")
+
+    if name == "director_get_team_state":
+        room_id = str(args.get("roomId") or DEFAULT_ROOM_ID)
+        msg_limit = max(1, min(int(args.get("msgLimit", 20)), 60))
+        room = bridge.hub.get_or_create_room(room_id)
+        return {
+            "ok": True,
+            "room": room,
+            "health": {
+                "antigravity": bridge.agy.get_health(room_id),
+                "claude": bridge.get_claude_health(room_id),
+                "codex": bridge.get_codex_health(),
+            },
+            "recentTasks": bridge.hub.list_recent_tasks(room_id, limit=12),
+            "recentMessages": bridge.hub.read_messages(room_id, after_seq=0, limit=msg_limit),
+        }
+
+    if name == "director_dispatch_task":
+        room_id = str(args.get("roomId") or DEFAULT_ROOM_ID)
+        target = str(args["target"]).strip().lower()
+        if target not in ("claude", "codex"):
+            raise ValueError(f"director_dispatch_task target must be 'claude' or 'codex', got {target!r}")
+        prompt = str(args["prompt"]).strip()
+        if not prompt:
+            raise ValueError("prompt cannot be empty")
+        kind = str(args.get("kind") or ("plan" if target == "claude" else "implement"))
+        context_files = [str(p) for p in args.get("contextFiles", [])] if isinstance(args.get("contextFiles"), list) else []
+        wait = bool(args.get("wait", False))
+        timeout_sec = max(10, min(int(args.get("timeoutSec", 600)), 1800))
+
+        room = bridge.hub.get_or_create_room(room_id)
+        orch_mode = str(room.get("agOrchestrateMode") or "auto_orchestrate")
+        target_label = "Claude 规划" if target == "claude" else "Codex 实施"
+
+        if orch_mode == "confirm_before_dispatch":
+            task = bridge.hub.create_task(
+                room_id=room_id,
+                target=target,
+                kind=kind,
+                sender="antigravity_director",
+                prompt=prompt,
+                context_files=context_files,
+                status="awaiting_approval",
+                handoff_status="awaiting_dispatch_approval",
+            )
+            bridge.hub.add_message(
+                room_id,
+                "antigravity",
+                "Antigravity",
+                "approval_gate",
+                f"拆单待确认 · 派发给 {target_label}",
+                prompt,
+                meta=f"dispatch:{target}:{task['id']}",
+                task_id=task["id"],
+            )
+            return {
+                "ok": True,
+                "status": "awaiting_user_approval",
+                "target": target,
+                "taskId": task["id"],
+                "note": "已在协同台生成拆单确认卡片，请简明向用户汇报拆单方案，等待用户点击批准后自动派发。",
+            }
+
+        # auto_orchestrate mode: dispatch immediately
+        if target == "claude":
+            task = bridge.hub.create_task(
+                room_id=room_id,
+                target="claude",
+                kind=kind,
+                sender="antigravity_director",
+                prompt=prompt,
+                context_files=context_files,
+                status="pending",
+                handoff_status="dispatched_to_claude",
+            )
+            bridge.hub.add_message(
+                room_id,
+                "antigravity",
+                "Antigravity",
+                "user",
+                "总指挥派单 → Claude",
+                f"@Claude {prompt}",
+                meta=task["id"],
+                task_id=task["id"],
+            )
+            standby = bridge.hub.is_claude_standing_by(room_id)
+            wake_res: dict[str, Any] = {"woke": False, "reason": "claude_in_standby_loop" if standby else "manual_wake_mode"}
+            if not standby and room.get("wakeMode") != "manual":
+                trigger = (
+                    f"请立即调用 collab-hub 的 claude_get_pending_task（roomId=\"{room_id}\"）"
+                    f"读取 Antigravity 总指挥派发的任务 {task['id']}，分析后调用 claude_submit_plan 提交方案。"
+                )
+                wake_res = wake_claude_desktop(trigger)
+            if not wait:
+                return {
+                    "ok": True,
+                    "status": "dispatched_async",
+                    "target": "claude",
+                    "taskId": task["id"],
+                    "wakeup": wake_res,
+                    "note": "任务已异步派发给 Claude。请用 1~2 句话告知用户后立刻结束本轮休眠（零额度空耗，严禁轮询），Claude 提交方案后宿主会自动 @Antigravity 唤醒你。",
+                }
+            done = bridge.hub.wait_for_task(task["id"], timeout_sec=float(timeout_sec))
+            return {
+                "ok": bool(done and done.get("status") == "completed"),
+                "status": done.get("status") if done else "timeout",
+                "target": "claude",
+                "taskId": task["id"],
+                "resultText": done.get("resultText", "") if done else "",
+                "handoffPrompt": done.get("handoffPrompt", "") if done else "",
+                "wakeup": wake_res,
+            }
+
+        # target == "codex"
+        task = bridge.hub.create_task(
+            room_id=room_id,
+            target="codex",
+            kind=kind,
+            sender="antigravity_director",
+            prompt=prompt,
+            context_files=context_files,
+            status="pending",
+            handoff_status="queued_for_codex",
+        )
+        bridge.hub.add_message(
+            room_id,
+            "antigravity",
+            "Antigravity",
+            "user",
+            "总指挥派单 → Codex",
+            f"@Codex {prompt}",
+            meta=task["id"],
+            task_id=task["id"],
+        )
+        if not wait:
+            return {
+                "ok": True,
+                "status": "queued_for_codex_async",
+                "target": "codex",
+                "taskId": task["id"],
+                "note": "任务已异步派发给 Codex。请用 1~2 句话告知用户后立刻结束本轮休眠（零额度空耗，严禁轮询），Codex 完成后宿主会自动 @Antigravity 唤醒你验收。",
+            }
+        done = bridge.hub.wait_for_task(task["id"], timeout_sec=float(timeout_sec))
+        return {
+            "ok": bool(done and done.get("status") == "completed"),
+            "status": done.get("status") if done else "timeout",
+            "target": "codex",
+            "taskId": task["id"],
+            "resultText": done.get("resultText", "") if done else "",
+        }
+
+    if name == "collab_approve_dispatch":
+        task_id = str(args["taskId"])
+        extra_note = str(args.get("extraNote") or "")
+        updated = bridge.hub.approve_director_dispatch(task_id, extra_note=extra_note)
+        wake_res: dict[str, Any] = {"woke": False, "reason": "codex_queued"}
+        if updated.get("target") == "claude":
+            rid = str(updated.get("roomId") or DEFAULT_ROOM_ID)
+            room = bridge.hub.get_or_create_room(rid)
+            standby = bridge.hub.is_claude_standing_by(rid)
+            if not standby and room.get("wakeMode") != "manual":
+                trigger = (
+                    f"请立即调用 collab-hub 的 claude_get_pending_task（roomId=\"{rid}\"）"
+                    f"读取已确认任务 {updated['id']}，分析后调用 claude_submit_plan 提交方案。"
+                )
+                wake_res = wake_claude_desktop(trigger)
+            else:
+                wake_res = {"woke": False, "reason": "claude_in_standby_loop" if standby else "manual_wake_mode"}
+        return {"ok": True, "task": updated, "wakeup": wake_res}
+
+    if name == "collab_approve_handoff":
+        task_id = str(args["taskId"])
+        extra_note = str(args.get("extraNote") or "")
+        updated = bridge.hub.approve_codex_handoff(task_id, extra_note=extra_note)
+        return {"ok": True, "task": updated}
+
+    if name == "collab_set_pipeline":
+        room_id = str(args.get("roomId") or DEFAULT_ROOM_ID)
+        action = str(args.get("action") or "update").strip().lower()
+
+        if action == "focus_claude":
+            res_action = focus_claude_desktop()
+            bridge._claude_probe_cache = (0.0, {})
+            return {
+                "ok": bool(res_action.get("ok")),
+                "claudeAction": res_action,
+                "health": {
+                    "claude": bridge.get_claude_health(room_id),
+                    "codex": bridge.get_codex_health(),
+                },
+            }
+
+        if action == "new_claude_chat":
+            res_action = new_claude_chat(restore_focus=True)
+            bridge._claude_probe_cache = (0.0, {})
+            return {
+                "ok": bool(res_action.get("ok")),
+                "claudeAction": res_action,
+                "health": {
+                    "claude": bridge.get_claude_health(room_id),
+                    "codex": bridge.get_codex_health(),
+                },
+            }
+
+        if action == "new_ag_session":
+            res_ag = bridge.agy.reset_room_session(room_id)
+            return {
+                "ok": True,
+                "room": res_ag.get("room") or bridge.hub.get_or_create_room(room_id),
+                "rooms": bridge.hub.list_rooms(),
+                "agSessions": bridge.hub.list_ag_sessions(limit=25),
+                "health": {
+                    "antigravity": bridge.agy.get_health(room_id),
+                    "claude": bridge.get_claude_health(room_id),
+                    "codex": bridge.get_codex_health(),
+                },
+            }
+
+        if action == "interrupt_ag":
+            res_int = bridge.agy.interrupt(room_id)
+            cancelled_wakes = bridge.hub.cancel_queued_wakes(room_id)
+            return {
+                "ok": True,
+                "agInterrupt": res_int,
+                "cancelledWakes": cancelled_wakes,
+                "health": {
+                    "antigravity": bridge.agy.get_health(room_id),
+                    "claude": bridge.get_claude_health(room_id),
+                    "codex": bridge.get_codex_health(),
+                },
+            }
+
+        if action == "resume_relay":
+            wid = str(args.get("wakeId") or "").strip()
+            if not wid:
+                raise ValueError("wakeId is required for resume_relay")
+            res_wake = bridge.hub.resume_paused_wake(wid)
+            return {
+                "ok": True,
+                "resumed": res_wake,
+                "room": bridge.hub.get_or_create_room(res_wake["roomId"]),
+                "rooms": bridge.hub.list_rooms(),
+            }
+
+        if action == "create_room":
+            base = bridge.hub.get_or_create_room(room_id)
+            eff_cwd = str(args.get("cwd") or base.get("cwd") or DEFAULT_CWD)
+            new_tid = str(base.get("codexThreadId") or "")
+            new_ag_cid = "" if bool(args.get("newAgSession", True)) else str(base.get("agConversationId") or "")
+            if bool(args.get("newCodexThread", True)):
+                start_params: dict[str, Any] = {
+                    "cwd": eff_cwd,
+                    "approvalPolicy": "on-request",
+                    "sandbox": "workspace-write",
+                }
+                if base.get("codexModel"):
+                    start_params["model"] = base["codexModel"]
+                started = bridge.request("thread/start", start_params)
+                if isinstance(started, dict) and isinstance(started.get("thread"), dict):
+                    new_tid = str(started["thread"].get("id") or "")
+                    if new_tid:
+                        bridge.note_thread_activity(new_tid)
+            new_room = bridge.hub.create_room(
+                name=str(args.get("roomName") or ""),
+                cwd=eff_cwd,
+                base_room_id=room_id,
+                codex_thread_id=new_tid,
+                ag_conversation_id=new_ag_cid,
+            )
+            claude_res: dict[str, Any] = {"ok": False, "skipped": True}
+            if bool(args.get("newClaudeChat", True)):
+                claude_res = new_claude_chat(restore_focus=True)
+                bridge._claude_probe_cache = (0.0, {})
+            return {
+                "ok": True,
+                "room": new_room,
+                "rooms": bridge.hub.list_rooms(),
+                "agSessions": bridge.hub.list_ag_sessions(limit=25),
+                "claudeAction": claude_res,
+                "health": {
+                    "antigravity": bridge.agy.get_health(new_room["id"]),
+                    "claude": bridge.get_claude_health(new_room["id"]),
+                    "codex": bridge.get_codex_health(),
+                },
+            }
+
+        if action == "set_claude_model":
+            updated = bridge.hub.update_room(
+                room_id,
+                claudeModel=args.get("claudeModel"),
+                claudeEffort=args.get("claudeEffort"),
+            )
+            res_action = set_claude_model_state(
+                model_name=str(args.get("claudeModel") or ""),
+                effort_name=str(args.get("claudeEffort") or ""),
+                restore_focus=True,
+            )
+            bridge._claude_model_cache = (0.0, {"model": "", "effort": ""})
+            return {
+                "ok": True,
+                "room": updated,
+                "rooms": bridge.hub.list_rooms(),
+                "claudeAction": res_action,
+                "health": {
+                    "claude": bridge.get_claude_health(room_id),
+                    "codex": bridge.get_codex_health(),
+                },
+            }
+
+        if action == "set_codex_permissions":
+            approval = str(args.get("codexApprovalPolicy") or "").strip()
+            sandbox = str(args.get("codexSandbox") or "").strip()
+            updated = bridge.hub.update_room(
+                room_id,
+                codexApprovalPolicy=approval,
+                codexSandbox=sandbox,
+            )
+            tid = str(args.get("threadId") or updated.get("codexThreadId") or bridge.get_last_active_thread_id() or "").strip()
+            resume_err = ""
+            if tid:
+                resume_params: dict[str, Any] = {"threadId": tid}
+                if approval:
+                    resume_params["approvalPolicy"] = approval
+                if sandbox:
+                    resume_params["sandbox"] = sandbox
+                try:
+                    bridge.request("thread/resume", resume_params)
+                except Exception as exc:
+                    resume_err = str(exc)
+                    log_err(f"Live permission resume failed for {tid}: {exc}")
+            return {
+                "ok": not bool(resume_err),
+                "warning": resume_err,
+                "room": updated,
+                "rooms": bridge.hub.list_rooms(),
+                "threadPermissions": bridge.get_thread_permissions(tid, updated),
+            }
+
+        if action == "set_tab_open":
+            tab_open = bool(args.get("tabOpen", True))
+            rooms_list = bridge.hub.set_room_tab_open(room_id, tab_open)
+            return {
+                "ok": True,
+                "room": bridge.hub.get_or_create_room(room_id),
+                "rooms": rooms_list,
+                "roomStatuses": bridge.get_rooms_live_status(),
+            }
+
+        if action == "open_thread_as_room":
+            tid = str(args.get("threadId") or "").strip()
+            if not tid:
+                raise ValueError("threadId is required for open_thread_as_room")
+            existing = bridge.hub.find_room_by_codex_thread(tid)
+            if existing is not None:
+                rooms_list = bridge.hub.set_room_tab_open(existing["id"], True)
+                room_obj = bridge.hub.get_or_create_room(existing["id"])
+            else:
+                t_meta = _resolve_thread_meta(bridge, tid)
+                t_name = str(
+                    args.get("roomName")
+                    or t_meta.get("name")
+                    or " ".join(str(t_meta.get("preview") or "").split())[:26]
+                    or f"Codex {tid[:8]}"
+                ).strip()
+                t_cwd = str(t_meta.get("cwd") or args.get("cwd") or "").strip() or None
+                room_obj = bridge.hub.create_room(
+                    name=t_name,
+                    cwd=t_cwd,
+                    base_room_id=room_id,
+                    codex_thread_id=tid,
+                    ag_conversation_id="",
+                )
+                rooms_list = bridge.hub.list_rooms()
+            return {
+                "ok": True,
+                "room": room_obj,
+                "rooms": rooms_list,
+                "roomStatuses": bridge.get_rooms_live_status(),
+                "health": {
+                    "antigravity": bridge.agy.get_health(room_obj["id"]),
+                    "claude": bridge.get_claude_health(room_obj["id"]),
+                    "codex": bridge.get_codex_health(),
+                },
+            }
+
+        if action == "rename_room":
+            new_name = str(args.get("roomName") or "").strip()
+            updated = bridge.hub.rename_room(room_id, new_name)
+            return {"ok": True, "room": updated, "rooms": bridge.hub.list_rooms()}
+
+        if action == "clear_room_messages":
+            cleared = bridge.hub.clear_room_messages(room_id)
+            return {
+                "ok": True,
+                "cleared": cleared,
+                "room": bridge.hub.get_or_create_room(room_id),
+                "rooms": bridge.hub.list_rooms(),
+            }
+
+        if action == "delete_room":
+            next_room_id = bridge.hub.delete_room(room_id)
+            state = _build_collab_room_state(bridge, room_id=next_room_id, after_seq=0, codex_cursor=0, msg_limit=80)
+            state["ok"] = True
+            state["deletedRoomId"] = room_id
+            return state
+
+        updated = bridge.hub.update_room(
+            room_id,
+            pipelineMode=args.get("pipelineMode"),
+            defaultTarget=args.get("defaultTarget"),
+            agModel=args.get("agModel"),
+            agEffort=args.get("agEffort"),
+            agConversationId=args.get("agConversationId"),
+            agOrchestrateMode=args.get("agOrchestrateMode"),
+            agPermMode=args.get("agPermMode"),
+            codexModel=args.get("codexModel"),
+            codexEffort=args.get("codexEffort"),
+            codexApprovalPolicy=args.get("codexApprovalPolicy"),
+            codexSandbox=args.get("codexSandbox"),
+            claudeModel=args.get("claudeModel"),
+            claudeEffort=args.get("claudeEffort"),
+            wakeMode=args.get("wakeMode"),
+            viewMode=args.get("viewMode"),
+            timeZoneMode=args.get("timeZoneMode"),
+            autoMentionAgOnCodexDone=args.get("autoMentionAgOnCodexDone"),
+            maxRelayHops=args.get("maxRelayHops"),
+            cwd=args.get("cwd"),
+            codexThreadId=args.get("codexThreadId"),
+        )
+        res_out: dict[str, Any] = {
+            "ok": True,
+            "room": updated,
+            "rooms": bridge.hub.list_rooms(),
+            "agSessions": bridge.hub.list_ag_sessions(limit=25),
+            "health": {
+                "antigravity": bridge.agy.get_health(room_id),
+                "claude": bridge.get_claude_health(room_id),
+                "codex": bridge.get_codex_health(),
+            },
+        }
+        if bool(args.get("syncClaudeWindow")) and (args.get("claudeModel") or args.get("claudeEffort")):
+            res_out["claudeAction"] = set_claude_model_state(
+                model_name=str(args.get("claudeModel") or ""),
+                effort_name=str(args.get("claudeEffort") or ""),
+                restore_focus=True,
+            )
+            bridge._claude_model_cache = (0.0, {"model": "", "effort": ""})
+            res_out["health"] = {
+                "claude": bridge.get_claude_health(room_id),
+                "codex": bridge.get_codex_health(),
+            }
+        return res_out
+
+    if name == "collab_read_room":
+        return _build_collab_room_state(
+            bridge,
+            room_id=str(args.get("roomId") or DEFAULT_ROOM_ID),
+            after_seq=int(args.get("afterSeq", 0)),
+            codex_cursor=int(args.get("codexCursor", 0)),
+            msg_limit=100,
+        )
+
+    if name == "collab_read_multi_rooms":
+        bridge.mark_ui_host()
+        raw_ids = args.get("roomIds") if isinstance(args.get("roomIds"), list) else []
+        room_ids = [str(r).strip() for r in raw_ids if str(r).strip()][:4]
+        after_seqs = args.get("afterSeqs") if isinstance(args.get("afterSeqs"), dict) else {}
+        codex_cursor = int(args.get("codexCursor", 0))
+        codex_events = bridge.read_events(
+            cursor=codex_cursor,
+            thread_id=None,
+            wait_ms=0,
+            aggregate_deltas=True,
+            max_events=160,
+        )
+        panes: dict[str, Any] = {}
+        for rid in room_ids:
+            rm = bridge.hub.get_or_create_room(rid)
+            aseq = int(after_seqs.get(rid, 0) or 0)
+            panes[rid] = {
+                "room": rm,
+                "messages": bridge.hub.read_messages(rid, after_seq=aseq, limit=60 if aseq == 0 else 80),
+                "tasks": bridge.hub.list_recent_tasks(rid, limit=10),
+                "taskTokenMap": bridge.hub.get_task_token_map(rid),
+                "agEvents": bridge.agy.get_live_state(rid),
+                "agHealth": bridge.agy.get_health(rid),
+            }
+        return {
+            "ok": True,
+            "rooms": bridge.hub.list_rooms(),
+            "roomStatuses": bridge.get_rooms_live_status(),
+            "codexEvents": codex_events,
+            "panes": panes,
+        }
+
+    raise ValueError(f"Unknown tool: {name}")
+
+
+class McpStdioServer:
+    """Minimal MCP JSON-RPC 2.0 server over stdin/stdout with Resources support."""
+
+    def __init__(self, bridge: AppServerBridge) -> None:
+        self._bridge = bridge
+        self._stdout_lock = threading.Lock()
+
+    def _send(self, payload: dict[str, Any]) -> None:
+        line = json.dumps(payload, ensure_ascii=False) + "\n"
+        with self._stdout_lock:
+            sys.stdout.write(line)
+            sys.stdout.flush()
+
+    def _send_result(self, req_id: Any, result: Any) -> None:
+        self._send({"jsonrpc": "2.0", "id": req_id, "result": result})
+
+    def _send_error(self, req_id: Any, code: int, message: str) -> None:
+        self._send({"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}})
+
+    def run(self) -> None:
+        self._bridge.start_handoff_watcher()
+        try:
+            for raw_line in sys.stdin:
+                line = raw_line.strip()
+                if not line:
+                    continue
+                try:
+                    req = json.loads(line)
+                except json.JSONDecodeError as exc:
+                    log_err(f"Invalid MCP JSON input: {exc}")
+                    continue
+                self._handle_request(req)
+        finally:
+            self._bridge.close()
+
+    def _handle_request(self, req: dict[str, Any]) -> None:
+        req_id = req.get("id")
+        method = req.get("method")
+        params = req.get("params") or {}
+
+        if req_id is None:
+            return
+
+        if method == "initialize":
+            client_proto = params.get("protocolVersion")
+            proto = client_proto if isinstance(client_proto, str) and client_proto else DEFAULT_PROTOCOL_VERSION
+            self._send_result(
+                req_id,
+                {
+                    "protocolVersion": proto,
+                    "capabilities": {
+                        "tools": {"listChanged": False},
+                        "resources": {"subscribe": False, "listChanged": False},
+                    },
+                    "serverInfo": {"name": "codex-app-bridge", "version": "2.2.0"},
+                },
+            )
+            return
+
+        if method == "ping":
+            self._send_result(req_id, {})
+            return
+
+        if method == "tools/list":
+            self._send_result(req_id, {"tools": TOOLS})
+            return
+
+        if method == "resources/list":
+            self._send_result(req_id, {"resources": RESOURCES})
+            return
+
+        if method == "resources/read":
+            uri = params.get("uri")
+            if uri == MONITOR_APP_URI:
+                self._bridge.mark_ui_host()
+                try:
+                    html = load_monitor_html()
+                    self._send_result(
+                        req_id,
+                        {
+                            "contents": [
+                                {
+                                    "uri": MONITOR_APP_URI,
+                                    "mimeType": MONITOR_MIME_TYPE,
+                                    "text": html,
+                                    "_meta": {"ui": {"prefersBorder": False}},
+                                }
+                            ]
+                        },
+                    )
+                except Exception as exc:
+                    self._send_error(req_id, -32603, f"Failed to load resource {uri}: {exc}")
+            else:
+                self._send_error(req_id, -32602, f"Unknown resource URI: {uri}")
+            return
+
+        if method == "tools/call":
+            tool_name = params.get("name", "")
+            tool_args = params.get("arguments") or {}
+            try:
+                output = dispatch_tool(self._bridge, tool_name, tool_args)
+                if tool_name == "codex_open_monitor":
+                    summary_text = (
+                        f"Codex Monitor opened (selectedThreadId={output.get('selectedThreadId')}, "
+                        f"threads={len(output.get('threads', []))}, "
+                        f"historyItems={len(output.get('historyItems', []))})."
+                    )
+                    res_payload: dict[str, Any] = {
+                        "content": [{"type": "text", "text": summary_text}],
+                        "structuredContent": output,
+                        "isError": False,
+                    }
+                else:
+                    text = json.dumps(output, ensure_ascii=False, indent=2)
+                    res_payload = {
+                        "content": [{"type": "text", "text": text}],
+                        "isError": False,
+                    }
+                    if isinstance(output, dict):
+                        res_payload["structuredContent"] = output
+                self._send_result(req_id, res_payload)
+            except Exception as exc:
+                self._send_result(
+                    req_id,
+                    {"content": [{"type": "text", "text": f"Error: {exc}"}], "isError": True},
+                )
+            return
+
+        self._send_error(req_id, -32601, f"Method not found: {method}")
+
+
+def main() -> None:
+    if hasattr(sys.stdin, "reconfigure"):
+        sys.stdin.reconfigure(encoding="utf-8")
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", newline="\n")
+    if hasattr(sys.stderr, "reconfigure"):
+        sys.stderr.reconfigure(encoding="utf-8")
+
+    bridge = AppServerBridge()
+    McpStdioServer(bridge).run()
+
+
+if __name__ == "__main__":
+    main()

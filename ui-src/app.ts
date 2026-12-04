@@ -3488,9 +3488,17 @@ function renderFeedItemsToEl(
     }
     const prevGroup = groups[groups.length - 1];
     const prevIsNotice = prevGroup?.items.length === 1 && prevGroup.items[0].kind === "relay_notice";
+    const prevCodexTid = prevGroup?.sender === "codex" ? getGroupCodexTurnId(prevGroup) : "";
+    const itemCodexTid = item.sender === "codex" ? extractCodexTurnId(item.key) || extractCodexTurnId(item.taskId) : "";
+    const sameCodexTurn = Boolean(prevCodexTid && itemCodexTid && prevCodexTid === itemCodexTid);
     const gapOverTwoMin = prevGroup ? Math.abs(item.tsMs - prevGroup.lastTs) >= 2 * 60 * 1000 : false;
     const needDivider = prevGroup ? shouldInsertDivider(prevGroup.lastTs, item.tsMs) : false;
-    if (prevGroup && !prevIsNotice && prevGroup.sender === item.sender && !needDivider && !gapOverTwoMin) {
+    const sameSenderAndName =
+      Boolean(prevGroup) &&
+      !prevIsNotice &&
+      prevGroup.sender === item.sender &&
+      prevGroup.senderName === item.senderName;
+    if (sameSenderAndName && (sameCodexTurn || (!needDivider && !gapOverTwoMin))) {
       prevGroup.items.push(item);
       prevGroup.lastTs = item.tsMs;
     } else {
@@ -3504,15 +3512,24 @@ function renderFeedItemsToEl(
     }
   }
 
+  const firstIdxByCodexTurn = new Map<string, number>();
   const lastIdxByCodexTurn = new Map<string, number>();
+  const firstIdxByTask = new Map<string, number>();
   const lastIdxByTask = new Map<string, number>();
   groups.forEach((g, idx) => {
     if (g.sender === "codex") {
       const tid = getGroupCodexTurnId(g);
-      if (tid) lastIdxByCodexTurn.set(tid, idx);
+      if (tid) {
+        if (!firstIdxByCodexTurn.has(tid)) firstIdxByCodexTurn.set(tid, idx);
+        lastIdxByCodexTurn.set(tid, idx);
+      }
     } else if (g.sender === "antigravity" || g.sender === "claude") {
       const tid = getGroupTaskId(g);
-      if (tid) lastIdxByTask.set(`${g.sender}:${tid}`, idx);
+      if (tid) {
+        const k = `${g.sender}:${tid}`;
+        if (!firstIdxByTask.has(k)) firstIdxByTask.set(k, idx);
+        lastIdxByTask.set(k, idx);
+      }
     }
   });
 
@@ -3583,6 +3600,23 @@ function renderFeedItemsToEl(
     metaRow.appendChild(nameSpan);
 
     const grpUsage = resolveGroupUsage(grp, grpIdx, lastIdxByCodexTurn, lastIdxByTask, ctx);
+    const codexTid = grp.sender === "codex" ? getGroupCodexTurnId(grp) : "";
+    const firstCodexIdx = codexTid ? firstIdxByCodexTurn.get(codexTid) : undefined;
+    const lastCodexIdx = codexTid ? lastIdxByCodexTurn.get(codexTid) : undefined;
+    const isCodexSplitTurn = Boolean(
+      codexTid && firstCodexIdx !== undefined && lastCodexIdx !== undefined && firstCodexIdx !== lastCodexIdx
+    );
+    const isCodexContinuation = Boolean(codexTid && firstCodexIdx !== undefined && firstCodexIdx !== grpIdx);
+    const activeTurnUsages = ctx ? ctx.turnUsages : turnUsageByTurnId;
+    const codexOriginMs = codexTid
+      ? (grpUsage?.usage.startedAtMs && grpUsage.usage.startedAtMs > 0 ? grpUsage.usage.startedAtMs : 0) ||
+        (activeTurnUsages.get(codexTid)?.startedAtMs || 0) ||
+        (ctx.isActiveRoom && telemetryData?.liveTurn?.turnId === codexTid && telemetryData.liveTurn.startedAtMs
+          ? telemetryData.liveTurn.startedAtMs
+          : 0) ||
+        (firstCodexIdx !== undefined ? groups[firstCodexIdx]?.firstTs || grp.firstTs : grp.firstTs)
+      : 0;
+
     const modelTag = resolveSenderModelTag(grp.sender, grpUsage?.usage, ctx);
     if (modelTag) {
       const mBadge = document.createElement("span");
@@ -3595,6 +3629,14 @@ function renderFeedItemsToEl(
             ? effectiveAgTooltip()
             : effectiveClaudeTooltip();
       metaRow.appendChild(mBadge);
+    }
+
+    if (isCodexContinuation && codexOriginMs > 0) {
+      const contBadge = document.createElement("span");
+      contBadge.className = "wx-cont-badge";
+      contBadge.textContent = `续 ${formatTimeClock(codexOriginMs)}`;
+      contBadge.title = `续接 ${formatFullDateTime(codexOriginMs)} 启动的同一轮 Codex 任务（期间插入了其他端对话）`;
+      metaRow.appendChild(contBadge);
     }
 
     const timeSpan = document.createElement("span");
@@ -3619,8 +3661,14 @@ function renderFeedItemsToEl(
       if (staticParts.length > 0 || liveStartMs > 0 || doneDurText) {
         const tokBadge = document.createElement("span");
         tokBadge.className = isLive ? "wx-tok-badge live" : "wx-tok-badge";
-        tokBadge.title = formatTurnUsageTooltip(usage);
+        const splitTip = isCodexSplitTurn && codexOriginMs > 0
+          ? ` · 注：该轮期间插入了其他端对话，此项为自 ${formatTimeClock(codexOriginMs)} 起的整轮累计用量与总耗时`
+          : "";
+        tokBadge.title = `${formatTurnUsageTooltip(usage)}${splitTip}`;
 
+        if (isCodexSplitTurn) {
+          tokBadge.appendChild(document.createTextNode("整轮 "));
+        }
         if (staticParts.length > 0) {
           tokBadge.appendChild(document.createTextNode(staticParts.join(" · ")));
         }
@@ -3637,6 +3685,15 @@ function renderFeedItemsToEl(
           tokBadge.appendChild(document.createTextNode(staticParts.length > 0 ? ` · ${doneDurText}` : doneDurText));
         }
         metaRow.appendChild(tokBadge);
+      }
+    } else if (isCodexSplitTurn && lastCodexIdx !== grpIdx) {
+      const segDurMs = Math.max(0, grp.lastTs - grp.firstTs);
+      if (segDurMs >= 1000) {
+        const segBadge = document.createElement("span");
+        segBadge.className = "wx-tok-badge";
+        segBadge.textContent = `本段 ${formatDurationMs(segDurMs)}`;
+        segBadge.title = "该轮 Codex 在此期间被其他端对话穿插分段，整轮累计 Token 与总耗时汇总在下方最终段";
+        metaRow.appendChild(segBadge);
       }
     }
 

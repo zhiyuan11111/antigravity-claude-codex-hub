@@ -818,7 +818,7 @@ class TokenTelemetryCollector:
                 """
                 SELECT turn_id
                 FROM thread_turns
-                WHERE thread_id = ? AND (completed_at IS NOT NULL OR status = 'completed')
+                WHERE thread_id = ? AND status = 'completed'
                 ORDER BY rollout_byte_offset DESC, completed_at DESC
                 LIMIT 1
                 """,

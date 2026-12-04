@@ -1,7 +1,7 @@
 {
   "name": "codex-app-bridge",
   "displayName": "多端协同台",
-  "version": "2.2.0",
+  "version": "2.3.0",
   "description": "3-AI command & collaboration hub featuring an embedded Antigravity Commander (agy stream-json) that autonomously orchestrates Claude Desktop (planning) and Codex app-server (implementation & verification).",
   "suggestedPrompts": [
     "打开多端协同台（Antigravity 总指挥 + Claude + Codex）",

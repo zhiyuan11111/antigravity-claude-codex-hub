@@ -528,6 +528,21 @@ body[data-theme="light"] ::-webkit-scrollbar-thumb {
   flex-wrap: wrap;
 }
 
+.approval-card.ide-wake-card {
+  border-color: rgba(56, 189, 248, 0.42);
+  background: var(--surface-1);
+}
+
+.approval-card.ide-wake-card .approval-title {
+  color: var(--ag-tint);
+}
+
+.ide-wake-sub {
+  font-size: 11px;
+  color: var(--text-2);
+  line-height: 1.45;
+}
+
 /* Feed Stage & Floating Scroll-To-Bottom Button */
 .feed-stage {
   position: relative;

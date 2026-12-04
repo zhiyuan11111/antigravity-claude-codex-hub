@@ -34,6 +34,7 @@ from claude_wakeup import (  # noqa: E402
     wake_claude_desktop,
 )
 from hub_store import DEFAULT_CWD, DEFAULT_ROOM_ID, HubStore, estimate_text_tokens, extract_mentions  # noqa: E402
+from ide_bridge import IdeConversationBridge  # noqa: E402
 from token_telemetry import TokenTelemetryCollector  # noqa: E402
 
 
@@ -387,6 +388,7 @@ class AppServerBridge:
         self._live_stream_stats: dict[str, dict[str, Any]] = {}
         self.hub = HubStore()
         self.agy = AgyBridgeManager(self.hub)
+        self.ide = IdeConversationBridge()
         self.telemetry = TokenTelemetryCollector(CODEX_HOME)
         self._is_ui_host = False
         self._codex_turn_to_task: dict[str, str] = {}
@@ -598,10 +600,44 @@ class AppServerBridge:
         except Exception:
             return {"ready": False, "connected": False, "activeTurns": 0}
 
+    def get_effective_ag_health(self, room_id: str = DEFAULT_ROOM_ID) -> dict[str, Any]:
+        room = self.hub.get_or_create_room(room_id)
+        engine = str(room.get("agEngine") or "ide_chat")
+        if engine == "agy_cli":
+            h = dict(self.agy.get_health(room_id))
+            h["engine"] = "agy_cli"
+            return h
+        ide_cid = str(room.get("agIdeConversationId") or "").strip()
+        st = self.ide.get_conversation_status(ide_cid) if ide_cid else {
+            "conversationId": "",
+            "exists": False,
+            "running": False,
+            "title": "",
+            "model": "",
+            "contextTokens": 0,
+        }
+        return {
+            "ready": True,
+            "connected": bool(st.get("exists")),
+            "running": bool(st.get("running")),
+            "activeTaskId": None,
+            "activeStartedAtMs": None,
+            "engine": "ide_chat",
+            "ideConversationId": ide_cid,
+            "ideTitle": str(st.get("title") or ""),
+            "model": str(st.get("model") or room.get("agModel") or DEFAULT_AG_MODEL),
+            "effort": str(room.get("agEffort") or ""),
+            "conversationId": ide_cid,
+            "permMode": str(room.get("agPermMode") or "readonly_commander"),
+            "orchestrateMode": str(room.get("agOrchestrateMode") or "auto_orchestrate"),
+        }
+
     def get_rooms_live_status(self) -> dict[str, dict[str, Any]]:
         """Compute lightweight live running / pending-approval / latestSeq / activeStartedAtMs indicators for all rooms."""
         rooms = self.hub.list_rooms()
         meta_map = self.hub.get_rooms_summary_meta()
+        pending_ide_wakes = self.hub.list_pending_ide_wakes()
+        pending_ide_rooms = {w["roomId"] for w in pending_ide_wakes}
         with self._event_cond:
             active_turns = dict(self._active_turns)
             live_stats = {k: int((v or {}).get("started_wall_ms") or 0) for k, v in self._live_stream_stats.items()}
@@ -613,7 +649,7 @@ class AppServerBridge:
             rid = rm["id"]
             ctid = str(rm.get("codexThreadId") or "")
             m = meta_map.get(rid) or {}
-            ag_h = self.agy.get_health(rid)
+            ag_h = self.get_effective_ag_health(rid)
             running_agents: list[str] = []
             start_candidates: list[int] = []
             if ag_h.get("running"):
@@ -641,11 +677,16 @@ class AppServerBridge:
                         running_agents.append("codex")
                         if int(ext.get("startedAtMs") or 0) > 0:
                             start_candidates.append(int(ext["startedAtMs"]))
-            pending_app = bool(m.get("hasPendingApproval")) or (bool(ctid) and ctid in pending_tids)
+            pending_app = (
+                bool(m.get("hasPendingApproval"))
+                or (bool(ctid) and ctid in pending_tids)
+                or (rid in pending_ide_rooms)
+            )
             out[rid] = {
                 "latestSeq": int(m.get("latestSeq") or 0),
                 "running": len(running_agents) > 0,
                 "pendingApproval": pending_app,
+                "pendingIdeWake": rid in pending_ide_rooms,
                 "runningAgents": running_agents,
                 "activeStartedAtMs": min(start_candidates) if start_candidates else None,
             }
@@ -937,20 +978,25 @@ class AppServerBridge:
                     "请验收上述进展：若仍需追派返工，请调用 `director_dispatch_task(..., wait=false)` 后立刻结束本轮休眠；"
                     "若已全部达标可向用户结项，请简明中文总结且回复中**不要**写 `@codex` 或 `@claude`。"
                 )
-                task = self.hub.create_task(
-                    room_id=room_id,
-                    target="antigravity",
-                    kind="review",
-                    sender=f"wake:{ev['sourceAgent']}",
-                    prompt=wake_prompt,
-                )
-                cl_h = self.get_claude_health(room_id)
-                self.agy.send_prompt(
-                    room_id=room_id,
-                    prompt=wake_prompt,
-                    task_id=task["id"],
-                    claude_online=bool(cl_h.get("online")),
-                )
+                if str(room.get("agEngine") or "ide_chat") != "agy_cli":
+                    # IDE local conversation mode: hand off to MCP App UI host (`app.sendMessage`)
+                    # with strict anti-cross-talk verification instead of spawning standalone agy.exe!
+                    self.hub.mark_wake_awaiting_ide_host(ev["id"], wake_prompt)
+                else:
+                    task = self.hub.create_task(
+                        room_id=room_id,
+                        target="antigravity",
+                        kind="review",
+                        sender=f"wake:{ev['sourceAgent']}",
+                        prompt=wake_prompt,
+                    )
+                    cl_h = self.get_claude_health(room_id)
+                    self.agy.send_prompt(
+                        room_id=room_id,
+                        prompt=wake_prompt,
+                        task_id=task["id"],
+                        claude_online=bool(cl_h.get("online")),
+                    )
             elif tgt == "claude":
                 task = self.hub.create_task(
                     room_id=room_id,
@@ -2245,6 +2291,9 @@ TOOLS: list[dict[str, Any]] = [
                         "new_ag_session",
                         "interrupt_ag",
                         "resume_relay",
+                        "ack_ide_wake",
+                        "open_ide_conv_as_room",
+                        "new_ide_conversation",
                         "set_tab_open",
                         "open_thread_as_room",
                         "rename_room",
@@ -2257,9 +2306,12 @@ TOOLS: list[dict[str, Any]] = [
                 "roomName": {"type": "string"},
                 "threadId": {"type": "string"},
                 "wakeId": {"type": "string"},
+                "ideConversationId": {"type": "string"},
                 "tabOpen": {"type": "boolean"},
                 "autoMentionAgOnCodexDone": {"type": "boolean"},
                 "maxRelayHops": {"type": "integer", "minimum": 0},
+                "agEngine": {"type": "string", "enum": ["ide_chat", "agy_cli"]},
+                "agIdeConversationId": {"type": "string"},
                 "newAgSession": {"type": "boolean", "default": True},
                 "newCodexThread": {"type": "boolean", "default": True},
                 "newClaudeChat": {"type": "boolean", "default": True},
@@ -2410,14 +2462,23 @@ def _build_collab_room_state(
         max_events=120,
     )
     tz_mode = str(room.get("timeZoneMode") or "utc8")
+    ag_engine = str(room.get("agEngine") or "ide_chat")
+    ide_cid = str(room.get("agIdeConversationId") or "").strip()
+    ide_messages: list[dict[str, Any]] = []
+    if ag_engine != "agy_cli" and ide_cid:
+        ide_messages, _ = bridge.ide.read_transcript_items(ide_cid, limit=60)
     return {
         "room": room,
         "rooms": bridge.hub.list_rooms(),
         "roomStatuses": bridge.get_rooms_live_status(),
         "agSessions": bridge.hub.list_ag_sessions(limit=25),
+        "ideConversations": bridge.ide.list_conversations(limit=25),
+        "hostIdeConvId": bridge.ide.get_current_env_conv_id(),
+        "ideMessages": ide_messages,
+        "pendingIdeWakes": bridge.hub.list_pending_ide_wakes(),
         "claudeStandingBy": standing_by,
         "health": {
-            "antigravity": bridge.agy.get_health(room_id),
+            "antigravity": bridge.get_effective_ag_health(room_id),
             "claude": bridge.get_claude_health(room_id),
             "codex": bridge.get_codex_health(),
         },
@@ -2427,7 +2488,7 @@ def _build_collab_room_state(
         "messages": messages,
         "tasks": tasks,
         "codexEvents": codex_events,
-        "agEvents": bridge.agy.get_live_state(room_id),
+        "agEvents": bridge.agy.get_live_state(room_id) if ag_engine == "agy_cli" else {"running": False, "liveItems": []},
     }
 
 
@@ -2458,6 +2519,15 @@ def _build_snapshot(
         chosen = matched or threads[0]
         if isinstance(chosen, dict) and chosen.get("id"):
             room = bridge.hub.update_room(active_room_id, codexThreadId=str(chosen["id"]))
+
+    if (
+        active_room_id == DEFAULT_ROOM_ID
+        and str(room.get("agEngine") or "ide_chat") != "agy_cli"
+        and not str(room.get("agIdeConversationId") or "").strip()
+    ):
+        env_cid = bridge.ide.get_current_env_conv_id()
+        if env_cid:
+            room = bridge.hub.update_room(active_room_id, agIdeConversationId=env_cid)
 
     selected = (
         thread_id
@@ -2494,6 +2564,9 @@ def _build_snapshot(
         "rooms": collab.get("rooms") or [],
         "roomStatuses": collab.get("roomStatuses") or {},
         "agSessions": collab.get("agSessions") or [],
+        "ideConversations": collab.get("ideConversations") or [],
+        "hostIdeConvId": collab.get("hostIdeConvId") or "",
+        "pendingIdeWakes": collab.get("pendingIdeWakes") or [],
         "health": collab.get("health") or {},
         "telemetry": telemetry,
         "models": bridge.list_available_models(),
@@ -2719,6 +2792,16 @@ def dispatch_tool(bridge: AppServerBridge, name: str, args: dict[str, Any]) -> A
             bridge.hub.reset_relay_hops(room_id)
 
         if target == "antigravity":
+            if str(room.get("agEngine") or "ide_chat") != "agy_cli":
+                return {
+                    "ok": True,
+                    "target": "antigravity",
+                    "engine": "ide_chat",
+                    "deliverViaIdeHost": True,
+                    "ideConversationId": str(room.get("agIdeConversationId") or ""),
+                    "idePrompt": prompt,
+                    "room": room,
+                }
             task = bridge.hub.create_task(
                 room_id=room_id,
                 target="antigravity",
@@ -3102,6 +3185,72 @@ def dispatch_tool(bridge: AppServerBridge, name: str, args: dict[str, Any]) -> A
                 "rooms": bridge.hub.list_rooms(),
             }
 
+        if action == "ack_ide_wake":
+            wid = str(args.get("wakeId") or "").strip()
+            if not wid:
+                raise ValueError("wakeId is required for ack_ide_wake")
+            ack_res = bridge.hub.ack_ide_wake(wid)
+            return {
+                "ok": True,
+                "ack": ack_res,
+                "pendingIdeWakes": bridge.hub.list_pending_ide_wakes(),
+                "roomStatuses": bridge.get_rooms_live_status(),
+            }
+
+        if action == "new_ide_conversation":
+            title = str(args.get("roomName") or "").strip()
+            created = bridge.ide.create_conversation(title=title, model="pro")
+            new_cid = str(created.get("conversationId") or "").strip()
+            updated = bridge.hub.update_room(
+                room_id,
+                agEngine="ide_chat",
+                agIdeConversationId=new_cid,
+            )
+            return {
+                "ok": True,
+                "room": updated,
+                "rooms": bridge.hub.list_rooms(),
+                "ideConversations": bridge.ide.list_conversations(limit=25, force=True),
+                "health": {
+                    "antigravity": bridge.get_effective_ag_health(room_id),
+                    "claude": bridge.get_claude_health(room_id),
+                    "codex": bridge.get_codex_health(),
+                },
+            }
+
+        if action == "open_ide_conv_as_room":
+            cid = str(args.get("ideConversationId") or "").strip()
+            if not cid:
+                raise ValueError("ideConversationId is required for open_ide_conv_as_room")
+            existing = bridge.hub.find_room_by_ide_conversation(cid)
+            if existing is not None:
+                rooms_list = bridge.hub.set_room_tab_open(existing["id"], True)
+                room_obj = bridge.hub.get_or_create_room(existing["id"])
+            else:
+                st = bridge.ide.get_conversation_status(cid)
+                r_name = str(args.get("roomName") or st.get("title") or f"IDE {cid[:8]}").strip()[:32]
+                room_obj = bridge.hub.create_room(
+                    name=r_name,
+                    base_room_id=room_id,
+                    codex_thread_id="",
+                    ag_conversation_id="",
+                    ag_engine="ide_chat",
+                    ag_ide_conversation_id=cid,
+                )
+                rooms_list = bridge.hub.list_rooms()
+            return {
+                "ok": True,
+                "room": room_obj,
+                "rooms": rooms_list,
+                "ideConversations": bridge.ide.list_conversations(limit=25),
+                "roomStatuses": bridge.get_rooms_live_status(),
+                "health": {
+                    "antigravity": bridge.get_effective_ag_health(room_obj["id"]),
+                    "claude": bridge.get_claude_health(room_obj["id"]),
+                    "codex": bridge.get_codex_health(),
+                },
+            }
+
         if action == "create_room":
             base = bridge.hub.get_or_create_room(room_id)
             eff_cwd = str(args.get("cwd") or base.get("cwd") or DEFAULT_CWD)
@@ -3136,9 +3285,10 @@ def dispatch_tool(bridge: AppServerBridge, name: str, args: dict[str, Any]) -> A
                 "room": new_room,
                 "rooms": bridge.hub.list_rooms(),
                 "agSessions": bridge.hub.list_ag_sessions(limit=25),
+                "ideConversations": bridge.ide.list_conversations(limit=25),
                 "claudeAction": claude_res,
                 "health": {
-                    "antigravity": bridge.agy.get_health(new_room["id"]),
+                    "antigravity": bridge.get_effective_ag_health(new_room["id"]),
                     "claude": bridge.get_claude_health(new_room["id"]),
                     "codex": bridge.get_codex_health(),
                 },
@@ -3235,9 +3385,10 @@ def dispatch_tool(bridge: AppServerBridge, name: str, args: dict[str, Any]) -> A
                 "ok": True,
                 "room": room_obj,
                 "rooms": rooms_list,
+                "ideConversations": bridge.ide.list_conversations(limit=25),
                 "roomStatuses": bridge.get_rooms_live_status(),
                 "health": {
-                    "antigravity": bridge.agy.get_health(room_obj["id"]),
+                    "antigravity": bridge.get_effective_ag_health(room_obj["id"]),
                     "claude": bridge.get_claude_health(room_obj["id"]),
                     "codex": bridge.get_codex_health(),
                 },
@@ -3271,6 +3422,8 @@ def dispatch_tool(bridge: AppServerBridge, name: str, args: dict[str, Any]) -> A
             agModel=args.get("agModel"),
             agEffort=args.get("agEffort"),
             agConversationId=args.get("agConversationId"),
+            agEngine=args.get("agEngine"),
+            agIdeConversationId=args.get("agIdeConversationId"),
             agOrchestrateMode=args.get("agOrchestrateMode"),
             agPermMode=args.get("agPermMode"),
             codexModel=args.get("codexModel"),
@@ -3292,8 +3445,9 @@ def dispatch_tool(bridge: AppServerBridge, name: str, args: dict[str, Any]) -> A
             "room": updated,
             "rooms": bridge.hub.list_rooms(),
             "agSessions": bridge.hub.list_ag_sessions(limit=25),
+            "ideConversations": bridge.ide.list_conversations(limit=25),
             "health": {
-                "antigravity": bridge.agy.get_health(room_id),
+                "antigravity": bridge.get_effective_ag_health(room_id),
                 "claude": bridge.get_claude_health(room_id),
                 "codex": bridge.get_codex_health(),
             },
@@ -3337,17 +3491,25 @@ def dispatch_tool(bridge: AppServerBridge, name: str, args: dict[str, Any]) -> A
         for rid in room_ids:
             rm = bridge.hub.get_or_create_room(rid)
             aseq = int(after_seqs.get(rid, 0) or 0)
+            ag_eng = str(rm.get("agEngine") or "ide_chat")
+            ide_cid = str(rm.get("agIdeConversationId") or "").strip()
+            ide_msgs: list[dict[str, Any]] = []
+            if ag_eng != "agy_cli" and ide_cid:
+                ide_msgs, _ = bridge.ide.read_transcript_items(ide_cid, limit=50)
             panes[rid] = {
                 "room": rm,
                 "messages": bridge.hub.read_messages(rid, after_seq=aseq, limit=60 if aseq == 0 else 80),
+                "ideMessages": ide_msgs,
                 "tasks": bridge.hub.list_recent_tasks(rid, limit=10),
                 "taskTokenMap": bridge.hub.get_task_token_map(rid),
-                "agEvents": bridge.agy.get_live_state(rid),
-                "agHealth": bridge.agy.get_health(rid),
+                "agEvents": bridge.agy.get_live_state(rid) if ag_eng == "agy_cli" else {"running": False, "liveItems": []},
+                "agHealth": bridge.get_effective_ag_health(rid),
             }
         return {
             "ok": True,
             "rooms": bridge.hub.list_rooms(),
+            "ideConversations": bridge.ide.list_conversations(limit=25),
+            "pendingIdeWakes": bridge.hub.list_pending_ide_wakes(),
             "roomStatuses": bridge.get_rooms_live_status(),
             "codexEvents": codex_events,
             "panes": panes,
@@ -3410,7 +3572,7 @@ class McpStdioServer:
                         "tools": {"listChanged": False},
                         "resources": {"subscribe": False, "listChanged": False},
                     },
-                    "serverInfo": {"name": "codex-app-bridge", "version": "2.2.0"},
+                    "serverInfo": {"name": "codex-app-bridge", "version": "2.3.0"},
                 },
             )
             return

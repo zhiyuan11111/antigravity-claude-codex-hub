@@ -4,7 +4,7 @@
 
 **3-AI Command & Collaboration Center for Antigravity IDE — bridging Antigravity Commander, Claude Desktop, and OpenAI Codex in one multi-tab, split-screen MCP App.**
 
-[![Version](https://img.shields.io/badge/version-2.2.0-4f8cff.svg)](https://github.com/zhiyuan11111/antigravity-claude-codex-hub/releases)
+[![Version](https://img.shields.io/badge/version-2.3.0-4f8cff.svg)](https://github.com/zhiyuan11111/antigravity-claude-codex-hub/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-10b981.svg)](./LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Windows-0284c7.svg)](#prerequisites)
 
@@ -18,7 +18,9 @@
 
 **Antigravity-Claude-Codex Hub** (`多端协同台`) unifies three specialized AI coding agents inside a single native Antigravity side-pane workspace — eliminating manual copy-pasting, redundant polling loops, and quota waste:
 
-- **Antigravity Commander** (`agy_bridge.py`) — Orchestrates tasks via a persistent `agy --input-format stream-json --output-format stream-json` process with session-scoped `--settings` overrides (never mutating your global Antigravity settings). Defaults to **Read-Only Commander** mode (hard-denying `write_file(*)` to avoid edit conflicts with Codex) with optional Full Access, plus automatic same-model recovery if a stale trajectory expires after a server restart.
+- **Antigravity Commander** (`ide_bridge.py` + `agy_bridge.py`) — Supports **two per-room engines**:
+  - **IDE Main Chat Sync (`ide_chat`, default)**: Syncs clean dialogue turns (`USER_INPUT` + `PLANNER_RESPONSE` with model & token metrics) directly from local Antigravity IDE conversations (`brain/<id>/transcript.jsonl` + `ConversationService`), and delivers `@ag` / auto-wakeup prompts directly into the active IDE conversation via MCP App `app.sendMessage(...)` with **strict anti-cross-talk protection** for background tabs.
+  - **Embedded `agy` CLI (`agy_cli`)**: Runs a persistent background `agy --input-format stream-json --output-format stream-json` process with session-scoped `--settings` overrides (defaults to Read-Only Commander mode, never mutating global settings) for fully unattended multi-tab concurrency.
 - **Claude Desktop** (`claude_hub_mcp.py` + `claude_wakeup.py`) — Connects over zero-dependency stdio MCP + local SQLite WAL (`collab-hub`, zero network ports / zero CDP). Reads workspace files read-only, reports progress, submits structured Markdown plans, and wakes on demand via safe Windows UIA without background polling loops.
 - **OpenAI Codex** (`server.py`) — Connects directly to `codex app-server --stdio` for live streaming of reasoning, terminal commands, file diffs, and interactive approval cards, with live approval/sandbox policy switching and strict config guards blocking `fast` / `priority` service tiers.
 
@@ -26,7 +28,13 @@
 
 ## Key Features
 
-### 1. Swarm-Style Zero-Poll `@mention` Auto-Wakeup (`v2.2.0`)
+### 1. Antigravity IDE Local Conversation 2-Way Sync & Anti-Cross-Talk Wakeup (`v2.3.0`)
+- **Per-Room Dual Engine (`ide_chat` / `agy_cli`)**: Rooms default to **IDE Main Chat Sync** so the side-pane shares the exact same conversation history and context as your left-hand Antigravity IDE chat — while any tab can switch to **Embedded `agy` CLI** when you need background unattended multi-tab execution.
+- **Clean Real-Time Transcript Sync**: Reads clean user messages and Antigravity replies (with live model tags and token counts) from local IDE `transcript.jsonl` without duplicating low-level tool noise, across both single-pane and 2–3 column split views.
+- **Strict Anti-Cross-Talk Wakeup**: Auto-injects `@Antigravity` wakeups via official `app.sendMessage(...)` only when the wakeup matches the active IDE conversation; background IDE tabs show an amber indicator and a 1-click **"Switched to target IDE chat · Send Wakeup"** confirmation card so cross-tab messages never land in the wrong conversation.
+- **1-Click IDE Tab Creation**: Pull any local Antigravity IDE conversation into its own tab from the top `+` menu, or create a fresh native IDE conversation directly from Settings.
+
+### 2. Swarm-Style Zero-Poll `@mention` Auto-Wakeup (`v2.2.0`)
 - **Zero-Quota Sleep**: Antigravity dispatches tasks asynchronously (`wait=false`) and ends its turn immediately — sleeping at **0 token / 0 quota cost** even when Codex runs for 30+ minutes. Claude also sleeps on demand instead of running a polling loop.
 - **Dual-Insurance Event Routing**:
   - **Auto-Callback to Dispatcher**: When Codex or Claude finishes a dispatched task, the host event router automatically wakes the dispatcher (`@Antigravity`) with a concise result summary.
@@ -34,12 +42,12 @@
   - **Optional Auto-Review Toggle**: Enable *"Auto @AG review on Codex finish"* per room if you also want user-direct or Desktop Codex completions reviewed automatically.
 - **Configurable Anti-Loop Brake**: Set per-room max consecutive auto-relay hops (`3 / 5 / 8 / 15 / 30 / Unlimited`), view compact centered routing pills (`⚡ Codex done → auto-woke @Antigravity · Hop 1/8`), and resume paused hops in one click or halt everything with **Interrupt**.
 
-### 2. Multi-Conversation Tabs & Wide-Screen Split View (`v2.1.0`)
+### 3. Multi-Conversation Tabs & Wide-Screen Split View (`v2.1.0`)
 - **Top Tab Strip**: Each tab maps to an independent collaboration room with its own Antigravity / Claude / Codex sessions and working directory. Live status dots show **Running** (pulsing blue), **Pending Approval** (amber), and **Background Unread** (green). Double-click to rename; `×` hides a tab without deleting history.
 - **Quick `+` Menu**: Create a blank 3-AI room, pull any existing local Codex thread into its own tab, or reopen hidden rooms.
 - **2–3 Column Split Screen**: Cycle between 1 / 2 (`>720px`) / 3 (`>960px`) side-by-side columns with automatic narrow-pane collapse & restore. Click any pane to focus the shared bottom composer and telemetry bar on that conversation.
 
-### 3. Real-Time Telemetry, Turn Stopwatch & Rich Previews
+### 4. Real-Time Telemetry, Turn Stopwatch & Rich Previews
 - **Accurate Per-Turn Metrics** (`token_telemetry.py`): Tracks per-turn tokens, 2.5s burst streaming `tok/s` (never diluted by long shell commands), context window usage, today/monthly per-model breakdown, and Codex rate-limit quota.
 - **Live & Historical Turn Runtime**: Per-turn elapsed timers tick every second in-place across message badges, top tabs, split-pane headers, and top status pills, freezing to exact final duration on completion — and automatically inheriting real start timestamps from `thread_history_1.sqlite` for externally started Codex Desktop turns.
 - **Rich Inline Media & Docs**: Displays per-sender model + reasoning effort pills, inline expandable local image previews with full-screen Lightbox, GFM tables, and a built-in local Markdown/code/directory viewer.
@@ -52,6 +60,7 @@
 flowchart LR
     UI["Hub UI<br/>(monitor.html MCP App)"] <--> MCP["server.py<br/>MCP Server + @mention Router"]
     MCP <--> SQLite[("hub.sqlite3<br/>Rooms / Messages / Tasks / Wake Queue")]
+    MCP <--> IDE["ide_bridge.py<br/>Local IDE Conversations + app.sendMessage"]
     MCP <--> AG["agy_bridge.py<br/>Antigravity CLI (stream-json)"]
     MCP <--> Codex["codex app-server --stdio<br/>+ thread_history_1.sqlite"]
     Claude["Claude Desktop"] <--> CHM["claude_hub_mcp.py<br/>(collab-hub stdio MCP)"]

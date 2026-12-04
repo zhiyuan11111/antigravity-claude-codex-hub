@@ -28,6 +28,7 @@ VALID_PIPELINE_MODES = {"free", "plan_then_exec", "auto_relay"}
 VALID_TARGETS = {"antigravity", "claude", "codex"}
 VALID_AG_ORCH_MODES = {"auto_orchestrate", "confirm_before_dispatch"}
 VALID_AG_PERM_MODES = {"readonly_commander", "full_access"}
+VALID_AG_ENGINES = {"ide_chat", "agy_cli"}
 VALID_WAKE_MODES = {"auto", "manual"}
 VALID_VIEW_MODES = {"collab", "bridge", "rollout"}
 VALID_EFFORTS = {"", "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"}
@@ -229,6 +230,8 @@ class HubStore:
                 ("ag_perm_mode", "TEXT NOT NULL DEFAULT 'readonly_commander'"),
                 ("ag_context_tokens", "INTEGER NOT NULL DEFAULT 0"),
                 ("ag_v2_migrated", "INTEGER NOT NULL DEFAULT 0"),
+                ("ag_engine", "TEXT NOT NULL DEFAULT 'ide_chat'"),
+                ("ag_ide_conversation_id", "TEXT NOT NULL DEFAULT ''"),
                 ("tab_open", "INTEGER NOT NULL DEFAULT 1"),
                 ("auto_mention_ag_on_codex_done", "INTEGER NOT NULL DEFAULT 0"),
                 ("max_relay_hops", "INTEGER NOT NULL DEFAULT 8"),
@@ -303,6 +306,12 @@ class HubStore:
                 else "readonly_commander"
             ),
             "agContextTokens": int(row["ag_context_tokens"]) if "ag_context_tokens" in keys else 0,
+            "agEngine": (
+                row["ag_engine"]
+                if "ag_engine" in keys and row["ag_engine"] in VALID_AG_ENGINES
+                else "ide_chat"
+            ),
+            "agIdeConversationId": row["ag_ide_conversation_id"] if "ag_ide_conversation_id" in keys else "",
             "tabOpen": bool(row["tab_open"]) if "tab_open" in keys else True,
             "autoMentionAgOnCodexDone": bool(row["auto_mention_ag_on_codex_done"]) if "auto_mention_ag_on_codex_done" in keys else False,
             "maxRelayHops": int(row["max_relay_hops"]) if "max_relay_hops" in keys else 8,
@@ -385,6 +394,16 @@ class HubStore:
             ).fetchone()
             return self._row_to_room(row) if row else None
 
+    def find_room_by_ide_conversation(self, conv_id: str) -> dict[str, Any] | None:
+        if not conv_id:
+            return None
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM rooms WHERE ag_ide_conversation_id = ? ORDER BY updated_at_ms DESC LIMIT 1",
+                (conv_id,),
+            ).fetchone()
+            return self._row_to_room(row) if row else None
+
     def update_room(self, room_id: str = DEFAULT_ROOM_ID, **fields: Any) -> dict[str, Any]:
         self.get_or_create_room(room_id)
         col_map = {
@@ -418,6 +437,10 @@ class HubStore:
             "agPermMode": "ag_perm_mode",
             "ag_context_tokens": "ag_context_tokens",
             "agContextTokens": "ag_context_tokens",
+            "ag_engine": "ag_engine",
+            "agEngine": "ag_engine",
+            "ag_ide_conversation_id": "ag_ide_conversation_id",
+            "agIdeConversationId": "ag_ide_conversation_id",
             "tab_open": "tab_open",
             "tabOpen": "tab_open",
             "auto_mention_ag_on_codex_done": "auto_mention_ag_on_codex_done",
@@ -449,6 +472,8 @@ class HubStore:
                 raise ValueError(f"Invalid agOrchestrateMode: {val!r}")
             if col == "ag_perm_mode" and val not in VALID_AG_PERM_MODES:
                 raise ValueError(f"Invalid agPermMode: {val!r}")
+            if col == "ag_engine" and val not in VALID_AG_ENGINES:
+                raise ValueError(f"Invalid agEngine: {val!r}")
             if col == "wake_mode" and val not in VALID_WAKE_MODES:
                 raise ValueError(f"Invalid wakeMode: {val!r}")
             if col == "view_mode" and val not in VALID_VIEW_MODES:
@@ -476,6 +501,7 @@ class HubStore:
                 "codex_approval_policy",
                 "codex_sandbox",
                 "ag_conversation_id",
+                "ag_ide_conversation_id",
             ):
                 val = str(val).strip()
             updates.append(f"{col} = ?")
@@ -558,11 +584,14 @@ class HubStore:
         base_room_id: str = DEFAULT_ROOM_ID,
         codex_thread_id: str = "",
         ag_conversation_id: str = "",
+        ag_engine: str | None = None,
+        ag_ide_conversation_id: str = "",
     ) -> dict[str, Any]:
         base = self.get_or_create_room(base_room_id)
         new_id = f"room_{uuid.uuid4().hex[:8]}"
         room_name = name.strip() or f"协同频道 {time.strftime('%m-%d %H:%M')}"
         room_cwd = (cwd or "").strip() or base.get("cwd") or DEFAULT_CWD
+        eff_engine = ag_engine if ag_engine in VALID_AG_ENGINES else (base.get("agEngine") or "ide_chat")
         ts = now_ms()
         with self._connect() as conn:
             conn.execute(
@@ -571,10 +600,10 @@ class HubStore:
                     (id, name, cwd, codex_thread_id, pipeline_mode, wake_mode,
                      default_target, codex_model, codex_effort, claude_model, claude_effort,
                      ag_conversation_id, ag_model, ag_effort, ag_orchestrate_mode, ag_perm_mode,
-                     ag_context_tokens, ag_v2_migrated,
+                     ag_context_tokens, ag_v2_migrated, ag_engine, ag_ide_conversation_id,
                      view_mode, time_zone_mode, codex_approval_policy, codex_sandbox,
                      claude_standby_until_ms, created_at_ms, updated_at_ms)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 1, 'collab', ?, ?, ?, 0, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 1, ?, ?, 'collab', ?, ?, ?, 0, ?, ?)
                 """,
                 (
                     new_id,
@@ -593,6 +622,8 @@ class HubStore:
                     base.get("agEffort") or "",
                     base.get("agOrchestrateMode") or "auto_orchestrate",
                     base.get("agPermMode") or "readonly_commander",
+                    eff_engine,
+                    ag_ide_conversation_id.strip(),
                     base.get("timeZoneMode") or "utc8",
                     base.get("codexApprovalPolicy") or "",
                     base.get("codexSandbox") or "",
@@ -1472,11 +1503,69 @@ class HubStore:
         finally:
             conn.close()
 
+    def mark_wake_awaiting_ide_host(self, wake_id: str, prompt_text: str) -> None:
+        ts = now_ms()
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE wake_events SET status = 'awaiting_ide_host', summary_text = ?, updated_at_ms = ? WHERE id = ?",
+                (prompt_text, ts, wake_id),
+            )
+
+    def list_pending_ide_wakes(self, room_id: str | None = None) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            if room_id:
+                rows = conn.execute(
+                    """
+                    SELECT w.*, r.ag_ide_conversation_id, r.name AS room_name
+                    FROM wake_events w
+                    LEFT JOIN rooms r ON r.id = w.room_id
+                    WHERE w.room_id = ? AND w.status = 'awaiting_ide_host'
+                    ORDER BY w.created_at_ms ASC
+                    LIMIT 10
+                    """,
+                    (room_id,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT w.*, r.ag_ide_conversation_id, r.name AS room_name
+                    FROM wake_events w
+                    LEFT JOIN rooms r ON r.id = w.room_id
+                    WHERE w.status = 'awaiting_ide_host'
+                    ORDER BY w.created_at_ms ASC
+                    LIMIT 20
+                    """
+                ).fetchall()
+            return [
+                {
+                    "id": r["id"],
+                    "roomId": r["room_id"],
+                    "roomName": r["room_name"] or r["room_id"],
+                    "ideConversationId": r["ag_ide_conversation_id"] or "",
+                    "sourceAgent": r["source_agent"],
+                    "targetAgent": r["target_agent"],
+                    "reason": r["reason"],
+                    "taskId": r["task_id"],
+                    "prompt": r["summary_text"],
+                    "createdAtMs": int(r["created_at_ms"] or 0),
+                }
+                for r in rows
+            ]
+
+    def ack_ide_wake(self, wake_id: str) -> dict[str, Any]:
+        ts = now_ms()
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE wake_events SET status = 'dispatched', updated_at_ms = ? WHERE id = ? AND status = 'awaiting_ide_host'",
+                (ts, wake_id),
+            )
+        return {"ok": True, "wakeId": wake_id}
+
     def cancel_queued_wakes(self, room_id: str = DEFAULT_ROOM_ID) -> int:
         ts = now_ms()
         with self._connect() as conn:
             cur = conn.execute(
-                "UPDATE wake_events SET status = 'cancelled', updated_at_ms = ? WHERE room_id = ? AND status IN ('queued', 'paused_hop_limit')",
+                "UPDATE wake_events SET status = 'cancelled', updated_at_ms = ? WHERE room_id = ? AND status IN ('queued', 'paused_hop_limit', 'awaiting_ide_host')",
                 (ts, room_id),
             )
             return int(cur.rowcount or 0)

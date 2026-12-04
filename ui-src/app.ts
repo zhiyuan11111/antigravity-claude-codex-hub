@@ -100,6 +100,8 @@ interface RoomSummary {
   cwd?: string;
   codexThreadId?: string;
   tabOpen?: boolean;
+  agEngine?: "ide_chat" | "agy_cli" | string;
+  agIdeConversationId?: string;
   agModel?: string;
   agEffort?: string;
   codexModel?: string;
@@ -113,6 +115,7 @@ interface RoomLiveStatus {
   latestSeq: number;
   running: boolean;
   pendingApproval: boolean;
+  pendingIdeWake?: boolean;
   runningAgents: string[];
   activeStartedAtMs?: number | null;
 }
@@ -125,6 +128,7 @@ interface RoomPaneCache {
   collabItems: FeedItem[];
   collabItemIndex: Map<string, number>;
   collabLastSeq: number;
+  ideItems: FeedItem[];
   bridgeItems: FeedItem[];
   bridgeItemIndex: Map<string, number>;
   liveCodexItems: FeedItem[];
@@ -160,11 +164,36 @@ interface AgHealth {
   running: boolean;
   activeTaskId?: string | null;
   activeStartedAtMs?: number | null;
+  engine?: "ide_chat" | "agy_cli" | string;
+  ideConversationId?: string;
+  ideTitle?: string;
   model: string;
   effort?: string;
   conversationId?: string;
   permMode?: "readonly_commander" | "full_access" | string;
   orchestrateMode?: "auto_orchestrate" | "confirm_before_dispatch" | string;
+}
+
+interface IdeConversationSummary {
+  conversationId: string;
+  title: string;
+  runState?: string;
+  running?: boolean;
+  updatedAtMs?: number;
+  source?: string;
+}
+
+interface PendingIdeWake {
+  id: string;
+  roomId: string;
+  roomName: string;
+  ideConversationId: string;
+  sourceAgent: string;
+  targetAgent: string;
+  reason: string;
+  taskId?: string;
+  prompt: string;
+  createdAtMs: number;
 }
 
 interface AgSessionSummary {
@@ -237,7 +266,7 @@ const EFFORT_LABELS: Record<string, string> = {
   none: "none · 关闭",
 };
 
-const app = new App({ name: "多端协同台", version: "2.2.0" }, {});
+const app = new App({ name: "多端协同台", version: "2.3.0" }, {});
 
 const els = {
   appShell: document.querySelector(".app-shell") as HTMLElement,
@@ -317,8 +346,12 @@ const els = {
   chkNewClaudeChat: document.getElementById("chkNewClaudeChat") as HTMLInputElement,
   createRoomBtn: document.getElementById("createRoomBtn") as HTMLButtonElement,
   agSessionField: document.getElementById("agSessionField") as HTMLElement,
+  agEngineIdeBtn: document.getElementById("agEngineIdeBtn") as HTMLButtonElement,
+  agEngineCliBtn: document.getElementById("agEngineCliBtn") as HTMLButtonElement,
+  agSessionLabel: document.getElementById("agSessionLabel") as HTMLLabelElement,
   agSessionSelect: document.getElementById("agSessionSelect") as HTMLSelectElement,
   newAgSessionBtn: document.getElementById("newAgSessionBtn") as HTMLButtonElement,
+  agIdeHint: document.getElementById("agIdeHint") as HTMLElement,
   claudeSessionField: document.getElementById("claudeSessionField") as HTMLElement,
   claudeSessionDot: document.getElementById("claudeSessionDot") as HTMLElement,
   claudeSessionInfo: document.getElementById("claudeSessionInfo") as HTMLElement,
@@ -397,11 +430,20 @@ const els = {
 
 let mode: Mode = "collab";
 let collabTarget: "antigravity" | "claude" | "codex" = "antigravity";
+let agEngine: "ide_chat" | "agy_cli" = "ide_chat";
+let agIdeConversationId = "";
 let agModel = DEFAULT_AG_MODEL;
 let agEffort = "";
 let agConversationId = "";
 let agOrchestrateMode: "auto_orchestrate" | "confirm_before_dispatch" = "auto_orchestrate";
 let agPermMode: "readonly_commander" | "full_access" = "readonly_commander";
+let ideConversations: IdeConversationSummary[] = [];
+let hostIdeConvId = "";
+let lastConfirmedHostIdeConvId = "";
+let ideItems: FeedItem[] = [];
+let pendingIdeWakes: PendingIdeWake[] = [];
+let deliveredIdeWakeIds = new Set<string>();
+let hostCanSendMessage = false;
 let wakeMode: "auto" | "manual" = "auto";
 let autoMentionAgOnCodexDone = false;
 let maxRelayHops = 8;
@@ -576,7 +618,21 @@ function updateTopBadges(): void {
     let agTone: BadgeTone = "ready";
     let agShort = "Antigravity 就绪";
     let agTitle = effectiveAgTooltip();
-    if (agHealth.running) {
+    if (agEngine === "ide_chat") {
+      if (agHealth.running) {
+        agTone = "running";
+        agShort = "Antigravity (IDE) 运行中";
+        agTitle = `左侧 IDE 对话正在执行 · ${effectiveAgTooltip()}`;
+      } else if (agIdeConversationId) {
+        agTone = "ready";
+        agShort = "Antigravity (IDE)";
+        agTitle = `已联动左侧 IDE 对话 · ${effectiveAgTooltip()}`;
+      } else {
+        agTone = "warn";
+        agShort = "AG (IDE) 未绑定";
+        agTitle = "请在设置中选择要同步的左侧 Antigravity IDE 对话";
+      }
+    } else if (agHealth.running) {
       agTone = "running";
       agShort = "Antigravity 指挥中";
       agTitle = `Antigravity 正在编排执行 · ${effectiveAgTooltip()}`;
@@ -666,6 +722,9 @@ function applyHealthBundle(health: unknown): void {
       running: Boolean(a.running),
       activeTaskId: typeof a.activeTaskId === "string" ? a.activeTaskId : null,
       activeStartedAtMs: typeof a.activeStartedAtMs === "number" ? a.activeStartedAtMs : null,
+      engine: typeof a.engine === "string" ? a.engine : agEngine,
+      ideConversationId: typeof a.ideConversationId === "string" ? a.ideConversationId : agIdeConversationId,
+      ideTitle: typeof a.ideTitle === "string" ? a.ideTitle : "",
       model: typeof a.model === "string" && a.model ? a.model : agModel || DEFAULT_AG_MODEL,
       effort: typeof a.effort === "string" ? a.effort : agEffort,
       conversationId: typeof a.conversationId === "string" ? a.conversationId : agConversationId,
@@ -709,19 +768,25 @@ function closeSettings(): void {
 }
 
 function effectiveAgModelLabel(): string {
-  const id = agModel || DEFAULT_AG_MODEL;
+  const id = (agEngine === "ide_chat" ? agHealth.model : agModel) || DEFAULT_AG_MODEL;
   const found = agModels.find((m) => m.id === id);
   const full = found ? found.displayName : id;
   return full.replace(/^Gemini 4\s+/i, "").replace(/^Claude\s+/i, "");
 }
 
 function effectiveAgTooltip(): string {
+  if (agEngine === "ide_chat") {
+    const bound = ideConversations.find((c) => c.conversationId === agIdeConversationId);
+    const title = bound?.title || agHealth.ideTitle || (agIdeConversationId ? agIdeConversationId.slice(0, 8) : "未绑定");
+    const mName = agHealth.model ? ` · ${effectiveAgModelLabel()}` : "";
+    return `Antigravity (IDE 主对话) · ${title}${mName}`;
+  }
   const id = agModel || DEFAULT_AG_MODEL;
   const found = agModels.find((m) => m.id === id);
   const name = found ? found.displayName : id;
   const perm = agPermMode === "full_access" ? "全权限" : "只读指挥";
   const orch = agOrchestrateMode === "confirm_before_dispatch" ? "确认后派发" : "全自动总包";
-  return `Antigravity · ${name}${agEffort ? ` · ${agEffort}` : ""} · ${orch} · ${perm}`;
+  return `Antigravity (CLI) · ${name}${agEffort ? ` · ${agEffort}` : ""} · ${orch} · ${perm}`;
 }
 
 function populateAgModelSelect(): void {
@@ -746,6 +811,30 @@ function populateAgModelSelect(): void {
 
 function populateAgSessionSelect(): void {
   els.agSessionSelect.innerHTML = "";
+  if (agEngine === "ide_chat") {
+    const emptyOpt = document.createElement("option");
+    emptyOpt.value = "";
+    emptyOpt.textContent = "（未绑定 · 选择左侧 IDE 本地对话）";
+    els.agSessionSelect.appendChild(emptyOpt);
+
+    for (const c of ideConversations) {
+      const opt = document.createElement("option");
+      opt.value = c.conversationId;
+      const runMark = c.running ? "● " : "";
+      const lbl = (c.title || c.conversationId.slice(0, 12)).slice(0, 34);
+      opt.textContent = `${runMark}${lbl} · ${c.conversationId.slice(0, 8)}`;
+      els.agSessionSelect.appendChild(opt);
+    }
+    if (agIdeConversationId && !ideConversations.some((c) => c.conversationId === agIdeConversationId)) {
+      const curOpt = document.createElement("option");
+      curOpt.value = agIdeConversationId;
+      curOpt.textContent = `当前绑定 · ${agIdeConversationId.slice(0, 8)}`;
+      els.agSessionSelect.appendChild(curOpt);
+    }
+    els.agSessionSelect.value = agIdeConversationId || "";
+    return;
+  }
+
   const freshOpt = document.createElement("option");
   freshOpt.value = "";
   freshOpt.textContent = agConversationId ? "（新建空白会话）" : "新会话（发消息自动创建）";
@@ -936,6 +1025,8 @@ function syncPermissionSelects(): void {
 function syncSettingsControls(): void {
   const isCollab = mode === "collab";
   const isAgTarget = isCollab && collabTarget === "antigravity";
+  const isAgCli = agEngine === "agy_cli";
+  const showAgCliOpts = isAgTarget && isAgCli;
   const showClaudeControls = isCollab && (collabTarget === "claude" || collabTarget === "antigravity");
   const showLegacyPipeline = isCollab && collabTarget === "claude";
 
@@ -943,17 +1034,29 @@ function syncSettingsControls(): void {
   els.modeBridgeBtn.classList.toggle("active", mode === "bridge");
   els.modeRolloutBtn.classList.toggle("active", mode === "rollout");
 
-  // Context-aware visibility & smart folding by default target
+  els.agEngineIdeBtn.classList.toggle("active", !isAgCli);
+  els.agEngineCliBtn.classList.toggle("active", isAgCli);
+  els.agSessionLabel.textContent = isAgCli ? "内置 agy CLI 会话" : "绑定左侧 IDE 本地对话";
+  els.newAgSessionBtn.title = isAgCli
+    ? "开启新的内置 agy CLI 总指挥会话"
+    : "通过官方 ConversationService 新建本地 Antigravity IDE 对话";
+  els.agIdeHint.textContent = isAgCli
+    ? "独立后台 agy.exe 进程模式：上下文与左侧 IDE 隔离，支持多标签无人值守并发。"
+    : agIdeConversationId
+      ? "实时同步左侧 IDE 对话（用户发言 + Antigravity 回复/Token）；发给 @ag 或自动唤醒将直接注入当前左侧对话（后台其他标签启用防串台保护）。"
+      : "请选择左侧正在进行的 Antigravity IDE 对话以实时同步记录，或点「+ 新建」创建新 IDE 对话。";
+
+  // Context-aware visibility & smart folding by default target & engine
   els.collabChannelField.classList.toggle("hidden", !isCollab);
   els.agSessionField.classList.toggle("hidden", !isCollab);
   els.claudeSessionField.classList.toggle("hidden", !isCollab);
   els.defaultTargetField.classList.toggle("hidden", !isCollab);
-  els.agOrchestrateField.classList.toggle("hidden", !isAgTarget);
+  els.agOrchestrateField.classList.toggle("hidden", !showAgCliOpts);
   els.pipelineField.classList.toggle("hidden", !showLegacyPipeline);
   els.swarmRelayField.classList.toggle("hidden", !isCollab);
-  els.agModelField.classList.toggle("hidden", !isAgTarget);
-  els.agEffortField.classList.toggle("hidden", !isAgTarget);
-  els.agModelDivider.classList.toggle("hidden", !isAgTarget);
+  els.agModelField.classList.toggle("hidden", !showAgCliOpts);
+  els.agEffortField.classList.toggle("hidden", !showAgCliOpts);
+  els.agModelDivider.classList.toggle("hidden", !showAgCliOpts);
   els.claudeModelField.classList.toggle("hidden", !showClaudeControls);
   els.claudeEffortField.classList.toggle("hidden", !showClaudeControls);
   els.claudeModelDivider.classList.toggle("hidden", !showClaudeControls);
@@ -1022,8 +1125,9 @@ function updateRouteChip(): void {
   const roomPrefix = inSplit ? `[${getActiveRoomName().slice(0, 12)}] · ` : "";
 
   if (mode === "collab") {
+    const agModeTag = agEngine === "ide_chat" ? `AG (IDE) · ${agLbl}` : `AG · ${agLbl}`;
     if (/^@(?:ag|antigravity)\b/.test(raw)) {
-      els.routeSummaryBtn.textContent = `${roomPrefix}本次 → @Antigravity · ${agLbl}`;
+      els.routeSummaryBtn.textContent = `${roomPrefix}本次 → @${agModeTag}`;
       els.routeSummaryBtn.classList.add("override-ag");
     } else if (raw.startsWith("@claude")) {
       els.routeSummaryBtn.textContent = `${roomPrefix}本次 → @Claude · ${claudeLbl}`;
@@ -1032,8 +1136,12 @@ function updateRouteChip(): void {
       els.routeSummaryBtn.textContent = `${roomPrefix}本次 → @Codex · ${effectiveCodexModelLabel()}`;
       els.routeSummaryBtn.classList.add("override-codex");
     } else if (collabTarget === "antigravity") {
-      const modeShort = agOrchestrateMode === "confirm_before_dispatch" ? "确认派发" : "全自动";
-      els.routeSummaryBtn.textContent = `${roomPrefix}AG · ${agLbl} → ${modeShort}`;
+      if (agEngine === "ide_chat") {
+        els.routeSummaryBtn.textContent = `${roomPrefix}AG (IDE 主对话) · ${agLbl}`;
+      } else {
+        const modeShort = agOrchestrateMode === "confirm_before_dispatch" ? "确认派发" : "全自动";
+        els.routeSummaryBtn.textContent = `${roomPrefix}AG · ${agLbl} → ${modeShort}`;
+      }
     } else if (collabTarget === "codex") {
       els.routeSummaryBtn.textContent = `${roomPrefix}Codex · ${effectiveCodexModelLabel()}`;
     } else if (collabPipelineMode === "plan_then_exec") {
@@ -1113,6 +1221,7 @@ async function saveRoomSettings(patch: Record<string, unknown>, quiet = false): 
     const res = await callTool("collab_set_pipeline", { roomId: collabRoomId, ...patch });
     if (Array.isArray(res.rooms)) rooms = res.rooms as RoomSummary[];
     if (Array.isArray(res.agSessions)) agSessions = res.agSessions as AgSessionSummary[];
+    if (Array.isArray(res.ideConversations)) ideConversations = res.ideConversations as IdeConversationSummary[];
     if (res.health) applyHealthBundle(res.health);
     if (res.room && typeof res.room === "object") {
       applyRoomFields(res.room as Record<string, unknown>, false);
@@ -1130,6 +1239,12 @@ function applyRoomFields(room: Record<string, unknown>, allowViewSwitch: boolean
   if (typeof room.pipelineMode === "string") collabPipelineMode = room.pipelineMode;
   if (room.defaultTarget === "antigravity" || room.defaultTarget === "claude" || room.defaultTarget === "codex") {
     collabTarget = room.defaultTarget;
+  }
+  if (room.agEngine === "ide_chat" || room.agEngine === "agy_cli") {
+    agEngine = room.agEngine;
+  }
+  if (typeof room.agIdeConversationId === "string") {
+    agIdeConversationId = room.agIdeConversationId;
   }
   if (typeof room.agConversationId === "string") agConversationId = room.agConversationId;
   if (typeof room.agModel === "string" && room.agModel) agModel = room.agModel;
@@ -2357,6 +2472,7 @@ function applyRoomStatuses(raw: unknown): void {
       latestSeq,
       running: Boolean(v.running),
       pendingApproval: Boolean(v.pendingApproval),
+      pendingIdeWake: Boolean(v.pendingIdeWake),
       runningAgents: Array.isArray(v.runningAgents) ? (v.runningAgents as string[]) : [],
       activeStartedAtMs: typeof v.activeStartedAtMs === "number" && v.activeStartedAtMs > 0 ? v.activeStartedAtMs : null,
     };
@@ -2369,12 +2485,124 @@ function applyRoomStatuses(raw: unknown): void {
   markVisibleRoomsSeen();
 }
 
+function parseIdeMessages(raw: unknown): FeedItem[] {
+  if (!Array.isArray(raw)) return [];
+  const out: FeedItem[] = [];
+  for (const item of raw as Array<Record<string, unknown>>) {
+    const key = String(item.key || `ide:${out.length}`);
+    const kindRaw = String(item.kind || "assistant");
+    const kind: FeedItem["kind"] = kindRaw === "user" ? "user" : "assistant";
+    const sender = normalizeSender(item.sender, kind);
+    const senderName = String(item.senderName || (kind === "user" ? "我 (IDE)" : "Antigravity"));
+    const turnUsage = parseTurnUsage(item.turnUsage);
+    out.push({
+      key,
+      kind,
+      sender,
+      senderName,
+      title: String(item.title || senderName),
+      meta: String(item.meta || ""),
+      tsMs: normalizeTsMs(item.tsMs),
+      text: String(item.text || ""),
+      running: false,
+      turnUsage,
+    });
+  }
+  return out;
+}
+
+function isSafeToAutoDeliverIdeWake(w: PendingIdeWake): boolean {
+  if (!hostCanSendMessage) return false;
+  if (w.roomId !== collabRoomId) return false;
+  const targetCid = (w.ideConversationId || "").trim();
+  if (hostIdeConvId) {
+    return !targetCid || targetCid === hostIdeConvId;
+  }
+  if (!targetCid) return true;
+  if (lastConfirmedHostIdeConvId && targetCid === lastConfirmedHostIdeConvId) {
+    return true;
+  }
+  // If only one distinct IDE conversation is bound across open IDE tabs, auto-delivery is unambiguous.
+  const distinctIdeConvs = new Set(
+    getOpenRooms()
+      .filter((r) => (r.agEngine || "ide_chat") !== "agy_cli" && r.agIdeConversationId)
+      .map((r) => String(r.agIdeConversationId || "").trim())
+      .filter(Boolean)
+  );
+  return distinctIdeConvs.size <= 1;
+}
+
+async function deliverIdeWakeViaHost(w: PendingIdeWake, manual = false): Promise<void> {
+  if (!w.id || deliveredIdeWakeIds.has(w.id)) return;
+  deliveredIdeWakeIds.add(w.id);
+  try {
+    await app.sendMessage({
+      role: "user",
+      content: [{ type: "text", text: w.prompt }],
+    });
+    if (w.ideConversationId) {
+      lastConfirmedHostIdeConvId = w.ideConversationId;
+    }
+    const ackRes = await callTool("collab_set_pipeline", {
+      action: "ack_ide_wake",
+      roomId: w.roomId || collabRoomId,
+      wakeId: w.id,
+    });
+    if (Array.isArray(ackRes.pendingIdeWakes)) {
+      pendingIdeWakes = ackRes.pendingIdeWakes as PendingIdeWake[];
+    } else {
+      pendingIdeWakes = pendingIdeWakes.filter((item) => item.id !== w.id);
+    }
+    if (ackRes.roomStatuses) {
+      applyRoomStatuses(ackRes.roomStatuses);
+    }
+    renderApprovals();
+    renderTabBar();
+    showTransientHint(
+      manual ? `✓ 已向左侧 IDE 对话发送唤醒 [${w.roomName}]` : "✓ 已自动唤醒左侧 Antigravity IDE 主对话",
+      2800
+    );
+  } catch (err) {
+    deliveredIdeWakeIds.delete(w.id);
+    showTransientHint(`IDE 唤醒注入失败: ${String(err)}`, 4000);
+    renderApprovals();
+  }
+}
+
+function processPendingIdeWakes(): void {
+  if (!pendingIdeWakes.length) return;
+  for (const w of pendingIdeWakes) {
+    if (!w.id || deliveredIdeWakeIds.has(w.id)) continue;
+    if (isSafeToAutoDeliverIdeWake(w)) {
+      void deliverIdeWakeViaHost(w, false);
+    }
+  }
+}
+
 function applyCollabRoomState(data: Record<string, unknown>, reset = false): void {
   if (Array.isArray(data.rooms)) {
     rooms = data.rooms as RoomSummary[];
   }
   if (Array.isArray(data.agSessions)) {
     agSessions = data.agSessions as AgSessionSummary[];
+  }
+  if (Array.isArray(data.ideConversations)) {
+    ideConversations = data.ideConversations as IdeConversationSummary[];
+  }
+  if (typeof data.hostIdeConvId === "string" && data.hostIdeConvId) {
+    hostIdeConvId = data.hostIdeConvId;
+  }
+  if (Array.isArray(data.ideMessages)) {
+    ideItems = parseIdeMessages(data.ideMessages);
+  } else if (reset) {
+    ideItems = [];
+  }
+  if (Array.isArray(data.pendingIdeWakes)) {
+    pendingIdeWakes = data.pendingIdeWakes as PendingIdeWake[];
+    const activeIds = new Set(pendingIdeWakes.map((w) => w.id));
+    for (const id of Array.from(deliveredIdeWakeIds)) {
+      if (!activeIds.has(id)) deliveredIdeWakeIds.delete(id);
+    }
   }
   const room = (data.room && typeof data.room === "object" ? data.room : {}) as Record<string, unknown>;
   applyRoomFields(room, !settingsHydrated);
@@ -2572,6 +2800,7 @@ function applyCollabRoomState(data: Record<string, unknown>, reset = false): voi
   pendingApprovals = Array.isArray(evBundle.pendingApprovalRequests)
     ? (evBundle.pendingApprovalRequests as PendingApproval[])
     : [];
+  processPendingIdeWakes();
   renderApprovals();
   updateModeChrome();
   if (sawCollabTurnCompleted && (collabCodexThreadId || selectedThreadId)) {
@@ -2580,7 +2809,10 @@ function applyCollabRoomState(data: Record<string, unknown>, reset = false): voi
 }
 
 function renderApprovals(): void {
-  if (!pendingApprovals.length) {
+  const manualIdeWakes = pendingIdeWakes.filter(
+    (w) => w.id && !deliveredIdeWakeIds.has(w.id) && !isSafeToAutoDeliverIdeWake(w)
+  );
+  if (!pendingApprovals.length && !manualIdeWakes.length) {
     els.approvalsArea.classList.add("empty");
     els.approvalsArea.innerHTML = "";
     updateTopBadges();
@@ -2590,6 +2822,88 @@ function renderApprovals(): void {
   els.approvalsArea.classList.remove("empty");
   els.approvalsArea.innerHTML = "";
   updateTopBadges();
+
+  for (const w of manualIdeWakes) {
+    const card = document.createElement("div");
+    card.className = "approval-card ide-wake-card";
+
+    const boundConv = ideConversations.find((c) => c.conversationId === w.ideConversationId);
+    const targetTitle = boundConv?.title || (w.ideConversationId ? `IDE ${w.ideConversationId.slice(0, 8)}` : w.roomName);
+
+    const title = document.createElement("div");
+    title.className = "approval-title";
+    title.textContent = `⚡ 待唤醒 IDE 对话 · [${w.roomName}]`;
+    card.appendChild(title);
+
+    const sub = document.createElement("div");
+    sub.className = "ide-wake-sub";
+    sub.textContent = !hostCanSendMessage
+      ? `当前宿主未开放自动注入消息能力，请复制下方唤醒文本发送到左侧 IDE 对话「${targetTitle}」。`
+      : `防串台保护已生效：请先确认左侧 Antigravity IDE 已切换到「${targetTitle}」，再点击一键发送唤醒。`;
+    card.appendChild(sub);
+
+    const detail = document.createElement("pre");
+    detail.className = "approval-detail";
+    detail.textContent = w.prompt;
+    card.appendChild(detail);
+
+    const actions = document.createElement("div");
+    actions.className = "approval-actions";
+
+    if (hostCanSendMessage) {
+      const sendWakeBtn = document.createElement("button");
+      sendWakeBtn.type = "button";
+      sendWakeBtn.className = "icon-btn primary";
+      sendWakeBtn.textContent = "✓ 已切到左侧对应对话 · 立即发送唤醒";
+      sendWakeBtn.onclick = async () => {
+        sendWakeBtn.disabled = true;
+        sendWakeBtn.textContent = "发送中...";
+        await deliverIdeWakeViaHost(w, true);
+      };
+      actions.appendChild(sendWakeBtn);
+    }
+
+    const copyBtn = document.createElement("button");
+    copyBtn.type = "button";
+    copyBtn.className = "icon-btn";
+    copyBtn.textContent = "复制唤醒文本";
+    copyBtn.onclick = () => {
+      void navigator.clipboard?.writeText(w.prompt).then(() => {
+        showTransientHint("已复制 IDE 唤醒文本", 2000);
+      });
+    };
+    actions.appendChild(copyBtn);
+
+    const dismissBtn = document.createElement("button");
+    dismissBtn.type = "button";
+    dismissBtn.className = "icon-btn";
+    dismissBtn.textContent = "忽略";
+    dismissBtn.onclick = async () => {
+      dismissBtn.disabled = true;
+      try {
+        const res = await callTool("collab_set_pipeline", {
+          action: "ack_ide_wake",
+          roomId: w.roomId || collabRoomId,
+          wakeId: w.id,
+        });
+        if (Array.isArray(res.pendingIdeWakes)) {
+          pendingIdeWakes = res.pendingIdeWakes as PendingIdeWake[];
+        } else {
+          pendingIdeWakes = pendingIdeWakes.filter((item) => item.id !== w.id);
+        }
+        if (res.roomStatuses) applyRoomStatuses(res.roomStatuses);
+        renderApprovals();
+        renderTabBar();
+      } catch (err) {
+        dismissBtn.disabled = false;
+        showTransientHint(`忽略失败: ${String(err)}`, 3500);
+      }
+    };
+    actions.appendChild(dismissBtn);
+
+    card.appendChild(actions);
+    els.approvalsArea.appendChild(card);
+  }
 
   for (const req of pendingApprovals) {
     const card = document.createElement("div");
@@ -2659,7 +2973,8 @@ function buildMergedCollabItems(
   bridgeIdx: Map<string, number>,
   collabList: FeedItem[],
   liveCodexList: FeedItem[],
-  liveAgList: FeedItem[]
+  liveAgList: FeedItem[],
+  ideList: FeedItem[] = []
 ): FeedItem[] {
   const merged: Array<{ item: FeedItem; order: number; ts: number }> = [];
   const seenKeys = new Set<string>();
@@ -2668,6 +2983,11 @@ function buildMergedCollabItems(
     if (bi.fromHub) continue;
     seenKeys.add(bi.key);
     merged.push({ item: bi, order: ord++, ts: bi.tsMs });
+  }
+  for (const ii of ideList) {
+    if (seenKeys.has(ii.key)) continue;
+    seenKeys.add(ii.key);
+    merged.push({ item: ii, order: ord++, ts: ii.tsMs });
   }
   for (const ci of collabList) {
     if (ci.sender === "codex" && ci.taskId && bridgeIdx.has(ci.taskId)) {
@@ -2702,7 +3022,8 @@ function activeFeedItems(): FeedItem[] {
       bridgeItemIndex,
       collabItems,
       collabLiveCodexItems,
-      collabLiveAgItems
+      collabLiveAgItems,
+      agEngine === "ide_chat" ? ideItems : []
     );
   }
   return mode === "bridge" ? bridgeItems : rolloutItems;
@@ -2712,7 +3033,7 @@ function computeDigest(items: FeedItem[]): string {
   const lt = telemetryData?.liveTurn;
   const alt = telemetryData?.agLiveTurn;
   const liveSig = `${lt ? `${lt.turnId || ""}:${lt.totalTokens}:${lt.tokPerSec}` : ""}/${alt ? `${alt.turnId || ""}:${alt.totalTokens}:${alt.tokPerSec}` : ""}/${activeTurnId ? 1 : 0}/${agHealth.running ? 1 : 0}`;
-  const modelSig = `${agModel}:${agEffort}:${codexModel}:${codexEffort}:${claudeModel}:${claudeEffort}:${claudeHealth.activeModel || ""}:${claudeHealth.activeEffort || ""}:${configDefaults.model}:${configDefaults.effort}`;
+  const modelSig = `${agEngine}:${agIdeConversationId}:${agModel}:${agEffort}:${codexModel}:${codexEffort}:${claudeModel}:${claudeEffort}:${claudeHealth.activeModel || ""}:${claudeHealth.activeEffort || ""}:${configDefaults.model}:${configDefaults.effort}`;
   return `${mode}:${collabRoomId}:${timeZoneMode}:${items.length}:${dispatchedTaskIds.size}:${approvedTaskIds.size}:${Object.keys(taskTokenMap).length}:${liveSig}:${modelSig}:${items
     .map((i) => `${i.key}:${i.text.length}:${i.meta}:${i.running ? 1 : 0}:${i.sender}:${i.turnUsage?.totalTokens || 0}:${i.turnUsage?.durationMs || 0}:${i.turnUsage?.running ? 1 : 0}`)
     .join("|")}`;
@@ -3379,6 +3700,7 @@ function getOrCreatePaneCache(roomId: string): RoomPaneCache {
       collabItems: [],
       collabItemIndex: new Map<string, number>(),
       collabLastSeq: 0,
+      ideItems: [],
       bridgeItems: [],
       bridgeItemIndex: new Map<string, number>(),
       liveCodexItems: [],
@@ -3405,6 +3727,7 @@ function syncActiveRoomToCache(): void {
   c.collabItems = collabItems;
   c.collabItemIndex = collabItemIndex;
   c.collabLastSeq = collabLastSeq;
+  c.ideItems = ideItems;
   c.bridgeItems = bridgeItems;
   c.bridgeItemIndex = bridgeItemIndex;
   c.liveCodexItems = collabLiveCodexItems;
@@ -3416,6 +3739,8 @@ function syncActiveRoomToCache(): void {
   c.roomMeta = {
     ...(c.roomMeta || {}),
     id: collabRoomId,
+    agEngine,
+    agIdeConversationId,
     agModel,
     agEffort,
     codexModel,
@@ -3432,6 +3757,7 @@ function restoreRoomFromCache(roomId: string): boolean {
     collabItems = [];
     collabItemIndex = new Map<string, number>();
     collabLastSeq = 0;
+    ideItems = [];
     bridgeItems = [];
     bridgeItemIndex = new Map<string, number>();
     collabLiveCodexItems = [];
@@ -3445,6 +3771,7 @@ function restoreRoomFromCache(roomId: string): boolean {
   collabItems = c.collabItems;
   collabItemIndex = c.collabItemIndex;
   collabLastSeq = c.collabLastSeq;
+  ideItems = c.ideItems;
   bridgeItems = c.bridgeItems;
   bridgeItemIndex = c.bridgeItemIndex;
   collabLiveCodexItems = c.liveCodexItems;
@@ -3457,7 +3784,7 @@ function restoreRoomFromCache(roomId: string): boolean {
     collabCodexThreadId = c.codexThreadId;
     selectedThreadId = c.codexThreadId;
   }
-  return c.collabLastSeq > 0 || c.bridgeItems.length > 0;
+  return c.collabLastSeq > 0 || c.bridgeItems.length > 0 || c.ideItems.length > 0;
 }
 
 function getOpenRooms(): RoomSummary[] {
@@ -3528,6 +3855,9 @@ function getRoomDotState(rid: string): { cls: string; tip: string } {
   if (st?.running) {
     const who = st.runningAgents.length ? st.runningAgents.join(" / ") : "AI";
     return { cls: "running", tip: `运行中 (${who})` };
+  }
+  if (st?.pendingIdeWake) {
+    return { cls: "warn", tip: "有待唤醒的 IDE 对话（防串台保护，点击查看）" };
   }
   if (st?.pendingApproval) {
     return { cls: "warn", tip: "有待确认审批" };
@@ -3749,7 +4079,49 @@ function renderTabAddPopover(): void {
     }
   }
 
-  // 3. Pull existing local Codex thread into a tab
+  // 3. Pull existing local Antigravity IDE conversation into a tab
+  const openBoundIdeConvs = new Set(
+    getOpenRooms()
+      .map((r) => r.agIdeConversationId || "")
+      .filter(Boolean)
+  );
+  const availIdeConvs = ideConversations
+    .filter((c) => c.conversationId && !openBoundIdeConvs.has(c.conversationId))
+    .slice(0, 8);
+  if (availIdeConvs.length) {
+    const divIde = document.createElement("div");
+    divIde.className = "tab-add-divider";
+    els.tabAddPopover.appendChild(divIde);
+
+    const secIde = document.createElement("div");
+    secIde.className = "tab-add-section";
+    secIde.textContent = "从本地 Antigravity IDE 对话拉成标签页";
+    els.tabAddPopover.appendChild(secIde);
+
+    for (const ic of availIdeConvs) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "tab-add-item";
+      const main = document.createElement("span");
+      main.className = "tab-add-item-main";
+      const t = document.createElement("span");
+      t.className = "tab-add-item-title";
+      t.textContent = `${ic.running ? "● " : ""}${(ic.title || ic.conversationId.slice(0, 12)).slice(0, 32)}`;
+      const sub = document.createElement("span");
+      sub.className = "tab-add-item-sub";
+      sub.textContent = `IDE 本地对话 · ${ic.conversationId.slice(0, 8)}`;
+      main.appendChild(t);
+      main.appendChild(sub);
+      btn.appendChild(main);
+      btn.onclick = () => {
+        toggleTabAddPopover(false);
+        void openIdeConvAsTab(ic.conversationId);
+      };
+      els.tabAddPopover.appendChild(btn);
+    }
+  }
+
+  // 4. Pull existing local Codex thread into a tab
   const openBoundThreads = new Set(
     getOpenRooms()
       .map((r) => r.codexThreadId || "")
@@ -3829,6 +4201,39 @@ async function quickCreateRoomTab(placeInSlot?: number): Promise<void> {
   }
 }
 
+async function openIdeConvAsTab(ideConversationId: string, placeInSlot?: number): Promise<void> {
+  if (!ideConversationId) return;
+  try {
+    showTransientHint("正在将本地 IDE 对话打开为标签页...", 2500);
+    const res = await callTool("collab_set_pipeline", {
+      action: "open_ide_conv_as_room",
+      roomId: collabRoomId,
+      ideConversationId,
+    });
+    if (Array.isArray(res.rooms)) rooms = res.rooms as RoomSummary[];
+    if (Array.isArray(res.ideConversations)) ideConversations = res.ideConversations as IdeConversationSummary[];
+    if (res.roomStatuses) applyRoomStatuses(res.roomStatuses);
+    const rm = (res.room && typeof res.room === "object" ? res.room : null) as Record<string, unknown> | null;
+    const rid = rm && typeof rm.id === "string" ? rm.id : "";
+    if (rid) {
+      if (placeInSlot !== undefined && placeInSlot >= 0) {
+        splitRoomIds[placeInSlot] = rid;
+      } else if (getEffectiveSplitCount() >= 2 && !splitRoomIds.includes(rid)) {
+        const emptyIdx = splitRoomIds.indexOf("__empty__");
+        if (emptyIdx !== -1) splitRoomIds[emptyIdx] = rid;
+        else {
+          const curIdx = splitRoomIds.indexOf(collabRoomId);
+          splitRoomIds[curIdx !== -1 ? curIdx : 0] = rid;
+        }
+      }
+      await switchRoom(rid);
+      showTransientHint("✓ 已在新标签页同步该 IDE 对话", 2200);
+    }
+  } catch (err) {
+    showTransientHint(`打开 IDE 对话标签失败: ${String(err)}`, 4000);
+  }
+}
+
 async function openThreadAsTab(threadId: string, placeInSlot?: number): Promise<void> {
   if (!threadId) return;
   try {
@@ -3839,6 +4244,12 @@ async function openThreadAsTab(threadId: string, placeInSlot?: number): Promise<
       threadId,
     });
     if (Array.isArray(res.rooms)) rooms = res.rooms as RoomSummary[];
+    if (Array.isArray(res.ideConversations)) ideConversations = res.ideConversations as IdeConversationSummary[];
+    if (Array.isArray(res.pendingIdeWakes)) {
+      pendingIdeWakes = res.pendingIdeWakes as PendingIdeWake[];
+      processPendingIdeWakes();
+      renderApprovals();
+    }
     if (res.roomStatuses) applyRoomStatuses(res.roomStatuses);
     const rm = (res.room && typeof res.room === "object" ? res.room : null) as Record<string, unknown> | null;
     const rid = rm && typeof rm.id === "string" ? rm.id : "";
@@ -3869,6 +4280,12 @@ async function reopenRoomTab(roomId: string): Promise<void> {
       tabOpen: true,
     });
     if (Array.isArray(res.rooms)) rooms = res.rooms as RoomSummary[];
+    if (Array.isArray(res.ideConversations)) ideConversations = res.ideConversations as IdeConversationSummary[];
+    if (Array.isArray(res.pendingIdeWakes)) {
+      pendingIdeWakes = res.pendingIdeWakes as PendingIdeWake[];
+      processPendingIdeWakes();
+      renderApprovals();
+    }
     if (res.roomStatuses) applyRoomStatuses(res.roomStatuses);
     if (getEffectiveSplitCount() >= 2 && !splitRoomIds.includes(roomId)) {
       const emptyIdx = splitRoomIds.indexOf("__empty__");
@@ -3893,6 +4310,12 @@ async function hideRoomTab(roomId: string): Promise<void> {
       tabOpen: false,
     });
     if (Array.isArray(res.rooms)) rooms = res.rooms as RoomSummary[];
+    if (Array.isArray(res.ideConversations)) ideConversations = res.ideConversations as IdeConversationSummary[];
+    if (Array.isArray(res.pendingIdeWakes)) {
+      pendingIdeWakes = res.pendingIdeWakes as PendingIdeWake[];
+      processPendingIdeWakes();
+      renderApprovals();
+    }
     if (res.roomStatuses) applyRoomStatuses(res.roomStatuses);
     splitRoomIds = splitRoomIds.filter((id) => id !== roomId);
     if (collabRoomId === roomId) {
@@ -3915,12 +4338,14 @@ function getPaneFeedItems(roomId: string): FeedItem[] {
     return activeFeedItems();
   }
   const c = getOrCreatePaneCache(roomId);
+  const paneEngine = String(c.roomMeta?.agEngine || "ide_chat");
   return buildMergedCollabItems(
     c.bridgeItems,
     c.bridgeItemIndex,
     c.collabItems,
     c.liveCodexItems,
-    c.liveAgItems
+    c.liveAgItems,
+    paneEngine === "ide_chat" ? c.ideItems : []
   );
 }
 
@@ -4279,6 +4704,12 @@ async function pollSecondarySplitRooms(): Promise<void> {
       codexCursor: multiCodexCursor,
     });
     if (Array.isArray(res.rooms)) rooms = res.rooms as RoomSummary[];
+    if (Array.isArray(res.ideConversations)) ideConversations = res.ideConversations as IdeConversationSummary[];
+    if (Array.isArray(res.pendingIdeWakes)) {
+      pendingIdeWakes = res.pendingIdeWakes as PendingIdeWake[];
+      processPendingIdeWakes();
+      renderApprovals();
+    }
     if (res.roomStatuses) applyRoomStatuses(res.roomStatuses);
 
     const panesObj = (res.panes && typeof res.panes === "object" ? res.panes : {}) as Record<string, Record<string, unknown>>;
@@ -4298,6 +4729,9 @@ async function pollSecondarySplitRooms(): Promise<void> {
             void loadSecondaryPaneHistory(rid, nextTid);
           }
         }
+      }
+      if (Array.isArray(p.ideMessages)) {
+        cache.ideItems = parseIdeMessages(p.ideMessages);
       }
       if (p.taskTokenMap && typeof p.taskTokenMap === "object") {
         const nextMap: Record<string, TurnUsage> = {};
@@ -4786,7 +5220,20 @@ async function handleSend(): Promise<void> {
       els.promptInput.value = "";
       autoResizeComposer();
       const wake = res.wakeup as Record<string, unknown> | undefined;
-      if (target === "claude" && wake && wake.woke === false && wake.hint) {
+      if (target === "antigravity" && res.deliverViaIdeHost === true) {
+        const idePrompt = String(res.idePrompt || prompt);
+        const boundCid = String(res.ideConversationId || agIdeConversationId || "");
+        if (hostCanSendMessage) {
+          await app.sendMessage({
+            role: "user",
+            content: [{ type: "text", text: idePrompt }],
+          });
+          if (boundCid) lastConfirmedHostIdeConvId = boundCid;
+          showTransientHint("✓ 已直接发送到左侧 Antigravity IDE 主对话", 2600);
+        } else {
+          showTransientHint("当前宿主未开放直发消息能力，请在左侧 IDE 输入或切至「内置 agy CLI」", 4500);
+        }
+      } else if (target === "claude" && wake && wake.woke === false && wake.hint) {
         showTransientHint(String(wake.hint), 4500);
       } else if (target === "antigravity") {
         showTransientHint("已发给 Antigravity 总指挥", 2500);
@@ -4908,6 +5355,7 @@ async function handleCreateRoom(): Promise<void> {
     });
     if (Array.isArray(res.rooms)) rooms = res.rooms as RoomSummary[];
     if (Array.isArray(res.agSessions)) agSessions = res.agSessions as AgSessionSummary[];
+    if (Array.isArray(res.ideConversations)) ideConversations = res.ideConversations as IdeConversationSummary[];
     if (res.health) applyHealthBundle(res.health);
     if (res.room && typeof res.room === "object") {
       const r = res.room as Record<string, unknown>;
@@ -4918,6 +5366,7 @@ async function handleCreateRoom(): Promise<void> {
     els.newRoomDrawer.classList.remove("open");
     collabItems = [];
     collabItemIndex.clear();
+    ideItems = [];
     collabLiveCodexItems = [];
     collabLiveCodexIndex.clear();
     collabLiveAgItems = [];
@@ -4972,6 +5421,15 @@ function hydrateFromSnapshot(data: Record<string, unknown>): void {
   }
   if (Array.isArray(data.agSessions)) {
     agSessions = data.agSessions as AgSessionSummary[];
+  }
+  if (Array.isArray(data.ideConversations)) {
+    ideConversations = data.ideConversations as IdeConversationSummary[];
+  }
+  if (typeof data.hostIdeConvId === "string" && data.hostIdeConvId) {
+    hostIdeConvId = data.hostIdeConvId;
+  }
+  if (Array.isArray(data.pendingIdeWakes)) {
+    pendingIdeWakes = data.pendingIdeWakes as PendingIdeWake[];
   }
   if (Array.isArray(data.rooms)) {
     rooms = data.rooms as RoomSummary[];
@@ -5402,6 +5860,7 @@ els.deleteRoomBtn.onclick = async () => {
     renderedSplitKey = "";
     collabItems = [];
     collabItemIndex.clear();
+    ideItems = [];
     collabLiveCodexItems = [];
     collabLiveCodexIndex.clear();
     collabLastSeq = 0;
@@ -5492,7 +5951,7 @@ els.forceReloadBtn.onclick = async () => {
     if (getEffectiveSplitCount() >= 2) {
       await pollSecondarySplitRooms();
     }
-    showTransientHint("✓ 已完整重载多端协同台 v2.2.0", 2500);
+    showTransientHint("✓ 已完整重载多端协同台 v2.3.0", 2500);
   } catch (err) {
     showTransientHint(`重载失败: ${String(err)}`, 4000);
   } finally {
@@ -5529,17 +5988,62 @@ els.newClaudeChatBtn.onclick = async () => {
   }
 };
 
+els.agEngineIdeBtn.onclick = async () => {
+  if (agEngine === "ide_chat") return;
+  agEngine = "ide_chat";
+  await saveRoomSettings({ agEngine: "ide_chat" }, true);
+  await pollCollabOnce(false);
+  renderFeed(true);
+  showTransientHint("已切换为「联动 IDE 主对话」模式", 2400);
+};
+
+els.agEngineCliBtn.onclick = async () => {
+  if (agEngine === "agy_cli") return;
+  agEngine = "agy_cli";
+  await saveRoomSettings({ agEngine: "agy_cli" }, true);
+  renderFeed(true);
+  showTransientHint("已切换为「内置 agy CLI」独立后台进程模式", 2400);
+};
+
 els.agSessionSelect.onchange = () => {
   const nextCid = els.agSessionSelect.value;
+  if (agEngine === "ide_chat") {
+    agIdeConversationId = nextCid;
+    if (nextCid) lastConfirmedHostIdeConvId = nextCid;
+    void saveRoomSettings({ agEngine: "ide_chat", agIdeConversationId: nextCid }, true).then(async () => {
+      await pollCollabOnce(false);
+      renderFeed(true);
+      showTransientHint(nextCid ? "✓ 已绑定并实时同步该 IDE 本地对话" : "已解除 IDE 对话绑定", 2400);
+    });
+    return;
+  }
   agConversationId = nextCid;
   void saveRoomSettings({ agConversationId: nextCid }, true).then(() => {
-    showTransientHint(nextCid ? "已切换 Antigravity 会话" : "下条消息将创建新 Antigravity 会话", 2200);
+    showTransientHint(nextCid ? "已切换 Antigravity CLI 会话" : "下条消息将创建新 Antigravity CLI 会话", 2200);
   });
 };
 
 els.newAgSessionBtn.onclick = async () => {
   els.newAgSessionBtn.disabled = true;
   try {
+    if (agEngine === "ide_chat") {
+      const res = await callTool("collab_set_pipeline", {
+        action: "new_ide_conversation",
+        roomId: collabRoomId,
+      });
+      if (Array.isArray(res.rooms)) rooms = res.rooms as RoomSummary[];
+      if (Array.isArray(res.ideConversations)) ideConversations = res.ideConversations as IdeConversationSummary[];
+      if (res.health) applyHealthBundle(res.health);
+      if (res.room && typeof res.room === "object") {
+        applyRoomFields(res.room as Record<string, unknown>, false);
+      }
+      if (agIdeConversationId) lastConfirmedHostIdeConvId = agIdeConversationId;
+      await pollCollabOnce(false);
+      updateModeChrome();
+      renderFeed(true);
+      showTransientHint("✓ 已新建并绑定本地 Antigravity IDE 对话", 2600);
+      return;
+    }
     const res = await callTool("collab_set_pipeline", {
       action: "new_ag_session",
       roomId: collabRoomId,
@@ -5552,7 +6056,7 @@ els.newAgSessionBtn.onclick = async () => {
     }
     collabLiveAgItems = [];
     updateModeChrome();
-    showTransientHint("已开启新的 Antigravity 总指挥会话", 2400);
+    showTransientHint("已开启新的 Antigravity CLI 会话", 2400);
   } catch (err) {
     showTransientHint(`新建会话失败: ${String(err)}`, 4000);
   } finally {
@@ -5850,7 +6354,8 @@ async function boot(): Promise<void> {
   if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
 
   const caps = app.getHostCapabilities();
-  if (caps?.message) {
+  hostCanSendMessage = Boolean(caps?.message);
+  if (hostCanSendMessage) {
     els.shareSummaryBtn.classList.remove("hidden");
   }
 

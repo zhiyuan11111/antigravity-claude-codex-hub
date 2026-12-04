@@ -275,18 +275,24 @@
             </div>
 
             <div id="agSessionField" class="settings-field">
-              <label class="settings-label" for="agSessionSelect">Antigravity 会话</label>
+              <div class="settings-label">Antigravity 引擎模式</div>
+              <div class="segmented full" style="margin-bottom: 6px;">
+                <button id="agEngineIdeBtn" class="seg-btn active" type="button" title="实时同步左侧 Antigravity IDE 本地对话上下文，并通过宿主安全唤醒">联动 IDE 主对话</button>
+                <button id="agEngineCliBtn" class="seg-btn" type="button" title="后台独立运行 agy CLI 子进程，适合多标签完全后台并发">内置 agy CLI</button>
+              </div>
+              <label id="agSessionLabel" class="settings-label" for="agSessionSelect">绑定左侧 IDE 本地对话</label>
               <div class="thread-row">
                 <div class="select-wrap">
                   <select id="agSessionSelect" class="thread-select">
-                    <option value="">新会话（发消息自动创建）</option>
+                    <option value="">（未绑定 · 选择左侧 IDE 对话）</option>
                   </select>
                   <svg class="select-caret" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                     <polyline points="6 9 12 15 18 9"></polyline>
                   </svg>
                 </div>
-                <button id="newAgSessionBtn" class="icon-btn" type="button" title="开启新的 Antigravity 总指挥会话">+ 新建</button>
+                <button id="newAgSessionBtn" class="icon-btn" type="button" title="新建 Antigravity 对话">+ 新建</button>
               </div>
+              <div id="agIdeHint" class="settings-desc"></div>
             </div>
 
             <div id="claudeSessionField" class="settings-field">
@@ -583,7 +589,7 @@
           </div>
         </div>
         <div class="settings-foot">
-          <span id="settingsVersionLabel" class="settings-ver">多端协同台 v2.2.0</span>
+          <span id="settingsVersionLabel" class="settings-ver">多端协同台 v2.3.0</span>
           <button id="forceReloadBtn" class="ghost-link-btn" type="button" title="强制重新拉取完整会话、消息与统计数据">↻ 强制重载数据</button>
         </div>
       </section>

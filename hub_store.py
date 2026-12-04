@@ -955,13 +955,44 @@ class HubStore:
                     (room_id, after_seq, capped),
                 ).fetchall()
             else:
+                # Partition initial history into 3 dedicated buckets so a marathon Codex turn
+                # (hundreds of progress replies + thousands of shell commands) can NEVER
+                # push Antigravity, Claude, User, relay_notice, or approval_gate messages out!
+                non_codex_limit = max(80, capped)
+                codex_msg_limit = min(80, max(40, capped))
+                codex_tool_limit = min(45, max(20, capped // 2))
                 rows = conn.execute(
                     """
                     SELECT * FROM (
-                        SELECT * FROM messages WHERE room_id = ? ORDER BY seq DESC LIMIT ?
-                    ) ORDER BY seq ASC
+                        SELECT * FROM (
+                            SELECT * FROM messages
+                            WHERE room_id = ?
+                              AND (sender != 'codex' OR kind IN ('relay_notice', 'approval_gate'))
+                            ORDER BY seq DESC
+                            LIMIT ?
+                        )
+                        UNION
+                        SELECT * FROM (
+                            SELECT * FROM messages
+                            WHERE room_id = ?
+                              AND sender = 'codex'
+                              AND kind IN ('assistant', 'user', 'error')
+                            ORDER BY seq DESC
+                            LIMIT ?
+                        )
+                        UNION
+                        SELECT * FROM (
+                            SELECT * FROM messages
+                            WHERE room_id = ?
+                              AND sender = 'codex'
+                              AND kind IN ('tool', 'reasoning')
+                            ORDER BY seq DESC
+                            LIMIT ?
+                        )
+                    )
+                    ORDER BY seq ASC
                     """,
-                    (room_id, capped),
+                    (room_id, non_codex_limit, room_id, codex_msg_limit, room_id, codex_tool_limit),
                 ).fetchall()
             return [self._row_to_message(r) for r in rows]
 

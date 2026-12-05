@@ -79,20 +79,23 @@ def validate_codex_config() -> None:
 
 
 def read_codex_config_defaults() -> dict[str, str]:
-    """Read default model and reasoning effort from ~/.codex/config.toml safely."""
+    """Read default model, reasoning effort, approval policy, and sandbox mode from ~/.codex/config.toml safely."""
     config_path = CODEX_HOME / "config.toml"
+    empty = {"model": "", "effort": "", "approvalPolicy": "", "sandbox": ""}
     if not config_path.is_file():
-        return {"model": "", "effort": ""}
+        return empty
     try:
         with config_path.open("rb") as fh:
             data = tomllib.load(fh)
         return {
             "model": str(data.get("model") or "").strip(),
             "effort": str(data.get("model_reasoning_effort") or "").strip(),
+            "approvalPolicy": str(data.get("approval_policy") or "").strip(),
+            "sandbox": str(data.get("sandbox_mode") or "").strip(),
         }
     except Exception as exc:
         log_err(f"Failed to read config defaults: {exc}")
-        return {"model": "", "effort": ""}
+        return empty
 
 
 def resolve_codex_binary() -> str:
@@ -751,10 +754,13 @@ class AppServerBridge:
         room = self.hub.get_or_create_room(room_id, cwd=cwd)
         tid = str(room.get("codexThreadId") or "").strip()
         effective_cwd = cwd or room.get("cwd") or DEFAULT_CWD
+        cfg_def = read_codex_config_defaults()
+        eff_approval = room.get("codexApprovalPolicy") or cfg_def.get("approvalPolicy") or "on-request"
+        eff_sandbox = room.get("codexSandbox") or cfg_def.get("sandbox") or "workspace-write"
         start_params: dict[str, Any] = {
             "cwd": effective_cwd,
-            "approvalPolicy": room.get("codexApprovalPolicy") or "on-request",
-            "sandbox": room.get("codexSandbox") or "workspace-write",
+            "approvalPolicy": eff_approval,
+            "sandbox": eff_sandbox,
         }
         if room.get("codexModel"):
             start_params["model"] = room["codexModel"]
@@ -766,7 +772,12 @@ class AppServerBridge:
                 room = self.hub.update_room(room_id, codexThreadId=tid, cwd=effective_cwd)
         else:
             try:
-                self.request("thread/resume", {"threadId": tid})
+                resume_params: dict[str, Any] = {"threadId": tid}
+                if eff_approval:
+                    resume_params["approvalPolicy"] = eff_approval
+                if eff_sandbox:
+                    resume_params["sandbox"] = eff_sandbox
+                self.request("thread/resume", resume_params)
             except Exception as exc:
                 log_err(f"Resume room Codex thread {tid} failed, starting fresh: {exc}")
                 started = self.request("thread/start", start_params)
@@ -3288,10 +3299,11 @@ def dispatch_tool(bridge: AppServerBridge, name: str, args: dict[str, Any]) -> A
             new_tid = str(base.get("codexThreadId") or "")
             new_ag_cid = "" if bool(args.get("newAgSession", True)) else str(base.get("agConversationId") or "")
             if bool(args.get("newCodexThread", True)):
+                cfg_def = read_codex_config_defaults()
                 start_params: dict[str, Any] = {
                     "cwd": eff_cwd,
-                    "approvalPolicy": "on-request",
-                    "sandbox": "workspace-write",
+                    "approvalPolicy": base.get("codexApprovalPolicy") or cfg_def.get("approvalPolicy") or "on-request",
+                    "sandbox": base.get("codexSandbox") or cfg_def.get("sandbox") or "workspace-write",
                 }
                 if base.get("codexModel"):
                     start_params["model"] = base["codexModel"]

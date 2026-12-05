@@ -3365,10 +3365,12 @@ def dispatch_tool(bridge: AppServerBridge, name: str, args: dict[str, Any]) -> A
 
         if action == "interrupt_claude":
             res_int = bridge.claude_cli.interrupt(room_id)
+            cancelled_tasks = bridge.hub.cancel_pending_claude_tasks(room_id)
             cancelled_wakes = bridge.hub.cancel_queued_wakes(room_id)
             return {
                 "ok": True,
                 "claudeInterrupt": res_int,
+                "cancelledTasks": cancelled_tasks,
                 "cancelledWakes": cancelled_wakes,
                 "health": {
                     "claude": bridge.get_claude_health(room_id),
@@ -3840,7 +3842,7 @@ class McpStdioServer:
                         "tools": {"listChanged": False},
                         "resources": {"subscribe": False, "listChanged": False},
                     },
-                    "serverInfo": {"name": "codex-app-bridge", "version": "2.5.0"},
+                    "serverInfo": {"name": "codex-app-bridge", "version": "2.5.1"},
                 },
             )
             return

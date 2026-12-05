@@ -321,7 +321,7 @@ const EFFORT_LABELS: Record<string, string> = {
   none: "none · 关闭",
 };
 
-const app = new App({ name: "多端协同台", version: "2.5.0" }, {});
+const app = new App({ name: "多端协同台", version: "2.5.1" }, {});
 
 const els = {
   appShell: document.querySelector(".app-shell") as HTMLElement,
@@ -602,6 +602,8 @@ let codexHealth: CodexHealth = {
   activeTurns: 0,
 };
 let hasActiveClaudeTask = false;
+let hasPendingClaudeTask = false;
+let activeClaudeTaskKind = "";
 let claudeTaskStartedAtMs: number | null = null;
 let codexBridgeError = false;
 
@@ -697,21 +699,33 @@ function setBadge(el: HTMLElement, textEl: HTMLElement, tone: BadgeTone, text: s
 }
 
 function updateTopBadges(): void {
-  // Antigravity Commander badge (shown in collab mode)
+  const isClaudeCmdAg =
+    mode === "collab" &&
+    collabTarget === "claude" &&
+    (collabPipelineMode === "plan_then_ag" || collabPipelineMode === "auto_relay_ag");
+  const isAgExecRole = isClaudeCmdAg;
+  const isClaudeExecRole =
+    claudePermMode === "full_access" ||
+    activeClaudeTaskKind === "implement" ||
+    (mode === "collab" && collabTarget === "antigravity" && agExecutor === "claude");
+
+  // Antigravity Commander/Executor badge (shown in collab mode)
   els.agTopBadge.classList.toggle("hidden", mode !== "collab");
   if (mode === "collab") {
     let agTone: BadgeTone = "ready";
-    let agShort = "Antigravity 就绪";
+    const agRoleVerb = isAgExecRole ? "执行中" : "指挥中";
+    const agIdleRole = isAgExecRole ? "实施" : "指挥";
+    let agShort = `Antigravity · ${agIdleRole}`;
     let agTitle = effectiveAgTooltip();
     if (agEngine === "ide_chat") {
       if (agHealth.running) {
         agTone = "running";
-        agShort = "Antigravity (IDE) 运行中";
-        agTitle = `左侧 IDE 对话正在执行 · ${effectiveAgTooltip()}`;
+        agShort = `AG (IDE) ${agRoleVerb}`;
+        agTitle = `左侧 IDE 对话正在${agRoleVerb} · ${effectiveAgTooltip()}`;
       } else if (agIdeConversationId) {
         agTone = "ready";
-        agShort = "Antigravity (IDE)";
-        agTitle = `已联动左侧 IDE 对话 · ${effectiveAgTooltip()}`;
+        agShort = `AG (IDE) · ${agIdleRole}`;
+        agTitle = `已联动左侧 IDE 对话（${agIdleRole}）· ${effectiveAgTooltip()}`;
       } else {
         agTone = "warn";
         agShort = "AG (IDE) 未绑定";
@@ -719,8 +733,8 @@ function updateTopBadges(): void {
       }
     } else if (agHealth.running) {
       agTone = "running";
-      agShort = "Antigravity 指挥中";
-      agTitle = `Antigravity 正在编排执行 · ${effectiveAgTooltip()}`;
+      agShort = `Antigravity ${agRoleVerb}`;
+      agTitle = `Antigravity 正在${agRoleVerb} · ${effectiveAgTooltip()}`;
     } else if (!agHealth.ready) {
       agTone = "offline";
       agShort = "Antigravity 未就绪";
@@ -738,6 +752,8 @@ function updateTopBadges(): void {
   let claudeSessionLabel = "未启动（请通过『Claude 安全联网』打开）";
   const isClaudeCli = claudeEngine === "cli";
   const isClaudeRunning = Boolean(hasActiveClaudeTask || claudeHealth.running);
+  const claudeRunVerb = isClaudeCmdAg ? "指挥中" : isClaudeExecRole ? "执行中" : "规划中";
+  const claudeIdleRole = isClaudeCmdAg ? "指挥" : isClaudeExecRole ? "执行" : "规划";
 
   if (isClaudeCli) {
     const g = claudeHealth.guard || null;
@@ -747,9 +763,9 @@ function updateTopBadges(): void {
     const permTag = claudePermMode === "full_access" ? "全权限" : "只读";
     if (isClaudeRunning) {
       claudeTone = "running";
-      claudeShort = `Claude (CLI) ${lockTag}执行中`;
-      claudeTitle = `Claude Code CLI 正在隔离后台执行 (${permTag}${wfpTag})`;
-      claudeSessionLabel = `${lockTag} 执行中 (${permTag})${sessTag}`;
+      claudeShort = `Claude (CLI) ${lockTag}${claudeRunVerb}`;
+      claudeTitle = `Claude Code CLI 正在隔离后台${claudeRunVerb} (${permTag}${wfpTag})`;
+      claudeSessionLabel = `${lockTag} ${claudeRunVerb} (${permTag})${sessTag}`;
     } else if (claudeHealth.binaryInstalled === false) {
       claudeTone = "offline";
       claudeShort = "Claude (CLI) 未安装";
@@ -762,16 +778,21 @@ function updateTopBadges(): void {
       claudeSessionLabel = `⛔ 网关拦截：${g.reason || "请先启动『Claude 安全联网』"}`;
     } else {
       claudeTone = "ready";
-      claudeShort = `Claude (CLI) ${lockTag}就绪`;
+      claudeShort = `Claude (CLI) ${lockTag}${claudeIdleRole}`;
       const gwInfo = g?.isolated ? `安全网关 ${g.proxy || "127.0.0.1:27894"}${wfpTag}` : "直连模式";
-      claudeTitle = `Claude Code CLI 后台就绪 · ${gwInfo} · ${permTag}${sessTag}`;
+      claudeTitle = `Claude Code CLI 后台就绪（${claudeIdleRole}）· ${gwInfo} · ${permTag}${sessTag}`;
       claudeSessionLabel = `${lockTag} CLI 就绪 · ${g?.isolated ? "安全网关已锁定" : "直连"}${wfpTag}${sessTag}`;
     }
   } else if (isClaudeRunning) {
     claudeTone = "running";
-    claudeShort = claudePermMode === "full_access" ? "Claude 执行中" : "Claude 规划中";
-    claudeTitle = claudePermMode === "full_access" ? "Claude Desktop 正在执行任务" : "Claude 正在分析并制定方案";
-    claudeSessionLabel = `${claudePermMode === "full_access" ? "执行中" : "规划中"} · ${claudeHealth.title || "Claude"}`;
+    claudeShort = `Claude ${claudeRunVerb}`;
+    claudeTitle = `Claude Desktop 正在${claudeRunVerb}`;
+    claudeSessionLabel = `${claudeRunVerb} · ${claudeHealth.title || "Claude"}`;
+  } else if (hasPendingClaudeTask) {
+    claudeTone = "warn";
+    claudeShort = "Claude 待接单";
+    claudeTitle = "任务已入队等待 Claude Desktop 领取（若已完成或卡住可点底部「中断」清理队列）";
+    claudeSessionLabel = `待接单 · ${claudeHealth.title || "Claude"}`;
   } else if (!claudeHealth.online) {
     claudeTone = "offline";
     claudeShort = "Claude 未就绪";
@@ -782,13 +803,13 @@ function updateTopBadges(): void {
     claudeSessionLabel = "后台托盘中（窗口已隐藏）";
   } else {
     claudeTone = "ready";
-    claudeShort = "Claude 就绪";
+    claudeShort = `Claude · ${claudeIdleRole}`;
     const modelMeta = [claudeHealth.activeModel || claudeModel, claudeHealth.activeEffort || claudeEffort]
       .filter(Boolean)
       .join(" · ");
     claudeTitle = claudeHealth.standingBy
-      ? `Claude 待命循环在线${modelMeta ? ` · ${modelMeta}` : ""}`
-      : `Claude 已连接 · ${modelMeta || claudeHealth.title || "Claude"}`;
+      ? `Claude 待命循环在线（${claudeIdleRole}）${modelMeta ? ` · ${modelMeta}` : ""}`
+      : `Claude 已连接（${claudeIdleRole}）· ${modelMeta || claudeHealth.title || "Claude"}`;
     claudeSessionLabel = claudeHealth.standingBy
       ? `在线 · 待命循环中${modelMeta ? ` (${modelMeta})` : ""}`
       : `在线 · ${modelMeta || claudeHealth.title || "Claude"}`;
@@ -804,7 +825,7 @@ function updateTopBadges(): void {
   // Codex badge (hidden in Claude single-client mode)
   els.codexTopBadge.classList.toggle("hidden", mode === "claude");
   let codexTone: BadgeTone = "ready";
-  let codexShort = "Codex 就绪";
+  let codexShort = "Codex · 实施";
   let codexTitle = effectiveCodexTooltip();
 
   if (pendingApprovals.length > 0) {
@@ -821,7 +842,7 @@ function updateTopBadges(): void {
     codexTitle = "Codex 桥接未连接或发生异常";
   } else {
     codexTone = "ready";
-    codexShort = "Codex 就绪";
+    codexShort = "Codex · 实施";
   }
 
   setBadge(els.codexTopBadge, els.codexTopText, codexTone, codexShort, codexTitle);
@@ -1414,8 +1435,8 @@ function formatElapsedDuration(totalSecs: number): string {
 function updateProgressStrip(): void {
   const isClaudeRunning = Boolean(hasActiveClaudeTask || claudeHealth.running);
   const canInterrupt =
-    (mode === "collab" && (agHealth.running || Boolean(activeTurnId) || Boolean(claudeHealth.running))) ||
-    (mode === "claude" && Boolean(claudeHealth.running)) ||
+    (mode === "collab" && (agHealth.running || Boolean(activeTurnId) || isClaudeRunning || hasPendingClaudeTask)) ||
+    (mode === "claude" && (isClaudeRunning || hasPendingClaudeTask)) ||
     (mode === "bridge" && Boolean(activeTurnId));
   els.interruptBtn.classList.toggle("hidden", !canInterrupt);
   els.sendBtnLabel.textContent = mode === "bridge" && activeTurnId ? "插话" : "发送";
@@ -3047,6 +3068,8 @@ function applyCollabRoomState(data: Record<string, unknown>, reset = false): voi
 
   const tasks = Array.isArray(data.tasks) ? (data.tasks as Array<Record<string, unknown>>) : [];
   hasActiveClaudeTask = false;
+  hasPendingClaudeTask = false;
+  activeClaudeTaskKind = "";
   let activeClaudeStart: number | null = null;
   for (const t of tasks) {
     const tid = String(t.id || "");
@@ -3054,12 +3077,16 @@ function applyCollabRoomState(data: Record<string, unknown>, reset = false): voi
     if (tid && (hs === "queued_for_codex" || hs === "dispatched_to_codex" || hs === "dispatched_to_claude" || hs === "dispatched_to_ag" || hs === "completed")) {
       dispatchedTaskIds.add(tid);
     }
-    if (t.target === "claude" && (t.status === "pending" || t.status === "in_progress")) {
+    if (t.target === "claude" && t.status === "in_progress") {
       hasActiveClaudeTask = true;
-      const cAt = Number(t.createdAtMs || 0);
+      activeClaudeTaskKind = String(t.kind || "");
+      const cAt = Number(t.updatedAtMs || t.createdAtMs || 0);
       if (cAt > 0 && (activeClaudeStart === null || cAt < activeClaudeStart)) {
         activeClaudeStart = cAt;
       }
+    } else if (t.target === "claude" && t.status === "pending") {
+      hasPendingClaudeTask = true;
+      if (!activeClaudeTaskKind) activeClaudeTaskKind = String(t.kind || "");
     }
   }
   claudeTaskStartedAtMs = hasActiveClaudeTask ? (activeClaudeStart ?? claudeTaskStartedAtMs ?? Date.now()) : null;
@@ -6603,7 +6630,7 @@ els.forceReloadBtn.onclick = async () => {
     if (getEffectiveSplitCount() >= 2) {
       await pollSecondarySplitRooms();
     }
-    showTransientHint("✓ 已完整重载多端协同台 v2.5.0", 2500);
+    showTransientHint("✓ 已完整重载多端协同台 v2.5.1", 2500);
   } catch (err) {
     showTransientHint(`重载失败: ${String(err)}`, 4000);
   } finally {
@@ -7047,13 +7074,15 @@ els.interruptBtn.onclick = async () => {
       collabLiveAgItems = [];
       interruptedAny = true;
     }
-    if ((mode === "collab" || mode === "claude") && claudeHealth.running) {
+    if ((mode === "collab" || mode === "claude") && (claudeHealth.running || hasActiveClaudeTask || hasPendingClaudeTask)) {
       const res = await callTool("collab_set_pipeline", {
         action: "interrupt_claude",
         roomId: collabRoomId,
       });
       if (res.health) applyHealthBundle(res.health);
       collabLiveClaudeItems = [];
+      hasActiveClaudeTask = false;
+      hasPendingClaudeTask = false;
       interruptedAny = true;
     }
     const tid = mode === "collab" ? collabCodexThreadId : selectedThreadId;

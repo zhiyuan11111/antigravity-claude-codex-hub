@@ -1327,6 +1327,22 @@ class HubStore:
                 """,
                 (plan_markdown, handoff_prompt or "", handoff_status, ts, task_id),
             )
+            # Auto-close any older/sibling pending or in_progress Claude tasks in the same room
+            # (e.g. duplicate re-wake tasks merged into this submission) so timers never stick.
+            conn.execute(
+                """
+                UPDATE tasks
+                SET status = 'completed',
+                    result_text = CASE WHEN result_text = '' THEN ? ELSE result_text END,
+                    updated_at_ms = ?
+                WHERE room_id = ?
+                  AND target = 'claude'
+                  AND id != ?
+                  AND status IN ('pending', 'in_progress')
+                  AND created_at_ms <= ?
+                """,
+                (f"[已随任务 {task_id} 一并完成]", ts, row["room_id"], task_id, ts),
+            )
             conn.execute("UPDATE rooms SET updated_at_ms = ? WHERE id = ?", (ts, row["room_id"]))
             updated = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
             conn.execute("COMMIT")
@@ -1336,6 +1352,21 @@ class HubStore:
             raise
         finally:
             conn.close()
+
+    def cancel_pending_claude_tasks(self, room_id: str) -> int:
+        ts = now_ms()
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                UPDATE tasks
+                SET status = 'cancelled',
+                    result_text = CASE WHEN result_text = '' THEN '用户已中断/取消待办任务' ELSE result_text END,
+                    updated_at_ms = ?
+                WHERE room_id = ? AND target = 'claude' AND status IN ('pending', 'in_progress')
+                """,
+                (ts, room_id),
+            )
+            return int(cur.rowcount or 0)
 
     def approve_codex_handoff(self, task_id: str, extra_note: str = "") -> dict[str, Any]:
         conn = self._connect()

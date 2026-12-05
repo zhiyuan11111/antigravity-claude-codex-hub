@@ -1406,9 +1406,9 @@ class AppServerBridge:
                     stat["burst_cjk_chars"] = int(stat.get("burst_cjk_chars") or 0) + cjk_n
                     stat["burst_other_chars"] = int(stat.get("burst_other_chars") or 0) + other_n
             elif method == "thread/tokenUsage/updated" and isinstance(params, dict):
-                tu_tid = turn_id or (self._active_turns.get(thread_id) if thread_id else None)
+                active_tid = self._active_turns.get(thread_id) if thread_id else None
+                tu_tid = turn_id if (turn_id and turn_id == active_tid) else active_tid
                 if thread_id and tu_tid:
-                    self._active_turns.setdefault(thread_id, tu_tid)
                     stat = self._live_stream_stats.setdefault(tu_tid, self._new_live_stat(0))
                     usage_obj = params.get("tokenUsage") or params.get("usage") or {}
                     if isinstance(usage_obj, dict):

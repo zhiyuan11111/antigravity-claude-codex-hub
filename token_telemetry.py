@@ -593,7 +593,12 @@ class TokenTelemetryCollector:
             pass
         return out
 
-    def get_turns_usage(self, thread_id: str, turns_raw: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    def get_turns_usage(
+        self,
+        thread_id: str,
+        turns_raw: list[dict[str, Any]],
+        active_turn_ids: set[str] | None = None,
+    ) -> dict[str, dict[str, Any]]:
         """Return exact per-turn token usage & generation speed for displayed turns."""
         if not thread_id or not turns_raw:
             return {}
@@ -610,7 +615,9 @@ class TokenTelemetryCollector:
             return {}
 
         try:
-            file_size = rollout_path.stat().st_size
+            st_roll = rollout_path.stat()
+            file_size = st_roll.st_size
+            file_mtime = st_roll.st_mtime
         except OSError:
             return {}
 
@@ -782,7 +789,18 @@ class TokenTelemetryCollector:
                     if dur_ms <= 0 and started_at_ms > 0 and max_ts_ms is not None and max_ts_ms > started_at_ms:
                         dur_ms = max_ts_ms - started_at_ms
 
-                    is_latest_open = (not is_closed) and (idx == len(turns_raw) - 1) and (end_off >= file_size)
+                    raw_open = (not is_closed) and (idx == len(turns_raw) - 1) and (end_off >= file_size)
+                    is_latest_open = bool(
+                        raw_open
+                        and (
+                            (active_turn_ids and tid in active_turn_ids)
+                            or (time.time() - file_mtime) <= 180.0
+                        )
+                    )
+                    if raw_open and not is_latest_open and dur_ms <= 0 and started_at_ms > 0:
+                        mtime_ms = int(file_mtime * 1000)
+                        if mtime_ms > started_at_ms:
+                            dur_ms = mtime_ms - started_at_ms
                     turn_model, turn_effort = self._read_turn_context_at(fh, start_off, tid)
 
                     if not turn_usage:
@@ -863,7 +881,7 @@ class TokenTelemetryCollector:
             th_conn.close()
         return 0
 
-    def get_external_active_turn(self, thread_id: str, max_idle_sec: float = 900.0) -> dict[str, Any] | None:
+    def get_external_active_turn(self, thread_id: str, max_idle_sec: float = 180.0) -> dict[str, Any] | None:
         """Detect an active Codex Desktop/CLI turn that started outside this bridge process."""
         if not thread_id:
             return None

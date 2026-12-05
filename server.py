@@ -2422,7 +2422,9 @@ def _fetch_history_items(
         raw_turns = res.get("data", []) if isinstance(res, dict) else []
         # sortDirection="desc" returns newest first; reverse for chronological display.
         turns_chrono = list(reversed(raw_turns))
-        turns_usage = bridge.telemetry.get_turns_usage(thread_id, turns_chrono)
+        with bridge._event_cond:
+            live_tids = set(bridge._active_turns.values())
+        turns_usage = bridge.telemetry.get_turns_usage(thread_id, turns_chrono, active_turn_ids=live_tids)
         items = normalize_turn_items(
             turns_chrono,
             thread_meta=meta,
@@ -2689,7 +2691,9 @@ def dispatch_tool(bridge: AppServerBridge, name: str, args: dict[str, Any]) -> A
             thread_obj = res["thread"]
             turns = thread_obj.get("turns") or []
             recent_turns = turns[-5:]
-            t_usage_map = bridge.telemetry.get_turns_usage(str(args.get("threadId") or ""), recent_turns)
+            with bridge._event_cond:
+                live_tids = set(bridge._active_turns.values())
+            t_usage_map = bridge.telemetry.get_turns_usage(str(args.get("threadId") or ""), recent_turns, active_turn_ids=live_tids)
             res["historyItems"] = normalize_turn_items(
                 recent_turns,
                 thread_meta=thread_obj,

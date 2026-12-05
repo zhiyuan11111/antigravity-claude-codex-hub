@@ -102,11 +102,15 @@ interface RoomSummary {
   codexThreadId?: string;
   tabOpen?: boolean;
   agEngine?: "ide_chat" | "agy_cli" | string;
+  agExecutor?: "codex" | "claude" | "auto" | string;
   agIdeConversationId?: string;
   agModel?: string;
   agEffort?: string;
   codexModel?: string;
   codexEffort?: string;
+  claudeEngine?: "desktop" | "cli" | string;
+  claudePermMode?: "readonly_plan" | "full_access" | string;
+  claudeCliSessionId?: string;
   claudeModel?: string;
   claudeEffort?: string;
   updatedAtMs?: number;
@@ -135,6 +139,7 @@ interface RoomPaneCache {
   liveCodexItems: FeedItem[];
   liveCodexIndex: Map<string, number>;
   liveAgItems: FeedItem[];
+  liveClaudeItems: FeedItem[];
   taskTokenMap: Record<string, TurnUsage>;
   turnUsageByTurnId: Map<string, TurnUsage>;
   codexTurnModels: Record<string, { model?: string; effort?: string }>;
@@ -207,6 +212,16 @@ interface AgSessionSummary {
   updatedAtMs?: number;
 }
 
+interface ClaudeGuardStatus {
+  mode?: string;
+  isolated?: boolean;
+  ready?: boolean;
+  proxy?: string;
+  exitIp?: string;
+  wfpLocked?: boolean;
+  reason?: string;
+}
+
 interface ClaudeHealth {
   online: boolean;
   windowState: "visible" | "tray" | "offline" | string;
@@ -215,6 +230,13 @@ interface ClaudeHealth {
   pid: number;
   activeModel?: string;
   activeEffort?: string;
+  engine?: "desktop" | "cli" | string;
+  permMode?: "readonly_plan" | "full_access" | string;
+  running?: boolean;
+  activeStartedAtMs?: number | null;
+  binaryInstalled?: boolean;
+  sessionId?: string;
+  guard?: ClaudeGuardStatus | null;
 }
 
 interface CodexHealth {
@@ -268,7 +290,7 @@ const EFFORT_LABELS: Record<string, string> = {
   none: "none · 关闭",
 };
 
-const app = new App({ name: "多端协同台", version: "2.3.0" }, {});
+const app = new App({ name: "多端协同台", version: "2.4.0" }, {});
 
 const els = {
   appShell: document.querySelector(".app-shell") as HTMLElement,
@@ -355,10 +377,15 @@ const els = {
   newAgSessionBtn: document.getElementById("newAgSessionBtn") as HTMLButtonElement,
   agIdeHint: document.getElementById("agIdeHint") as HTMLElement,
   claudeSessionField: document.getElementById("claudeSessionField") as HTMLElement,
+  claudeEngineDesktopBtn: document.getElementById("claudeEngineDesktopBtn") as HTMLButtonElement,
+  claudeEngineCliBtn: document.getElementById("claudeEngineCliBtn") as HTMLButtonElement,
   claudeSessionDot: document.getElementById("claudeSessionDot") as HTMLElement,
   claudeSessionInfo: document.getElementById("claudeSessionInfo") as HTMLElement,
   focusClaudeBtn: document.getElementById("focusClaudeBtn") as HTMLButtonElement,
   newClaudeChatBtn: document.getElementById("newClaudeChatBtn") as HTMLButtonElement,
+  claudePermReadonlyBtn: document.getElementById("claudePermReadonlyBtn") as HTMLButtonElement,
+  claudePermFullBtn: document.getElementById("claudePermFullBtn") as HTMLButtonElement,
+  claudePermHint: document.getElementById("claudePermHint") as HTMLElement,
   threadSelect: document.getElementById("threadSelect") as HTMLSelectElement,
   toggleNewBtn: document.getElementById("toggleNewBtn") as HTMLButtonElement,
   newThreadDrawer: document.getElementById("newThreadDrawer") as HTMLElement,
@@ -380,9 +407,15 @@ const els = {
   targetAgBtn: document.getElementById("targetAgBtn") as HTMLButtonElement,
   targetClaudeBtn: document.getElementById("targetClaudeBtn") as HTMLButtonElement,
   targetCodexBtn: document.getElementById("targetCodexBtn") as HTMLButtonElement,
+  agExecutorField: document.getElementById("agExecutorField") as HTMLElement,
+  agExecCodexBtn: document.getElementById("agExecCodexBtn") as HTMLButtonElement,
+  agExecClaudeBtn: document.getElementById("agExecClaudeBtn") as HTMLButtonElement,
+  agExecAutoBtn: document.getElementById("agExecAutoBtn") as HTMLButtonElement,
+  agExecHint: document.getElementById("agExecHint") as HTMLElement,
   agOrchestrateField: document.getElementById("agOrchestrateField") as HTMLElement,
   agOrchAutoBtn: document.getElementById("agOrchAutoBtn") as HTMLButtonElement,
   agOrchConfirmBtn: document.getElementById("agOrchConfirmBtn") as HTMLButtonElement,
+  agCliPermWrap: document.getElementById("agCliPermWrap") as HTMLElement,
   agPermReadonlyBtn: document.getElementById("agPermReadonlyBtn") as HTMLButtonElement,
   agPermFullBtn: document.getElementById("agPermFullBtn") as HTMLButtonElement,
   pipelineField: document.getElementById("pipelineField") as HTMLElement,
@@ -403,6 +436,7 @@ const els = {
   claudeModelSelect: document.getElementById("claudeModelSelect") as HTMLSelectElement,
   claudeEffortField: document.getElementById("claudeEffortField") as HTMLElement,
   claudeEffortSelect: document.getElementById("claudeEffortSelect") as HTMLSelectElement,
+  claudeModelHint: document.getElementById("claudeModelHint") as HTMLElement,
   claudeModelDivider: document.getElementById("claudeModelDivider") as HTMLElement,
   codexModelSelect: document.getElementById("codexModelSelect") as HTMLSelectElement,
   codexEffortSelect: document.getElementById("codexEffortSelect") as HTMLSelectElement,
@@ -433,6 +467,10 @@ const els = {
 let mode: Mode = "collab";
 let collabTarget: "antigravity" | "claude" | "codex" = "antigravity";
 let agEngine: "ide_chat" | "agy_cli" = "ide_chat";
+let agExecutor: "codex" | "claude" | "auto" = "codex";
+let claudeEngine: "desktop" | "cli" = "desktop";
+let claudePermMode: "readonly_plan" | "full_access" = "readonly_plan";
+let claudeCliSessionId = "";
 let agIdeConversationId = "";
 let agModel = DEFAULT_AG_MODEL;
 let agEffort = "";
@@ -535,6 +573,7 @@ let collabItemIndex = new Map<string, number>();
 let collabLiveCodexItems: FeedItem[] = [];
 let collabLiveCodexIndex = new Map<string, number>();
 let collabLiveAgItems: FeedItem[] = [];
+let collabLiveClaudeItems: FeedItem[] = [];
 let approvedTaskIds = new Set<string>();
 let dispatchedTaskIds = new Set<string>();
 
@@ -653,12 +692,42 @@ function updateTopBadges(): void {
   let claudeShort = "Claude 未就绪";
   let claudeTitle = "Claude Desktop 未启动，请通过桌面『Claude 安全联网』打开";
   let claudeSessionLabel = "未启动（请通过『Claude 安全联网』打开）";
+  const isClaudeCli = claudeEngine === "cli";
+  const isClaudeRunning = Boolean(hasActiveClaudeTask || claudeHealth.running);
 
-  if (hasActiveClaudeTask) {
+  if (isClaudeCli) {
+    const g = claudeHealth.guard || null;
+    const lockTag = g?.isolated ? "🔒" : "";
+    const wfpTag = g?.wfpLocked ? " · WFP已锁" : "";
+    const sessTag = claudeCliSessionId || claudeHealth.sessionId ? ` · ${(claudeCliSessionId || claudeHealth.sessionId || "").slice(0, 8)}` : "";
+    const permTag = claudePermMode === "full_access" ? "全权限" : "只读";
+    if (isClaudeRunning) {
+      claudeTone = "running";
+      claudeShort = `Claude (CLI) ${lockTag}执行中`;
+      claudeTitle = `Claude Code CLI 正在隔离后台执行 (${permTag}${wfpTag})`;
+      claudeSessionLabel = `${lockTag} 执行中 (${permTag})${sessTag}`;
+    } else if (claudeHealth.binaryInstalled === false) {
+      claudeTone = "offline";
+      claudeShort = "Claude (CLI) 未安装";
+      claudeTitle = "未检测到 claude.exe，请先安装原生 Claude Code CLI";
+      claudeSessionLabel = "未检测到 claude.exe";
+    } else if (g && g.ready === false) {
+      claudeTone = "warn";
+      claudeShort = "Claude (CLI) 隔离拦截";
+      claudeTitle = `Fail-Closed 网络隔离拦截：${g.reason || "安全网关未就绪"}`;
+      claudeSessionLabel = `⛔ 网关拦截：${g.reason || "请先启动『Claude 安全联网』"}`;
+    } else {
+      claudeTone = "ready";
+      claudeShort = `Claude (CLI) ${lockTag}就绪`;
+      const gwInfo = g?.isolated ? `安全网关 ${g.proxy || "127.0.0.1:27894"}${wfpTag}` : "直连模式";
+      claudeTitle = `Claude Code CLI 后台就绪 · ${gwInfo} · ${permTag}${sessTag}`;
+      claudeSessionLabel = `${lockTag} CLI 就绪 · ${g?.isolated ? "安全网关已锁定" : "直连"}${wfpTag}${sessTag}`;
+    }
+  } else if (isClaudeRunning) {
     claudeTone = "running";
-    claudeShort = "Claude 规划中";
-    claudeTitle = "Claude 正在分析并制定方案";
-    claudeSessionLabel = `规划中 · ${claudeHealth.title || "Claude"}`;
+    claudeShort = claudePermMode === "full_access" ? "Claude 执行中" : "Claude 规划中";
+    claudeTitle = claudePermMode === "full_access" ? "Claude Desktop 正在执行任务" : "Claude 正在分析并制定方案";
+    claudeSessionLabel = `${claudePermMode === "full_access" ? "执行中" : "规划中"} · ${claudeHealth.title || "Claude"}`;
   } else if (!claudeHealth.online) {
     claudeTone = "offline";
     claudeShort = "Claude 未就绪";
@@ -711,7 +780,7 @@ function updateTopBadges(): void {
   }
 
   setBadge(els.codexTopBadge, els.codexTopText, codexTone, codexShort, codexTitle);
-  els.liveBar.classList.toggle("active", Boolean(activeTurnId || hasActiveClaudeTask || agHealth.running));
+  els.liveBar.classList.toggle("active", Boolean(activeTurnId || isClaudeRunning || agHealth.running));
 }
 
 function applyHealthBundle(health: unknown): void {
@@ -745,6 +814,13 @@ function applyHealthBundle(health: unknown): void {
       pid: typeof c.pid === "number" ? c.pid : 0,
       activeModel: typeof c.activeModel === "string" ? c.activeModel : "",
       activeEffort: typeof c.activeEffort === "string" ? c.activeEffort : "",
+      engine: typeof c.engine === "string" ? c.engine : claudeEngine,
+      permMode: typeof c.permMode === "string" ? c.permMode : claudePermMode,
+      running: Boolean(c.running),
+      activeStartedAtMs: typeof c.activeStartedAtMs === "number" ? c.activeStartedAtMs : null,
+      binaryInstalled: typeof c.binaryInstalled === "boolean" ? c.binaryInstalled : undefined,
+      sessionId: typeof c.sessionId === "string" ? c.sessionId : "",
+      guard: c.guard && typeof c.guard === "object" ? (c.guard as ClaudeGuardStatus) : null,
     };
   }
   if (h.codex && typeof h.codex === "object") {
@@ -1029,6 +1105,7 @@ function syncSettingsControls(): void {
   const isCollab = mode === "collab";
   const isAgTarget = isCollab && collabTarget === "antigravity";
   const isAgCli = agEngine === "agy_cli";
+  const isClaudeCli = claudeEngine === "cli";
   const showAgCliOpts = isAgTarget && isAgCli;
   const showClaudeControls = isCollab && (collabTarget === "claude" || collabTarget === "antigravity");
   const showLegacyPipeline = isCollab && collabTarget === "claude";
@@ -1049,21 +1126,45 @@ function syncSettingsControls(): void {
       ? "实时同步左侧 IDE 对话（用户发言 + Antigravity 回复/Token）；发给 @ag 或自动唤醒将直接注入当前左侧对话（后台其他标签启用防串台保护）。"
       : "请选择左侧正在进行的 Antigravity IDE 对话以实时同步记录，或点「+ 新建」创建新 IDE 对话。";
 
+  els.claudeEngineDesktopBtn.classList.toggle("active", !isClaudeCli);
+  els.claudeEngineCliBtn.classList.toggle("active", isClaudeCli);
+  els.claudePermReadonlyBtn.classList.toggle("active", claudePermMode !== "full_access");
+  els.claudePermFullBtn.classList.toggle("active", claudePermMode === "full_access");
+  els.focusClaudeBtn.classList.toggle("hidden", isClaudeCli);
+  els.newClaudeChatBtn.textContent = isClaudeCli ? "重置会话" : "+ 新开对话";
+  els.newClaudeChatBtn.title = isClaudeCli
+    ? "重置当前频道的 Claude Code CLI 上下文会话"
+    : "在 Claude 中按 Ctrl+N 新开空白对话";
+  els.claudePermHint.textContent =
+    claudePermMode === "full_access"
+      ? isClaudeCli
+        ? "全权限执行（CLI）：使用 --dangerously-skip-permissions，可在隔离网关下直接读写代码并执行命令。"
+        : "全权限执行（Desktop）：放行 claude_write_file / claude_edit_file / claude_run_command 工具，无目录限制。"
+      : isClaudeCli
+        ? "仅只读规划（CLI）：使用 --permission-mode plan，只分析代码并输出计划，不修改文件。"
+        : "仅只读规划（Desktop）：仅允许读取文件与提交方案，写文件与跑命令工具将被安全拦截。";
+  els.claudeModelHint.textContent = isClaudeCli
+    ? "CLI 模式下将通过 --model 参数传递给隔离后台 claude.exe 进程。"
+    : "切换时通过安全 UIA 自动同步到已打开的 Claude 窗口。";
+  els.targetClaudeBtn.textContent = claudePermMode === "full_access" ? "Claude · 执行" : "Claude · 规划";
+
   // Context-aware visibility & smart folding by default target & engine
   els.collabChannelField.classList.toggle("hidden", !isCollab);
   els.agSessionField.classList.toggle("hidden", !isCollab);
   els.claudeSessionField.classList.toggle("hidden", !isCollab);
   els.defaultTargetField.classList.toggle("hidden", !isCollab);
-  els.agOrchestrateField.classList.toggle("hidden", !showAgCliOpts);
+  els.agExecutorField.classList.toggle("hidden", !isAgTarget);
+  els.agOrchestrateField.classList.toggle("hidden", !isAgTarget);
+  els.agCliPermWrap.classList.toggle("hidden", !showAgCliOpts);
   els.pipelineField.classList.toggle("hidden", !showLegacyPipeline);
   els.swarmRelayField.classList.toggle("hidden", !isCollab);
   els.agModelField.classList.toggle("hidden", !showAgCliOpts);
   els.agEffortField.classList.toggle("hidden", !showAgCliOpts);
   els.agModelDivider.classList.toggle("hidden", !showAgCliOpts);
   els.claudeModelField.classList.toggle("hidden", !showClaudeControls);
-  els.claudeEffortField.classList.toggle("hidden", !showClaudeControls);
+  els.claudeEffortField.classList.toggle("hidden", !showClaudeControls || isClaudeCli);
   els.claudeModelDivider.classList.toggle("hidden", !showClaudeControls);
-  els.claudeWakeField.classList.toggle("hidden", !showClaudeControls);
+  els.claudeWakeField.classList.toggle("hidden", !showClaudeControls || isClaudeCli);
   els.claudeFoldedHint.classList.toggle("hidden", !(isCollab && collabTarget === "codex"));
   els.codexPermField.classList.toggle("hidden", mode === "rollout");
   els.autoFollowRow.classList.toggle("hidden", mode !== "bridge");
@@ -1071,6 +1172,9 @@ function syncSettingsControls(): void {
   els.targetAgBtn.classList.toggle("active", collabTarget === "antigravity");
   els.targetClaudeBtn.classList.toggle("active", collabTarget === "claude");
   els.targetCodexBtn.classList.toggle("active", collabTarget === "codex");
+  els.agExecCodexBtn.classList.toggle("active", agExecutor === "codex");
+  els.agExecClaudeBtn.classList.toggle("active", agExecutor === "claude");
+  els.agExecAutoBtn.classList.toggle("active", agExecutor === "auto");
   els.agOrchAutoBtn.classList.toggle("active", agOrchestrateMode === "auto_orchestrate");
   els.agOrchConfirmBtn.classList.toggle("active", agOrchestrateMode === "confirm_before_dispatch");
   els.agPermReadonlyBtn.classList.toggle("active", agPermMode === "readonly_commander");
@@ -1129,30 +1233,38 @@ function updateRouteChip(): void {
 
   if (mode === "collab") {
     const agModeTag = agEngine === "ide_chat" ? `AG (IDE) · ${agLbl}` : `AG · ${agLbl}`;
+    const claudeTag = claudeEngine === "cli" ? "Claude (CLI)" : "Claude (App)";
+    const claudeShortTag = claudeEngine === "cli" ? "Claude (CLI)" : "Claude";
+    const execTag =
+      agExecutor === "claude"
+        ? `${claudeTag}${claudePermMode === "full_access" ? "·执行" : ""}`
+        : agExecutor === "auto"
+          ? "三端自由"
+          : "Codex";
+    const modeShort = agOrchestrateMode === "confirm_before_dispatch" ? "确认派发" : "全自动";
     if (/^@(?:ag|antigravity)\b/.test(raw)) {
       els.routeSummaryBtn.textContent = `${roomPrefix}本次 → @${agModeTag}`;
       els.routeSummaryBtn.classList.add("override-ag");
     } else if (raw.startsWith("@claude")) {
-      els.routeSummaryBtn.textContent = `${roomPrefix}本次 → @Claude · ${claudeLbl}`;
+      els.routeSummaryBtn.textContent = `${roomPrefix}本次 → @${claudeShortTag} · ${claudeLbl}`;
       els.routeSummaryBtn.classList.add("override-claude");
     } else if (raw.startsWith("@codex")) {
       els.routeSummaryBtn.textContent = `${roomPrefix}本次 → @Codex · ${effectiveCodexModelLabel()}`;
       els.routeSummaryBtn.classList.add("override-codex");
     } else if (collabTarget === "antigravity") {
       if (agEngine === "ide_chat") {
-        els.routeSummaryBtn.textContent = `${roomPrefix}AG (IDE 主对话) · ${agLbl}`;
+        els.routeSummaryBtn.textContent = `${roomPrefix}AG (IDE) → ${execTag} · ${modeShort}`;
       } else {
-        const modeShort = agOrchestrateMode === "confirm_before_dispatch" ? "确认派发" : "全自动";
-        els.routeSummaryBtn.textContent = `${roomPrefix}AG · ${agLbl} → ${modeShort}`;
+        els.routeSummaryBtn.textContent = `${roomPrefix}AG · ${agLbl} → ${execTag} · ${modeShort}`;
       }
     } else if (collabTarget === "codex") {
       els.routeSummaryBtn.textContent = `${roomPrefix}Codex · ${effectiveCodexModelLabel()}`;
     } else if (collabPipelineMode === "plan_then_exec") {
-      els.routeSummaryBtn.textContent = `${roomPrefix}Claude · ${claudeLbl} → 确认交 Codex`;
+      els.routeSummaryBtn.textContent = `${roomPrefix}${claudeShortTag} · ${claudeLbl} → 确认交 Codex`;
     } else if (collabPipelineMode === "auto_relay") {
-      els.routeSummaryBtn.textContent = `${roomPrefix}Claude · ${claudeLbl} → 自动交 Codex`;
+      els.routeSummaryBtn.textContent = `${roomPrefix}${claudeShortTag} · ${claudeLbl} → 自动交 Codex`;
     } else {
-      els.routeSummaryBtn.textContent = `${roomPrefix}默认 → Claude · ${claudeLbl}`;
+      els.routeSummaryBtn.textContent = `${roomPrefix}默认 → ${claudeShortTag} · ${claudeLbl}`;
     }
     els.promptInput.placeholder = inSplit
       ? `发送给【${getActiveRoomName()}】（Ctrl+Enter 发送，点击任意分屏栏即可切换焦点）...`
@@ -1191,8 +1303,9 @@ function formatElapsedDuration(totalSecs: number): string {
 }
 
 function updateProgressStrip(): void {
+  const isClaudeRunning = Boolean(hasActiveClaudeTask || claudeHealth.running);
   const canInterrupt =
-    (mode === "collab" && (agHealth.running || Boolean(activeTurnId))) ||
+    (mode === "collab" && (agHealth.running || Boolean(activeTurnId) || Boolean(claudeHealth.running))) ||
     (mode === "bridge" && Boolean(activeTurnId));
   els.interruptBtn.classList.toggle("hidden", !canInterrupt);
   els.sendBtnLabel.textContent = mode !== "collab" && activeTurnId ? "插话" : "发送";
@@ -1211,8 +1324,9 @@ function updateProgressStrip(): void {
     els.timerLabel.textContent = "";
   }
 
-  if (hasActiveClaudeTask && claudeTaskStartedAtMs) {
-    const cSecs = Math.max(0, Math.floor((Date.now() - claudeTaskStartedAtMs) / 1000));
+  const claudeStart = claudeHealth.activeStartedAtMs || claudeTaskStartedAtMs;
+  if (isClaudeRunning && claudeStart) {
+    const cSecs = Math.max(0, Math.floor((Date.now() - claudeStart) / 1000));
     els.claudeTimerLabel.textContent = formatElapsedDuration(cSecs);
   } else {
     els.claudeTimerLabel.textContent = "";
@@ -1245,6 +1359,18 @@ function applyRoomFields(room: Record<string, unknown>, allowViewSwitch: boolean
   }
   if (room.agEngine === "ide_chat" || room.agEngine === "agy_cli") {
     agEngine = room.agEngine;
+  }
+  if (room.agExecutor === "codex" || room.agExecutor === "claude" || room.agExecutor === "auto") {
+    agExecutor = room.agExecutor;
+  }
+  if (room.claudeEngine === "desktop" || room.claudeEngine === "cli") {
+    claudeEngine = room.claudeEngine;
+  }
+  if (room.claudePermMode === "readonly_plan" || room.claudePermMode === "full_access") {
+    claudePermMode = room.claudePermMode;
+  }
+  if (typeof room.claudeCliSessionId === "string") {
+    claudeCliSessionId = room.claudeCliSessionId;
   }
   if (typeof room.agIdeConversationId === "string") {
     agIdeConversationId = room.agIdeConversationId;
@@ -2813,6 +2939,33 @@ function applyCollabRoomState(data: Record<string, unknown>, reset = false): voi
     collabLiveAgItems = [];
   }
 
+  const claudeEv = (data.claudeEvents && typeof data.claudeEvents === "object"
+    ? data.claudeEvents
+    : null) as Record<string, unknown> | null;
+  if (claudeEv && claudeEv.running && Array.isArray(claudeEv.liveItems)) {
+    const parsedClaudeLive: FeedItem[] = [];
+    for (const raw of claudeEv.liveItems as Array<Record<string, unknown>>) {
+      const kRaw = String(raw.kind || "assistant");
+      const k: FeedItem["kind"] =
+        kRaw === "tool" || kRaw === "reasoning" || kRaw === "error" ? kRaw : "assistant";
+      parsedClaudeLive.push({
+        key: String(raw.key || `claudelive:${parsedClaudeLive.length}`),
+        kind: k,
+        sender: "claude",
+        senderName: "Claude",
+        title: String(raw.title || "Claude"),
+        meta: String(raw.meta || "streaming"),
+        taskId: typeof raw.taskId === "string" ? raw.taskId : undefined,
+        tsMs: normalizeTsMs(raw.tsMs),
+        text: String(raw.text || ""),
+        running: raw.running !== false,
+      });
+    }
+    collabLiveClaudeItems = parsedClaudeLive;
+  } else {
+    collabLiveClaudeItems = [];
+  }
+
   pendingApprovals = Array.isArray(evBundle.pendingApprovalRequests)
     ? (evBundle.pendingApprovalRequests as PendingApproval[])
     : [];
@@ -2990,7 +3143,8 @@ function buildMergedCollabItems(
   collabList: FeedItem[],
   liveCodexList: FeedItem[],
   liveAgList: FeedItem[],
-  ideList: FeedItem[] = []
+  ideList: FeedItem[] = [],
+  liveClaudeList: FeedItem[] = []
 ): FeedItem[] {
   const merged: Array<{ item: FeedItem; order: number; ts: number }> = [];
   const seenKeys = new Set<string>();
@@ -3027,6 +3181,10 @@ function buildMergedCollabItems(
     if (ai.taskId && seenKeys.has(ai.taskId)) continue;
     merged.push({ item: ai, order: ord++, ts: ai.tsMs });
   }
+  for (const cli of liveClaudeList) {
+    if (cli.taskId && seenKeys.has(cli.taskId)) continue;
+    merged.push({ item: cli, order: ord++, ts: cli.tsMs });
+  }
   merged.sort((a, b) => (a.ts !== b.ts ? a.ts - b.ts : a.order - b.order));
   return merged.map((m) => m.item);
 }
@@ -3039,7 +3197,8 @@ function activeFeedItems(): FeedItem[] {
       collabItems,
       collabLiveCodexItems,
       collabLiveAgItems,
-      agEngine === "ide_chat" ? ideItems : []
+      agEngine === "ide_chat" ? ideItems : [],
+      collabLiveClaudeItems
     );
   }
   return mode === "bridge" ? bridgeItems : rolloutItems;
@@ -3048,8 +3207,8 @@ function activeFeedItems(): FeedItem[] {
 function computeDigest(items: FeedItem[]): string {
   const lt = telemetryData?.liveTurn;
   const alt = telemetryData?.agLiveTurn;
-  const liveSig = `${lt ? `${lt.turnId || ""}:${lt.totalTokens}:${lt.tokPerSec}:${lt.model || ""}:${lt.effort || ""}` : ""}/${alt ? `${alt.turnId || ""}:${alt.totalTokens}:${alt.tokPerSec}` : ""}/${activeTurnId ? 1 : 0}/${agHealth.running ? 1 : 0}`;
-  const modelSig = `${agEngine}:${agIdeConversationId}:${Object.keys(codexTurnModels).length}:${configDefaults.model}:${configDefaults.effort}`;
+  const liveSig = `${lt ? `${lt.turnId || ""}:${lt.totalTokens}:${lt.tokPerSec}:${lt.model || ""}:${lt.effort || ""}` : ""}/${alt ? `${alt.turnId || ""}:${alt.totalTokens}:${alt.tokPerSec}` : ""}/${activeTurnId ? 1 : 0}/${agHealth.running ? 1 : 0}/${claudeHealth.running ? 1 : 0}`;
+  const modelSig = `${agEngine}:${agExecutor}:${claudeEngine}:${claudePermMode}:${agIdeConversationId}:${Object.keys(codexTurnModels).length}:${configDefaults.model}:${configDefaults.effort}`;
   return `${mode}:${collabRoomId}:${timeZoneMode}:${items.length}:${dispatchedTaskIds.size}:${approvedTaskIds.size}:${Object.keys(taskTokenMap).length}:${liveSig}:${modelSig}:${items
     .map((i) => `${i.key}:${i.text.length}:${i.meta}:${i.running ? 1 : 0}:${i.sender}:${i.turnUsage?.totalTokens || 0}:${i.turnUsage?.durationMs || 0}:${i.turnUsage?.running ? 1 : 0}:${i.turnUsage?.model || ""}:${i.turnUsage?.effort || ""}`)
     .join("|")}`;
@@ -3841,6 +4000,7 @@ function getOrCreatePaneCache(roomId: string): RoomPaneCache {
       liveCodexItems: [],
       liveCodexIndex: new Map<string, number>(),
       liveAgItems: [],
+      liveClaudeItems: [],
       taskTokenMap: {},
       turnUsageByTurnId: new Map<string, TurnUsage>(),
       codexTurnModels: {},
@@ -3869,6 +4029,7 @@ function syncActiveRoomToCache(): void {
   c.liveCodexItems = collabLiveCodexItems;
   c.liveCodexIndex = collabLiveCodexIndex;
   c.liveAgItems = collabLiveAgItems;
+  c.liveClaudeItems = collabLiveClaudeItems;
   c.taskTokenMap = taskTokenMap;
   c.turnUsageByTurnId = turnUsageByTurnId;
   c.codexTurnModels = codexTurnModels;
@@ -3900,6 +4061,7 @@ function restoreRoomFromCache(roomId: string): boolean {
     collabLiveCodexItems = [];
     collabLiveCodexIndex = new Map<string, number>();
     collabLiveAgItems = [];
+    collabLiveClaudeItems = [];
     taskTokenMap = {};
     turnUsageByTurnId = new Map<string, TurnUsage>();
     codexTurnModels = {};
@@ -3915,6 +4077,7 @@ function restoreRoomFromCache(roomId: string): boolean {
   collabLiveCodexItems = c.liveCodexItems;
   collabLiveCodexIndex = c.liveCodexIndex;
   collabLiveAgItems = c.liveAgItems;
+  collabLiveClaudeItems = c.liveClaudeItems;
   taskTokenMap = c.taskTokenMap;
   turnUsageByTurnId = c.turnUsageByTurnId;
   codexTurnModels = c.codexTurnModels;
@@ -4484,7 +4647,8 @@ function getPaneFeedItems(roomId: string): FeedItem[] {
     c.collabItems,
     c.liveCodexItems,
     c.liveAgItems,
-    paneEngine === "ide_chat" ? c.ideItems : []
+    paneEngine === "ide_chat" ? c.ideItems : [],
+    c.liveClaudeItems
   );
 }
 
@@ -4951,6 +5115,29 @@ async function pollSecondarySplitRooms(): Promise<void> {
       } else {
         cache.liveAgItems = [];
       }
+      const claudeEv = (p.claudeEvents && typeof p.claudeEvents === "object" ? p.claudeEvents : null) as Record<string, unknown> | null;
+      if (claudeEv && claudeEv.running && Array.isArray(claudeEv.liveItems)) {
+        const parsedClaudeLive: FeedItem[] = [];
+        for (const raw of claudeEv.liveItems as Array<Record<string, unknown>>) {
+          const kRaw = String(raw.kind || "assistant");
+          const k: FeedItem["kind"] = kRaw === "tool" || kRaw === "reasoning" || kRaw === "error" ? kRaw : "assistant";
+          parsedClaudeLive.push({
+            key: String(raw.key || `claudelive:${parsedClaudeLive.length}`),
+            kind: k,
+            sender: "claude",
+            senderName: "Claude",
+            title: String(raw.title || "Claude"),
+            meta: String(raw.meta || "streaming"),
+            taskId: typeof raw.taskId === "string" ? raw.taskId : undefined,
+            tsMs: normalizeTsMs(raw.tsMs),
+            text: String(raw.text || ""),
+            running: raw.running !== false,
+          });
+        }
+        cache.liveClaudeItems = parsedClaudeLive;
+      } else {
+        cache.liveClaudeItems = [];
+      }
     }
 
     // Route shared live Codex events to matching secondary split panes
@@ -5384,6 +5571,13 @@ async function handleSend(): Promise<void> {
         } else {
           showTransientHint("当前宿主未开放直发消息能力，请在左侧 IDE 输入或切至「内置 agy CLI」", 4500);
         }
+      } else if (target === "claude" && res.engine === "cli") {
+        const cliRes = res.claudeCli as Record<string, unknown> | undefined;
+        if (cliRes && cliRes.ok === false) {
+          showTransientHint(String(cliRes.error || "Claude CLI 启动失败"), 5000);
+        } else {
+          showTransientHint("✓ 已在隔离后台启动 Claude Code CLI", 2600);
+        }
       } else if (target === "claude" && wake && wake.woke === false && wake.hint) {
         showTransientHint(String(wake.hint), 4500);
       } else if (target === "antigravity") {
@@ -5521,6 +5715,7 @@ async function handleCreateRoom(): Promise<void> {
     collabLiveCodexItems = [];
     collabLiveCodexIndex.clear();
     collabLiveAgItems = [];
+    collabLiveClaudeItems = [];
     collabLastSeq = 0;
     lastKnownThreadUpdatedAt = 0;
     await refreshThreads();
@@ -6102,7 +6297,7 @@ els.forceReloadBtn.onclick = async () => {
     if (getEffectiveSplitCount() >= 2) {
       await pollSecondarySplitRooms();
     }
-    showTransientHint("✓ 已完整重载多端协同台 v2.3.0", 2500);
+    showTransientHint("✓ 已完整重载多端协同台 v2.4.0", 2500);
   } catch (err) {
     showTransientHint(`重载失败: ${String(err)}`, 4000);
   } finally {
@@ -6125,13 +6320,51 @@ els.focusClaudeBtn.onclick = async () => {
   }
 };
 
+els.claudeEngineDesktopBtn.onclick = async () => {
+  if (claudeEngine === "desktop") return;
+  claudeEngine = "desktop";
+  await saveRoomSettings({ claudeEngine: "desktop" }, true);
+  showTransientHint("已切换为「Claude Desktop (App)」模式", 2400);
+};
+
+els.claudeEngineCliBtn.onclick = async () => {
+  if (claudeEngine === "cli") return;
+  claudeEngine = "cli";
+  await saveRoomSettings({ claudeEngine: "cli" }, true);
+  showTransientHint("已切换为「Claude Code CLI (隔离后台)」模式", 2600);
+};
+
+els.claudePermReadonlyBtn.onclick = async () => {
+  if (claudePermMode === "readonly_plan") return;
+  claudePermMode = "readonly_plan";
+  await saveRoomSettings({ claudePermMode: "readonly_plan" }, true);
+  showTransientHint("Claude 已切换为「仅只读规划」模式", 2400);
+};
+
+els.claudePermFullBtn.onclick = async () => {
+  if (claudePermMode === "full_access") return;
+  claudePermMode = "full_access";
+  await saveRoomSettings({ claudePermMode: "full_access" }, true);
+  showTransientHint("Claude 已解锁「全权限执行 (改代码+跑命令)」", 2600);
+};
+
 els.newClaudeChatBtn.onclick = async () => {
   els.newClaudeChatBtn.disabled = true;
   try {
-    const res = await callTool("collab_set_pipeline", { action: "new_claude_chat", roomId: collabRoomId });
+    const action = claudeEngine === "cli" ? "new_claude_cli_session" : "new_claude_chat";
+    const res = await callTool("collab_set_pipeline", { action, roomId: collabRoomId });
     if (res.health) applyHealthBundle(res.health);
-    const ca = res.claudeAction as Record<string, unknown> | undefined;
-    showTransientHint(ca?.ok ? "已在 Claude 新开空白对话" : String(ca?.hint || "无法新开对话"), 3500);
+    if (res.room && typeof res.room === "object") {
+      applyRoomFields(res.room as Record<string, unknown>, false);
+    }
+    if (claudeEngine === "cli") {
+      collabLiveClaudeItems = [];
+      updateModeChrome();
+      showTransientHint("✓ 已重置 Claude Code CLI 上下文会话", 2600);
+    } else {
+      const ca = res.claudeAction as Record<string, unknown> | undefined;
+      showTransientHint(ca?.ok ? "已在 Claude 新开空白对话" : String(ca?.hint || "无法新开对话"), 3500);
+    }
   } catch (err) {
     showTransientHint(`新开对话失败: ${String(err)}`, 4000);
   } finally {
@@ -6230,6 +6463,27 @@ els.targetCodexBtn.onclick = () => {
   void saveRoomSettings({ defaultTarget: "codex" });
 };
 
+els.agExecCodexBtn.onclick = () => {
+  agExecutor = "codex";
+  void saveRoomSettings({ agExecutor: "codex" }, true).then(() => {
+    showTransientHint("Antigravity 默认执行端已设为：Codex", 2200);
+  });
+};
+
+els.agExecClaudeBtn.onclick = () => {
+  agExecutor = "claude";
+  void saveRoomSettings({ agExecutor: "claude" }, true).then(() => {
+    showTransientHint("Antigravity 默认执行端已设为：Claude", 2200);
+  });
+};
+
+els.agExecAutoBtn.onclick = () => {
+  agExecutor = "auto";
+  void saveRoomSettings({ agExecutor: "auto" }, true).then(() => {
+    showTransientHint("Antigravity 已切换为：三端自由编排", 2200);
+  });
+};
+
 els.agOrchAutoBtn.onclick = () => {
   agOrchestrateMode = "auto_orchestrate";
   void saveRoomSettings({ agOrchestrateMode: "auto_orchestrate" });
@@ -6293,6 +6547,11 @@ els.maxRelayHopsSelect.onchange = () => {
 };
 
 async function syncClaudeModelSetting(): Promise<void> {
+  if (claudeEngine === "cli") {
+    await saveRoomSettings({ claudeModel, claudeEffort }, true);
+    showTransientHint(claudeModel ? `Claude CLI 模型已设为 ${claudeModel}` : "Claude CLI 已设为默认模型", 2200);
+    return;
+  }
   els.claudeModelSelect.disabled = true;
   els.claudeEffortSelect.disabled = true;
   try {
@@ -6467,6 +6726,15 @@ els.interruptBtn.onclick = async () => {
       });
       if (res.health) applyHealthBundle(res.health);
       collabLiveAgItems = [];
+      interruptedAny = true;
+    }
+    if (mode === "collab" && claudeHealth.running) {
+      const res = await callTool("collab_set_pipeline", {
+        action: "interrupt_claude",
+        roomId: collabRoomId,
+      });
+      if (res.health) applyHealthBundle(res.health);
+      collabLiveClaudeItems = [];
       interruptedAny = true;
     }
     const tid = mode === "collab" ? collabCodexThreadId : selectedThreadId;

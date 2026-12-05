@@ -25,6 +25,7 @@ if str(_HERE) not in sys.path:
     sys.path.insert(0, str(_HERE))
 
 from agy_bridge import AgyBridgeManager, DEFAULT_AG_MODEL, list_agy_models  # noqa: E402
+from claude_cli_bridge import ClaudeCliBridgeManager  # noqa: E402
 from claude_wakeup import (  # noqa: E402
     focus_claude_desktop,
     inspect_claude_window,
@@ -402,6 +403,7 @@ class AppServerBridge:
         self._live_stream_stats: dict[str, dict[str, Any]] = {}
         self.hub = HubStore()
         self.agy = AgyBridgeManager(self.hub)
+        self.claude_cli = ClaudeCliBridgeManager(self.hub)
         self.ide = IdeConversationBridge()
         self.telemetry = TokenTelemetryCollector(CODEX_HOME)
         self._is_ui_host = False
@@ -423,6 +425,9 @@ class AppServerBridge:
             pass
 
     def get_claude_health(self, room_id: str = DEFAULT_ROOM_ID) -> dict[str, Any]:
+        room = self.hub.get_or_create_room(room_id)
+        if str(room.get("claudeEngine") or "desktop") == "cli":
+            return self.claude_cli.get_health(room_id)
         st = self.hub.get_claude_status()
         standby = self.hub.is_claude_standing_by(room_id)
         active_model = str(st.get("activeModel") or "")
@@ -464,6 +469,8 @@ class AppServerBridge:
 
         return {
             "online": online,
+            "engine": "desktop",
+            "permMode": str(room.get("claudePermMode") or "readonly_plan"),
             "windowState": win_state,
             "title": title,
             "standingBy": standby,
@@ -677,9 +684,14 @@ class AppServerBridge:
                 ag_start = int(ag_h.get("activeStartedAtMs") or 0)
                 if ag_start > 0:
                     start_candidates.append(ag_start)
-            if m.get("hasActiveClaude"):
+            cl_cli_live = self.claude_cli.get_live_state(rid) if str(rm.get("claudeEngine") or "desktop") == "cli" else None
+            if m.get("hasActiveClaude") or (cl_cli_live and cl_cli_live.get("running")):
                 running_agents.append("claude")
-                cl_start = int(m.get("activeClaudeStartedAtMs") or 0)
+                cl_start = int(
+                    (cl_cli_live.get("activeStartedAtMs") if cl_cli_live and cl_cli_live.get("running") else 0)
+                    or m.get("activeClaudeStartedAtMs")
+                    or 0
+                )
                 if cl_start > 0:
                     start_candidates.append(cl_start)
             if ctid:
@@ -1029,20 +1041,27 @@ class AppServerBridge:
                         claude_online=bool(cl_h.get("online")),
                     )
             elif tgt == "claude":
+                cl_eng = str(room.get("claudeEngine") or "desktop")
+                cl_perm = str(room.get("claudePermMode") or "readonly_plan")
+                wake_kind = "implement" if cl_perm == "full_access" else "review"
+                wake_prompt_cl = f"[{src_lbl} @Claude 唤醒 · {hop_tag}]\n\n{summary}"
                 task = self.hub.create_task(
                     room_id=room_id,
                     target="claude",
-                    kind="review",
+                    kind=wake_kind,
                     sender=f"wake:{ev['sourceAgent']}",
-                    prompt=f"[{src_lbl} @Claude 唤醒 · {hop_tag}]\n\n{summary}",
+                    prompt=wake_prompt_cl,
                 )
-                standby = self.hub.is_claude_standing_by(room_id)
-                if not standby and room.get("wakeMode") != "manual":
-                    trigger = (
-                        f"请立即调用 collab-hub 的 claude_get_pending_task（roomId=\"{room_id}\"）"
-                        f"读取 {src_lbl} 发来的 @Claude 唤醒任务 {task['id']}，处理完成后调用 claude_submit_plan 或 claude_post_message 回复并结束休眠。"
-                    )
-                    wake_claude_desktop(trigger)
+                if cl_eng == "cli":
+                    self.claude_cli.send_prompt(room_id=room_id, prompt=wake_prompt_cl, task_id=task["id"], kind=wake_kind)
+                else:
+                    standby = self.hub.is_claude_standing_by(room_id)
+                    if not standby and room.get("wakeMode") != "manual":
+                        trigger = (
+                            f"请立即调用 collab-hub 的 claude_get_pending_task（roomId=\"{room_id}\"）"
+                            f"读取 {src_lbl} 发来的 @Claude 唤醒任务 {task['id']}，处理完成后调用 claude_submit_plan 或 claude_post_message 回复并结束休眠。"
+                        )
+                        wake_claude_desktop(trigger)
             elif tgt == "codex":
                 task = self.hub.create_task(
                     room_id=room_id,
@@ -1206,6 +1225,10 @@ class AppServerBridge:
         self._handoff_stop.set()
         try:
             self.agy.close_all()
+        except Exception:
+            pass
+        try:
+            self.claude_cli.close_all()
         except Exception:
             pass
         with self._lock:
@@ -2273,12 +2296,12 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "director_dispatch_task",
-        "description": "For the embedded Antigravity Commander: dispatch a task to Claude (planning) or Codex (implementation/verification), respecting room orchestrateMode (auto_orchestrate vs confirm_before_dispatch) and optionally waiting for the finished output.",
+        "description": "For Antigravity Commander (IDE or CLI): dispatch a task to Claude (planning or full-access execution via Desktop/CLI) or Codex (implementation/verification), respecting room agExecutor (codex/claude/auto) and orchestrateMode (auto_orchestrate vs confirm_before_dispatch).",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "roomId": {"type": "string", "default": DEFAULT_ROOM_ID},
-                "target": {"type": "string", "enum": ["claude", "codex"], "description": "Subordinate AI to command."},
+                "target": {"type": "string", "enum": ["claude", "codex"], "description": "Subordinate AI to command. If omitted, follows the room's agExecutor setting (codex or claude)."},
                 "prompt": {"type": "string", "description": "Concrete instructions, acceptance criteria, or planning brief."},
                 "kind": {"type": "string", "enum": ["plan", "review", "implement", "custom"], "default": "implement"},
                 "contextFiles": {
@@ -2293,7 +2316,7 @@ TOOLS: list[dict[str, Any]] = [
                 },
                 "timeoutSec": {"type": "integer", "minimum": 10, "maximum": 1800, "default": 600},
             },
-            "required": ["target", "prompt"],
+            "required": ["prompt"],
         },
     },
     {
@@ -2333,6 +2356,8 @@ TOOLS: list[dict[str, Any]] = [
                         "create_room",
                         "focus_claude",
                         "new_claude_chat",
+                        "new_claude_cli_session",
+                        "interrupt_claude",
                         "set_claude_model",
                         "set_codex_permissions",
                         "new_ag_session",
@@ -2359,6 +2384,10 @@ TOOLS: list[dict[str, Any]] = [
                 "maxRelayHops": {"type": "integer", "minimum": 0},
                 "agEngine": {"type": "string", "enum": ["ide_chat", "agy_cli"]},
                 "agIdeConversationId": {"type": "string"},
+                "agExecutor": {"type": "string", "enum": ["codex", "claude", "auto"]},
+                "claudeEngine": {"type": "string", "enum": ["desktop", "cli"]},
+                "claudePermMode": {"type": "string", "enum": ["readonly_plan", "full_access"]},
+                "claudeCliSessionId": {"type": "string"},
                 "newAgSession": {"type": "boolean", "default": True},
                 "newCodexThread": {"type": "boolean", "default": True},
                 "newClaudeChat": {"type": "boolean", "default": True},
@@ -2559,6 +2588,7 @@ def _build_collab_room_state(
         "tasks": tasks,
         "codexEvents": codex_events,
         "agEvents": bridge.agy.get_live_state(room_id) if ag_engine == "agy_cli" else {"running": False, "liveItems": []},
+        "claudeEvents": bridge.claude_cli.get_live_state(room_id) if str(room.get("claudeEngine") or "desktop") == "cli" else {"running": False, "liveItems": []},
     }
 
 
@@ -2924,10 +2954,13 @@ def dispatch_tool(bridge: AppServerBridge, name: str, args: dict[str, Any]) -> A
         display_text = prompt if prompt.lower().startswith(("@claude", "@codex")) else f"{prefix}{prompt}"
 
         if target == "claude":
+            cl_engine = str(room.get("claudeEngine") or "desktop")
+            cl_perm = str(room.get("claudePermMode") or "readonly_plan")
+            eff_kind = kind if kind != "plan" or cl_perm != "full_access" else "implement"
             task = bridge.hub.create_task(
                 room_id=room_id,
                 target="claude",
-                kind=kind,
+                kind=eff_kind,
                 sender=sender,
                 prompt=prompt,
                 context_files=[str(p) for p in context_files],
@@ -2942,18 +2975,35 @@ def dispatch_tool(bridge: AppServerBridge, name: str, args: dict[str, Any]) -> A
                 meta=task["id"],
                 task_id=task["id"],
             )
+            if cl_engine == "cli":
+                cli_res = bridge.claude_cli.send_prompt(
+                    room_id=room_id,
+                    prompt=prompt,
+                    task_id=task["id"],
+                    kind=eff_kind,
+                )
+                return {
+                    "ok": bool(cli_res.get("ok")),
+                    "target": "claude",
+                    "engine": "cli",
+                    "room": room,
+                    "task": task,
+                    "claudeCli": cli_res,
+                }
             standby = bridge.hub.is_claude_standing_by(room_id)
             should_wake = bool(args["wakeClaude"]) if "wakeClaude" in args else (room.get("wakeMode") != "manual")
             wake_res: dict[str, Any] = {"woke": False, "reason": "claude_in_standby_loop" if standby else "manual_wake_mode"}
             if not standby and should_wake:
+                act_txt = "执行并验证后调用 claude_submit_plan(requestCodexHandoff=false) 提交执行汇报" if cl_perm == "full_access" else "分析后调用 claude_submit_plan 提交方案"
                 trigger = (
                     f"请立即调用 collab-hub 的 claude_get_pending_task（roomId=\"{room_id}\"）"
-                    f"读取任务 {task['id']}，分析后调用 claude_submit_plan 提交方案。"
+                    f"读取任务 {task['id']}，{act_txt}。"
                 )
                 wake_res = wake_claude_desktop(trigger)
             return {
                 "ok": True,
                 "target": "claude",
+                "engine": "desktop",
                 "room": room,
                 "task": task,
                 "claudeStandingBy": standby,
@@ -3024,8 +3074,9 @@ def dispatch_tool(bridge: AppServerBridge, name: str, args: dict[str, Any]) -> A
         return {
             "ok": True,
             "room": room,
+            "defaultExecutor": str(room.get("agExecutor") or "codex"),
             "health": {
-                "antigravity": bridge.agy.get_health(room_id),
+                "antigravity": bridge.get_effective_ag_health(room_id),
                 "claude": bridge.get_claude_health(room_id),
                 "codex": bridge.get_codex_health(),
             },
@@ -3035,20 +3086,32 @@ def dispatch_tool(bridge: AppServerBridge, name: str, args: dict[str, Any]) -> A
 
     if name == "director_dispatch_task":
         room_id = str(args.get("roomId") or DEFAULT_ROOM_ID)
-        target = str(args["target"]).strip().lower()
+        room = bridge.hub.get_or_create_room(room_id)
+        raw_target = str(args.get("target") or "").strip().lower()
+        if not raw_target:
+            ag_exec = str(room.get("agExecutor") or "codex")
+            target = "claude" if ag_exec == "claude" else "codex"
+        else:
+            target = raw_target
         if target not in ("claude", "codex"):
             raise ValueError(f"director_dispatch_task target must be 'claude' or 'codex', got {target!r}")
         prompt = str(args["prompt"]).strip()
         if not prompt:
             raise ValueError("prompt cannot be empty")
-        kind = str(args.get("kind") or ("plan" if target == "claude" else "implement"))
+        cl_engine = str(room.get("claudeEngine") or "desktop")
+        cl_perm = str(room.get("claudePermMode") or "readonly_plan")
+        default_kind = "implement" if (target == "codex" or cl_perm == "full_access" or room.get("agExecutor") == "claude") else "plan"
+        kind = str(args.get("kind") or default_kind)
         context_files = [str(p) for p in args.get("contextFiles", [])] if isinstance(args.get("contextFiles"), list) else []
         wait = bool(args.get("wait", False))
         timeout_sec = max(10, min(int(args.get("timeoutSec", 600)), 1800))
 
-        room = bridge.hub.get_or_create_room(room_id)
         orch_mode = str(room.get("agOrchestrateMode") or "auto_orchestrate")
-        target_label = "Claude 规划" if target == "claude" else "Codex 实施"
+        target_label = (
+            f"Claude ({'CLI' if cl_engine == 'cli' else 'App'}·{'执行' if cl_perm == 'full_access' else '规划'})"
+            if target == "claude"
+            else "Codex 实施"
+        )
 
         if orch_mode == "confirm_before_dispatch":
             task = bridge.hub.create_task(
@@ -3096,17 +3159,44 @@ def dispatch_tool(bridge: AppServerBridge, name: str, args: dict[str, Any]) -> A
                 "antigravity",
                 "Antigravity",
                 "user",
-                "总指挥派单 → Claude",
+                f"总指挥派单 → {target_label}",
                 f"@Claude {prompt}",
                 meta=task["id"],
                 task_id=task["id"],
             )
+            if cl_engine == "cli":
+                cli_res = bridge.claude_cli.send_prompt(
+                    room_id=room_id,
+                    prompt=prompt,
+                    task_id=task["id"],
+                    kind=kind,
+                )
+                if not wait:
+                    return {
+                        "ok": bool(cli_res.get("ok")),
+                        "status": "dispatched_async" if cli_res.get("ok") else "failed",
+                        "target": "claude",
+                        "engine": "cli",
+                        "taskId": task["id"],
+                        "claudeCli": cli_res,
+                        "note": "任务已异步派发给隔离后台 Claude Code CLI。请用 1~2 句话告知用户后立刻结束本轮休眠，Claude 执行完成后宿主会自动 @Antigravity 唤醒你验收。",
+                    }
+                done = bridge.hub.wait_for_task(task["id"], timeout_sec=float(timeout_sec))
+                return {
+                    "ok": bool(done and done.get("status") == "completed"),
+                    "status": done.get("status") if done else "timeout",
+                    "target": "claude",
+                    "engine": "cli",
+                    "taskId": task["id"],
+                    "resultText": done.get("resultText", "") if done else "",
+                }
             standby = bridge.hub.is_claude_standing_by(room_id)
             wake_res: dict[str, Any] = {"woke": False, "reason": "claude_in_standby_loop" if standby else "manual_wake_mode"}
             if not standby and room.get("wakeMode") != "manual":
+                act_txt = "直接执行并验证后调用 claude_submit_plan(requestCodexHandoff=false) 提交执行汇报" if cl_perm == "full_access" else "分析后调用 claude_submit_plan 提交方案"
                 trigger = (
                     f"请立即调用 collab-hub 的 claude_get_pending_task（roomId=\"{room_id}\"）"
-                    f"读取 Antigravity 总指挥派发的任务 {task['id']}，分析后调用 claude_submit_plan 提交方案。"
+                    f"读取 Antigravity 总指挥派发的任务 {task['id']}，{act_txt}。"
                 )
                 wake_res = wake_claude_desktop(trigger)
             if not wait:
@@ -3114,9 +3204,10 @@ def dispatch_tool(bridge: AppServerBridge, name: str, args: dict[str, Any]) -> A
                     "ok": True,
                     "status": "dispatched_async",
                     "target": "claude",
+                    "engine": "desktop",
                     "taskId": task["id"],
                     "wakeup": wake_res,
-                    "note": "任务已异步派发给 Claude。请用 1~2 句话告知用户后立刻结束本轮休眠（零额度空耗，严禁轮询），Claude 提交方案后宿主会自动 @Antigravity 唤醒你。",
+                    "note": "任务已异步派发给 Claude Desktop。请用 1~2 句话告知用户后立刻结束本轮休眠（零额度空耗，严禁轮询），Claude 提交汇报后宿主会自动 @Antigravity 唤醒你。",
                 }
             done = bridge.hub.wait_for_task(task["id"], timeout_sec=float(timeout_sec))
             return {
@@ -3175,15 +3266,25 @@ def dispatch_tool(bridge: AppServerBridge, name: str, args: dict[str, Any]) -> A
         if updated.get("target") == "claude":
             rid = str(updated.get("roomId") or DEFAULT_ROOM_ID)
             room = bridge.hub.get_or_create_room(rid)
-            standby = bridge.hub.is_claude_standing_by(rid)
-            if not standby and room.get("wakeMode") != "manual":
-                trigger = (
-                    f"请立即调用 collab-hub 的 claude_get_pending_task（roomId=\"{rid}\"）"
-                    f"读取已确认任务 {updated['id']}，分析后调用 claude_submit_plan 提交方案。"
+            if str(room.get("claudeEngine") or "desktop") == "cli":
+                cli_res = bridge.claude_cli.send_prompt(
+                    room_id=rid,
+                    prompt=str(updated.get("prompt") or ""),
+                    task_id=str(updated["id"]),
+                    kind=str(updated.get("kind") or "implement"),
                 )
-                wake_res = wake_claude_desktop(trigger)
+                wake_res = {"woke": bool(cli_res.get("ok")), "reason": "claude_cli_started", "claudeCli": cli_res}
             else:
-                wake_res = {"woke": False, "reason": "claude_in_standby_loop" if standby else "manual_wake_mode"}
+                standby = bridge.hub.is_claude_standing_by(rid)
+                if not standby and room.get("wakeMode") != "manual":
+                    act_txt = "直接执行并验证后调用 claude_submit_plan(requestCodexHandoff=false) 提交执行汇报" if str(room.get("claudePermMode") or "") == "full_access" else "分析后调用 claude_submit_plan 提交方案"
+                    trigger = (
+                        f"请立即调用 collab-hub 的 claude_get_pending_task（roomId=\"{rid}\"）"
+                        f"读取已确认任务 {updated['id']}，{act_txt}。"
+                    )
+                    wake_res = wake_claude_desktop(trigger)
+                else:
+                    wake_res = {"woke": False, "reason": "claude_in_standby_loop" if standby else "manual_wake_mode"}
         return {"ok": True, "task": updated, "wakeup": wake_res}
 
     if name == "collab_approve_handoff":
@@ -3209,11 +3310,49 @@ def dispatch_tool(bridge: AppServerBridge, name: str, args: dict[str, Any]) -> A
             }
 
         if action == "new_claude_chat":
+            room_cur = bridge.hub.get_or_create_room(room_id)
+            if str(room_cur.get("claudeEngine") or "desktop") == "cli":
+                res_cli = bridge.claude_cli.reset_room_session(room_id)
+                return {
+                    "ok": True,
+                    "room": res_cli.get("room"),
+                    "rooms": bridge.hub.list_rooms(),
+                    "claudeAction": {"ok": True, "hint": "已开启新的 Claude Code CLI 会话"},
+                    "health": {
+                        "claude": bridge.get_claude_health(room_id),
+                        "codex": bridge.get_codex_health(),
+                    },
+                }
             res_action = new_claude_chat(restore_focus=True)
             bridge._claude_probe_cache = (0.0, {})
             return {
                 "ok": bool(res_action.get("ok")),
                 "claudeAction": res_action,
+                "health": {
+                    "claude": bridge.get_claude_health(room_id),
+                    "codex": bridge.get_codex_health(),
+                },
+            }
+
+        if action == "new_claude_cli_session":
+            res_cli = bridge.claude_cli.reset_room_session(room_id)
+            return {
+                "ok": True,
+                "room": res_cli.get("room"),
+                "rooms": bridge.hub.list_rooms(),
+                "health": {
+                    "claude": bridge.get_claude_health(room_id),
+                    "codex": bridge.get_codex_health(),
+                },
+            }
+
+        if action == "interrupt_claude":
+            res_int = bridge.claude_cli.interrupt(room_id)
+            cancelled_wakes = bridge.hub.cancel_queued_wakes(room_id)
+            return {
+                "ok": True,
+                "claudeInterrupt": res_int,
+                "cancelledWakes": cancelled_wakes,
                 "health": {
                     "claude": bridge.get_claude_health(room_id),
                     "codex": bridge.get_codex_health(),
@@ -3513,6 +3652,7 @@ def dispatch_tool(bridge: AppServerBridge, name: str, args: dict[str, Any]) -> A
             agConversationId=args.get("agConversationId"),
             agEngine=args.get("agEngine"),
             agIdeConversationId=args.get("agIdeConversationId"),
+            agExecutor=args.get("agExecutor"),
             agOrchestrateMode=args.get("agOrchestrateMode"),
             agPermMode=args.get("agPermMode"),
             codexModel=args.get("codexModel"),
@@ -3521,6 +3661,9 @@ def dispatch_tool(bridge: AppServerBridge, name: str, args: dict[str, Any]) -> A
             codexSandbox=args.get("codexSandbox"),
             claudeModel=args.get("claudeModel"),
             claudeEffort=args.get("claudeEffort"),
+            claudeEngine=args.get("claudeEngine"),
+            claudePermMode=args.get("claudePermMode"),
+            claudeCliSessionId=args.get("claudeCliSessionId"),
             wakeMode=args.get("wakeMode"),
             viewMode=args.get("viewMode"),
             timeZoneMode=args.get("timeZoneMode"),
@@ -3597,6 +3740,7 @@ def dispatch_tool(bridge: AppServerBridge, name: str, args: dict[str, Any]) -> A
                 "tasks": bridge.hub.list_recent_tasks(rid, limit=10),
                 "taskTokenMap": bridge.hub.get_task_token_map(rid),
                 "agEvents": bridge.agy.get_live_state(rid) if ag_eng == "agy_cli" else {"running": False, "liveItems": []},
+                "claudeEvents": bridge.claude_cli.get_live_state(rid) if str(rm.get("claudeEngine") or "desktop") == "cli" else {"running": False, "liveItems": []},
                 "agHealth": bridge.get_effective_ag_health(rid),
             }
         return {
@@ -3666,7 +3810,7 @@ class McpStdioServer:
                         "tools": {"listChanged": False},
                         "resources": {"subscribe": False, "listChanged": False},
                     },
-                    "serverInfo": {"name": "codex-app-bridge", "version": "2.3.0"},
+                    "serverInfo": {"name": "codex-app-bridge", "version": "2.4.0"},
                 },
             )
             return

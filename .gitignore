@@ -23,3 +23,7 @@ Thumbs.db
 .vscode/
 .idea/
 .env
+
+# Locally compiled optional WFP lock helper binary
+ClaudeCliWfpLock.exe
+ClaudeCliWfpLock.cs

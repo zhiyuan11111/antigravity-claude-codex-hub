@@ -4,7 +4,7 @@
 
 **3-AI Command & Collaboration Center for Antigravity IDE — bridging Antigravity Commander, Claude Desktop, and OpenAI Codex in one multi-tab, split-screen MCP App.**
 
-[![Version](https://img.shields.io/badge/version-2.3.0-4f8cff.svg)](https://github.com/zhiyuan11111/antigravity-claude-codex-hub/releases)
+[![Version](https://img.shields.io/badge/version-2.4.0-4f8cff.svg)](https://github.com/zhiyuan11111/antigravity-claude-codex-hub/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-10b981.svg)](./LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Windows-0284c7.svg)](#prerequisites)
 
@@ -21,14 +21,24 @@
 - **Antigravity Commander** (`ide_bridge.py` + `agy_bridge.py`) — Supports **two per-room engines**:
   - **IDE Main Chat Sync (`ide_chat`, default)**: Syncs clean dialogue turns (`USER_INPUT` + `PLANNER_RESPONSE` with model & token metrics) directly from local Antigravity IDE conversations (`brain/<id>/transcript.jsonl` + `ConversationService`), and delivers `@ag` / auto-wakeup prompts directly into the active IDE conversation via MCP App `app.sendMessage(...)` with **strict anti-cross-talk protection** for background tabs.
   - **Embedded `agy` CLI (`agy_cli`)**: Runs a persistent background `agy --input-format stream-json --output-format stream-json` process with session-scoped `--settings` overrides (defaults to Read-Only Commander mode, never mutating global settings) for fully unattended multi-tab concurrency.
-- **Claude Desktop** (`claude_hub_mcp.py` + `claude_wakeup.py`) — Connects over zero-dependency stdio MCP + local SQLite WAL (`collab-hub`, zero network ports / zero CDP). Reads workspace files read-only, reports progress, submits structured Markdown plans, and wakes on demand via safe Windows UIA without background polling loops.
+- **Claude Dual Engine** (`claude_hub_mcp.py` + `claude_cli_bridge.py` + `claude_cli_guard.py`) — Supports both **Claude Desktop (App)** via zero-dependency stdio MCP (`collab-hub`, supporting both Read-Only Plan and Full-Access Execution tools `claude_write_file` / `claude_edit_file` / `claude_run_command`) and **Claude Code CLI (Isolated Background)** via streaming `claude -p --output-format stream-json --verbose` with **fail-closed local proxy + independent Windows WFP outbound isolation**.
 - **OpenAI Codex** (`server.py`) — Connects directly to `codex app-server --stdio` for live streaming of reasoning, terminal commands, file diffs, and interactive approval cards, with live approval/sandbox policy switching and strict config guards blocking `fast` / `priority` service tiers.
 
 ---
 
 ## Key Features
 
-### 1. Antigravity IDE Local Conversation 2-Way Sync & Anti-Cross-Talk Wakeup (`v2.3.0`)
+### 1. Antigravity → Claude Execution Mode, Dual Claude Engine & Fail-Closed CLI Isolation (`v2.4.0`)
+- **Configurable Antigravity Executor (`agExecutor`)**: Per-room selector in Settings (**Codex Execution** / **Claude Execution** / **Auto 3-AI Orchestration**) lets Antigravity dispatch implementation tasks directly to Claude (`director_dispatch_task`) and receive automatic `@Antigravity` completion wakeups — matching Codex's zero-poll closed loop.
+- **Dual Claude Engine (`desktop` / `cli`) & Permission Modes (`readonly_plan` / `full_access`)**:
+  - **Claude Desktop (App)**: Keeps your Claude Desktop visual UI, Artifacts, and local network guard intact while optionally unlocking full-access execution tools (`claude_write_file`, `claude_edit_file`, `claude_run_command`, gated per room).
+  - **Claude Code CLI (Isolated Background)**: Runs native `claude.exe` silently in the background with live step streaming, `--resume` session continuity, real token ledger tracking, and instant **Interrupt** support.
+- **Two-Layer Fail-Closed Network Isolation for Claude Code CLI**:
+  - **App/Process Layer (`claude_cli_guard.py`)**: Detects local `~/.claude-network-guard`, pins `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` to the local guard gateway, normalizes `TZ`/`LANG`, disables telemetry/auto-updates, and refuses to launch if `hold.block` is active or the guard status is not permitted.
+  - **Kernel WFP Layer (`claude_cli_wfp_lock.ps1`)**: Optional standalone x64 WFP AppId outbound lock (using its own distinct Provider/SubLayer GUIDs so it never modifies any existing Claude Desktop guard) blocking all non-gateway IPv4/IPv6 outbound traffic from `claude.exe`.
+  - **Isolated OAuth Helper (`claude_cli_login.ps1`)**: Launches CLI login with `BROWSER=none` inside the same fail-closed proxy environment so you can paste the OAuth URL into your isolated browser.
+
+### 2. Antigravity IDE Local Conversation 2-Way Sync & Anti-Cross-Talk Wakeup (`v2.3.0`)
 - **Per-Room Dual Engine (`ide_chat` / `agy_cli`)**: Rooms default to **IDE Main Chat Sync** so the side-pane shares the exact same conversation history and context as your left-hand Antigravity IDE chat — while any tab can switch to **Embedded `agy` CLI** when you need background unattended multi-tab execution.
 - **Clean Real-Time Transcript Sync**: Reads clean user messages and Antigravity replies (with live model tags and token counts) from local IDE `transcript.jsonl` without duplicating low-level tool noise, across both single-pane and 2–3 column split views.
 - **Strict Anti-Cross-Talk Wakeup**: Auto-injects `@Antigravity` wakeups via official `app.sendMessage(...)` only when the wakeup matches the active IDE conversation; background IDE tabs show an amber indicator and a 1-click **"Switched to target IDE chat · Send Wakeup"** confirmation card so cross-tab messages never land in the wrong conversation.
@@ -65,6 +75,7 @@ flowchart LR
     MCP <--> Codex["codex app-server --stdio<br/>+ thread_history_1.sqlite"]
     Claude["Claude Desktop"] <--> CHM["claude_hub_mcp.py<br/>(collab-hub stdio MCP)"]
     CHM <--> SQLite
+    MCP <--> CCLI["claude_cli_bridge.py<br/>Claude Code CLI (Fail-Closed Guard)"]
     MCP -. "On-demand UIA wake (@claude)" .-> Claude
 ```
 

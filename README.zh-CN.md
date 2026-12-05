@@ -4,7 +4,7 @@
 
 **面向 Antigravity IDE 的三端 AI 协同指挥台：在一个多标签、可分屏的原生 MCP App 侧边栏里，彻底打通 Antigravity 总指挥、Claude Desktop（规划）与 OpenAI Codex（实施与验证）。**
 
-[![版本](https://img.shields.io/badge/版本-v2.3.0-4f8cff.svg)](https://github.com/zhiyuan11111/antigravity-claude-codex-hub/releases)
+[![版本](https://img.shields.io/badge/版本-v2.4.0-4f8cff.svg)](https://github.com/zhiyuan11111/antigravity-claude-codex-hub/releases)
 [![开源协议: MIT](https://img.shields.io/badge/协议-MIT-10b981.svg)](./LICENSE)
 [![支持平台](https://img.shields.io/badge/平台-Windows-0284c7.svg)](#环境要求)
 
@@ -23,14 +23,24 @@
 - **Antigravity 总指挥（`ide_bridge.py` + `agy_bridge.py`）**：每个协同频道均支持**双引擎自由切换**：
   - **联动 IDE 主对话（`ide_chat`，默认）**：直接实时同步左侧 Antigravity IDE 本地对话（`brain/<id>/transcript.jsonl` + `ConversationService`），只提取干净的用户发言与 Antigravity 回复/模型/Token，并通过官方 `app.sendMessage(...)` 将 `@ag` 与自动唤醒直投左侧主对话，彻底共享完整上下文，同时对后台标签实施**严格防串台保护**。
   - **内置 agy CLI（`agy_cli`）**：内置持久化后台 `agy --input-format stream-json --output-format stream-json` 独立子进程（会话级 `--settings` 覆盖，默认只读指挥不改全局配置），适合多标签完全后台无人值守并发。
-- **Claude Desktop 协同（`claude_hub_mcp.py` + `claude_wakeup.py`）**：基于零第三方依赖的 stdio MCP + 本地 SQLite WAL（`collab-hub`，无网络端口、无 CDP），支持只读浏览工作区源码、实时汇报分析进展、提交结构化 Markdown 实施计划并交棒 Codex，支持安全 Windows UIA 按需唤醒及模型/思考强度同步。
+- **Claude 双引擎执行与规划（`claude_hub_mcp.py` + `claude_cli_bridge.py` + `claude_cli_guard.py`）**：单频道支持在 **Claude Desktop (App)** 与 **Claude Code CLI (隔离后台)** 间自由切换，支持「仅只读规划」与「全权限执行（改代码 + 跑命令）」两档权限，并为原生 `claude.exe` 提供与桌面版一致的 **Fail-Closed 本地安全网关 + 独立 WFP 内核级网络隔离**。
 - **OpenAI Codex 实时实施（`server.py`）**：直连 `codex app-server --stdio`，实时流式展示思考过程、终端命令、文件变更与交互审批卡片，支持不丢上下文热切换审批策略与沙箱权限，启动前强制校验 `~/.codex/config.toml` 拦截禁用 `fast` / `priority` 高耗模式。
 
 ---
 
 ## 核心特性
 
-### 1. Antigravity IDE 本地对话双向同步 + 严格防串台唤醒（v2.3.0）
+### 1. Antigravity 发任务 Claude 执行 + 双引擎 + Claude Code CLI 网络隔离（v2.4.0）
+- **Antigravity 默认执行端切换（`agExecutor`）**：在「设置 → 角色分工与流程」中可按频道选择 **Codex 执行** / **Claude 执行** / **三端自由编排**（`ide_chat` 与 `agy_cli` 模式均可见）；选中 Claude 执行后，`director_dispatch_task` 默认直派 Claude，并在完成后自动回 `@Antigravity` 验收，零轮询闭环与 Codex 完全对齐。
+- **Claude 双引擎（Desktop / CLI）+ 权限分档（只读 / 全权限）**：
+  - **Claude Desktop (App)**：保留桌面版可视化界面、Artifacts 与本地安全联网隔离，并在切至「全权限执行」后放行 `claude_write_file` / `claude_edit_file` / `claude_run_command` 实施工具（无目录限制）。
+  - **Claude Code CLI (隔离后台)**：静默运行原生 `claude.exe`（`stream-json --verbose`），支持工具步骤折叠、多轮 `--resume` 续聊、真实 Token 统计与随时「中断」。
+- **Claude Code CLI 双层 Fail-Closed 网络隔离**：
+  - **进程与代理层（`claude_cli_guard.py`）**：自动检测本地 `~/.claude-network-guard`，强制锁死代理到 `127.0.0.1:27894`、统一时区/语言并关闭非必要遥测与自动更新；启动前校验网关状态与 `hold.block`，异常时直接拒绝启动（Fail-Closed）。
+  - **内核 WFP 层（`claude_cli_wfp_lock.ps1`）**：独立 Provider/SubLayer GUID（绝不改动桌面端已有规则），按 AppId 仅锁死 `claude.exe` 只能访问本地安全网关端口，阻断其他一切 IPv4/IPv6 直连。
+  - **隔离登录脚本（`claude_cli_login.ps1`）**：以 `BROWSER=none` 在同一隔离环境下发起官方 OAuth 登录，方便复制到专用隐私浏览器完成订阅授权。
+
+### 2. Antigravity IDE 本地对话双向同步 + 严格防串台唤醒（v2.3.0）
 - **单频道双引擎切换**：新建频道默认采用「**联动 IDE 主对话**」，侧边栏与左侧 Antigravity IDE 对话实时共享同一份上下文，不再出现“插件里的 AG 和左侧对话各聊各的”；也可按频道单独切为「**内置 agy CLI**」独立后台跑多标签并发。
 - **纯净对话流实时同步**：增量解析本地 IDE `transcript.jsonl` 中的干净用户发言与 Antigravity 最终回复（附真实模型名与 Token 消耗），过滤底层碎片噪声，单栏与 2～3 栏分屏均支持独立同步。
 - **严格防串台自动唤醒**：仅当待唤醒事件匹配当前左侧活跃 IDE 对话时才通过 `app.sendMessage(...)` 自动注入；若为后台其他 IDE 对话标签，绝不误注入到当前窗口，而是点亮琥珀色提醒并弹出「**✓ 已切到左侧对应对话 · 立即发送唤醒**」一键确认卡片。
@@ -73,6 +83,7 @@ flowchart LR
     MCP <--> Codex["codex app-server --stdio<br/>+ thread_history_1.sqlite"]
     Claude["Claude Desktop"] <--> CHM["claude_hub_mcp.py<br/>(collab-hub stdio MCP)"]
     CHM <--> SQLite
+    MCP <--> CCLI["claude_cli_bridge.py<br/>Claude Code CLI (隔离后台)"]
     MCP -. "按需 UIA 唤醒 (@claude)" .-> Claude
 ```
 

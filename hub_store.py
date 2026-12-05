@@ -29,6 +29,9 @@ VALID_TARGETS = {"antigravity", "claude", "codex"}
 VALID_AG_ORCH_MODES = {"auto_orchestrate", "confirm_before_dispatch"}
 VALID_AG_PERM_MODES = {"readonly_commander", "full_access"}
 VALID_AG_ENGINES = {"ide_chat", "agy_cli"}
+VALID_AG_EXECUTORS = {"codex", "claude", "auto"}
+VALID_CLAUDE_ENGINES = {"desktop", "cli"}
+VALID_CLAUDE_PERM_MODES = {"readonly_plan", "full_access"}
 VALID_WAKE_MODES = {"auto", "manual"}
 VALID_VIEW_MODES = {"collab", "bridge", "rollout"}
 VALID_EFFORTS = {"", "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"}
@@ -232,6 +235,10 @@ class HubStore:
                 ("ag_v2_migrated", "INTEGER NOT NULL DEFAULT 0"),
                 ("ag_engine", "TEXT NOT NULL DEFAULT 'ide_chat'"),
                 ("ag_ide_conversation_id", "TEXT NOT NULL DEFAULT ''"),
+                ("ag_executor", "TEXT NOT NULL DEFAULT 'codex'"),
+                ("claude_engine", "TEXT NOT NULL DEFAULT 'desktop'"),
+                ("claude_perm_mode", "TEXT NOT NULL DEFAULT 'readonly_plan'"),
+                ("claude_cli_session_id", "TEXT NOT NULL DEFAULT ''"),
                 ("tab_open", "INTEGER NOT NULL DEFAULT 1"),
                 ("auto_mention_ag_on_codex_done", "INTEGER NOT NULL DEFAULT 0"),
                 ("max_relay_hops", "INTEGER NOT NULL DEFAULT 8"),
@@ -312,6 +319,22 @@ class HubStore:
                 else "ide_chat"
             ),
             "agIdeConversationId": row["ag_ide_conversation_id"] if "ag_ide_conversation_id" in keys else "",
+            "agExecutor": (
+                row["ag_executor"]
+                if "ag_executor" in keys and row["ag_executor"] in VALID_AG_EXECUTORS
+                else "codex"
+            ),
+            "claudeEngine": (
+                row["claude_engine"]
+                if "claude_engine" in keys and row["claude_engine"] in VALID_CLAUDE_ENGINES
+                else "desktop"
+            ),
+            "claudePermMode": (
+                row["claude_perm_mode"]
+                if "claude_perm_mode" in keys and row["claude_perm_mode"] in VALID_CLAUDE_PERM_MODES
+                else "readonly_plan"
+            ),
+            "claudeCliSessionId": row["claude_cli_session_id"] if "claude_cli_session_id" in keys else "",
             "tabOpen": bool(row["tab_open"]) if "tab_open" in keys else True,
             "autoMentionAgOnCodexDone": bool(row["auto_mention_ag_on_codex_done"]) if "auto_mention_ag_on_codex_done" in keys else False,
             "maxRelayHops": int(row["max_relay_hops"]) if "max_relay_hops" in keys else 8,
@@ -441,6 +464,14 @@ class HubStore:
             "agEngine": "ag_engine",
             "ag_ide_conversation_id": "ag_ide_conversation_id",
             "agIdeConversationId": "ag_ide_conversation_id",
+            "ag_executor": "ag_executor",
+            "agExecutor": "ag_executor",
+            "claude_engine": "claude_engine",
+            "claudeEngine": "claude_engine",
+            "claude_perm_mode": "claude_perm_mode",
+            "claudePermMode": "claude_perm_mode",
+            "claude_cli_session_id": "claude_cli_session_id",
+            "claudeCliSessionId": "claude_cli_session_id",
             "tab_open": "tab_open",
             "tabOpen": "tab_open",
             "auto_mention_ag_on_codex_done": "auto_mention_ag_on_codex_done",
@@ -474,6 +505,12 @@ class HubStore:
                 raise ValueError(f"Invalid agPermMode: {val!r}")
             if col == "ag_engine" and val not in VALID_AG_ENGINES:
                 raise ValueError(f"Invalid agEngine: {val!r}")
+            if col == "ag_executor" and val not in VALID_AG_EXECUTORS:
+                raise ValueError(f"Invalid agExecutor: {val!r}")
+            if col == "claude_engine" and val not in VALID_CLAUDE_ENGINES:
+                raise ValueError(f"Invalid claudeEngine: {val!r}")
+            if col == "claude_perm_mode" and val not in VALID_CLAUDE_PERM_MODES:
+                raise ValueError(f"Invalid claudePermMode: {val!r}")
             if col == "wake_mode" and val not in VALID_WAKE_MODES:
                 raise ValueError(f"Invalid wakeMode: {val!r}")
             if col == "view_mode" and val not in VALID_VIEW_MODES:
@@ -502,6 +539,7 @@ class HubStore:
                 "codex_sandbox",
                 "ag_conversation_id",
                 "ag_ide_conversation_id",
+                "claude_cli_session_id",
             ):
                 val = str(val).strip()
             updates.append(f"{col} = ?")
@@ -601,9 +639,10 @@ class HubStore:
                      default_target, codex_model, codex_effort, claude_model, claude_effort,
                      ag_conversation_id, ag_model, ag_effort, ag_orchestrate_mode, ag_perm_mode,
                      ag_context_tokens, ag_v2_migrated, ag_engine, ag_ide_conversation_id,
+                     ag_executor, claude_engine, claude_perm_mode, claude_cli_session_id,
                      view_mode, time_zone_mode, codex_approval_policy, codex_sandbox,
                      claude_standby_until_ms, created_at_ms, updated_at_ms)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 1, ?, ?, 'collab', ?, ?, ?, 0, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 1, ?, ?, ?, ?, ?, '', 'collab', ?, ?, ?, 0, ?, ?)
                 """,
                 (
                     new_id,
@@ -624,6 +663,9 @@ class HubStore:
                     base.get("agPermMode") or "readonly_commander",
                     eff_engine,
                     ag_ide_conversation_id.strip(),
+                    base.get("agExecutor") or "codex",
+                    base.get("claudeEngine") or "desktop",
+                    base.get("claudePermMode") or "readonly_plan",
                     base.get("timeZoneMode") or "utc8",
                     base.get("codexApprovalPolicy") or "",
                     base.get("codexSandbox") or "",

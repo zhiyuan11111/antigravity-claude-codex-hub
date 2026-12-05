@@ -296,7 +296,11 @@
             </div>
 
             <div id="claudeSessionField" class="settings-field">
-              <div class="settings-label">Claude 会话</div>
+              <div class="settings-label">Claude 引擎模式</div>
+              <div class="segmented full" style="margin-bottom: 6px;">
+                <button id="claudeEngineDesktopBtn" class="seg-btn active" type="button" title="联动已打开的 Claude Desktop 桌面窗口（保留视觉 UI 与本地安全联网隔离）">Claude Desktop (App)</button>
+                <button id="claudeEngineCliBtn" class="seg-btn" type="button" title="后台静默运行原生 Claude Code CLI，强制走本地 127.0.0.1:27894 Fail-Closed 隔离网关">Claude Code CLI (隔离)</button>
+              </div>
               <div class="peer-session-card">
                 <div class="peer-session-meta">
                   <span id="claudeSessionDot" class="peer-dot offline"></span>
@@ -304,9 +308,15 @@
                 </div>
                 <div class="peer-session-actions">
                   <button id="focusClaudeBtn" class="icon-btn compact-btn" type="button" title="恢复并前置 Claude 窗口">唤起窗口</button>
-                  <button id="newClaudeChatBtn" class="icon-btn compact-btn" type="button" title="在 Claude 中按 Ctrl+N 新开空白对话">+ 新开对话</button>
+                  <button id="newClaudeChatBtn" class="icon-btn compact-btn" type="button" title="在 Claude 中新开空白对话或重置 CLI 上下文">+ 新开对话</button>
                 </div>
               </div>
+              <div class="settings-label" style="margin-top: 6px;">Claude 权限模式</div>
+              <div class="segmented full">
+                <button id="claudePermReadonlyBtn" class="seg-btn active" type="button" title="仅只读审阅与规划，不直接写文件或跑命令">仅只读规划</button>
+                <button id="claudePermFullBtn" class="seg-btn" type="button" title="允许 Claude 直接修改文件、写代码并执行终端命令（无目录限制）">全权限执行 (改代码+跑命令)</button>
+              </div>
+              <div id="claudePermHint" class="settings-desc">仅只读规划模式：Claude 可读代码并提交方案，不会修改文件或执行命令。</div>
             </div>
 
             <div class="settings-field">
@@ -415,18 +425,30 @@
               <div class="settings-desc">聊天框输入 @ag、@claude 或 @codex 开头可单次临时覆盖。</div>
             </div>
 
+            <div id="agExecutorField" class="settings-field">
+              <div class="settings-label">Antigravity 默认执行端</div>
+              <div class="segmented full">
+                <button id="agExecCodexBtn" class="seg-btn active" type="button" title="Antigravity 派单默认交由 Codex 编码实施">Codex 执行</button>
+                <button id="agExecClaudeBtn" class="seg-btn" type="button" title="Antigravity 派单默认交由 Claude（Desktop 或 CLI）执行">Claude 执行</button>
+                <button id="agExecAutoBtn" class="seg-btn" type="button" title="由 Antigravity 按任务性质在 Claude 与 Codex 间自由调度">三端自由编排</button>
+              </div>
+              <div id="agExecHint" class="settings-desc">决定 Antigravity 派发任务时的默认下游执行端；Claude 执行完成后同样会自动唤醒 @Antigravity 验收。</div>
+            </div>
+
             <div id="agOrchestrateField" class="settings-field">
               <div class="settings-label">总指挥编排方式</div>
               <div class="segmented full">
                 <button id="agOrchAutoBtn" class="seg-btn active" type="button">全自动总包</button>
                 <button id="agOrchConfirmBtn" class="seg-btn" type="button">确认后派发</button>
               </div>
-              <div class="settings-label" style="margin-top: 6px;">总指挥自身权限</div>
-              <div class="segmented full">
-                <button id="agPermReadonlyBtn" class="seg-btn active" type="button">只读审阅 + 专职指挥</button>
-                <button id="agPermFullBtn" class="seg-btn" type="button">全权限可改代码</button>
+              <div id="agCliPermWrap">
+                <div class="settings-label" style="margin-top: 6px;">总指挥自身权限</div>
+                <div class="segmented full">
+                  <button id="agPermReadonlyBtn" class="seg-btn active" type="button">只读审阅 + 专职指挥</button>
+                  <button id="agPermFullBtn" class="seg-btn" type="button">全权限可改代码</button>
+                </div>
+                <div class="settings-desc">默认只读指挥可在底层禁止写文件，避免与执行端并发改代码冲突。</div>
               </div>
-              <div class="settings-desc">默认只读指挥可在底层禁止写文件，避免与 Codex 并发改代码冲突。</div>
             </div>
 
             <div id="pipelineField" class="settings-field">
@@ -547,7 +569,7 @@
                   <polyline points="6 9 12 15 18 9"></polyline>
                 </svg>
               </div>
-              <div class="settings-desc">切换时通过安全 UIA 自动同步到已打开的 Claude 窗口。</div>
+              <div id="claudeModelHint" class="settings-desc">切换时通过安全 UIA 自动同步到已打开的 Claude 窗口。</div>
             </div>
 
             <div id="claudeModelDivider" class="settings-divider"></div>
@@ -589,7 +611,7 @@
           </div>
         </div>
         <div class="settings-foot">
-          <span id="settingsVersionLabel" class="settings-ver">多端协同台 v2.3.0</span>
+          <span id="settingsVersionLabel" class="settings-ver">多端协同台 v2.4.0</span>
           <button id="forceReloadBtn" class="ghost-link-btn" type="button" title="强制重新拉取完整会话、消息与统计数据">↻ 强制重载数据</button>
         </div>
       </section>

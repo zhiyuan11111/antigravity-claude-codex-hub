@@ -541,9 +541,15 @@ class AppServerBridge:
         inp = int(rtu.get("input_tokens") or 0) if rtu else 0
         cached = int(rtu.get("cached_input_tokens") or 0) if rtu else 0
         out_toks = int(rtu.get("output_tokens") or 0) if rtu else est_out
+        t_ctx_map = self.telemetry.get_turns_model_map(thread_id, [active_turn])
+        t_ctx = t_ctx_map.get(active_turn) or {}
+        live_model = str(t_ctx.get("model") or tail.get("lastModel") or "")
+        live_effort = str(t_ctx.get("effort") or tail.get("lastEffort") or "")
         return {
             "provider": "codex",
             "turnId": active_turn,
+            "model": live_model,
+            "effort": live_effort,
             "totalTokens": total_tokens,
             "inputTokens": inp,
             "uncachedInputTokens": max(0, inp - cached),
@@ -2441,6 +2447,24 @@ def _fetch_history_items(
         return []
 
 
+def _extract_codex_turn_ids_from_messages(messages: list[dict[str, Any]]) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for m in messages:
+        if not isinstance(m, dict) or m.get("sender") != "codex":
+            continue
+        raw = str(m.get("taskId") or "")
+        if not raw:
+            continue
+        parts = raw.split(":")
+        if len(parts) >= 2 and parts[0] in ("msg", "cmd", "file", "reason", "rsn", "plan", "mcp", "summary", "turnerr"):
+            tid = parts[1].strip()
+            if tid and tid not in seen:
+                seen.add(tid)
+                out.append(tid)
+    return out
+
+
 def _build_collab_room_state(
     bridge: AppServerBridge,
     room_id: str = DEFAULT_ROOM_ID,
@@ -2467,6 +2491,8 @@ def _build_collab_room_state(
     ide_messages: list[dict[str, Any]] = []
     if ag_engine != "agy_cli" and ide_cid:
         ide_messages, _ = bridge.ide.read_transcript_items(ide_cid, limit=60)
+    codex_turn_ids = _extract_codex_turn_ids_from_messages(messages)
+    codex_turn_models = bridge.telemetry.get_turns_model_map(codex_tid, codex_turn_ids) if (codex_tid and codex_turn_ids) else {}
     return {
         "room": room,
         "rooms": bridge.hub.list_rooms(),
@@ -2475,6 +2501,7 @@ def _build_collab_room_state(
         "ideConversations": bridge.ide.list_conversations(limit=25),
         "hostIdeConvId": bridge.ide.get_current_env_conv_id(),
         "ideMessages": ide_messages,
+        "codexTurnModels": codex_turn_models,
         "pendingIdeWakes": bridge.hub.list_pending_ide_wakes(),
         "claudeStandingBy": standing_by,
         "health": {
@@ -3496,10 +3523,15 @@ def dispatch_tool(bridge: AppServerBridge, name: str, args: dict[str, Any]) -> A
             ide_msgs: list[dict[str, Any]] = []
             if ag_eng != "agy_cli" and ide_cid:
                 ide_msgs, _ = bridge.ide.read_transcript_items(ide_cid, limit=50)
+            p_msgs = bridge.hub.read_messages(rid, after_seq=aseq, limit=60 if aseq == 0 else 80)
+            p_ctid = str(rm.get("codexThreadId") or "")
+            p_tids = _extract_codex_turn_ids_from_messages(p_msgs)
+            p_turn_models = bridge.telemetry.get_turns_model_map(p_ctid, p_tids) if (p_ctid and p_tids) else {}
             panes[rid] = {
                 "room": rm,
-                "messages": bridge.hub.read_messages(rid, after_seq=aseq, limit=60 if aseq == 0 else 80),
+                "messages": p_msgs,
                 "ideMessages": ide_msgs,
+                "codexTurnModels": p_turn_models,
                 "tasks": bridge.hub.list_recent_tasks(rid, limit=10),
                 "taskTokenMap": bridge.hub.get_task_token_map(rid),
                 "agEvents": bridge.agy.get_live_state(rid) if ag_eng == "agy_cli" else {"running": False, "liveItems": []},

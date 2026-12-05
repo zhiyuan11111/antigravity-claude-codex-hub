@@ -179,6 +179,7 @@ class TokenTelemetryCollector:
         self._tail_cache: dict[str, tuple[int, int, dict[str, Any]]] = {}
         self._boundary_cache: dict[tuple[str, str], dict[str, int]] = {}
         self._turn_cache: dict[str, dict[str, Any]] = {}
+        self._turn_ctx_cache: dict[str, tuple[str, str]] = {}
         self._last_thread_rate: dict[str, float] = {}
         self._threads_cache: tuple[float, list[dict[str, Any]]] = (0.0, [])
 
@@ -283,6 +284,7 @@ class TokenTelemetryCollector:
         context_window = 258400
         recent_rate = 0.0
         last_model = ""
+        last_effort = ""
 
         # Read up to 192 KB first; expand to 512 KB if no token event or rate pair found in 192 KB.
         for window_bytes in (196608, 524288):
@@ -312,8 +314,16 @@ class TokenTelemetryCollector:
 
                 if otype == "response_item" and payload.get("type") in ("custom_tool_call_output", "function_call_output"):
                     last_tool_out_ts = _parse_iso_ts_s(obj.get("timestamp"))
-                elif otype == "turn_context" and payload.get("model"):
-                    last_model = str(payload["model"])
+                elif otype == "turn_context":
+                    if payload.get("model"):
+                        last_model = str(payload["model"])
+                    eff_val = str(payload.get("effort") or "").strip()
+                    if not eff_val:
+                        cm = payload.get("collaboration_mode")
+                        if isinstance(cm, dict) and isinstance(cm.get("settings"), dict):
+                            eff_val = str(cm["settings"].get("reasoning_effort") or "").strip()
+                    if eff_val:
+                        last_effort = eff_val
                 elif otype == "event_msg" and payload.get("type") == "token_count":
                     info = payload.get("info") if isinstance(payload.get("info"), dict) else {}
                     tu = _extract_usage_dict(info.get("total_token_usage"))
@@ -385,6 +395,7 @@ class TokenTelemetryCollector:
             "contextWindow": context_window,
             "recentTokPerSec": recent_rate,
             "lastModel": last_model,
+            "lastEffort": last_effort,
             "size": size,
         }
         with self._lock:
@@ -488,6 +499,99 @@ class TokenTelemetryCollector:
         with self._lock:
             self._boundary_cache[cache_key] = baseline
         return baseline
+
+    def _read_turn_context_at(self, fh: Any, start_off: int, turn_id: str) -> tuple[str, str]:
+        with self._lock:
+            cached = self._turn_ctx_cache.get(turn_id)
+            if cached is not None:
+                return cached
+        model_val = ""
+        effort_val = ""
+        try:
+            fh.seek(max(0, start_off))
+            chunk = fh.read(49152)
+            if b'"turn_context"' in chunk:
+                for raw_line in chunk.decode("utf-8", errors="replace").splitlines()[:40]:
+                    if '"turn_context"' not in raw_line:
+                        continue
+                    try:
+                        obj = json.loads(raw_line)
+                    except json.JSONDecodeError:
+                        continue
+                    if obj.get("type") != "turn_context":
+                        continue
+                    pl = obj.get("payload") if isinstance(obj.get("payload"), dict) else {}
+                    pl_tid = str(pl.get("turn_id") or "").strip()
+                    if pl_tid and pl_tid != turn_id:
+                        continue
+                    m = str(pl.get("model") or "").strip()
+                    e = str(pl.get("effort") or "").strip()
+                    if not e:
+                        cm = pl.get("collaboration_mode")
+                        if isinstance(cm, dict) and isinstance(cm.get("settings"), dict):
+                            e = str(cm["settings"].get("reasoning_effort") or "").strip()
+                    if m or e:
+                        model_val, effort_val = m, e
+                        break
+        except OSError:
+            pass
+        if model_val or effort_val:
+            with self._lock:
+                self._turn_ctx_cache[turn_id] = (model_val, effort_val)
+        return model_val, effort_val
+
+    def get_turns_model_map(self, thread_id: str, turn_ids: list[str]) -> dict[str, dict[str, str]]:
+        """Return exact historical {model, effort} per Codex turn_id from rollout turn_context."""
+        if not thread_id or not turn_ids:
+            return {}
+        unique_ids = list(dict.fromkeys(t for t in turn_ids if t))
+        out: dict[str, dict[str, str]] = {}
+        missing: list[str] = []
+        with self._lock:
+            for tid in unique_ids:
+                cached = self._turn_ctx_cache.get(tid)
+                if cached is not None:
+                    out[tid] = {"model": cached[0], "effort": cached[1]}
+                else:
+                    missing.append(tid)
+        if not missing:
+            return out
+
+        threads = self._list_codex_threads()
+        t_row = next((t for t in threads if t["id"] == thread_id), None)
+        if not t_row or not t_row.get("rollout_path"):
+            return out
+        rollout_path = _clean_win_path(t_row["rollout_path"])
+        if rollout_path is None or not rollout_path.is_file():
+            return out
+
+        offsets: dict[str, int] = {}
+        th_conn = _open_ro_sqlite(self._codex_home / "thread_history_1.sqlite")
+        if th_conn is not None:
+            try:
+                placeholders = ",".join("?" for _ in missing)
+                rows = th_conn.execute(
+                    f"SELECT turn_id, rollout_byte_offset FROM thread_turns WHERE thread_id = ? AND turn_id IN ({placeholders})",
+                    (thread_id, *missing),
+                ).fetchall()
+                for r in rows:
+                    offsets[str(r["turn_id"])] = int(r["rollout_byte_offset"] or 0)
+            except Exception:
+                pass
+            finally:
+                th_conn.close()
+
+        if not offsets:
+            return out
+        try:
+            with rollout_path.open("rb") as fh:
+                for tid, soff in offsets.items():
+                    m, e = self._read_turn_context_at(fh, soff, tid)
+                    if m or e:
+                        out[tid] = {"model": m, "effort": e}
+        except OSError:
+            pass
+        return out
 
     def get_turns_usage(self, thread_id: str, turns_raw: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
         """Return exact per-turn token usage & generation speed for displayed turns."""
@@ -679,11 +783,14 @@ class TokenTelemetryCollector:
                         dur_ms = max_ts_ms - started_at_ms
 
                     is_latest_open = (not is_closed) and (idx == len(turns_raw) - 1) and (end_off >= file_size)
+                    turn_model, turn_effort = self._read_turn_context_at(fh, start_off, tid)
 
                     if not turn_usage:
-                        if started_at_ms > 0 or dur_ms > 0:
+                        if started_at_ms > 0 or dur_ms > 0 or turn_model:
                             result[tid] = {
                                 "turnId": tid,
+                                "model": turn_model,
+                                "effort": turn_effort,
                                 "totalTokens": 0,
                                 "tokPerSec": 0.0,
                                 "startedAtMs": started_at_ms,
@@ -711,6 +818,8 @@ class TokenTelemetryCollector:
                     cached = turn_usage["cached_input_tokens"]
                     entry = {
                         "turnId": tid,
+                        "model": turn_model,
+                        "effort": turn_effort,
                         "totalTokens": turn_usage["total_tokens"],
                         "inputTokens": inp,
                         "uncachedInputTokens": max(0, inp - cached),

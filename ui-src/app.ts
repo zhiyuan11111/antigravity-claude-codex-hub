@@ -18,6 +18,7 @@ interface TurnUsage {
   cacheHitPct?: number;
   tokPerSec: number;
   model?: string;
+  effort?: string;
   estimated?: boolean;
   running?: boolean;
   turnId?: string;
@@ -136,6 +137,7 @@ interface RoomPaneCache {
   liveAgItems: FeedItem[];
   taskTokenMap: Record<string, TurnUsage>;
   turnUsageByTurnId: Map<string, TurnUsage>;
+  codexTurnModels: Record<string, { model?: string; effort?: string }>;
   threadMeta: Record<string, unknown>;
   lastDigest: string;
   autoScroll: boolean;
@@ -468,6 +470,7 @@ let cwdSavedTimer: number | undefined;
 
 let taskTokenMap: Record<string, TurnUsage> = {};
 let turnUsageByTurnId = new Map<string, TurnUsage>();
+let codexTurnModels: Record<string, { model?: string; effort?: string }> = {};
 let telemetryData: TelemetrySummary | null = null;
 let modelScope: "session" | "month" = "session";
 
@@ -1316,7 +1319,9 @@ function parseTurnUsage(raw: unknown): TurnUsage | undefined {
   const rate = Number(u.tokPerSec || 0);
   const startedAtMs = typeof u.startedAtMs === "number" && u.startedAtMs > 0 ? u.startedAtMs : undefined;
   const durationMs = typeof u.durationMs === "number" && u.durationMs > 0 ? u.durationMs : undefined;
-  if (total <= 0 && rate <= 0 && !durationMs && !startedAtMs) return undefined;
+  const model = typeof u.model === "string" && u.model ? u.model : undefined;
+  const effort = typeof u.effort === "string" && u.effort ? u.effort : undefined;
+  if (total <= 0 && rate <= 0 && !durationMs && !startedAtMs && !model) return undefined;
   return {
     totalTokens: total,
     inputTokens: typeof u.inputTokens === "number" ? u.inputTokens : undefined,
@@ -1325,7 +1330,8 @@ function parseTurnUsage(raw: unknown): TurnUsage | undefined {
     outputTokens: typeof u.outputTokens === "number" ? u.outputTokens : undefined,
     cacheHitPct: typeof u.cacheHitPct === "number" ? u.cacheHitPct : undefined,
     tokPerSec: rate,
-    model: typeof u.model === "string" ? u.model : undefined,
+    model,
+    effort,
     estimated: Boolean(u.estimated),
     running: Boolean(u.running),
     turnId: typeof u.turnId === "string" ? u.turnId : undefined,
@@ -1359,7 +1365,7 @@ function formatTurnUsageTooltip(u: TurnUsage): string {
     parts.push(`本轮耗时: ${formatDurationMs(u.durationMs)}`);
   }
   if (u.model) {
-    parts.push(`模型: ${u.model}`);
+    parts.push(`模型: ${u.model}${u.effort ? ` (${u.effort})` : ""}`);
   }
   if (u.estimated) {
     parts.push("注: Claude Desktop 未暴露底层 API 用量，此为字符估算值");
@@ -2617,6 +2623,16 @@ function applyCollabRoomState(data: Record<string, unknown>, reset = false): voi
     claudeHealth.standingBy = data.claudeStandingBy;
   }
 
+  if (data.codexTurnModels && typeof data.codexTurnModels === "object") {
+    const rawModels = data.codexTurnModels as Record<string, Record<string, unknown>>;
+    for (const [k, v] of Object.entries(rawModels)) {
+      if (!v || typeof v !== "object") continue;
+      const m = typeof v.model === "string" ? v.model : "";
+      const e = typeof v.effort === "string" ? v.effort : "";
+      if (m || e) codexTurnModels[k] = { model: m || undefined, effort: e || undefined };
+    }
+  }
+
   if (data.taskTokenMap && typeof data.taskTokenMap === "object") {
     const rawMap = data.taskTokenMap as Record<string, unknown>;
     const nextMap: Record<string, TurnUsage> = {};
@@ -3032,10 +3048,10 @@ function activeFeedItems(): FeedItem[] {
 function computeDigest(items: FeedItem[]): string {
   const lt = telemetryData?.liveTurn;
   const alt = telemetryData?.agLiveTurn;
-  const liveSig = `${lt ? `${lt.turnId || ""}:${lt.totalTokens}:${lt.tokPerSec}` : ""}/${alt ? `${alt.turnId || ""}:${alt.totalTokens}:${alt.tokPerSec}` : ""}/${activeTurnId ? 1 : 0}/${agHealth.running ? 1 : 0}`;
-  const modelSig = `${agEngine}:${agIdeConversationId}:${agModel}:${agEffort}:${codexModel}:${codexEffort}:${claudeModel}:${claudeEffort}:${claudeHealth.activeModel || ""}:${claudeHealth.activeEffort || ""}:${configDefaults.model}:${configDefaults.effort}`;
+  const liveSig = `${lt ? `${lt.turnId || ""}:${lt.totalTokens}:${lt.tokPerSec}:${lt.model || ""}:${lt.effort || ""}` : ""}/${alt ? `${alt.turnId || ""}:${alt.totalTokens}:${alt.tokPerSec}` : ""}/${activeTurnId ? 1 : 0}/${agHealth.running ? 1 : 0}`;
+  const modelSig = `${agEngine}:${agIdeConversationId}:${Object.keys(codexTurnModels).length}:${configDefaults.model}:${configDefaults.effort}`;
   return `${mode}:${collabRoomId}:${timeZoneMode}:${items.length}:${dispatchedTaskIds.size}:${approvedTaskIds.size}:${Object.keys(taskTokenMap).length}:${liveSig}:${modelSig}:${items
-    .map((i) => `${i.key}:${i.text.length}:${i.meta}:${i.running ? 1 : 0}:${i.sender}:${i.turnUsage?.totalTokens || 0}:${i.turnUsage?.durationMs || 0}:${i.turnUsage?.running ? 1 : 0}`)
+    .map((i) => `${i.key}:${i.text.length}:${i.meta}:${i.running ? 1 : 0}:${i.sender}:${i.turnUsage?.totalTokens || 0}:${i.turnUsage?.durationMs || 0}:${i.turnUsage?.running ? 1 : 0}:${i.turnUsage?.model || ""}:${i.turnUsage?.effort || ""}`)
     .join("|")}`;
 }
 
@@ -3342,6 +3358,7 @@ interface FeedRenderContext {
   isActiveRoom: boolean;
   taskTokens: Record<string, TurnUsage>;
   turnUsages: Map<string, TurnUsage>;
+  codexTurnModels: Record<string, { model?: string; effort?: string }>;
   roomModelHints?: {
     agModel?: string;
     agEffort?: string;
@@ -3442,28 +3459,86 @@ function resolveGroupUsage(
   return null;
 }
 
-function resolveSenderModelTag(sender: SenderKind, usage?: TurnUsage, ctx?: FeedRenderContext): string {
+function resolveGroupModelInfo(
+  grp: SenderGroup,
+  grpUsage: { usage: TurnUsage; isLive: boolean } | null,
+  ctx?: FeedRenderContext
+): { model?: string; effort?: string } {
+  const activeTaskTokens = ctx ? ctx.taskTokens : taskTokenMap;
+  const activeTurnUsages = ctx ? ctx.turnUsages : turnUsageByTurnId;
+  const activeTurnModels = ctx ? ctx.codexTurnModels : codexTurnModels;
+
+  if (grpUsage?.usage?.model) {
+    return { model: grpUsage.usage.model, effort: grpUsage.usage.effort };
+  }
+  for (let i = grp.items.length - 1; i >= 0; i--) {
+    const u = grp.items[i].turnUsage;
+    if (u?.model) {
+      return { model: u.model, effort: u.effort };
+    }
+  }
+  if (grp.sender === "codex") {
+    const tid = getGroupCodexTurnId(grp);
+    if (tid) {
+      const tu = activeTurnUsages.get(tid);
+      if (tu?.model) return { model: tu.model, effort: tu.effort };
+      const tm = activeTurnModels[tid];
+      if (tm?.model) return { model: tm.model, effort: tm.effort };
+      const lt = !ctx || ctx.isActiveRoom ? telemetryData?.liveTurn : undefined;
+      if (lt && lt.turnId === tid && lt.model) {
+        return { model: lt.model, effort: lt.effort };
+      }
+    }
+  } else if (grp.sender === "antigravity" || grp.sender === "claude") {
+    const taskId = getGroupTaskId(grp);
+    if (taskId && activeTaskTokens[taskId]?.model) {
+      const tk = activeTaskTokens[taskId];
+      return { model: tk.model, effort: tk.effort };
+    }
+  }
+  return {};
+}
+
+function resolveSenderModelTag(
+  sender: SenderKind,
+  modelInfo: { model?: string; effort?: string },
+  isLiveGroup: boolean,
+  ctx?: FeedRenderContext
+): string {
   const hints = ctx?.roomModelHints;
   if (sender === "codex") {
-    const rawModel = usage?.model || hints?.codexModel || "";
-    const matched = rawModel ? codexModels.find((m) => m.id === rawModel) : undefined;
-    const modelLbl = matched ? matched.displayName : rawModel || effectiveCodexModelLabel();
-    const effort = (ctx && !ctx.isActiveRoom ? hints?.codexEffort : codexEffort) || configDefaults.effort || "";
-    return [modelLbl, effort].filter(Boolean).join(" · ");
+    if (modelInfo.model) {
+      const matched = codexModels.find((m) => m.id === modelInfo.model);
+      const modelLbl = matched ? matched.displayName : modelInfo.model;
+      return [modelLbl, modelInfo.effort || ""].filter(Boolean).join(" · ");
+    }
+    if (isLiveGroup) {
+      const rawModel = (ctx && !ctx.isActiveRoom ? hints?.codexModel : codexModel) || configDefaults.model || String(currentThreadMeta.model || "");
+      const matched = rawModel ? codexModels.find((m) => m.id === rawModel) : undefined;
+      const modelLbl = matched ? matched.displayName : rawModel;
+      const effort = (ctx && !ctx.isActiveRoom ? hints?.codexEffort : codexEffort) || configDefaults.effort || "";
+      return [modelLbl, effort].filter(Boolean).join(" · ");
+    }
+    const fallbackId = String(currentThreadMeta.model || configDefaults.model || "");
+    if (!fallbackId) return "";
+    const matched = codexModels.find((m) => m.id === fallbackId);
+    return matched ? matched.displayName : fallbackId;
   }
   if (sender === "antigravity") {
-    const rawId = usage?.model || (ctx && !ctx.isActiveRoom ? hints?.agModel : agModel) || DEFAULT_AG_MODEL;
+    const rawId = modelInfo.model || (isLiveGroup ? (ctx && !ctx.isActiveRoom ? hints?.agModel : agModel) || DEFAULT_AG_MODEL : "");
+    if (!rawId) return "";
     const found = agModels.find((m) => m.id === rawId);
     const fullName = found ? found.displayName : rawId;
     const shortName = fullName.replace(/^Gemini 4\s+/i, "").replace(/^Claude\s+/i, "");
-    const eff = ctx && !ctx.isActiveRoom ? hints?.agEffort || "" : agEffort;
+    const eff = modelInfo.model ? modelInfo.effort || "" : isLiveGroup ? (ctx && !ctx.isActiveRoom ? hints?.agEffort || "" : agEffort) : "";
     const hasEffortInName = eff && shortName.toLowerCase().includes(`(${eff.toLowerCase()})`);
     return eff && !hasEffortInName ? `${shortName} · ${eff}` : shortName;
   }
   if (sender === "claude") {
-    const rawM = usage?.model || (ctx && !ctx.isActiveRoom ? hints?.claudeModel : claudeModel) || claudeHealth.activeModel || "Sonnet 5.5";
+    const rawM = modelInfo.model || (isLiveGroup ? (ctx && !ctx.isActiveRoom ? hints?.claudeModel : claudeModel) || claudeHealth.activeModel || "Sonnet 5.5" : "");
+    if (!rawM) return "";
     const cleanM = rawM.replace(/^Claude\s+/i, "").trim();
-    const eff = (ctx && !ctx.isActiveRoom ? hints?.claudeEffort : claudeEffort) || claudeHealth.activeEffort || "";
+    const eff = modelInfo.model ? modelInfo.effort || "" : isLiveGroup ? (ctx && !ctx.isActiveRoom ? hints?.claudeEffort : claudeEffort) || claudeHealth.activeEffort || "" : "";
     return [cleanM, eff].filter(Boolean).join(" · ");
   }
   return "";
@@ -3617,13 +3692,16 @@ function renderFeedItemsToEl(
         (firstCodexIdx !== undefined ? groups[firstCodexIdx]?.firstTs || grp.firstTs : grp.firstTs)
       : 0;
 
-    const modelTag = resolveSenderModelTag(grp.sender, grpUsage?.usage, ctx);
+    const modelInfo = resolveGroupModelInfo(grp, grpUsage, ctx);
+    const isLiveGroup = Boolean(grpUsage?.isLive || grp.items.some((i) => i.running));
+    const modelTag = resolveSenderModelTag(grp.sender, modelInfo, isLiveGroup, ctx);
     if (modelTag) {
       const mBadge = document.createElement("span");
       mBadge.className = `wx-model-badge ${grp.sender}`;
       mBadge.textContent = modelTag;
-      mBadge.title =
-        grp.sender === "codex"
+      mBadge.title = modelInfo.model
+        ? `本轮实际模型: ${modelInfo.model}${modelInfo.effort ? ` · 推理强度: ${modelInfo.effort}` : ""}`
+        : grp.sender === "codex"
           ? effectiveCodexTooltip()
           : grp.sender === "antigravity"
             ? effectiveAgTooltip()
@@ -3765,6 +3843,7 @@ function getOrCreatePaneCache(roomId: string): RoomPaneCache {
       liveAgItems: [],
       taskTokenMap: {},
       turnUsageByTurnId: new Map<string, TurnUsage>(),
+      codexTurnModels: {},
       threadMeta: {},
       lastDigest: "",
       autoScroll: true,
@@ -3792,6 +3871,7 @@ function syncActiveRoomToCache(): void {
   c.liveAgItems = collabLiveAgItems;
   c.taskTokenMap = taskTokenMap;
   c.turnUsageByTurnId = turnUsageByTurnId;
+  c.codexTurnModels = codexTurnModels;
   c.threadMeta = currentThreadMeta;
   c.roomMeta = {
     ...(c.roomMeta || {}),
@@ -3822,6 +3902,7 @@ function restoreRoomFromCache(roomId: string): boolean {
     collabLiveAgItems = [];
     taskTokenMap = {};
     turnUsageByTurnId = new Map<string, TurnUsage>();
+    codexTurnModels = {};
     currentThreadMeta = {};
     return false;
   }
@@ -3836,6 +3917,7 @@ function restoreRoomFromCache(roomId: string): boolean {
   collabLiveAgItems = c.liveAgItems;
   taskTokenMap = c.taskTokenMap;
   turnUsageByTurnId = c.turnUsageByTurnId;
+  codexTurnModels = c.codexTurnModels;
   currentThreadMeta = c.threadMeta;
   if (c.codexThreadId) {
     collabCodexThreadId = c.codexThreadId;
@@ -4413,6 +4495,7 @@ function getPaneRenderContext(roomId: string): FeedRenderContext {
       isActiveRoom: true,
       taskTokens: taskTokenMap,
       turnUsages: turnUsageByTurnId,
+      codexTurnModels,
     };
   }
   const c = getOrCreatePaneCache(roomId);
@@ -4423,6 +4506,7 @@ function getPaneRenderContext(roomId: string): FeedRenderContext {
     isActiveRoom: false,
     taskTokens: c.taskTokenMap,
     turnUsages: c.turnUsageByTurnId,
+    codexTurnModels: c.codexTurnModels,
     roomModelHints: {
       agModel: String(rm.agModel || r?.agModel || DEFAULT_AG_MODEL),
       agEffort: String(rm.agEffort || r?.agEffort || ""),
@@ -4440,8 +4524,8 @@ function computePaneDigest(roomId: string, items: FeedItem[]): string {
   }
   const c = getOrCreatePaneCache(roomId);
   const st = roomStatuses[roomId];
-  return `pane:${roomId}:${timeZoneMode}:${items.length}:${Object.keys(c.taskTokenMap).length}:${st?.running ? 1 : 0}:${items
-    .map((i) => `${i.key}:${i.text.length}:${i.meta}:${i.running ? 1 : 0}:${i.turnUsage?.totalTokens || 0}:${i.turnUsage?.durationMs || 0}:${i.turnUsage?.running ? 1 : 0}`)
+  return `pane:${roomId}:${timeZoneMode}:${items.length}:${Object.keys(c.taskTokenMap).length}:${Object.keys(c.codexTurnModels).length}:${st?.running ? 1 : 0}:${items
+    .map((i) => `${i.key}:${i.text.length}:${i.meta}:${i.running ? 1 : 0}:${i.turnUsage?.totalTokens || 0}:${i.turnUsage?.durationMs || 0}:${i.turnUsage?.running ? 1 : 0}:${i.turnUsage?.model || ""}:${i.turnUsage?.effort || ""}`)
     .join("|")}`;
 }
 
@@ -4790,6 +4874,15 @@ async function pollSecondarySplitRooms(): Promise<void> {
       if (Array.isArray(p.ideMessages)) {
         cache.ideItems = parseIdeMessages(p.ideMessages);
       }
+      if (p.codexTurnModels && typeof p.codexTurnModels === "object") {
+        const rawModels = p.codexTurnModels as Record<string, Record<string, unknown>>;
+        for (const [k, v] of Object.entries(rawModels)) {
+          if (!v || typeof v !== "object") continue;
+          const m = typeof v.model === "string" ? v.model : "";
+          const e = typeof v.effort === "string" ? v.effort : "";
+          if (m || e) cache.codexTurnModels[k] = { model: m || undefined, effort: e || undefined };
+        }
+      }
       if (p.taskTokenMap && typeof p.taskTokenMap === "object") {
         const nextMap: Record<string, TurnUsage> = {};
         for (const [k, v] of Object.entries(p.taskTokenMap as Record<string, unknown>)) {
@@ -4971,6 +5064,7 @@ function renderFeed(force = false): void {
     isActiveRoom: true,
     taskTokens: taskTokenMap,
     turnUsages: turnUsageByTurnId,
+    codexTurnModels,
   });
 
   if (autoScroll) {

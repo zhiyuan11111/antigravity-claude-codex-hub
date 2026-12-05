@@ -555,22 +555,11 @@ def dispatch_tool(store: HubStore, name: str, args: dict[str, Any]) -> Any:
             handoff_prompt=handoff_prompt,
             request_codex_handoff=req_handoff,
         )
-        metrics = _TASK_METRICS.pop(task_id, None) or {}
+        _TASK_METRICS.pop(task_id, None)
         room = store.get_or_create_room(task["roomId"])
-        cl_status = store.get_claude_status()
-        cl_model = room.get("claudeModel") or cl_status.get("activeModel") or "Claude Sonnet 5.5"
-        inp_tok = int(metrics.get("input_tokens") or estimate_text_tokens(task.get("prompt") or ""))
-        out_tok = int(metrics.get("output_tokens") or 0) + estimate_text_tokens(plan_md + "\n" + handoff_prompt)
-        dur_ms = max(500, now_ms() - int(metrics.get("started_ms") or task.get("createdAtMs") or now_ms()))
-        store.record_token_ledger(
-            room_id=task["roomId"],
-            task_id=task_id,
-            provider="claude",
-            model=cl_model,
-            input_tokens=inp_tok,
-            output_tokens=out_tok,
-            duration_ms=dur_ms,
-        )
+        # Claude Desktop does not expose real API token counts over MCP; never pollute
+        # the exact token_ledger with rough character estimates. Exact Claude tokens
+        # are recorded exclusively by Claude Code CLI (`claude_cli_bridge.py`).
         plan_title = "Claude 执行汇报" if (is_claude_exec and str(room.get("claudePermMode") or "") == "full_access") else "Claude 方案"
         plan_msg = store.add_message(
             task["roomId"],
@@ -651,20 +640,7 @@ def dispatch_tool(store: HubStore, name: str, args: dict[str, Any]) -> Any:
     if name == "claude_post_message":
         room_id = str(args.get("roomId") or DEFAULT_ROOM_ID)
         text_val = str(args["text"])
-        room = store.get_or_create_room(room_id)
-        cl_status = store.get_claude_status()
-        cl_model = room.get("claudeModel") or cl_status.get("activeModel") or "Claude Sonnet 5.5"
-        out_tok = estimate_text_tokens(text_val)
         synthetic_tid = f"clmsg_{now_ms()}"
-        store.record_token_ledger(
-            room_id=room_id,
-            task_id=synthetic_tid,
-            provider="claude",
-            model=cl_model,
-            input_tokens=max(64, out_tok),
-            output_tokens=out_tok,
-            duration_ms=max(600, int(out_tok / 65.0 * 1000)),
-        )
         msg = store.add_message(
             room_id,
             "claude",

@@ -353,20 +353,21 @@ class ClaudeCliBridgeManager:
             if ok:
                 reply_text = (final_text or "").strip() or "Claude Code CLI 已完成本轮执行。"
                 dur_ms = int(usage_info.get("durationMs") or max(500, now_ms() - int(st.started_at_ms or now_ms())))
-                inp_tok = int(usage_info.get("inputTokens") or estimate_text_tokens(prompt))
+                inp_tok = int(usage_info.get("inputTokens") or 0)
                 cached_tok = int(usage_info.get("cachedInputTokens") or 0)
-                out_tok = int(usage_info.get("outputTokens") or estimate_text_tokens(reply_text))
+                out_tok = int(usage_info.get("outputTokens") or 0)
                 used_model = str(usage_info.get("model") or room.get("claudeModel") or "Claude CLI")
-                self._hub.record_token_ledger(
-                    room_id=room_id,
-                    task_id=task_id,
-                    provider="claude",
-                    model=used_model,
-                    input_tokens=inp_tok,
-                    cached_input_tokens=cached_tok,
-                    output_tokens=out_tok,
-                    duration_ms=dur_ms,
-                )
+                if inp_tok > 0 or out_tok > 0:
+                    self._hub.record_token_ledger(
+                        room_id=room_id,
+                        task_id=task_id,
+                        provider="claude",
+                        model=used_model,
+                        input_tokens=inp_tok,
+                        cached_input_tokens=cached_tok,
+                        output_tokens=out_tok,
+                        duration_ms=dur_ms,
+                    )
                 task_obj = self._hub.complete_claude_task(
                     task_id,
                     plan_markdown=reply_text,

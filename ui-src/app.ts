@@ -321,7 +321,7 @@ const EFFORT_LABELS: Record<string, string> = {
   none: "none · 关闭",
 };
 
-const app = new App({ name: "多端协同台", version: "2.4.2" }, {});
+const app = new App({ name: "多端协同台", version: "2.4.3" }, {});
 
 const els = {
   appShell: document.querySelector(".app-shell") as HTMLElement,
@@ -1795,7 +1795,11 @@ function renderTelemetry(): void {
   if (!list.length) {
     const empty = document.createElement("div");
     empty.className = "tele-model-empty";
-    empty.textContent = modelScope === "session" ? "当前会话暂无模型消耗记录" : "本月暂无模型消耗记录";
+    if (modelScope === "session" && mode === "collab" && claudeEngine === "desktop" && (collabTarget === "claude" || agExecutor === "claude")) {
+      empty.textContent = "Claude Desktop 不开放精确 Token 接口（切为 Claude Code CLI 可统计真实用量）";
+    } else {
+      empty.textContent = modelScope === "session" ? "当前会话暂无精确模型消耗记录" : "本月暂无精确模型消耗记录";
+    }
     els.popModelList.appendChild(empty);
     return;
   }
@@ -1820,8 +1824,7 @@ function renderTelemetry(): void {
 
     const totEl = document.createElement("span");
     totEl.className = "model-stat-total";
-    const isApproxClaude = isClaude && !m.cachedInputTokens && !m.model.toLowerCase().startsWith("claude-");
-    totEl.textContent = `${isApproxClaude ? "~" : ""}${formatCompactTokens(m.totalTokens)} tok`;
+    totEl.textContent = `${formatCompactTokens(m.totalTokens)} tok`;
     totEl.title = `${formatExactInt(m.totalTokens)} tok`;
 
     top.appendChild(nameEl);
@@ -6531,7 +6534,7 @@ els.forceReloadBtn.onclick = async () => {
     if (getEffectiveSplitCount() >= 2) {
       await pollSecondarySplitRooms();
     }
-    showTransientHint("✓ 已完整重载多端协同台 v2.4.2", 2500);
+    showTransientHint("✓ 已完整重载多端协同台 v2.4.3", 2500);
   } catch (err) {
     showTransientHint(`重载失败: ${String(err)}`, 4000);
   } finally {

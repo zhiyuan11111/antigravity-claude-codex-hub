@@ -3823,7 +3823,7 @@ class McpStdioServer:
                         "tools": {"listChanged": False},
                         "resources": {"subscribe": False, "listChanged": False},
                     },
-                    "serverInfo": {"name": "codex-app-bridge", "version": "2.4.2"},
+                    "serverInfo": {"name": "codex-app-bridge", "version": "2.4.3"},
                 },
             )
             return

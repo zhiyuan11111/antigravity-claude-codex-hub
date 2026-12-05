@@ -338,7 +338,7 @@
               <div id="claudePermHint" class="settings-desc">仅只读规划模式：Claude 可读代码并提交方案，不会修改文件或执行命令。</div>
             </div>
 
-            <div class="settings-field">
+            <div id="codexSessionField" class="settings-field">
               <label class="settings-label" for="threadSelect">Codex 会话</label>
               <div class="thread-row">
                 <div class="select-wrap">
@@ -430,6 +430,7 @@
               <div class="segmented full" role="tablist">
                 <button id="modeCollabBtn" class="seg-btn active" type="button">多端协同</button>
                 <button id="modeBridgeBtn" class="seg-btn" type="button">Codex 单端</button>
+                <button id="modeClaudeBtn" class="seg-btn" type="button">Claude 单端</button>
                 <button id="modeRolloutBtn" class="seg-btn" type="button">桌面日志</button>
               </div>
             </div>
@@ -476,6 +477,8 @@
                 <select id="pipelineSelect" class="thread-select">
                   <option value="plan_then_exec">Claude 出计划 → 确认后交 Codex 实施</option>
                   <option value="auto_relay">Claude 出计划 → 自动交 Codex 实施</option>
+                  <option value="plan_then_ag">Claude 指挥 → 确认后交 Antigravity 实施</option>
+                  <option value="auto_relay_ag">Claude 指挥 → 自动交 Antigravity 实施</option>
                   <option value="free">自由单发（不自动转交下一步）</option>
                 </select>
                 <svg class="select-caret" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -593,7 +596,7 @@
 
             <div id="claudeModelDivider" class="settings-divider"></div>
 
-            <div class="settings-field">
+            <div id="codexModelField" class="settings-field">
               <label class="settings-label" for="codexModelSelect">Codex 模型</label>
               <div class="select-wrap">
                 <select id="codexModelSelect" class="thread-select">
@@ -605,7 +608,7 @@
               </div>
             </div>
 
-            <div class="settings-field">
+            <div id="codexEffortField" class="settings-field">
               <label class="settings-label" for="codexEffortSelect">Codex 推理强度</label>
               <div class="select-wrap">
                 <select id="codexEffortSelect" class="thread-select">
@@ -630,7 +633,7 @@
           </div>
         </div>
         <div class="settings-foot">
-          <span id="settingsVersionLabel" class="settings-ver">多端协同台 v2.4.3</span>
+          <span id="settingsVersionLabel" class="settings-ver">多端协同台 v2.5.0</span>
           <button id="forceReloadBtn" class="ghost-link-btn" type="button" title="强制重新拉取完整会话、消息与统计数据">↻ 强制重载数据</button>
         </div>
       </section>

@@ -200,8 +200,19 @@ def _hydrate_task_payload(store: HubStore, task: dict[str, Any]) -> dict[str, An
     }
     _LAST_ACTIVE_TASK_ID = task["id"]
     is_full_exec = str(room.get("claudePermMode") or "readonly_plan") == "full_access"
+    pipeline_mode = str(room.get("pipelineMode") or "plan_then_exec")
+    is_claude_commands_ag = (
+        str(task.get("sender") or "") != "antigravity_director"
+        and pipeline_mode in ("plan_then_ag", "auto_relay_ag")
+    )
     is_implement = str(task.get("kind") or "") == "implement" or str(room.get("agExecutor") or "") == "claude"
-    if is_full_exec and is_implement:
+    if is_claude_commands_ag:
+        instr = (
+            "你当前处于「Claude 指挥 Antigravity 实施」流程：你担任架构师与总指挥，负责分析代码并制定精确实施计划与验收标准。"
+            "分析过程中可调用 claude_report_progress 汇报进展，完成后务必调用 claude_submit_plan(taskId=..., planMarkdown=完整方案, handoffPrompt=给 Antigravity 的明确实施指令)，"
+            "宿主将自动（或经作者确认后）唤醒 Antigravity 执行你的指令并在完成后向你汇报。"
+        )
+    elif is_full_exec and is_implement:
         instr = (
             "你已领取 Antigravity 派发的**全权限落地执行任务**。你拥有 claude_read_workspace_file / claude_list_workspace_dir / "
             "claude_write_file / claude_edit_file / claude_run_command 全套读写与命令执行权限（不限目录）。"
@@ -546,7 +557,12 @@ def dispatch_tool(store: HubStore, name: str, args: dict[str, Any]) -> Any:
                 or (existing_room and existing_room.get("agExecutor") == "claude")
             )
         )
-        if is_claude_exec:
+        is_claude_commands_ag = bool(
+            existing_room
+            and str(existing_room.get("pipelineMode") or "") in ("plan_then_ag", "auto_relay_ag")
+            and (not existing_task or existing_task.get("sender") != "antigravity_director")
+        )
+        if is_claude_exec and not is_claude_commands_ag:
             # Director-dispatched or Claude-executed tasks always return to Antigravity for review.
             req_handoff = False
         task = store.complete_claude_task(
@@ -560,7 +576,13 @@ def dispatch_tool(store: HubStore, name: str, args: dict[str, Any]) -> Any:
         # Claude Desktop does not expose real API token counts over MCP; never pollute
         # the exact token_ledger with rough character estimates. Exact Claude tokens
         # are recorded exclusively by Claude Code CLI (`claude_cli_bridge.py`).
-        plan_title = "Claude 执行汇报" if (is_claude_exec and str(room.get("claudePermMode") or "") == "full_access") else "Claude 方案"
+        plan_title = (
+            "Claude 指挥方案 → Antigravity"
+            if is_claude_commands_ag
+            else "Claude 执行汇报"
+            if (is_claude_exec and str(room.get("claudePermMode") or "") == "full_access")
+            else "Claude 方案"
+        )
         plan_msg = store.add_message(
             task["roomId"],
             "claude",
@@ -583,15 +605,44 @@ def dispatch_tool(store: HubStore, name: str, args: dict[str, Any]) -> Any:
                 meta=task_id,
                 task_id=task_id,
             )
+        elif task["handoffStatus"] == "awaiting_approval_ag":
+            gate_msg = store.add_message(
+                task["roomId"],
+                "claude",
+                "Claude",
+                "approval_gate",
+                "计划已就绪 · 等待确认交给 Antigravity 实施",
+                handoff_prompt or "确认后将把上述完整计划与指令自动唤醒 Antigravity 落地实施。",
+                meta=f"ag_handoff:{task_id}",
+                task_id=task_id,
+            )
         # Swarm-style zero-poll wakeup: wake dispatcher (@Antigravity) + any explicit @mentions
         woken_targets: list[str] = []
         plan_seq = int(plan_msg.get("seq") or 0)
         action_label = "已完成实施执行" if (is_claude_exec and str(room.get("claudePermMode") or "") == "full_access") else "已完成方案规划"
         summary_snippet = (
             f"Claude {action_label}（任务 `{task_id}`，消息 `#{plan_seq}`）：\n\n{plan_md[:1400]}"
-            + (f"\n\n[交接给 Codex 的执行要点]\n{handoff_prompt[:600]}" if handoff_prompt else "")
+            + (f"\n\n[交接执行要点]\n{handoff_prompt[:800]}" if handoff_prompt else "")
         )
-        if task.get("sender") == "antigravity_director" or is_claude_exec:
+        if task.get("handoffStatus") == "dispatched_to_ag":
+            ag_cmd_summary = (
+                f"【Claude 指挥派单 → 请 Antigravity 按方案落地实施】（任务 `{task_id}`，消息 `#{plan_seq}`）：\n\n"
+                f"{handoff_prompt or plan_md[:1800]}\n\n"
+                "请在当前工作区完成实施与验证；完成后在回复中写 `@claude` 汇报结果供 Claude 复核。"
+            )
+            ev = store.enqueue_wake_event(
+                task["roomId"],
+                "claude",
+                "antigravity",
+                reason="claude_command_ag",
+                summary_text=ag_cmd_summary,
+                task_id=task_id,
+                msg_seq=plan_seq,
+                dedup_key=f"claude_cmd_ag:{task_id}",
+            )
+            if ev:
+                woken_targets.append("antigravity")
+        elif task.get("sender") == "antigravity_director" or (is_claude_exec and not is_claude_commands_ag):
             ev = store.enqueue_wake_event(
                 task["roomId"],
                 "claude",
@@ -605,7 +656,7 @@ def dispatch_tool(store: HubStore, name: str, args: dict[str, Any]) -> Any:
             if ev:
                 woken_targets.append("antigravity")
         for tgt in extract_mentions(plan_md, exclude_sender="claude"):
-            if tgt == "antigravity" and "antigravity" in woken_targets:
+            if tgt == "antigravity" and ("antigravity" in woken_targets or task.get("handoffStatus") == "awaiting_approval_ag"):
                 continue
             if tgt == "codex" and task.get("handoffStatus") in ("queued_for_codex", "awaiting_approval"):
                 continue

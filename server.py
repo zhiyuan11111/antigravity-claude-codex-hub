@@ -2273,7 +2273,7 @@ TOOLS: list[dict[str, Any]] = [
                     "description": "Optional file paths to preload as read-only context for Claude.",
                 },
                 "kind": {"type": "string", "enum": ["orchestrate", "plan", "review", "implement", "custom"], "default": "plan"},
-                "pipelineMode": {"type": "string", "enum": ["free", "plan_then_exec", "auto_relay"]},
+                "pipelineMode": {"type": "string", "enum": ["free", "plan_then_exec", "auto_relay", "plan_then_ag", "auto_relay_ag"]},
                 "model": {"type": "string", "description": "Optional model override."},
                 "effort": {"type": "string", "enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]},
                 "wakeClaude": {"type": "boolean", "description": "If target is claude and Claude is not in standby loop, gently paste a trigger into the already-open Claude window."},
@@ -2392,7 +2392,7 @@ TOOLS: list[dict[str, Any]] = [
                 "newCodexThread": {"type": "boolean", "default": True},
                 "newClaudeChat": {"type": "boolean", "default": True},
                 "syncClaudeWindow": {"type": "boolean", "default": False},
-                "pipelineMode": {"type": "string", "enum": ["free", "plan_then_exec", "auto_relay"]},
+                "pipelineMode": {"type": "string", "enum": ["free", "plan_then_exec", "auto_relay", "plan_then_ag", "auto_relay_ag"]},
                 "defaultTarget": {"type": "string", "enum": ["antigravity", "claude", "codex"]},
                 "agModel": {"type": "string"},
                 "agEffort": {"type": "string", "enum": ["", "low", "medium", "high", "xhigh", "max"]},
@@ -2406,7 +2406,7 @@ TOOLS: list[dict[str, Any]] = [
                 "claudeModel": {"type": "string"},
                 "claudeEffort": {"type": "string"},
                 "wakeMode": {"type": "string", "enum": ["auto", "manual"]},
-                "viewMode": {"type": "string", "enum": ["collab", "bridge", "rollout"]},
+                "viewMode": {"type": "string", "enum": ["collab", "bridge", "claude", "rollout"]},
                 "timeZoneMode": {"type": "string", "enum": ["utc8", "local"]},
                 "cwd": {"type": "string"},
                 "codexThreadId": {"type": "string"},
@@ -3291,6 +3291,23 @@ def dispatch_tool(bridge: AppServerBridge, name: str, args: dict[str, Any]) -> A
         task_id = str(args["taskId"])
         extra_note = str(args.get("extraNote") or "")
         updated = bridge.hub.approve_codex_handoff(task_id, extra_note=extra_note)
+        if updated.get("handoffStatus") == "dispatched_to_ag":
+            rid = str(updated.get("roomId") or DEFAULT_ROOM_ID)
+            handoff_txt = str(updated.get("handoffPrompt") or updated.get("resultText") or "").strip()
+            ag_cmd = (
+                f"【作者已批准 Claude 指挥派单 → 请 Antigravity 按方案落地实施】（任务 `{task_id}`）：\n\n"
+                f"{handoff_txt[:2200]}\n\n"
+                "请在当前工作区完成实施与验证；完成后在回复中写 `@claude` 汇报结果供 Claude 复核。"
+            )
+            bridge.hub.enqueue_wake_event(
+                rid,
+                "claude",
+                "antigravity",
+                reason="claude_command_ag",
+                summary_text=ag_cmd,
+                task_id=task_id,
+                dedup_key=f"approve_ag:{task_id}",
+            )
         return {"ok": True, "task": updated}
 
     if name == "collab_set_pipeline":
@@ -3823,7 +3840,7 @@ class McpStdioServer:
                         "tools": {"listChanged": False},
                         "resources": {"subscribe": False, "listChanged": False},
                     },
-                    "serverInfo": {"name": "codex-app-bridge", "version": "2.4.3"},
+                    "serverInfo": {"name": "codex-app-bridge", "version": "2.5.0"},
                 },
             )
             return

@@ -24,7 +24,7 @@ DEFAULT_DB_PATH = (
 DEFAULT_ROOM_ID = "default"
 DEFAULT_CWD = os.environ.get("CODEX_HUB_DEFAULT_CWD", "").strip() or os.getcwd()
 DEFAULT_AG_MODEL = "gemini-4-neon-high"
-VALID_PIPELINE_MODES = {"free", "plan_then_exec", "auto_relay"}
+VALID_PIPELINE_MODES = {"free", "plan_then_exec", "auto_relay", "plan_then_ag", "auto_relay_ag"}
 VALID_TARGETS = {"antigravity", "claude", "codex"}
 VALID_AG_ORCH_MODES = {"auto_orchestrate", "confirm_before_dispatch"}
 VALID_AG_PERM_MODES = {"readonly_commander", "full_access"}
@@ -33,7 +33,7 @@ VALID_AG_EXECUTORS = {"codex", "claude", "auto"}
 VALID_CLAUDE_ENGINES = {"desktop", "cli"}
 VALID_CLAUDE_PERM_MODES = {"readonly_plan", "full_access"}
 VALID_WAKE_MODES = {"auto", "manual"}
-VALID_VIEW_MODES = {"collab", "bridge", "rollout"}
+VALID_VIEW_MODES = {"collab", "bridge", "claude", "rollout"}
 VALID_EFFORTS = {"", "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"}
 
 
@@ -1309,6 +1309,10 @@ class HubStore:
                     handoff_status = "queued_for_codex"
                 elif pipeline_mode == "plan_then_exec":
                     handoff_status = "awaiting_approval"
+                elif pipeline_mode == "auto_relay_ag":
+                    handoff_status = "dispatched_to_ag"
+                elif pipeline_mode == "plan_then_ag":
+                    handoff_status = "awaiting_approval_ag"
 
             ts = now_ms()
             conn.execute(
@@ -1343,14 +1347,19 @@ class HubStore:
             handoff_prompt = row["handoff_prompt"] or ""
             if extra_note.strip():
                 handoff_prompt = (handoff_prompt + "\n\n补充说明：\n" + extra_note.strip()).strip()
+            next_status = (
+                "dispatched_to_ag"
+                if str(row["handoff_status"] or "") == "awaiting_approval_ag"
+                else "queued_for_codex"
+            )
             ts = now_ms()
             conn.execute(
                 """
                 UPDATE tasks
-                SET handoff_prompt = ?, handoff_status = 'queued_for_codex', updated_at_ms = ?
+                SET handoff_prompt = ?, handoff_status = ?, updated_at_ms = ?
                 WHERE id = ?
                 """,
-                (handoff_prompt, ts, task_id),
+                (handoff_prompt, next_status, ts, task_id),
             )
             updated = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
             conn.execute("COMMIT")

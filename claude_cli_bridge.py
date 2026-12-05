@@ -368,26 +368,65 @@ class ClaudeCliBridgeManager:
                         output_tokens=out_tok,
                         duration_ms=dur_ms,
                     )
+                pipeline_mode = str(room.get("pipelineMode") or "")
+                want_ag_relay = (
+                    room.get("viewMode") != "claude"
+                    and room.get("defaultTarget") == "claude"
+                    and pipeline_mode in ("plan_then_ag", "auto_relay_ag")
+                )
                 task_obj = self._hub.complete_claude_task(
                     task_id,
                     plan_markdown=reply_text,
-                    handoff_prompt="",
-                    request_codex_handoff=False,
+                    handoff_prompt=reply_text if want_ag_relay else "",
+                    request_codex_handoff=want_ag_relay,
                 )
                 msg = self._hub.add_message(
                     room_id,
                     "claude",
                     "Claude",
                     "assistant",
-                    "Claude (CLI) 执行汇报" if perm_mode == "full_access" else "Claude (CLI) 方案",
+                    "Claude (CLI) 指挥方案 → Antigravity"
+                    if want_ag_relay
+                    else "Claude (CLI) 执行汇报"
+                    if perm_mode == "full_access"
+                    else "Claude (CLI) 方案",
                     reply_text,
                     meta=task_id,
                     task_id=task_id,
                 )
                 msg_seq = int(msg.get("seq") or 0)
+                if task_obj.get("handoffStatus") == "awaiting_approval_ag":
+                    self._hub.add_message(
+                        room_id,
+                        "claude",
+                        "Claude",
+                        "approval_gate",
+                        "计划已就绪 · 等待确认交给 Antigravity 实施",
+                        "确认后将把 Claude Code CLI 的上述方案自动唤醒 Antigravity 实施。",
+                        meta=f"ag_handoff:{task_id}",
+                        task_id=task_id,
+                    )
                 woken: set[str] = set()
                 summary = f"Claude Code CLI 已完成任务（`{task_id}`，消息 `#{msg_seq}`）：\n\n{reply_text[:1500]}"
-                if task_obj.get("sender") == "antigravity_director" or room.get("agExecutor") == "claude" or kind == "implement":
+                if task_obj.get("handoffStatus") == "dispatched_to_ag":
+                    ag_cmd = (
+                        f"【Claude (CLI) 指挥派单 → 请 Antigravity 按方案落地实施】（任务 `{task_id}`，消息 `#{msg_seq}`）：\n\n"
+                        f"{reply_text[:1800]}\n\n"
+                        "请在当前工作区完成实施与验证；完成后在回复中写 `@claude` 汇报结果供 Claude 复核。"
+                    )
+                    ev = self._hub.enqueue_wake_event(
+                        room_id,
+                        "claude",
+                        "antigravity",
+                        reason="claude_command_ag",
+                        summary_text=ag_cmd,
+                        task_id=task_id,
+                        msg_seq=msg_seq,
+                        dedup_key=f"clcli_cmd_ag:{task_id}",
+                    )
+                    if ev:
+                        woken.add("antigravity")
+                elif task_obj.get("sender") == "antigravity_director" or (room.get("viewMode") != "claude" and (room.get("agExecutor") == "claude" or kind == "implement")):
                     ev = self._hub.enqueue_wake_event(
                         room_id,
                         "claude",

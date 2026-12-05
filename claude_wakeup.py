@@ -260,13 +260,17 @@ def inspect_claude_window() -> dict[str, Any]:
     }
 
 
-def _restore_and_foreground(hwnd: int) -> None:
+def _restore_and_foreground(hwnd: int) -> bool:
     if not user32.IsWindowVisible(hwnd):
         user32.ShowWindow(hwnd, SW_SHOW)
     if user32.IsIconic(hwnd):
         user32.ShowWindow(hwnd, SW_RESTORE)
-    user32.SetForegroundWindow(hwnd)
-    time.sleep(0.15)
+    for _ in range(3):
+        user32.SetForegroundWindow(hwnd)
+        time.sleep(0.12)
+        if int(user32.GetForegroundWindow() or 0) == int(hwnd):
+            return True
+    return int(user32.GetForegroundWindow() or 0) == int(hwnd)
 
 
 def _get_clipboard_text() -> str | None:
@@ -592,7 +596,12 @@ def new_claude_chat(restore_focus: bool = True) -> dict[str, Any]:
         }
     prev_hwnd = user32.GetForegroundWindow()
     try:
-        _restore_and_foreground(hwnd)
+        if not _restore_and_foreground(hwnd):
+            return {
+                "ok": False,
+                "reason": "foreground_denied",
+                "hint": "Windows 阻止了后台切窗，为防止误操作当前窗口已中止 Ctrl+N，请手动切到 Claude 窗口新开对话。",
+            }
         _send_key_inputs(
             [
                 (VK_CONTROL, 0),
@@ -635,12 +644,26 @@ def wake_claude_desktop(trigger_text: str) -> dict[str, Any]:
     has_cursor = bool(user32.GetCursorPos(ctypes.byref(prev_cursor)))
 
     try:
+        if not _restore_and_foreground(claude_hwnd):
+            return {
+                "woke": False,
+                "reason": "foreground_denied",
+                "hwnd": claude_hwnd,
+                "hint": "任务已入队，但 Windows 阻止了后台切窗；为防止误粘贴到当前窗口（如 IDE）已安全中止自动输入，请切到 Claude 窗口或改用「Claude Code CLI (隔离)」模式。",
+            }
+
         if not _set_clipboard_text(trigger_text):
             return {"woke": False, "reason": "clipboard_locked", "hwnd": claude_hwnd}
 
-        _restore_and_foreground(claude_hwnd)
-
         focused = _try_uia_focus_editor(claude_hwnd)
+        # Re-verify foreground window right before any mouse click or keystroke!
+        if int(user32.GetForegroundWindow() or 0) != int(claude_hwnd):
+            return {
+                "woke": False,
+                "reason": "foreground_lost",
+                "hwnd": claude_hwnd,
+                "hint": "切窗焦点丢失，为防止误粘贴到其他窗口已中止唤醒；请切到 Claude 窗口或改用「Claude Code CLI (隔离)」模式。",
+            }
         if not focused:
             rect = RECT()
             if user32.GetWindowRect(claude_hwnd, ctypes.byref(rect)):
@@ -654,6 +677,14 @@ def wake_claude_desktop(trigger_text: str) -> dict[str, Any]:
                 click_arr[1].union.mi = MOUSEINPUT(0, 0, 0, MOUSEEVENTF_LEFTUP, 0, 0)
                 user32.SendInput(2, click_arr, ctypes.sizeof(INPUT))
                 time.sleep(0.06)
+
+        if int(user32.GetForegroundWindow() or 0) != int(claude_hwnd):
+            return {
+                "woke": False,
+                "reason": "foreground_lost",
+                "hwnd": claude_hwnd,
+                "hint": "发送前检测到焦点已离开 Claude 窗口，已中止粘贴防止串台。",
+            }
 
         # Ctrl+V
         _send_key_inputs(

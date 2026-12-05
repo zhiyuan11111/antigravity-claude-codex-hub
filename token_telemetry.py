@@ -417,6 +417,7 @@ class TokenTelemetryCollector:
                     rl = payload.get("rate_limits")
                     if isinstance(rl, dict):
                         prim = rl.get("primary") if isinstance(rl.get("primary"), dict) else {}
+                        sec = rl.get("secondary") if isinstance(rl.get("secondary"), dict) else {}
                         creds = rl.get("credits") if isinstance(rl.get("credits"), dict) else {}
                         if prim.get("used_percent") is not None:
                             try:
@@ -427,11 +428,27 @@ class TokenTelemetryCollector:
                                         bal_val = round(float(creds["balance"]), 1)
                                     except (ValueError, TypeError):
                                         bal_val = None
+                                sec_used: float | None = None
+                                sec_rem: float | None = None
+                                sec_win = 0
+                                sec_reset = 0
+                                if sec.get("used_percent") is not None:
+                                    try:
+                                        sec_used = round(float(sec["used_percent"]), 1)
+                                        sec_rem = round(max(0.0, 100.0 - sec_used), 1)
+                                        sec_win = int(sec.get("window_minutes") or 0)
+                                        sec_reset = int(sec.get("resets_at") or 0)
+                                    except (ValueError, TypeError):
+                                        sec_used = None
                                 rate_limits_info = {
                                     "usedPct": used_pct,
                                     "remainingPct": round(max(0.0, 100.0 - used_pct), 1),
                                     "windowMinutes": int(prim.get("window_minutes") or 0),
                                     "resetsAt": int(prim.get("resets_at") or 0),
+                                    "secondaryUsedPct": sec_used,
+                                    "secondaryRemainingPct": sec_rem,
+                                    "secondaryWindowMinutes": sec_win,
+                                    "secondaryResetsAt": sec_reset,
                                     "planType": str(rl.get("plan_type") or ""),
                                     "creditsBalance": bal_val,
                                 }
@@ -1354,6 +1371,13 @@ class TokenTelemetryCollector:
         s_out = session_usage["output_tokens"]
         s_total = session_usage["total_tokens"]
 
+        ag_quota_info: dict[str, Any] | None = None
+        try:
+            import agy_bridge
+            ag_quota_info = agy_bridge.get_agy_quota_cached(force_refresh=False)
+        except Exception:
+            ag_quota_info = None
+
         return {
             "session": {
                 "totalTokens": s_total,
@@ -1370,6 +1394,7 @@ class TokenTelemetryCollector:
             "todayTokens": today_total,
             "monthTokens": month_total,
             "quota": quota_info,
+            "agQuota": ag_quota_info,
             "claudeQuota": claude_quota_info,
             "byModelSession": _finalize_buckets(session_models),
             "byModelMonth": _finalize_buckets(month_models),

@@ -39,6 +39,14 @@ interface ModelStatItem {
   sharePct: number;
 }
 
+interface AgQuotaBucket {
+  label?: string;
+  fiveHourRemainingPct?: number;
+  fiveHourResetsAt?: number;
+  weeklyRemainingPct?: number;
+  weeklyResetsAt?: number;
+}
+
 interface TelemetrySummary {
   session: {
     totalTokens: number;
@@ -59,8 +67,17 @@ interface TelemetrySummary {
     remainingPct: number;
     windowMinutes: number;
     resetsAt: number;
+    secondaryUsedPct?: number | null;
+    secondaryRemainingPct?: number | null;
+    secondaryWindowMinutes?: number;
+    secondaryResetsAt?: number;
     planType?: string;
     creditsBalance?: number | null;
+  } | null;
+  agQuota?: {
+    gemini?: AgQuotaBucket | null;
+    thirdParty?: AgQuotaBucket | null;
+    updatedAtMs?: number;
   } | null;
   claudeQuota?: {
     status?: string;
@@ -304,7 +321,7 @@ const EFFORT_LABELS: Record<string, string> = {
   none: "none · 关闭",
 };
 
-const app = new App({ name: "多端协同台", version: "2.4.1" }, {});
+const app = new App({ name: "多端协同台", version: "2.4.2" }, {});
 
 const els = {
   appShell: document.querySelector(".app-shell") as HTMLElement,
@@ -334,6 +351,11 @@ const els = {
   scrollBottomBtn: document.getElementById("scrollBottomBtn") as HTMLButtonElement,
   // Telemetry popover (Image 3) & bottom bar (Image 2)
   telemetryPopover: document.getElementById("telemetryPopover") as HTMLElement,
+  refreshQuotaBtn: document.getElementById("refreshQuotaBtn") as HTMLButtonElement,
+  popAgGeminiRow: document.getElementById("popAgGeminiRow") as HTMLElement,
+  popAgGeminiVal: document.getElementById("popAgGeminiVal") as HTMLElement,
+  popAg3pRow: document.getElementById("popAg3pRow") as HTMLElement,
+  popAg3pVal: document.getElementById("popAg3pVal") as HTMLElement,
   popQuotaRow: document.getElementById("popQuotaRow") as HTMLElement,
   popQuotaLabel: document.getElementById("popQuotaLabel") as HTMLElement,
   popQuotaVal: document.getElementById("popQuotaVal") as HTMLElement,
@@ -359,8 +381,8 @@ const els = {
   teleCtxWrap: document.getElementById("teleCtxWrap") as HTMLElement,
   teleCtxRing: document.getElementById("teleCtxRing") as HTMLElement,
   teleCtxVal: document.getElementById("teleCtxVal") as HTMLElement,
-  teleQuotaWrap: document.getElementById("teleQuotaWrap") as HTMLElement,
-  teleQuotaVal: document.getElementById("teleQuotaVal") as HTMLElement,
+  teleQuotaWrap: document.getElementById("teleQuotaWrap") as HTMLButtonElement,
+  teleQuotaChips: document.getElementById("teleQuotaChips") as HTMLElement,
   promptInput: document.getElementById("promptInput") as HTMLTextAreaElement,
   routeSummaryBtn: document.getElementById("routeSummaryBtn") as HTMLButtonElement,
   footerInfo: document.getElementById("footerInfo") as HTMLElement,
@@ -1348,6 +1370,7 @@ function updateModeChrome(): void {
   syncSplitLayout();
   updateRouteChip();
   updateProgressStrip();
+  renderTelemetry();
 }
 
 function formatElapsedDuration(totalSecs: number): string {
@@ -1601,63 +1624,155 @@ function renderTelemetry(): void {
       ? `上下文窗口占用: ${formatExactInt(s.contextTokens)} / ${formatExactInt(s.contextWindow)} (${(s.contextUsedPct ?? 0).toFixed(1)}%)`
       : "当前上下文窗口占用";
 
-  // Image 3: Antigravity-style expandable Token Usage popover
-  const q = telemetryData?.quota;
-  if (q && Number.isFinite(q.remainingPct)) {
-    const winLabel =
-      q.windowMinutes >= 10000
-        ? "7天窗口"
-        : q.windowMinutes >= 240
-          ? "5小时窗口"
-          : q.windowMinutes > 0
-            ? `${q.windowMinutes}m`
-            : "限额";
-    const resetText = q.resetsAt > 0 ? ` · 重置: ${formatFullDateTime(q.resetsAt * 1000)}` : "";
-    const planText = q.planType ? `计划: ${q.planType}` : "Codex";
-    const credText =
-      typeof q.creditsBalance === "number" && Number.isFinite(q.creditsBalance)
-        ? ` · Credits 余额: ${q.creditsBalance.toLocaleString("en-US")}`
-        : "";
-    const tip = `${planText} (${winLabel}) · 剩余 ${q.remainingPct.toFixed(1)}% / 已用 ${q.usedPct.toFixed(1)}%${credText}${resetText}`;
+  // Popover: Complete 3-AI Quota Breakdown (AG Gemini + AG 3P + Claude Pro + Codex)
+  const formatDualWin = (
+    fiveRem: number | null | undefined,
+    sevenRem: number | null | undefined
+  ): { text: string; minVal: number | null } => {
+    const parts: string[] = [];
+    let minVal: number | null = null;
+    if (typeof fiveRem === "number" && Number.isFinite(fiveRem)) {
+      parts.push(`5h ${fiveRem.toFixed(0)}%`);
+      minVal = minVal === null ? fiveRem : Math.min(minVal, fiveRem);
+    }
+    if (typeof sevenRem === "number" && Number.isFinite(sevenRem)) {
+      parts.push(`7天 ${sevenRem.toFixed(0)}%`);
+      minVal = minVal === null ? sevenRem : Math.min(minVal, sevenRem);
+    }
+    return { text: parts.join(" · "), minVal };
+  };
+  const setQuotaRowVal = (
+    valEl: HTMLElement,
+    rowEl: HTMLElement,
+    text: string,
+    minVal: number | null,
+    tip: string
+  ) => {
+    valEl.textContent = text;
+    valEl.classList.toggle("low", minVal !== null && minVal < 20);
+    valEl.classList.toggle("muted", minVal === null);
+    rowEl.title = tip;
+  };
 
-    els.teleQuotaWrap.classList.remove("hidden");
-    els.teleQuotaWrap.classList.toggle("low", q.remainingPct < 20);
-    els.teleQuotaVal.textContent = `${q.remainingPct.toFixed(0)}%`;
-    els.teleQuotaWrap.title = tip;
-
-    els.popQuotaRow.classList.remove("hidden");
-    els.popQuotaLabel.textContent = `Codex 剩余额度 (${winLabel})`;
-    els.popQuotaVal.textContent = `${q.remainingPct.toFixed(1)}% (已用 ${q.usedPct.toFixed(1)}%)`;
-    els.popQuotaVal.classList.toggle("low", q.remainingPct < 20);
-    els.popQuotaRow.title = tip;
+  // 1) Antigravity Gemini & 3P buckets
+  const agQ = telemetryData?.agQuota;
+  const agGem = agQ?.gemini;
+  const ag3p = agQ?.thirdParty;
+  let agGemMin: number | null = null;
+  let ag3pMin: number | null = null;
+  if (agGem && (typeof agGem.fiveHourRemainingPct === "number" || typeof agGem.weeklyRemainingPct === "number")) {
+    const fmt = formatDualWin(agGem.fiveHourRemainingPct, agGem.weeklyRemainingPct);
+    agGemMin = fmt.minVal;
+    const r5 = agGem.fiveHourResetsAt ? ` · 5h重置: ${formatFullDateTime(agGem.fiveHourResetsAt * 1000)}` : "";
+    const r7 = agGem.weeklyResetsAt ? ` · 7天重置: ${formatFullDateTime(agGem.weeklyResetsAt * 1000)}` : "";
+    setQuotaRowVal(els.popAgGeminiVal, els.popAgGeminiRow, fmt.text, fmt.minVal, `Antigravity Gemini 组 · ${fmt.text}${r5}${r7}`);
   } else {
-    els.teleQuotaWrap.classList.add("hidden");
-    els.popQuotaRow.classList.add("hidden");
+    setQuotaRowVal(els.popAgGeminiVal, els.popAgGeminiRow, "点击 ↻ 刷新", null, "点击右上角 ↻ 刷新拉取 Antigravity 实时额度");
+  }
+  if (ag3p && (typeof ag3p.fiveHourRemainingPct === "number" || typeof ag3p.weeklyRemainingPct === "number")) {
+    const fmt = formatDualWin(ag3p.fiveHourRemainingPct, ag3p.weeklyRemainingPct);
+    ag3pMin = fmt.minVal;
+    const r5 = ag3p.fiveHourResetsAt ? ` · 5h重置: ${formatFullDateTime(ag3p.fiveHourResetsAt * 1000)}` : "";
+    const r7 = ag3p.weeklyResetsAt ? ` · 7天重置: ${formatFullDateTime(ag3p.weeklyResetsAt * 1000)}` : "";
+    setQuotaRowVal(els.popAg3pVal, els.popAg3pRow, fmt.text, fmt.minVal, `Antigravity Claude/GPT 组 · ${fmt.text}${r5}${r7}`);
+  } else {
+    setQuotaRowVal(els.popAg3pVal, els.popAg3pRow, "--", null, "Antigravity Claude/GPT 配额池");
   }
 
+  // 2) Claude Pro (CLI passive)
   const cq = telemetryData?.claudeQuota;
+  let claudeMin: number | null = null;
   if (cq && (typeof cq.fiveHourRemainingPct === "number" || typeof cq.remainingPct === "number")) {
     const rem5 = typeof cq.fiveHourRemainingPct === "number" ? cq.fiveHourRemainingPct : cq.remainingPct!;
     const rem7 = typeof cq.sevenDayRemainingPct === "number" ? cq.sevenDayRemainingPct : null;
-    const resetSec = cq.fiveHourResetsAt || cq.resetsAt || 0;
-    const resetTxt = resetSec > 0 ? ` · 重置: ${formatFullDateTime(resetSec * 1000)}` : "";
-    els.popClaudeQuotaRow.classList.remove("hidden");
-    els.popClaudeQuotaLabel.textContent = "Claude 剩余额度 (5h)";
-    els.popClaudeQuotaVal.textContent =
-      rem7 !== null ? `${rem5.toFixed(1)}% · 7天剩 ${rem7.toFixed(1)}%` : `${rem5.toFixed(1)}%`;
-    els.popClaudeQuotaVal.classList.toggle("low", rem5 < 20 || (rem7 !== null && rem7 < 20));
-    els.popClaudeQuotaRow.title = `Claude 订阅限额（来自 CLI 实时回传）· 5小时剩余 ${rem5.toFixed(1)}%${rem7 !== null ? ` · 7天剩余 ${rem7.toFixed(1)}%` : ""}${resetTxt}`;
-  } else if (mode === "collab" && (claudeEngine === "cli" || collabTarget === "claude" || agExecutor === "claude")) {
-    els.popClaudeQuotaRow.classList.remove("hidden");
-    els.popClaudeQuotaLabel.textContent = "Claude 剩余额度";
-    els.popClaudeQuotaVal.textContent = claudeEngine === "cli" ? "CLI 首轮后自动同步" : "桌面版不开放接口";
-    els.popClaudeQuotaVal.classList.remove("low");
-    els.popClaudeQuotaRow.title =
-      claudeEngine === "cli"
-        ? "Claude Code CLI 每次执行时会由 Anthropic 回传实时 5h/7d 限额事件，运行一轮后自动展示。"
-        : "Claude Desktop 桌面端不向本地暴露订阅剩余额度接口；切为「Claude Code CLI (隔离)」后可采集真实 Token 与限额。";
+    const fmt = formatDualWin(rem5, rem7);
+    claudeMin = fmt.minVal;
+    const r5 = (cq.fiveHourResetsAt || cq.resetsAt) ? ` · 5h重置: ${formatFullDateTime((cq.fiveHourResetsAt || cq.resetsAt)! * 1000)}` : "";
+    const r7 = cq.sevenDayResetsAt ? ` · 7天重置: ${formatFullDateTime(cq.sevenDayResetsAt * 1000)}` : "";
+    setQuotaRowVal(els.popClaudeQuotaVal, els.popClaudeQuotaRow, fmt.text, fmt.minVal, `Claude Pro (CLI 被动采集) · ${fmt.text}${r5}${r7}`);
   } else {
-    els.popClaudeQuotaRow.classList.add("hidden");
+    const waitTxt = claudeEngine === "cli" ? "CLI 首轮后自动同步" : "桌面版不开放接口";
+    setQuotaRowVal(
+      els.popClaudeQuotaVal,
+      els.popClaudeQuotaRow,
+      waitTxt,
+      null,
+      claudeEngine === "cli"
+        ? "Claude Code CLI 每次执行时会由 Anthropic 回传 5h/7天 限额（零额外轮询），首轮后自动展示。"
+        : "Claude Desktop 桌面端不向本地暴露订阅剩余额度接口；切为「Claude Code CLI (隔离)」后可被动采集。"
+    );
+  }
+
+  // 3) Codex (primary + secondary)
+  const q = telemetryData?.quota;
+  let codexMin: number | null = null;
+  if (q && Number.isFinite(q.remainingPct)) {
+    const isPrim7d = q.windowMinutes >= 10000;
+    const rem5 = isPrim7d ? (typeof q.secondaryRemainingPct === "number" ? q.secondaryRemainingPct : null) : q.remainingPct;
+    const rem7 = isPrim7d ? q.remainingPct : (typeof q.secondaryRemainingPct === "number" ? q.secondaryRemainingPct : null);
+    const fmt = formatDualWin(rem5, rem7);
+    codexMin = fmt.minVal ?? q.remainingPct;
+    const resetText = q.resetsAt > 0 ? ` · 主窗口重置: ${formatFullDateTime(q.resetsAt * 1000)}` : "";
+    const secReset = q.secondaryResetsAt && q.secondaryResetsAt > 0 ? ` · 7天重置: ${formatFullDateTime(q.secondaryResetsAt * 1000)}` : "";
+    const planText = q.planType ? `Codex (${q.planType})` : "Codex";
+    const credText =
+      typeof q.creditsBalance === "number" && Number.isFinite(q.creditsBalance)
+        ? ` · Credits: ${q.creditsBalance.toLocaleString("en-US")}`
+        : "";
+    setQuotaRowVal(els.popQuotaVal, els.popQuotaRow, fmt.text || `${q.remainingPct.toFixed(0)}%`, codexMin, `${planText} · ${fmt.text}${credText}${resetText}${secReset}`);
+  } else {
+    setQuotaRowVal(els.popQuotaVal, els.popQuotaRow, "--", null, "暂无 Codex 本地额度记录");
+  }
+
+  // Bottom bar role-aware prefixed quota chips (never ambiguous "额度 0%"!)
+  const activeAgModelLow = ((agEngine === "ide_chat" ? agHealth.model : agModel) || "").toLowerCase();
+  const agActiveMin = (activeAgModelLow.includes("claude") || activeAgModelLow.includes("gpt"))
+    ? (ag3pMin ?? agGemMin)
+    : (agGemMin ?? ag3pMin);
+
+  const bottomChips: Array<{ prefix: string; pct: number | null; secondary?: boolean }> = [];
+  if (mode !== "collab" || collabTarget === "codex") {
+    if (codexMin !== null) bottomChips.push({ prefix: "CX", pct: codexMin });
+  } else if (collabTarget === "claude") {
+    bottomChips.push({ prefix: "CL", pct: claudeMin });
+  } else {
+    // Antigravity commander mode: show AG + active executor (secondary hides on <440px narrow panes)
+    if (agActiveMin !== null) {
+      bottomChips.push({ prefix: "AG", pct: agActiveMin });
+    }
+    if (agExecutor === "claude") {
+      bottomChips.push({ prefix: "CL", pct: claudeMin, secondary: bottomChips.length > 0 });
+    } else if (codexMin !== null) {
+      bottomChips.push({ prefix: "CX", pct: codexMin, secondary: bottomChips.length > 0 });
+    }
+  }
+
+  els.teleQuotaChips.innerHTML = "";
+  if (bottomChips.length) {
+    els.teleQuotaWrap.classList.remove("hidden");
+    bottomChips.forEach((chip, idx) => {
+      if (idx > 0) {
+        const sep = document.createElement("span");
+        sep.className = "tele-quota-sep";
+        sep.textContent = "·";
+        els.teleQuotaChips.appendChild(sep);
+      }
+      const sp = document.createElement("span");
+      sp.className = `tele-quota-chip${chip.secondary ? " secondary" : ""}${chip.pct === null ? " muted" : chip.pct < 20 ? " low" : ""}`;
+      sp.textContent = `${chip.prefix} `;
+      const st = document.createElement("strong");
+      st.textContent = chip.pct === null ? "--" : `${chip.pct.toFixed(0)}%`;
+      sp.appendChild(st);
+      els.teleQuotaChips.appendChild(sp);
+    });
+    const tipParts: string[] = [];
+    if (agGemMin !== null) tipParts.push(`AG Gemini: ${els.popAgGeminiVal.textContent}`);
+    if (ag3pMin !== null) tipParts.push(`AG Claude/GPT: ${els.popAg3pVal.textContent}`);
+    tipParts.push(`Claude: ${els.popClaudeQuotaVal.textContent}`);
+    if (codexMin !== null) tipParts.push(`Codex: ${els.popQuotaVal.textContent}`);
+    els.teleQuotaWrap.title = `点击展开三端额度明细\n${tipParts.join("\n")}`;
+  } else {
+    els.teleQuotaWrap.classList.add("hidden");
   }
 
   els.popTotalExact.textContent = `${formatExactInt(s.totalTokens)} tok`;
@@ -1736,6 +1851,27 @@ function renderTelemetry(): void {
   }
 }
 
+async function refreshAllQuotas(quiet = false): Promise<void> {
+  if (els.refreshQuotaBtn.disabled) return;
+  els.refreshQuotaBtn.disabled = true;
+  const prev = els.refreshQuotaBtn.textContent;
+  els.refreshQuotaBtn.textContent = "刷新中...";
+  try {
+    const res = await callTool("collab_set_pipeline", {
+      action: "refresh_quota",
+      roomId: collabRoomId,
+      threadId: mode !== "collab" ? selectedThreadId : collabCodexThreadId,
+    });
+    if (res.telemetry) applyTelemetryData(res.telemetry);
+    if (!quiet) showTransientHint("✓ 已刷新三端额度", 2000);
+  } catch (err) {
+    if (!quiet) showTransientHint(`额度刷新失败: ${String(err)}`, 3500);
+  } finally {
+    els.refreshQuotaBtn.disabled = false;
+    els.refreshQuotaBtn.textContent = prev || "↻ 刷新";
+  }
+}
+
 function toggleTelemetryPopover(force?: boolean): void {
   const isHidden = els.telemetryPopover.classList.contains("hidden");
   const nextOpen = force !== undefined ? force : isHidden;
@@ -1743,6 +1879,9 @@ function toggleTelemetryPopover(force?: boolean): void {
   els.teleToggleBtn.classList.toggle("active", nextOpen);
   if (nextOpen) {
     renderTelemetry();
+    if (!telemetryData?.agQuota) {
+      void refreshAllQuotas(true);
+    }
   }
 }
 
@@ -6050,6 +6189,15 @@ els.teleToggleBtn.onclick = (ev) => {
   toggleTabAddPopover(false);
   toggleTelemetryPopover();
 };
+els.teleQuotaWrap.onclick = (ev) => {
+  ev.stopPropagation();
+  toggleTabAddPopover(false);
+  toggleTelemetryPopover();
+};
+els.refreshQuotaBtn.onclick = (ev) => {
+  ev.stopPropagation();
+  void refreshAllQuotas(false);
+};
 els.telemetryPopover.onclick = (ev) => {
   ev.stopPropagation();
 };
@@ -6075,7 +6223,8 @@ document.addEventListener("click", (ev) => {
     !els.telemetryPopover.classList.contains("hidden") &&
     target &&
     !els.telemetryPopover.contains(target) &&
-    !els.teleToggleBtn.contains(target)
+    !els.teleToggleBtn.contains(target) &&
+    !els.teleQuotaWrap.contains(target)
   ) {
     toggleTelemetryPopover(false);
   }
@@ -6382,7 +6531,7 @@ els.forceReloadBtn.onclick = async () => {
     if (getEffectiveSplitCount() >= 2) {
       await pollSecondarySplitRooms();
     }
-    showTransientHint("✓ 已完整重载多端协同台 v2.4.1", 2500);
+    showTransientHint("✓ 已完整重载多端协同台 v2.4.2", 2500);
   } catch (err) {
     showTransientHint(`重载失败: ${String(err)}`, 4000);
   } finally {

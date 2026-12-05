@@ -48,6 +48,125 @@ FALLBACK_AG_MODELS: list[dict[str, Any]] = [
 _MODELS_LOCK = threading.Lock()
 _CACHED_AG_MODELS: list[dict[str, Any]] | None = None
 
+_QUOTA_LOCK = threading.Lock()
+_CACHED_AG_QUOTA: dict[str, Any] | None = None
+_AG_QUOTA_FETCHED_MONO = 0.0
+_AG_QUOTA_IN_FLIGHT = False
+_AG_QUOTA_TTL_SEC = 300.0
+
+
+def _parse_iso_epoch(raw: str | None) -> int:
+    if not raw or not isinstance(raw, str):
+        return 0
+    try:
+        from datetime import datetime
+        s = raw.strip()
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        ts = int(datetime.fromisoformat(s).timestamp())
+        return ts if ts > 86400 else 0
+    except Exception:
+        return 0
+
+
+def _parse_agy_usage_payload(payload: dict[str, Any]) -> dict[str, Any] | None:
+    cmd = payload.get("command") if isinstance(payload.get("command"), dict) else {}
+    data = cmd.get("data") if isinstance(cmd.get("data"), dict) else {}
+    groups = data.get("groups") if isinstance(data.get("groups"), list) else []
+    if not groups:
+        return None
+    out: dict[str, Any] = {"updatedAtMs": now_ms()}
+    for grp in groups:
+        if not isinstance(grp, dict):
+            continue
+        gname = str(grp.get("name") or "").lower()
+        buckets = grp.get("buckets") if isinstance(grp.get("buckets"), list) else []
+        target_key = "gemini" if "gemini" in gname else "thirdParty"
+        entry: dict[str, Any] = {"label": str(grp.get("name") or target_key)}
+        for b in buckets:
+            if not isinstance(b, dict):
+                continue
+            win = str(b.get("window") or b.get("id") or "").lower()
+            frac = b.get("remaining_fraction")
+            if frac is None:
+                continue
+            try:
+                pct = round(max(0.0, min(100.0, float(frac) * 100.0)), 1)
+            except (ValueError, TypeError):
+                continue
+            reset_ts = _parse_iso_epoch(b.get("reset_time"))
+            if "week" in win or "7d" in win:
+                entry["weeklyRemainingPct"] = pct
+                entry["weeklyResetsAt"] = reset_ts
+            else:
+                entry["fiveHourRemainingPct"] = pct
+                entry["fiveHourResetsAt"] = reset_ts
+        if len(entry) > 1:
+            out[target_key] = entry
+    return out if ("gemini" in out or "thirdParty" in out) else None
+
+
+def _fetch_agy_quota_sync() -> dict[str, Any] | None:
+    try:
+        binary = resolve_agy_binary()
+        kwargs: dict[str, Any] = {
+            "capture_output": True,
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+            "timeout": 12,
+        }
+        if os.name == "nt":
+            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        res = subprocess.run(
+            [binary, "--settings", json.dumps({"modelProvider": None}), "usage", "--json"],
+            **kwargs,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            parsed = json.loads(res.stdout.strip())
+            if isinstance(parsed, dict):
+                return _parse_agy_usage_payload(parsed)
+    except Exception as exc:
+        _log(f"fetch agy quota failed: {exc}")
+    return None
+
+
+def get_agy_quota_cached(force_refresh: bool = False, wait_sec: float = 0.0) -> dict[str, Any] | None:
+    """Return cached Antigravity quota (5-min TTL) without blocking fast polling unless wait_sec > 0."""
+    global _CACHED_AG_QUOTA, _AG_QUOTA_FETCHED_MONO, _AG_QUOTA_IN_FLIGHT
+    now_m = time.monotonic()
+    need_fetch = False
+    with _QUOTA_LOCK:
+        stale = (now_m - _AG_QUOTA_FETCHED_MONO) >= _AG_QUOTA_TTL_SEC or _CACHED_AG_QUOTA is None
+        if (force_refresh or stale) and not _AG_QUOTA_IN_FLIGHT:
+            _AG_QUOTA_IN_FLIGHT = True
+            need_fetch = True
+        cached_snap = dict(_CACHED_AG_QUOTA) if _CACHED_AG_QUOTA is not None else None
+
+    if need_fetch:
+        done_ev = threading.Event()
+
+        def _worker() -> None:
+            global _CACHED_AG_QUOTA, _AG_QUOTA_FETCHED_MONO, _AG_QUOTA_IN_FLIGHT
+            try:
+                fresh = _fetch_agy_quota_sync()
+                with _QUOTA_LOCK:
+                    if fresh is not None:
+                        _CACHED_AG_QUOTA = fresh
+                    _AG_QUOTA_FETCHED_MONO = time.monotonic()
+            finally:
+                with _QUOTA_LOCK:
+                    _AG_QUOTA_IN_FLIGHT = False
+                done_ev.set()
+
+        threading.Thread(target=_worker, daemon=True, name="agy-quota-refresh").start()
+        if wait_sec > 0:
+            done_ev.wait(timeout=wait_sec)
+            with _QUOTA_LOCK:
+                return dict(_CACHED_AG_QUOTA) if _CACHED_AG_QUOTA is not None else None
+
+    return cached_snap
+
 
 def _log(msg: str) -> None:
     sys.stderr.write(f"[agy-bridge] {msg}\n")

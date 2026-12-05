@@ -3574,6 +3574,19 @@ def dispatch_tool(bridge: AppServerBridge, name: str, args: dict[str, Any]) -> A
                 "threadPermissions": bridge.get_thread_permissions(tid, updated),
             }
 
+        if action == "refresh_quota":
+            try:
+                import agy_bridge
+                agy_bridge.get_agy_quota_cached(force_refresh=True, wait_sec=8.0)
+            except Exception as exc:
+                log_err(f"refresh_quota failed: {exc}")
+            room_cur = bridge.hub.get_or_create_room(room_id)
+            tid_cur = str(args.get("threadId") or room_cur.get("codexThreadId") or bridge.get_last_active_thread_id() or "").strip()
+            return {
+                "ok": True,
+                "telemetry": bridge.get_telemetry_summary(tid_cur, room_id, room_cur),
+            }
+
         if action == "set_tab_open":
             tab_open = bool(args.get("tabOpen", True))
             rooms_list = bridge.hub.set_room_tab_open(room_id, tab_open)
@@ -3810,7 +3823,7 @@ class McpStdioServer:
                         "tools": {"listChanged": False},
                         "resources": {"subscribe": False, "listChanged": False},
                     },
-                    "serverInfo": {"name": "codex-app-bridge", "version": "2.4.1"},
+                    "serverInfo": {"name": "codex-app-bridge", "version": "2.4.2"},
                 },
             )
             return

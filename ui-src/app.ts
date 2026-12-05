@@ -62,6 +62,20 @@ interface TelemetrySummary {
     planType?: string;
     creditsBalance?: number | null;
   } | null;
+  claudeQuota?: {
+    status?: string;
+    rateLimitType?: string;
+    usedPct?: number;
+    remainingPct?: number;
+    resetsAt?: number;
+    fiveHourUsedPct?: number;
+    fiveHourRemainingPct?: number;
+    fiveHourResetsAt?: number;
+    sevenDayUsedPct?: number;
+    sevenDayRemainingPct?: number;
+    sevenDayResetsAt?: number;
+    updatedAtMs?: number;
+  } | null;
   byModelSession: ModelStatItem[];
   byModelMonth: ModelStatItem[];
   liveTurn?: TurnUsage | null;
@@ -290,7 +304,7 @@ const EFFORT_LABELS: Record<string, string> = {
   none: "none · 关闭",
 };
 
-const app = new App({ name: "多端协同台", version: "2.4.0" }, {});
+const app = new App({ name: "多端协同台", version: "2.4.1" }, {});
 
 const els = {
   appShell: document.querySelector(".app-shell") as HTMLElement,
@@ -323,6 +337,9 @@ const els = {
   popQuotaRow: document.getElementById("popQuotaRow") as HTMLElement,
   popQuotaLabel: document.getElementById("popQuotaLabel") as HTMLElement,
   popQuotaVal: document.getElementById("popQuotaVal") as HTMLElement,
+  popClaudeQuotaRow: document.getElementById("popClaudeQuotaRow") as HTMLElement,
+  popClaudeQuotaLabel: document.getElementById("popClaudeQuotaLabel") as HTMLElement,
+  popClaudeQuotaVal: document.getElementById("popClaudeQuotaVal") as HTMLElement,
   popTotalExact: document.getElementById("popTotalExact") as HTMLElement,
   popCacheHit: document.getElementById("popCacheHit") as HTMLElement,
   popUncachedIn: document.getElementById("popUncachedIn") as HTMLElement,
@@ -960,33 +977,65 @@ function effectiveCodexTooltip(): string {
 }
 
 function syncClaudeSelectOptions(): void {
-  const mDef = els.claudeModelSelect.options[0];
-  if (mDef) {
-    mDef.textContent = claudeHealth.activeModel
-      ? `跟随窗口当前 (${claudeHealth.activeModel})`
-      : "跟随窗口当前";
+  const isCli = claudeEngine === "cli";
+  const modelOptions: Array<[string, string]> = isCli
+    ? [
+        ["", "默认 (跟随 CLI 配置)"],
+        ["sonnet", "Claude Sonnet (最新)"],
+        ["opus", "Claude Opus (最新)"],
+        ["haiku", "Claude Haiku (最新)"],
+      ]
+    : [
+        [
+          "",
+          claudeHealth.activeModel ? `跟随窗口当前 (${claudeHealth.activeModel})` : "跟随窗口当前",
+        ],
+        ["Sonnet 5.5", "Claude Sonnet 5.5"],
+        ["Opus 5.5", "Claude Opus 5.5"],
+        ["Haiku 4.5", "Claude Haiku 4.5"],
+      ];
+  els.claudeModelSelect.innerHTML = "";
+  for (const [val, label] of modelOptions) {
+    const opt = document.createElement("option");
+    opt.value = val;
+    opt.textContent = label;
+    els.claudeModelSelect.appendChild(opt);
   }
-  if (
-    claudeModel &&
-    !Array.from(els.claudeModelSelect.options).some((o) => o.value === claudeModel)
-  ) {
+  if (claudeModel && !modelOptions.some(([v]) => v === claudeModel)) {
     const opt = document.createElement("option");
     opt.value = claudeModel;
-    opt.textContent = `Claude ${claudeModel}`;
+    opt.textContent = claudeModel.toLowerCase().startsWith("claude") ? claudeModel : `Claude ${claudeModel}`;
     els.claudeModelSelect.appendChild(opt);
   }
   els.claudeModelSelect.value = claudeModel;
 
-  const eDef = els.claudeEffortSelect.options[0];
-  if (eDef) {
-    eDef.textContent = claudeHealth.activeEffort
-      ? `跟随窗口当前 (${claudeHealth.activeEffort})`
-      : "跟随窗口当前";
+  const effortOptions: Array<[string, string]> = isCli
+    ? [
+        ["", "默认 (跟随 CLI 配置)"],
+        ["low", "low · 轻量"],
+        ["medium", "medium · 均衡"],
+        ["high", "high · 深度"],
+        ["xhigh", "xhigh · 超高"],
+        ["max", "max · 极限"],
+      ]
+    : [
+        [
+          "",
+          claudeHealth.activeEffort ? `跟随窗口当前 (${claudeHealth.activeEffort})` : "跟随窗口当前",
+        ],
+        ["Off", "Off · 关闭"],
+        ["Low", "Low · 轻量"],
+        ["Medium", "Medium · 均衡"],
+        ["High", "High · 深度"],
+      ];
+  els.claudeEffortSelect.innerHTML = "";
+  for (const [val, label] of effortOptions) {
+    const opt = document.createElement("option");
+    opt.value = val;
+    opt.textContent = label;
+    els.claudeEffortSelect.appendChild(opt);
   }
-  if (
-    claudeEffort &&
-    !Array.from(els.claudeEffortSelect.options).some((o) => o.value === claudeEffort)
-  ) {
+  if (claudeEffort && !effortOptions.some(([v]) => v === claudeEffort)) {
     const opt = document.createElement("option");
     opt.value = claudeEffort;
     opt.textContent = claudeEffort;
@@ -1144,9 +1193,19 @@ function syncSettingsControls(): void {
         ? "仅只读规划（CLI）：使用 --permission-mode plan，只分析代码并输出计划，不修改文件。"
         : "仅只读规划（Desktop）：仅允许读取文件与提交方案，写文件与跑命令工具将被安全拦截。";
   els.claudeModelHint.textContent = isClaudeCli
-    ? "CLI 模式下将通过 --model 参数传递给隔离后台 claude.exe 进程。"
+    ? "CLI 模式下将通过 --model 与 --effort 参数传递给隔离后台 claude.exe 进程。"
     : "切换时通过安全 UIA 自动同步到已打开的 Claude 窗口。";
-  els.targetClaudeBtn.textContent = claudePermMode === "full_access" ? "Claude · 执行" : "Claude · 规划";
+  els.targetClaudeBtn.textContent =
+    claudePermMode === "full_access" || agExecutor === "claude" ? "Claude · 执行" : "Claude · 规划";
+  if (agExecutor === "claude") {
+    const engLabel = isClaudeCli ? "Claude Code CLI (隔离后台)" : "Claude Desktop (App)";
+    const permLabel = claudePermMode === "full_access" ? "全权限执行" : "仅只读规划（如需改代码请在上方切换为全权限）";
+    els.agExecHint.textContent = `当前下游：${engLabel} · ${permLabel}；执行完成后自动唤醒 @Antigravity 验收。`;
+  } else if (agExecutor === "auto") {
+    els.agExecHint.textContent = "三端自由编排：Antigravity 可按任务性质自动分派给 Claude 或 Codex，完成后均自动回 @ 验收。";
+  } else {
+    els.agExecHint.textContent = "决定 Antigravity 派发任务时的默认下游执行端；Claude 执行完成后同样会自动唤醒 @Antigravity 验收。";
+  }
 
   // Context-aware visibility & smart folding by default target & engine
   els.collabChannelField.classList.toggle("hidden", !isCollab);
@@ -1162,7 +1221,7 @@ function syncSettingsControls(): void {
   els.agEffortField.classList.toggle("hidden", !showAgCliOpts);
   els.agModelDivider.classList.toggle("hidden", !showAgCliOpts);
   els.claudeModelField.classList.toggle("hidden", !showClaudeControls);
-  els.claudeEffortField.classList.toggle("hidden", !showClaudeControls || isClaudeCli);
+  els.claudeEffortField.classList.toggle("hidden", !showClaudeControls);
   els.claudeModelDivider.classList.toggle("hidden", !showClaudeControls);
   els.claudeWakeField.classList.toggle("hidden", !showClaudeControls || isClaudeCli);
   els.claudeFoldedHint.classList.toggle("hidden", !(isCollab && collabTarget === "codex"));
@@ -1576,6 +1635,31 @@ function renderTelemetry(): void {
     els.popQuotaRow.classList.add("hidden");
   }
 
+  const cq = telemetryData?.claudeQuota;
+  if (cq && (typeof cq.fiveHourRemainingPct === "number" || typeof cq.remainingPct === "number")) {
+    const rem5 = typeof cq.fiveHourRemainingPct === "number" ? cq.fiveHourRemainingPct : cq.remainingPct!;
+    const rem7 = typeof cq.sevenDayRemainingPct === "number" ? cq.sevenDayRemainingPct : null;
+    const resetSec = cq.fiveHourResetsAt || cq.resetsAt || 0;
+    const resetTxt = resetSec > 0 ? ` · 重置: ${formatFullDateTime(resetSec * 1000)}` : "";
+    els.popClaudeQuotaRow.classList.remove("hidden");
+    els.popClaudeQuotaLabel.textContent = "Claude 剩余额度 (5h)";
+    els.popClaudeQuotaVal.textContent =
+      rem7 !== null ? `${rem5.toFixed(1)}% · 7天剩 ${rem7.toFixed(1)}%` : `${rem5.toFixed(1)}%`;
+    els.popClaudeQuotaVal.classList.toggle("low", rem5 < 20 || (rem7 !== null && rem7 < 20));
+    els.popClaudeQuotaRow.title = `Claude 订阅限额（来自 CLI 实时回传）· 5小时剩余 ${rem5.toFixed(1)}%${rem7 !== null ? ` · 7天剩余 ${rem7.toFixed(1)}%` : ""}${resetTxt}`;
+  } else if (mode === "collab" && (claudeEngine === "cli" || collabTarget === "claude" || agExecutor === "claude")) {
+    els.popClaudeQuotaRow.classList.remove("hidden");
+    els.popClaudeQuotaLabel.textContent = "Claude 剩余额度";
+    els.popClaudeQuotaVal.textContent = claudeEngine === "cli" ? "CLI 首轮后自动同步" : "桌面版不开放接口";
+    els.popClaudeQuotaVal.classList.remove("low");
+    els.popClaudeQuotaRow.title =
+      claudeEngine === "cli"
+        ? "Claude Code CLI 每次执行时会由 Anthropic 回传实时 5h/7d 限额事件，运行一轮后自动展示。"
+        : "Claude Desktop 桌面端不向本地暴露订阅剩余额度接口；切为「Claude Code CLI (隔离)」后可采集真实 Token 与限额。";
+  } else {
+    els.popClaudeQuotaRow.classList.add("hidden");
+  }
+
   els.popTotalExact.textContent = `${formatExactInt(s.totalTokens)} tok`;
   els.popCacheHit.textContent = `${(s.cacheHitPct ?? 0).toFixed(1)}%`;
   els.popUncachedIn.textContent = `${formatExactInt(s.uncachedInputTokens)} tok`;
@@ -1621,7 +1705,8 @@ function renderTelemetry(): void {
 
     const totEl = document.createElement("span");
     totEl.className = "model-stat-total";
-    totEl.textContent = `${isClaude ? "~" : ""}${formatCompactTokens(m.totalTokens)} tok`;
+    const isApproxClaude = isClaude && !m.cachedInputTokens && !m.model.toLowerCase().startsWith("claude-");
+    totEl.textContent = `${isApproxClaude ? "~" : ""}${formatCompactTokens(m.totalTokens)} tok`;
     totEl.title = `${formatExactInt(m.totalTokens)} tok`;
 
     top.appendChild(nameEl);
@@ -6297,7 +6382,7 @@ els.forceReloadBtn.onclick = async () => {
     if (getEffectiveSplitCount() >= 2) {
       await pollSecondarySplitRooms();
     }
-    showTransientHint("✓ 已完整重载多端协同台 v2.4.0", 2500);
+    showTransientHint("✓ 已完整重载多端协同台 v2.4.1", 2500);
   } catch (err) {
     showTransientHint(`重载失败: ${String(err)}`, 4000);
   } finally {
@@ -6472,8 +6557,20 @@ els.agExecCodexBtn.onclick = () => {
 
 els.agExecClaudeBtn.onclick = () => {
   agExecutor = "claude";
-  void saveRoomSettings({ agExecutor: "claude" }, true).then(() => {
-    showTransientHint("Antigravity 默认执行端已设为：Claude", 2200);
+  const patch: Record<string, unknown> = { agExecutor: "claude" };
+  let unlocked = false;
+  if (claudePermMode === "readonly_plan") {
+    claudePermMode = "full_access";
+    patch.claudePermMode = "full_access";
+    unlocked = true;
+  }
+  void saveRoomSettings(patch, true).then(() => {
+    showTransientHint(
+      unlocked
+        ? "Antigravity 默认执行端已设为 Claude，并已自动解锁「全权限执行」"
+        : "Antigravity 默认执行端已设为：Claude",
+      2800
+    );
   });
 };
 
@@ -6549,7 +6646,8 @@ els.maxRelayHopsSelect.onchange = () => {
 async function syncClaudeModelSetting(): Promise<void> {
   if (claudeEngine === "cli") {
     await saveRoomSettings({ claudeModel, claudeEffort }, true);
-    showTransientHint(claudeModel ? `Claude CLI 模型已设为 ${claudeModel}` : "Claude CLI 已设为默认模型", 2200);
+    const lbl = [claudeModel || "默认模型", claudeEffort].filter(Boolean).join(" · ");
+    showTransientHint(`Claude CLI 已设为 ${lbl}`, 2200);
     return;
   }
   els.claudeModelSelect.disabled = true;

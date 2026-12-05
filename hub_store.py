@@ -255,6 +255,7 @@ class HubStore:
             for col_name, col_def in (
                 ("claude_active_model", "TEXT NOT NULL DEFAULT ''"),
                 ("claude_active_effort", "TEXT NOT NULL DEFAULT ''"),
+                ("claude_quota_json", "TEXT NOT NULL DEFAULT ''"),
                 ("ui_bridge_alive_until_ms", "INTEGER NOT NULL DEFAULT 0"),
                 ("ui_bridge_pid", "INTEGER NOT NULL DEFAULT 0"),
             ):
@@ -870,6 +871,33 @@ class HubStore:
                 "activeEffort": str(row["claude_active_effort"]) if "claude_active_effort" in keys else "",
                 "updatedAtMs": int(row["updated_at_ms"]),
             }
+
+    def set_claude_quota(self, quota: dict[str, Any]) -> None:
+        if not isinstance(quota, dict) or not quota:
+            return
+        cur = self.get_claude_quota() or {}
+        merged = dict(cur)
+        merged.update(quota)
+        merged["updatedAtMs"] = now_ms()
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE runtime_state SET claude_quota_json = ? WHERE id = 1",
+                (json.dumps(merged, ensure_ascii=False),),
+            )
+
+    def get_claude_quota(self) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT claude_quota_json FROM runtime_state WHERE id = 1").fetchone()
+            if row is None:
+                return None
+            raw = str(row["claude_quota_json"] or "").strip()
+            if not raw:
+                return None
+            try:
+                parsed = json.loads(raw)
+                return parsed if isinstance(parsed, dict) else None
+            except Exception:
+                return None
 
     def record_token_ledger(
         self,

@@ -48,6 +48,61 @@ def _map_claude_cli_model(raw: str) -> str:
     return s
 
 
+def _map_claude_cli_effort(raw: str) -> str:
+    """Map UI effort level to valid Claude Code CLI --effort values (low/medium/high/xhigh/max)."""
+    low = (raw or "").strip().lower()
+    if low in ("low", "medium", "high", "xhigh", "max"):
+        return low
+    return ""
+
+
+def _parse_claude_rate_limit(rl: dict[str, Any]) -> dict[str, Any] | None:
+    """Parse Anthropic Claude Code CLI stream-json rate_limit_event into normalized quota info."""
+    if not isinstance(rl, dict):
+        return None
+    status = str(rl.get("status") or "").strip().lower()
+    rl_type = str(rl.get("rateLimitType") or rl.get("rate_limit_type") or "").strip().lower()
+    raw_util = rl.get("utilization")
+    if raw_util is None:
+        raw_util = rl.get("usedPercent")
+    if raw_util is None:
+        raw_util = rl.get("used_percent")
+    used_pct: float | None = None
+    if raw_util is not None:
+        try:
+            val = float(raw_util)
+            if 0.0 <= val <= 1.0:
+                val *= 100.0
+            used_pct = round(max(0.0, min(100.0, val)), 1)
+        except (ValueError, TypeError):
+            used_pct = None
+    resets_at = 0
+    raw_reset = rl.get("resetsAt") or rl.get("resets_at") or 0
+    try:
+        resets_at = int(float(raw_reset))
+    except (ValueError, TypeError):
+        resets_at = 0
+    if used_pct is None and not status and not resets_at:
+        return None
+    out: dict[str, Any] = {
+        "status": status or "allowed",
+        "rateLimitType": rl_type or "five_hour",
+        "resetsAt": resets_at,
+    }
+    if used_pct is not None:
+        out["usedPct"] = used_pct
+        out["remainingPct"] = round(max(0.0, 100.0 - used_pct), 1)
+        if "seven" in rl_type or "7d" in rl_type or "week" in rl_type:
+            out["sevenDayUsedPct"] = used_pct
+            out["sevenDayRemainingPct"] = round(max(0.0, 100.0 - used_pct), 1)
+            out["sevenDayResetsAt"] = resets_at
+        else:
+            out["fiveHourUsedPct"] = used_pct
+            out["fiveHourRemainingPct"] = round(max(0.0, 100.0 - used_pct), 1)
+            out["fiveHourResetsAt"] = resets_at
+    return out
+
+
 def _format_tool_step(name: str, inp: dict[str, Any]) -> tuple[str, str]:
     n = (name or "tool").strip()
     low = n.lower()
@@ -270,13 +325,14 @@ class ClaudeCliBridgeManager:
         session_id = str(room.get("claudeCliSessionId") or "").strip()
         perm_mode = str(room.get("claudePermMode") or "readonly_plan")
         model_arg = _map_claude_cli_model(str(room.get("claudeModel") or ""))
+        effort_arg = _map_claude_cli_effort(str(room.get("claudeEffort") or ""))
         cwd = str(room.get("cwd") or DEFAULT_CWD)
         if not Path(cwd).is_dir():
             cwd = DEFAULT_CWD
 
         try:
             ok, final_text, err_text, new_sid, usage_info = self._exec_once(
-                st, room_id, binary, prompt, task_id, session_id, perm_mode, model_arg, cwd
+                st, room_id, binary, prompt, task_id, session_id, perm_mode, model_arg, effort_arg, cwd
             )
             # Auto-recover once if a stale --resume session ID failed
             if not ok and session_id and not st.interrupted and any(
@@ -285,7 +341,7 @@ class ClaudeCliBridgeManager:
                 _log(f"Stale Claude CLI session {session_id[:8]} in {room_id}; retrying fresh session.")
                 self._hub.update_room(room_id, claudeCliSessionId="")
                 ok, final_text, err_text, new_sid, usage_info = self._exec_once(
-                    st, room_id, binary, prompt, task_id, "", perm_mode, model_arg, cwd
+                    st, room_id, binary, prompt, task_id, "", perm_mode, model_arg, effort_arg, cwd
                 )
 
             if st.interrupted:
@@ -396,6 +452,7 @@ class ClaudeCliBridgeManager:
         session_id: str,
         perm_mode: str,
         model_arg: str,
+        effort_arg: str,
         cwd: str,
     ) -> tuple[bool, str, str, str, dict[str, Any]]:
         cmd = [binary, "-p", prompt, "--output-format", "stream-json", "--verbose"]
@@ -403,6 +460,8 @@ class ClaudeCliBridgeManager:
             cmd += ["--resume", session_id]
         if model_arg:
             cmd += ["--model", model_arg]
+        if effort_arg:
+            cmd += ["--effort", effort_arg]
         if perm_mode == "full_access":
             cmd += ["--dangerously-skip-permissions"]
         else:
@@ -565,6 +624,15 @@ class ClaudeCliBridgeManager:
                                     "running": False,
                                 },
                             )
+                elif ev_type == "rate_limit_event":
+                    rl = ev.get("rate_limit_info") if isinstance(ev.get("rate_limit_info"), dict) else ev
+                    if isinstance(rl, dict):
+                        quota_patch = _parse_claude_rate_limit(rl)
+                        if quota_patch:
+                            try:
+                                self._hub.set_claude_quota(quota_patch)
+                            except Exception:
+                                pass
                 elif ev_type == "result":
                     if isinstance(ev.get("result"), str) and ev["result"].strip():
                         result_text = ev["result"].strip()

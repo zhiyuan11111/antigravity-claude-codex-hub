@@ -114,6 +114,10 @@
               <span id="popQuotaLabel" class="tele-row-k">Codex 剩余额度</span>
               <span id="popQuotaVal" class="tele-row-v tele-quota-val">--</span>
             </div>
+            <div id="popClaudeQuotaRow" class="tele-pop-row hidden">
+              <span id="popClaudeQuotaLabel" class="tele-row-k">Claude 剩余额度</span>
+              <span id="popClaudeQuotaVal" class="tele-row-v tele-quota-val">--</span>
+            </div>
             <div class="tele-pop-row">
               <span class="tele-row-k">缓存命中</span>
               <span id="popCacheHit" class="tele-row-v">0.0%</span>
@@ -468,8 +472,8 @@
             <div id="swarmRelayField" class="settings-field">
               <div class="settings-row-inline">
                 <div>
-                  <div class="settings-label">Codex 完成后自动 @AG 验收</div>
-                  <div class="settings-desc">开启后用户直发或桌面端 Codex 跑完也会自动唤醒总指挥</div>
+                  <div class="settings-label">执行端完成后自动 @AG 验收</div>
+                  <div class="settings-desc">开启后用户直发或桌面端 Codex / Claude 跑完也会自动唤醒总指挥</div>
                 </div>
                 <button id="autoMentionAgToggleBtn" class="pill-toggle" type="button">关闭</button>
               </div>
@@ -611,7 +615,7 @@
           </div>
         </div>
         <div class="settings-foot">
-          <span id="settingsVersionLabel" class="settings-ver">多端协同台 v2.4.0</span>
+          <span id="settingsVersionLabel" class="settings-ver">多端协同台 v2.4.1</span>
           <button id="forceReloadBtn" class="ghost-link-btn" type="button" title="强制重新拉取完整会话、消息与统计数据">↻ 强制重载数据</button>
         </div>
       </section>

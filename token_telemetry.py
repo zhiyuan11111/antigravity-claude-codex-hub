@@ -182,6 +182,86 @@ class TokenTelemetryCollector:
         self._turn_ctx_cache: dict[str, tuple[str, str]] = {}
         self._last_thread_rate: dict[str, float] = {}
         self._threads_cache: tuple[float, list[dict[str, Any]]] = (0.0, [])
+        self._claude_jsonl_cache: dict[str, tuple[int, int, list[dict[str, Any]]]] = {}
+
+    def _scan_claude_cli_jsonl(self, month_epoch: int, today_epoch: int, recorded_session_ids: set[str]) -> tuple[int, int, list[dict[str, Any]]]:
+        """Incrementally read local ~/.claude/projects/**/*.jsonl for CLI sessions not in hub ledger."""
+        projects_dir = Path.home() / ".claude" / "projects"
+        if not projects_dir.is_dir():
+            return 0, 0, []
+        month_add = 0
+        today_add = 0
+        extra_entries: list[dict[str, Any]] = []
+        try:
+            files = list(projects_dir.glob("*/*.jsonl"))
+        except OSError:
+            return 0, 0, []
+        for path in files[:200]:
+            if path.stem in recorded_session_ids:
+                continue
+            try:
+                st = path.stat()
+                if st.st_mtime < month_epoch:
+                    continue
+                mtime_ns, size = st.st_mtime_ns, st.st_size
+            except OSError:
+                continue
+            key = str(path)
+            with self._lock:
+                cached = self._claude_jsonl_cache.get(key)
+            if cached and cached[0] == mtime_ns and cached[1] == size:
+                recs = cached[2]
+            else:
+                recs = []
+                seen_msg_ids: set[str] = set()
+                try:
+                    with path.open("r", encoding="utf-8", errors="replace") as fh:
+                        for line in fh:
+                            if '"usage"' not in line or '"assistant"' not in line:
+                                continue
+                            try:
+                                obj = json.loads(line)
+                            except json.JSONDecodeError:
+                                continue
+                            if not isinstance(obj, dict) or obj.get("type") != "assistant":
+                                continue
+                            msg = obj.get("message") if isinstance(obj.get("message"), dict) else {}
+                            mid = str(msg.get("id") or "")
+                            if mid and mid in seen_msg_ids:
+                                continue
+                            u = msg.get("usage") if isinstance(msg.get("usage"), dict) else None
+                            if not u:
+                                continue
+                            if mid:
+                                seen_msg_ids.add(mid)
+                            inp = int(u.get("input_tokens") or 0)
+                            c_rd = int(u.get("cache_read_input_tokens") or 0)
+                            c_wr = int(u.get("cache_creation_input_tokens") or 0)
+                            out = int(u.get("output_tokens") or 0)
+                            gross_in = inp + c_rd + c_wr
+                            tot = gross_in + out
+                            if tot <= 0:
+                                continue
+                            ts_s = _parse_iso_ts_s(obj.get("timestamp")) or st.st_mtime
+                            recs.append({
+                                "ts": int(ts_s),
+                                "model": str(msg.get("model") or "Claude CLI"),
+                                "input_tokens": gross_in,
+                                "cached_input_tokens": c_rd,
+                                "output_tokens": out,
+                                "total_tokens": tot,
+                            })
+                except OSError:
+                    recs = []
+                with self._lock:
+                    self._claude_jsonl_cache[key] = (mtime_ns, size, recs)
+            for rec in recs:
+                if rec["ts"] >= month_epoch:
+                    month_add += rec["total_tokens"]
+                    if rec["ts"] >= today_epoch:
+                        today_add += rec["total_tokens"]
+                    extra_entries.append(rec)
+        return today_add, month_add, extra_entries
 
     def get_thread_permissions(self, thread_id: str) -> dict[str, str]:
         """Read approval_mode & sandbox_policy for a Codex thread from state_5.sqlite."""
@@ -1165,7 +1245,14 @@ class TokenTelemetryCollector:
 
         # Merge Claude & Antigravity ledger entries from hub.sqlite3
         latest_ledger_rate = 0.0
+        claude_quota_info: dict[str, Any] | None = None
+        recorded_cli_sessions: set[str] = set()
         try:
+            claude_quota_info = hub_store.get_claude_quota()
+            for rm in hub_store.list_rooms():
+                sid = str(rm.get("claudeCliSessionId") or "").strip()
+                if sid:
+                    recorded_cli_sessions.add(sid)
             room_ledger = hub_store.list_token_ledger(since_ms=0, room_id=room_id)
             for row in room_ledger:
                 u = {
@@ -1196,6 +1283,25 @@ class TokenTelemetryCollector:
                 if row["tsMs"] >= today_epoch * 1000:
                     today_total += u["total_tokens"]
                 _add_model_bucket(month_models, row["model"], row["provider"], u, row["tokPerSec"])
+
+            # Also include standalone Claude Code CLI sessions outside hub ledger
+            cli_t_add, cli_m_add, cli_extra = self._scan_claude_cli_jsonl(month_epoch, today_epoch, recorded_cli_sessions)
+            today_total += cli_t_add
+            month_total += cli_m_add
+            for rec in cli_extra:
+                _add_model_bucket(
+                    month_models,
+                    rec["model"],
+                    "claude",
+                    {
+                        "input_tokens": rec["input_tokens"],
+                        "cached_input_tokens": rec["cached_input_tokens"],
+                        "output_tokens": rec["output_tokens"],
+                        "reasoning_output_tokens": 0,
+                        "total_tokens": rec["total_tokens"],
+                    },
+                    0.0,
+                )
         except Exception:
             pass
 
@@ -1264,6 +1370,7 @@ class TokenTelemetryCollector:
             "todayTokens": today_total,
             "monthTokens": month_total,
             "quota": quota_info,
+            "claudeQuota": claude_quota_info,
             "byModelSession": _finalize_buckets(session_models),
             "byModelMonth": _finalize_buckets(month_models),
             "liveTurn": live_override or None,

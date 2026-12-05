@@ -1763,8 +1763,9 @@ body[data-theme="light"] .md-code-head {
   transform: translateX(-50%);
   bottom: calc(100% + 6px);
   width: min(360px, calc(100vw - 24px));
-  max-height: min(460px, 70vh);
+  max-height: min(460px, calc(100vh - 150px));
   overflow-y: auto;
+  overscroll-behavior: contain;
   z-index: 40;
   border-radius: 14px;
   border: 1px solid rgba(255, 255, 255, 0.1);

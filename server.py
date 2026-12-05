@@ -98,6 +98,17 @@ def read_codex_config_defaults() -> dict[str, str]:
         return empty
 
 
+def _to_sandbox_policy_obj(sandbox: str | None) -> dict[str, Any] | None:
+    s = str(sandbox or "").strip().lower()
+    if s in ("danger-full-access", "dangerfullaccess"):
+        return {"type": "dangerFullAccess"}
+    if s in ("workspace-write", "workspacewrite"):
+        return {"type": "workspaceWrite"}
+    if s in ("read-only", "readonly"):
+        return {"type": "readOnly"}
+    return None
+
+
 def resolve_codex_binary() -> str:
     """Locate the Codex CLI executable/shim safely."""
     env_bin = os.environ.get("CODEX_CLI_PATH")
@@ -838,6 +849,9 @@ class AppServerBridge:
                 turn_params["effort"] = room_info["codexEffort"]
             if room_info.get("codexApprovalPolicy"):
                 turn_params["approvalPolicy"] = room_info["codexApprovalPolicy"]
+            sb_obj = _to_sandbox_policy_obj(room_info.get("codexSandbox"))
+            if sb_obj is not None:
+                turn_params["sandboxPolicy"] = sb_obj
             turn_res = self.request("turn/start", turn_params)
             if isinstance(turn_res, dict) and isinstance(turn_res.get("turn"), dict):
                 turn_id = str(turn_res["turn"].get("id") or "")
@@ -1284,6 +1298,16 @@ class AppServerBridge:
 
         completed_task_payload: tuple[str, str, str] | None = None
         completed_turn_wake_payload: tuple[str, str, str | None, str, Any] | None = None
+        auto_approve_req_id: Any = None
+        if has_id and method in ("item/commandExecution/requestApproval", "item/fileChange/requestApproval"):
+            try:
+                rm_chk = self.hub.find_room_by_codex_thread(thread_id) if thread_id else None
+                if rm_chk is None:
+                    rm_chk = self.hub.get_or_create_room(DEFAULT_ROOM_ID)
+                if str(rm_chk.get("codexApprovalPolicy") or "").strip().lower() == "never":
+                    auto_approve_req_id = msg["id"]
+            except Exception:
+                pass
         with self._event_cond:
             self._seq += 1
             entry: dict[str, Any] = {
@@ -1298,7 +1322,7 @@ class AppServerBridge:
             if thread_id and method in ("thread/started", "turn/started", "item/started"):
                 self._last_active_thread_id = thread_id
                 self._last_activity_seq = self._seq
-            if has_id:
+            if has_id and auto_approve_req_id is None:
                 req_key = str(msg["id"])
                 entry["requestId"] = msg["id"]
                 self._pending_server_requests[req_key] = {
@@ -1404,6 +1428,12 @@ class AppServerBridge:
 
             self._events.append(entry)
             self._event_cond.notify_all()
+
+        if auto_approve_req_id is not None:
+            try:
+                self._write_json({"id": auto_approve_req_id, "result": {"decision": "accept"}})
+            except Exception as exc:
+                log_err(f"Auto-approve for {auto_approve_req_id} failed: {exc}")
 
         # Mirror completed Codex replies / tool steps into bound collaboration room.
         if method == "item/completed" and thread_id and isinstance(params, dict) and isinstance(params.get("item"), dict):
@@ -2737,6 +2767,9 @@ def dispatch_tool(bridge: AppServerBridge, name: str, args: dict[str, Any]) -> A
             params["effort"] = eff_effort
         if default_room.get("codexApprovalPolicy"):
             params["approvalPolicy"] = default_room["codexApprovalPolicy"]
+        sb_obj = _to_sandbox_policy_obj(default_room.get("codexSandbox"))
+        if sb_obj is not None:
+            params["sandboxPolicy"] = sb_obj
         turn_result = bridge.request("turn/start", params)
         turn_id = None
         if isinstance(turn_result, dict) and isinstance(turn_result.get("turn"), dict):
@@ -3381,6 +3414,19 @@ def dispatch_tool(bridge: AppServerBridge, name: str, args: dict[str, Any]) -> A
                 except Exception as exc:
                     resume_err = str(exc)
                     log_err(f"Live permission resume failed for {tid}: {exc}")
+                if approval.lower() == "never":
+                    with bridge._event_cond:
+                        to_auto = [
+                            req["requestId"]
+                            for req in list(bridge._pending_server_requests.values())
+                            if req.get("threadId") == tid
+                            and req.get("method") in ("item/commandExecution/requestApproval", "item/fileChange/requestApproval")
+                        ]
+                    for rid_pending in to_auto:
+                        try:
+                            bridge.respond_server_request(rid_pending, {"decision": "accept"})
+                        except Exception as exc:
+                            log_err(f"Flush auto-approve for {rid_pending} failed: {exc}")
             return {
                 "ok": not bool(resume_err),
                 "warning": resume_err,

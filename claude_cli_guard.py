@@ -75,13 +75,14 @@ def _check_tcp_listening(host: str, port: int, timeout: float = 0.8) -> bool:
         return False
 
 
-def _check_wfp_lock_installed() -> bool:
+def _check_wfp_lock_installed(claude_exe: str = "") -> bool:
     global _WFP_CACHE
     now = time.monotonic()
     if now - _WFP_CACHE[0] < 30.0:
         return _WFP_CACHE[1]
     helper_exe = Path(__file__).resolve().parent / "ClaudeCliWfpLock.exe"
     locked = False
+    live_checked = False
     if helper_exe.is_file():
         try:
             kwargs: dict[str, Any] = {
@@ -97,8 +98,22 @@ def _check_wfp_lock_installed() -> bool:
             if proc.returncode == 0 and proc.stdout.strip():
                 info = json.loads(proc.stdout.strip())
                 locked = bool(info.get("providerPresent") and int(info.get("filterCount") or 0) >= 4)
+                live_checked = True
         except Exception:
             locked = False
+    if not live_checked:
+        local_app = os.environ.get("LOCALAPPDATA", "")
+        if local_app:
+            state_path = Path(local_app) / "codex-app-bridge" / "claude_cli_wfp_state.json"
+            if state_path.is_file():
+                try:
+                    st = json.loads(state_path.read_text(encoding="utf-8-sig"))
+                    if bool(st.get("installed")) and int(st.get("filterCount") or 0) >= 4:
+                        rec_app = str(st.get("app") or "").strip().lower()
+                        cur_app = str(claude_exe or resolve_claude_cli_binary() or "").strip().lower()
+                        locked = (not rec_app) or (not cur_app) or (rec_app == cur_app)
+                except Exception:
+                    locked = False
     _WFP_CACHE = (now, locked)
     return locked
 

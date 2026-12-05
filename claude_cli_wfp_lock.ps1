@@ -293,6 +293,28 @@ if ($Action -in @("plan", "install")) {
     $exeArgs += @("--app", $ClaudeExe)
 }
 
+function Write-WfpStateReceipt([string]$Act, [string]$AppPath, [int]$Port) {
+    try {
+        $stateDir = Join-Path $env:LOCALAPPDATA "codex-app-bridge"
+        New-Item -ItemType Directory -Force -Path $stateDir | Out-Null
+        $stateFile = Join-Path $stateDir "claude_cli_wfp_state.json"
+        if ($Act -eq "install") {
+            @{
+                installed = $true
+                app = [System.IO.Path]::GetFullPath($AppPath)
+                gateway = "127.0.0.1:$Port/TCP"
+                filterCount = 4
+                updatedAt = (Get-Date).ToString("o")
+            } | ConvertTo-Json -Compress | Set-Content -Path $stateFile -Encoding UTF8
+        } elseif ($Act -eq "remove") {
+            @{
+                installed = $false
+                updatedAt = (Get-Date).ToString("o")
+            } | ConvertTo-Json -Compress | Set-Content -Path $stateFile -Encoding UTF8
+        }
+    } catch {}
+}
+
 if ($Action -in @("install", "remove")) {
     $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
     if (-not $isAdmin) {
@@ -300,10 +322,14 @@ if ($Action -in @("install", "remove")) {
         $argStr = ($exeArgs | ForEach-Object { if ($_ -match "\s") { "`"$_`"" } else { $_ } }) -join " "
         $p = Start-Process -FilePath $ExePath -ArgumentList $argStr -Verb RunAs -Wait -PassThru
         if ($p.ExitCode -ne 0) { throw "WFP $Action 失败（退出码 $($p.ExitCode)）" }
-        & $ExePath list --port $GatewayPort
-        exit $LASTEXITCODE
+        Write-WfpStateReceipt $Action $ClaudeExe $GatewayPort
+        exit 0
     }
 }
 
 & $ExePath @exeArgs
-exit $LASTEXITCODE
+$rc = $LASTEXITCODE
+if ($rc -eq 0 -and $Action -in @("install", "remove")) {
+    Write-WfpStateReceipt $Action $ClaudeExe $GatewayPort
+}
+exit $rc

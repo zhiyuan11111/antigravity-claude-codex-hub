@@ -78,6 +78,6 @@ $env:CLAUDE_CODE_DISABLE_AUTOUPDATER = "1"
 $env:BROWSER = "none"
 
 Write-Host ""
-Write-Host "提示：如果出现 OAuth 登录链接，请复制该链接到「Claude Brave / Edge 隐私环境」浏览器中完成登录授权。" -ForegroundColor Cyan
-Write-Host "正在启动隔离环境下的 Claude Code CLI ($ClaudeExe)..." -ForegroundColor Cyan
-& $ClaudeExe
+Write-Host "提示：下面将打印 Claude 订阅 OAuth 登录链接，请复制该链接到「Claude 隔离隐私浏览器」中完成登录授权。" -ForegroundColor Cyan
+Write-Host "正在隔离环境下发起登录 ($ClaudeExe auth login --claudeai)..." -ForegroundColor Cyan
+& $ClaudeExe auth login --claudeai

@@ -3601,40 +3601,130 @@ body[data-persona-style="anime"] .wx-row.right .wx-bubble {
 
 :root[data-theme="light"] body[data-persona-style="anime"] .app-shell,
 body[data-theme="light"][data-persona-style="anime"] .app-shell {
-  background: linear-gradient(180deg, #f3f5fc 0%, #eef1f8 100%);
+  background: linear-gradient(180deg, #f3f5fc 0%, #eaEEF9 100%);
 }
 
 :root[data-theme="light"] body[data-persona-style="anime"] .app-header,
 body[data-theme="light"][data-persona-style="anime"] .app-header {
+  background: rgba(255, 255, 255, 0.86);
+  border-bottom-color: rgba(15, 23, 42, 0.08);
+}
+
+:root[data-theme="light"] body[data-persona-style="anime"] .tab-strip,
+body[data-theme="light"][data-persona-style="anime"] .tab-strip {
+  background: rgba(250, 251, 255, 0.86);
+  border-bottom: 1px solid rgba(15, 23, 42, 0.08);
+}
+
+:root[data-theme="light"] body[data-persona-style="anime"] .room-tab.active,
+body[data-theme="light"][data-persona-style="anime"] .room-tab.active {
+  background: linear-gradient(135deg, rgba(124, 107, 255, 0.14), rgba(79, 110, 214, 0.1));
+  border-color: rgba(110, 96, 235, 0.36);
+  box-shadow: 0 1px 4px rgba(79, 70, 229, 0.08);
+}
+
+:root[data-theme="light"] body[data-persona-style="anime"] .wx-step-group,
+body[data-theme="light"][data-persona-style="anime"] .wx-step-group {
   background: rgba(255, 255, 255, 0.84);
+  border-color: rgba(15, 23, 42, 0.11);
+  box-shadow: 0 3px 12px rgba(15, 23, 42, 0.06), inset 0 1px 0 rgba(255, 255, 255, 0.8);
+}
+
+:root[data-theme="light"] body[data-persona-style="anime"] .wx-relay-notice,
+body[data-theme="light"][data-persona-style="anime"] .wx-relay-notice {
+  background: rgba(244, 240, 255, 0.9);
+  border-color: rgba(124, 107, 255, 0.3);
+  color: #4c35c4;
+}
+
+:root[data-theme="light"] body[data-persona-style="anime"] .wx-time-divider,
+body[data-theme="light"][data-persona-style="anime"] .wx-time-divider {
+  background: rgba(255, 255, 255, 0.86);
+  border-color: rgba(15, 23, 42, 0.1);
+  color: #475569;
+}
+
+:root[data-theme="light"] .wx-motif.antigravity,
+body[data-theme="light"] .wx-motif.antigravity {
+  color: #6348d8;
+  text-shadow: none;
+}
+
+:root[data-theme="light"] .wx-motif.claude,
+body[data-theme="light"] .wx-motif.claude {
+  color: #c85220;
+  text-shadow: none;
+}
+
+:root[data-theme="light"] .wx-motif.codex,
+body[data-theme="light"] .wx-motif.codex {
+  color: #3b56b8;
+  text-shadow: none;
+}
+
+:root[data-theme="light"] body[data-persona-style="anime"] .wx-model-badge.antigravity,
+body[data-theme="light"][data-persona-style="anime"] .wx-model-badge.antigravity {
+  background: rgba(124, 107, 255, 0.13);
+  color: #4f36c7;
+  border-color: rgba(124, 107, 255, 0.34);
+}
+
+:root[data-theme="light"] body[data-persona-style="anime"] .wx-model-badge.claude,
+body[data-theme="light"][data-persona-style="anime"] .wx-model-badge.claude {
+  background: rgba(232, 120, 70, 0.13);
+  color: #b5461b;
+  border-color: rgba(232, 120, 70, 0.34);
+}
+
+:root[data-theme="light"] body[data-persona-style="anime"] .wx-model-badge.codex,
+body[data-theme="light"][data-persona-style="anime"] .wx-model-badge.codex {
+  background: rgba(79, 110, 214, 0.12);
+  color: #2f49a6;
+  border-color: rgba(79, 110, 214, 0.3);
 }
 
 :root[data-theme="light"] body[data-persona-style="anime"] .composer-wrap,
 body[data-theme="light"][data-persona-style="anime"] .composer-wrap {
-  background: rgba(248, 250, 255, 0.88);
+  background: rgba(250, 251, 255, 0.9);
+  border-top-color: rgba(15, 23, 42, 0.08);
 }
 
 :root[data-theme="light"] body[data-persona-style="anime"] .composer-box,
 body[data-theme="light"][data-persona-style="anime"] .composer-box {
-  background: rgba(255, 255, 255, 0.9);
+  background: rgba(255, 255, 255, 0.94);
+  border-color: rgba(15, 23, 42, 0.13);
+  box-shadow: 0 4px 14px rgba(15, 23, 42, 0.06);
+}
+
+:root[data-theme="light"] body[data-persona-style="anime"] .wx-bubble,
+body[data-theme="light"][data-persona-style="anime"] .wx-bubble {
+  box-shadow: 0 4px 16px rgba(15, 23, 42, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.9);
 }
 
 :root[data-theme="light"] body[data-persona-style="anime"] .wx-bubble.antigravity,
 body[data-theme="light"][data-persona-style="anime"] .wx-bubble.antigravity {
-  background: linear-gradient(145deg, rgba(244, 240, 255, 0.88), rgba(250, 248, 255, 0.92));
-  border-color: rgba(124, 107, 255, 0.34);
+  background: linear-gradient(145deg, rgba(248, 245, 255, 0.86), rgba(255, 255, 255, 0.9));
+  border-color: rgba(124, 107, 255, 0.32);
 }
 
 :root[data-theme="light"] body[data-persona-style="anime"] .wx-bubble.claude,
 body[data-theme="light"][data-persona-style="anime"] .wx-bubble.claude {
-  background: linear-gradient(145deg, rgba(255, 244, 238, 0.9), rgba(255, 250, 246, 0.94));
-  border-color: rgba(232, 120, 70, 0.34);
+  background: linear-gradient(145deg, rgba(255, 247, 242, 0.88), rgba(255, 255, 255, 0.92));
+  border-color: rgba(232, 120, 70, 0.32);
 }
 
 :root[data-theme="light"] body[data-persona-style="anime"] .wx-bubble.codex,
 body[data-theme="light"][data-persona-style="anime"] .wx-bubble.codex {
-  background: linear-gradient(145deg, rgba(242, 246, 255, 0.9), rgba(249, 251, 255, 0.94));
-  border-color: rgba(110, 134, 212, 0.32);
+  background: linear-gradient(145deg, rgba(244, 248, 255, 0.88), rgba(255, 255, 255, 0.92));
+  border-color: rgba(96, 124, 212, 0.3);
+}
+
+:root[data-theme="light"] body[data-persona-style="anime"] .wx-row.right .wx-bubble,
+body[data-theme="light"][data-persona-style="anime"] .wx-row.right .wx-bubble {
+  background: linear-gradient(135deg, #3b63d9, #4f77e8);
+  border-color: rgba(59, 99, 217, 0.4);
+  color: #ffffff;
+  box-shadow: 0 4px 14px rgba(59, 99, 217, 0.22);
 }
 
 .wx-bubble-watermark {
@@ -3656,7 +3746,8 @@ body[data-theme="light"][data-persona-style="anime"] .wx-bubble.codex {
 
 :root[data-theme="light"] .wx-bubble-watermark,
 body[data-theme="light"] .wx-bubble-watermark {
-  opacity: 0.17;
+  opacity: 0.14;
+  filter: saturate(1.04);
 }
 
 .feed-stage {
@@ -3692,7 +3783,8 @@ body[data-theme="light"] .wx-bubble-watermark {
 :root[data-theme="light"] .persona-watermark::after,
 body[data-theme="light"] .persona-watermark::after {
   background:
-    radial-gradient(ellipse at 50% 34%, rgba(255, 255, 255, 0.3) 0%, rgba(244, 247, 255, 0.72) 86%);
+    radial-gradient(ellipse at 50% 34%, rgba(255, 255, 255, 0.12) 0%, rgba(242, 246, 255, 0.46) 88%),
+    linear-gradient(to bottom, rgba(250, 252, 255, 0.28) 0%, rgba(255, 255, 255, 0.05) 30%, rgba(244, 247, 255, 0.34) 100%);
 }
 
 .persona-watermark img {
@@ -3712,12 +3804,13 @@ body[data-theme="light"] .persona-watermark::after {
 
 :root[data-theme="light"] .persona-watermark img,
 body[data-theme="light"] .persona-watermark img {
-  opacity: 0.32;
+  opacity: 0.42;
+  filter: saturate(1.06);
 }
 
 :root[data-theme="light"] .persona-watermark.is-empty img,
 body[data-theme="light"] .persona-watermark.is-empty img {
-  opacity: 0.46;
+  opacity: 0.6;
 }
 
 /* Empty-state Persona Welcome Roster */

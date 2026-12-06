@@ -10,6 +10,9 @@
   </head>
   <body>
     <div class="app-shell">
+      <div id="personaWatermark" class="persona-watermark hidden" aria-hidden="true">
+        <img id="personaWatermarkImg" alt="" />
+      </div>
       <header class="app-header">
         <div class="brand">
           <span class="brand-icon" aria-hidden="true">
@@ -101,9 +104,6 @@
       <div id="approvalsArea" class="approvals-area empty"></div>
 
       <div id="feedStage" class="feed-stage">
-        <div id="personaWatermark" class="persona-watermark hidden" aria-hidden="true">
-          <img id="personaWatermarkImg" alt="" />
-        </div>
         <main id="feed" class="feed">
           <div class="empty-state">输入需求即可开始协作，点右上角「设置」管理频道与模型。</div>
         </main>
@@ -743,7 +743,7 @@
           </div>
         </div>
         <div class="settings-foot">
-          <span id="settingsVersionLabel" class="settings-ver">多端协同台 v2.7.3</span>
+          <span id="settingsVersionLabel" class="settings-ver">多端协同台 v2.7.4</span>
           <button id="forceReloadBtn" class="ghost-link-btn" type="button" title="强制重新拉取完整会话、消息与统计数据">↻ 强制重载数据</button>
         </div>
       </section>

@@ -2364,6 +2364,7 @@ TOOLS: list[dict[str, Any]] = [
                         "interrupt_ag",
                         "resume_relay",
                         "ack_ide_wake",
+                        "detect_ide_delivery",
                         "open_ide_conv_as_room",
                         "new_ide_conversation",
                         "set_tab_open",
@@ -2378,6 +2379,8 @@ TOOLS: list[dict[str, Any]] = [
                 "roomName": {"type": "string"},
                 "threadId": {"type": "string"},
                 "wakeId": {"type": "string"},
+                "sentText": {"type": "string"},
+                "sinceMs": {"type": "integer"},
                 "ideConversationId": {"type": "string"},
                 "tabOpen": {"type": "boolean"},
                 "autoMentionAgOnCodexDone": {"type": "boolean"},
@@ -3428,6 +3431,15 @@ def dispatch_tool(bridge: AppServerBridge, name: str, args: dict[str, Any]) -> A
                 "ack": ack_res,
                 "pendingIdeWakes": bridge.hub.list_pending_ide_wakes(),
                 "roomStatuses": bridge.get_rooms_live_status(),
+            }
+
+        if action == "detect_ide_delivery":
+            sent_text = str(args.get("sentText") or "").strip()
+            since_ms = int(args.get("sinceMs") or 0)
+            det = bridge.ide.detect_recent_user_input(sent_text, since_ms=since_ms, wait_sec=2.8)
+            return {
+                "ok": True,
+                **det,
             }
 
         if action == "new_ide_conversation":

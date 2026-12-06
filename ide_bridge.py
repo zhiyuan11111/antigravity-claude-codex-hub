@@ -368,3 +368,78 @@ class IdeConversationBridge:
         with self._lock:
             self._list_cache = (0.0, [])
         return {"ok": True, "conversationId": cid, "conversation": conv}
+
+    def detect_recent_user_input(
+        self,
+        text_snippet: str,
+        since_ms: int = 0,
+        wait_sec: float = 2.8,
+    ) -> dict[str, Any]:
+        """Ground-truth detection: find which IDE conversation actually received a recent `app.sendMessage` text."""
+        needle = " ".join((text_snippet or "").split())[:96].strip()
+        if not needle or not self._brain_root.is_dir():
+            return {"matched": False, "conversationId": "", "title": ""}
+        cutoff_ms = (int(since_ms) - 8000) if since_ms > 0 else (int(time.time() * 1000) - 20000)
+        deadline = time.monotonic() + max(0.0, min(float(wait_sec), 5.0))
+
+        while True:
+            candidates: list[tuple[float, str, Path]] = []
+            try:
+                for entry in self._brain_root.iterdir():
+                    if not entry.is_dir() or not _UUID_RE.match(entry.name):
+                        continue
+                    tp = entry / ".system_generated" / "logs" / "transcript.jsonl"
+                    if not tp.is_file():
+                        continue
+                    try:
+                        mt = tp.stat().st_mtime
+                        if int(mt * 1000) >= cutoff_ms:
+                            candidates.append((mt, entry.name, tp))
+                    except OSError:
+                        continue
+            except OSError:
+                pass
+
+            candidates.sort(key=lambda x: x[0], reverse=True)
+            for _, cid, tp in candidates[:8]:
+                try:
+                    size = tp.stat().st_size
+                    with tp.open("rb") as fh:
+                        if size > 262144:
+                            fh.seek(size - 262144)
+                            fh.readline()
+                        raw = fh.read().decode("utf-8", errors="replace")
+                    for line in reversed(raw.splitlines()):
+                        if '"USER_INPUT"' not in line:
+                            continue
+                        try:
+                            obj = json.loads(line)
+                        except json.JSONDecodeError:
+                            continue
+                        if obj.get("type") != "USER_INPUT":
+                            continue
+                        ts_ms = _parse_iso_ms(obj.get("created_at"))
+                        if ts_ms > 0 and ts_ms < cutoff_ms:
+                            continue
+                        clean = _extract_clean_user_text(str(obj.get("content") or ""))
+                        norm_clean = " ".join(clean.split())
+                        if not norm_clean:
+                            continue
+                        if needle in norm_clean or (len(needle) >= 24 and norm_clean.startswith(needle[:24])):
+                            convs = self.list_conversations(limit=30)
+                            found = next((c for c in convs if c["conversationId"] == cid), None)
+                            title = (found.get("title") if found else "") or self._guess_disk_title(cid, tp)
+                            return {
+                                "matched": True,
+                                "conversationId": cid,
+                                "title": title,
+                                "tsMs": ts_ms,
+                            }
+                except OSError:
+                    continue
+
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.25)
+
+        return {"matched": False, "conversationId": "", "title": ""}

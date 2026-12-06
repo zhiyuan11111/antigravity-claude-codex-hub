@@ -522,7 +522,8 @@ let agOrchestrateMode: "auto_orchestrate" | "confirm_before_dispatch" = "auto_or
 let agPermMode: "readonly_commander" | "full_access" = "readonly_commander";
 let ideConversations: IdeConversationSummary[] = [];
 let hostIdeConvId = "";
-let lastConfirmedHostIdeConvId = "";
+let verifiedOwnerIdeConvId = "";
+let verifiedOwnerIdeTitle = "";
 let ideItems: FeedItem[] = [];
 let pendingIdeWakes: PendingIdeWake[] = [];
 let deliveredIdeWakeIds = new Set<string>();
@@ -2932,38 +2933,89 @@ function parseIdeMessages(raw: unknown): FeedItem[] {
   return out;
 }
 
+function getVerifiedOwnerIdeConvId(): string {
+  return (verifiedOwnerIdeConvId || hostIdeConvId || "").trim();
+}
+
+function getIdeConvTitle(cid: string): string {
+  const clean = (cid || "").trim();
+  if (!clean) return "";
+  if (clean === verifiedOwnerIdeConvId && verifiedOwnerIdeTitle) {
+    return verifiedOwnerIdeTitle;
+  }
+  const found = ideConversations.find((c) => c.conversationId === clean);
+  return found?.title || `IDE ${clean.slice(0, 8)}`;
+}
+
+async function verifyOwnerIdeConvAfterDelivery(
+  sentText: string,
+  sinceMs: number,
+  expectedTargetCid = ""
+): Promise<void> {
+  const snippet = (sentText || "").trim().slice(0, 140);
+  if (!snippet) return;
+  try {
+    const det = await callTool("collab_set_pipeline", {
+      action: "detect_ide_delivery",
+      roomId: collabRoomId,
+      sentText: snippet,
+      sinceMs,
+    });
+    if (det && det.matched === true && typeof det.conversationId === "string" && det.conversationId.trim()) {
+      const actualCid = det.conversationId.trim();
+      const actualTitle = String(det.title || "").trim() || getIdeConvTitle(actualCid);
+      verifiedOwnerIdeConvId = actualCid;
+      verifiedOwnerIdeTitle = actualTitle;
+      const exp = (expectedTargetCid || "").trim();
+      if (exp && actualCid !== exp) {
+        showTransientHint(
+          `⚠ 检测到串台：消息实际落入「${actualTitle} (${actualCid.slice(0, 8)})」，已永久锁定本侧栏归属，后续将严格拦截非本对话唤醒`,
+          6500
+        );
+      } else {
+        showTransientHint(
+          `🔗 已核验本侧栏归属「${actualTitle}」，后续仅自动直达该对话`,
+          3000
+        );
+      }
+      renderApprovals();
+      processPendingIdeWakes();
+    }
+  } catch {
+    // Best-effort verification; remain fail-closed if backend is older or busy
+  }
+}
+
 function isSafeToAutoDeliverIdeWake(w: PendingIdeWake): boolean {
   if (!hostCanSendMessage) return false;
-  if (w.roomId !== collabRoomId) return false;
   const targetCid = (w.ideConversationId || "").trim();
-  if (hostIdeConvId) {
-    return !targetCid || targetCid === hostIdeConvId;
-  }
-  if (!targetCid) return true;
-  if (lastConfirmedHostIdeConvId && targetCid === lastConfirmedHostIdeConvId) {
-    return true;
-  }
-  // If only one distinct IDE conversation is bound across open IDE tabs, auto-delivery is unambiguous.
-  const distinctIdeConvs = new Set(
-    getOpenRooms()
-      .filter((r) => (r.agEngine || "ide_chat") !== "agy_cli" && r.agIdeConversationId)
-      .map((r) => String(r.agIdeConversationId || "").trim())
-      .filter(Boolean)
-  );
-  return distinctIdeConvs.size <= 1;
+  if (!targetCid) return false;
+  // STRICT FAIL-CLOSED: Only auto-deliver when THIS iframe's owning IDE conversation
+  // has been ground-truth verified (via host env or transcript delivery proof) to match targetCid.
+  const ownerCid = getVerifiedOwnerIdeConvId();
+  if (!ownerCid) return false;
+  return ownerCid === targetCid;
 }
 
 async function deliverIdeWakeViaHost(w: PendingIdeWake, manual = false): Promise<void> {
   if (!w.id || deliveredIdeWakeIds.has(w.id)) return;
+  const targetCid = (w.ideConversationId || "").trim();
+  const ownerCid = getVerifiedOwnerIdeConvId();
+  if (ownerCid && targetCid && ownerCid !== targetCid) {
+    showTransientHint(
+      `🔒 防串台拦截：本侧栏归属「${getIdeConvTitle(ownerCid)}」，不能发送「${getIdeConvTitle(targetCid)}」的唤醒`,
+      4800
+    );
+    renderApprovals();
+    return;
+  }
   deliveredIdeWakeIds.add(w.id);
+  const sentAtMs = Date.now();
   try {
     await app.sendMessage({
       role: "user",
       content: [{ type: "text", text: w.prompt }],
     });
-    if (w.ideConversationId) {
-      lastConfirmedHostIdeConvId = w.ideConversationId;
-    }
     const ackRes = await callTool("collab_set_pipeline", {
       action: "ack_ide_wake",
       roomId: w.roomId || collabRoomId,
@@ -2983,6 +3035,9 @@ async function deliverIdeWakeViaHost(w: PendingIdeWake, manual = false): Promise
       manual ? `✓ 已向左侧 IDE 对话发送唤醒 [${w.roomName}]` : "✓ 已自动唤醒左侧 Antigravity IDE 主对话",
       2800
     );
+    if (!verifiedOwnerIdeConvId) {
+      void verifyOwnerIdeConvAfterDelivery(w.prompt, sentAtMs, targetCid);
+    }
   } catch (err) {
     deliveredIdeWakeIds.delete(w.id);
     showTransientHint(`IDE 唤醒注入失败: ${String(err)}`, 4000);
@@ -3292,18 +3347,25 @@ function renderApprovals(): void {
     card.className = "approval-card ide-wake-card";
 
     const boundConv = ideConversations.find((c) => c.conversationId === w.ideConversationId);
-    const targetTitle = boundConv?.title || (w.ideConversationId ? `IDE ${w.ideConversationId.slice(0, 8)}` : w.roomName);
+    const targetCid = (w.ideConversationId || "").trim();
+    const targetTitle = boundConv?.title || (targetCid ? `IDE ${targetCid.slice(0, 8)}` : w.roomName);
+    const ownerCid = getVerifiedOwnerIdeConvId();
+    const isOwnerMismatch = Boolean(ownerCid && targetCid && ownerCid !== targetCid);
 
     const title = document.createElement("div");
     title.className = "approval-title";
-    title.textContent = `⚡ 待唤醒 IDE 对话 · [${w.roomName}]`;
+    title.textContent = isOwnerMismatch
+      ? `🔒 跨对话唤醒已拦截 · [${w.roomName}]`
+      : `⚡ 待唤醒 IDE 对话 · [${w.roomName}]`;
     card.appendChild(title);
 
     const sub = document.createElement("div");
     sub.className = "ide-wake-sub";
     sub.textContent = !hostCanSendMessage
       ? `当前宿主未开放自动注入消息能力，请复制下方唤醒文本发送到左侧 IDE 对话「${targetTitle}」。`
-      : `防串台保护已生效：请先确认左侧 Antigravity IDE 已切换到「${targetTitle}」，再点击一键发送唤醒。`;
+      : isOwnerMismatch
+        ? `防串台强拦截：本侧栏归属左侧对话「${getIdeConvTitle(ownerCid)} (${ownerCid.slice(0, 8)})」，但此唤醒目标为「${targetTitle} (${targetCid.slice(0, 8)})」。请切到目标对话的侧栏接收，切勿在此处发送。`
+        : `防串台保护（尚未核验本侧栏归属）：请确认左侧 Antigravity IDE 正是「${targetTitle}」再点击发送；发送后将自动核验并锁定本侧栏归属。`;
     card.appendChild(sub);
 
     const detail = document.createElement("pre");
@@ -3314,14 +3376,14 @@ function renderApprovals(): void {
     const actions = document.createElement("div");
     actions.className = "approval-actions";
 
-    if (hostCanSendMessage) {
+    if (hostCanSendMessage && !isOwnerMismatch) {
       const sendWakeBtn = document.createElement("button");
       sendWakeBtn.type = "button";
       sendWakeBtn.className = "icon-btn primary";
-      sendWakeBtn.textContent = "✓ 已切到左侧对应对话 · 立即发送唤醒";
+      sendWakeBtn.textContent = "✓ 确认左侧正是此对话 · 发送并锁定归属";
       sendWakeBtn.onclick = async () => {
         sendWakeBtn.disabled = true;
-        sendWakeBtn.textContent = "发送中...";
+        sendWakeBtn.textContent = "发送并核验中...";
         await deliverIdeWakeViaHost(w, true);
       };
       actions.appendChild(sendWakeBtn);
@@ -5882,14 +5944,25 @@ async function handleSend(): Promise<void> {
       const wake = res.wakeup as Record<string, unknown> | undefined;
       if (target === "antigravity" && res.deliverViaIdeHost === true) {
         const idePrompt = String(res.idePrompt || prompt);
-        const boundCid = String(res.ideConversationId || agIdeConversationId || "");
+        const boundCid = String(res.ideConversationId || agIdeConversationId || "").trim();
+        const ownerCid = getVerifiedOwnerIdeConvId();
         if (hostCanSendMessage) {
-          await app.sendMessage({
-            role: "user",
-            content: [{ type: "text", text: idePrompt }],
-          });
-          if (boundCid) lastConfirmedHostIdeConvId = boundCid;
-          showTransientHint("✓ 已直接发送到左侧 Antigravity IDE 主对话", 2600);
+          if (ownerCid && boundCid && ownerCid !== boundCid) {
+            showTransientHint(
+              `🔒 防串台拦截：本侧栏归属「${getIdeConvTitle(ownerCid)}」，无法直发到「${getIdeConvTitle(boundCid)}」；请切到对应左侧对话或改用「内置 agy CLI」`,
+              5500
+            );
+          } else {
+            const sentAtMs = Date.now();
+            await app.sendMessage({
+              role: "user",
+              content: [{ type: "text", text: idePrompt }],
+            });
+            showTransientHint("✓ 已直接发送到左侧 Antigravity IDE 主对话", 2600);
+            if (!verifiedOwnerIdeConvId) {
+              void verifyOwnerIdeConvAfterDelivery(idePrompt, sentAtMs, boundCid);
+            }
+          }
         } else {
           showTransientHint("当前宿主未开放直发消息能力，请在左侧 IDE 输入或切至「内置 agy CLI」", 4500);
         }
@@ -6726,7 +6799,6 @@ els.agSessionSelect.onchange = () => {
   const nextCid = els.agSessionSelect.value;
   if (agEngine === "ide_chat") {
     agIdeConversationId = nextCid;
-    if (nextCid) lastConfirmedHostIdeConvId = nextCid;
     void saveRoomSettings({ agEngine: "ide_chat", agIdeConversationId: nextCid }, true).then(async () => {
       await pollCollabOnce(false);
       renderFeed(true);
@@ -6754,7 +6826,6 @@ els.newAgSessionBtn.onclick = async () => {
       if (res.room && typeof res.room === "object") {
         applyRoomFields(res.room as Record<string, unknown>, false);
       }
-      if (agIdeConversationId) lastConfirmedHostIdeConvId = agIdeConversationId;
       await pollCollabOnce(false);
       updateModeChrome();
       renderFeed(true);

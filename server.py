@@ -2296,22 +2296,24 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "director_get_team_state",
-        "description": "For the embedded Antigravity Commander: inspect collaboration room settings, Claude/Codex online health, recent tasks, and recent messages.",
+        "description": "For the embedded Antigravity Commander: inspect collaboration room settings (auto-matching the currently active IDE conversation when roomId is omitted), all available rooms, Claude/Codex online health, recent tasks, and recent messages.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "roomId": {"type": "string", "default": DEFAULT_ROOM_ID},
+                "roomId": {"type": "string", "description": "Optional room ID. Omit or pass 'auto' to auto-match the room bound to the current IDE conversation."},
+                "ideConversationId": {"type": "string", "description": "Optional Antigravity IDE conversation UUID to match its bound room."},
                 "msgLimit": {"type": "integer", "minimum": 1, "maximum": 60, "default": 20},
             },
         },
     },
     {
         "name": "director_dispatch_task",
-        "description": "For Antigravity Commander (IDE or CLI): dispatch a task to Claude (planning or full-access execution via Desktop/CLI) or Codex (implementation/verification), respecting room agExecutor (codex/claude/auto) and orchestrateMode (auto_orchestrate vs confirm_before_dispatch).",
+        "description": "For Antigravity Commander (IDE or CLI): dispatch a task to Claude (planning or full-access execution via Desktop/CLI) or Codex (implementation/verification), respecting room agExecutor (codex/claude/auto) and orchestrateMode (auto_orchestrate vs confirm_before_dispatch). Omit roomId (or pass 'auto') to auto-match the room bound to the current IDE conversation.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "roomId": {"type": "string", "default": DEFAULT_ROOM_ID},
+                "roomId": {"type": "string", "description": "Optional room ID. Omit or pass 'auto' to auto-match the room bound to the current IDE conversation."},
+                "ideConversationId": {"type": "string", "description": "Optional Antigravity IDE conversation UUID to match its bound room."},
                 "target": {"type": "string", "enum": ["claude", "codex"], "description": "Subordinate AI to command. If omitted, follows the room's agExecutor setting (codex or claude)."},
                 "prompt": {"type": "string", "description": "Concrete instructions, acceptance criteria, or planning brief."},
                 "kind": {"type": "string", "enum": ["plan", "review", "implement", "custom"], "default": "implement"},
@@ -3288,13 +3290,52 @@ def dispatch_tool(
 
         raise ValueError(f"Unsupported target: {target!r}")
 
+    def _resolve_director_room_id(raw_room_id: Any, explicit_ide_cid: Any = "") -> tuple[str, str, list[dict[str, Any]]]:
+        all_rooms = bridge.hub.list_rooms()
+        req_rid = str(raw_room_id or "").strip()
+        if req_rid and req_rid.lower() != "auto":
+            return req_rid, "", all_rooms
+        ide_cid = str(explicit_ide_cid or "").strip()
+        if not ide_cid:
+            ide_convs = bridge.ide.list_conversations(limit=25)
+            ide_cid = _detect_active_ide_conv_id(bridge, ide_convs, only_if_needed=False)
+        if ide_cid:
+            matched_rooms = [
+                r for r in all_rooms if str(r.get("agIdeConversationId") or "").strip() == ide_cid
+            ]
+            if matched_rooms:
+                matched_rooms.sort(key=lambda r: (bool(r.get("tabOpen")), int(r.get("updatedAtMs") or 0)), reverse=True)
+                return str(matched_rooms[0]["id"]), ide_cid, all_rooms
+        last_rid = bridge.hub.get_last_active_room_id()
+        if last_rid and any(str(r.get("id") or "") == last_rid for r in all_rooms):
+            return last_rid, ide_cid, all_rooms
+        return DEFAULT_ROOM_ID, ide_cid, all_rooms
+
     if name == "director_get_team_state":
-        room_id = str(args.get("roomId") or DEFAULT_ROOM_ID)
+        room_id, matched_cid, all_rooms = _resolve_director_room_id(
+            args.get("roomId"), args.get("ideConversationId")
+        )
         msg_limit = max(1, min(int(args.get("msgLimit", 20)), 60))
         room = bridge.hub.get_or_create_room(room_id)
+        rooms_brief = [
+            {
+                "id": r.get("id"),
+                "name": r.get("name"),
+                "viewMode": r.get("viewMode"),
+                "agIdeConversationId": r.get("agIdeConversationId") or "",
+                "agExecutor": r.get("agExecutor") or "codex",
+                "codexModel": r.get("codexModel") or "",
+                "claudeModel": r.get("claudeModel") or "",
+                "tabOpen": bool(r.get("tabOpen")),
+            }
+            for r in all_rooms
+        ]
         return {
             "ok": True,
+            "resolvedRoomId": room_id,
+            "matchedIdeConvId": matched_cid,
             "room": room,
+            "rooms": rooms_brief,
             "defaultExecutor": str(room.get("agExecutor") or "codex"),
             "health": {
                 "antigravity": bridge.get_effective_ag_health(room_id),
@@ -3306,7 +3347,9 @@ def dispatch_tool(
         }
 
     if name == "director_dispatch_task":
-        room_id = str(args.get("roomId") or DEFAULT_ROOM_ID)
+        room_id, _, _ = _resolve_director_room_id(
+            args.get("roomId"), args.get("ideConversationId")
+        )
         room = bridge.hub.get_or_create_room(room_id)
         # Antigravity is already awake & dispatching a new task -> supersede any stale pending wakes for this room.
         try:

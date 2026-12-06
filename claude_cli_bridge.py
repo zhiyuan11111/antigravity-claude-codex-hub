@@ -89,17 +89,24 @@ def _parse_claude_rate_limit(rl: dict[str, Any]) -> dict[str, Any] | None:
         "rateLimitType": rl_type or "five_hour",
         "resetsAt": resets_at,
     }
+    overage_status = str(rl.get("overageStatus") or rl.get("overage_status") or "").strip().lower()
+    if overage_status:
+        out["overageStatus"] = overage_status
+    is_seven_day = "seven" in rl_type or "7d" in rl_type or "week" in rl_type
+    if resets_at > 0:
+        if is_seven_day:
+            out["sevenDayResetsAt"] = resets_at
+        else:
+            out["fiveHourResetsAt"] = resets_at
     if used_pct is not None:
         out["usedPct"] = used_pct
         out["remainingPct"] = round(max(0.0, 100.0 - used_pct), 1)
-        if "seven" in rl_type or "7d" in rl_type or "week" in rl_type:
+        if is_seven_day:
             out["sevenDayUsedPct"] = used_pct
             out["sevenDayRemainingPct"] = round(max(0.0, 100.0 - used_pct), 1)
-            out["sevenDayResetsAt"] = resets_at
         else:
             out["fiveHourUsedPct"] = used_pct
             out["fiveHourRemainingPct"] = round(max(0.0, 100.0 - used_pct), 1)
-            out["fiveHourResetsAt"] = resets_at
     return out
 
 

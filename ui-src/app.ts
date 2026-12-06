@@ -826,29 +826,32 @@ function updateTopBadges(): void {
   els.claudeSessionInfo.title = claudeTitle;
 
   // Codex badge (hidden in Claude single-client mode)
-  els.codexTopBadge.classList.toggle("hidden", mode === "claude");
-  let codexTone: BadgeTone = "ready";
-  let codexShort = "Codex · 实施";
-  let codexTitle = effectiveCodexTooltip();
+  const showCodexTop = mode !== "claude";
+  els.codexTopBadge.classList.toggle("hidden", !showCodexTop);
+  if (showCodexTop) {
+    let codexTone: BadgeTone = "ready";
+    let codexShort = "Codex · 实施";
+    let codexTitle = effectiveCodexTooltip();
 
-  if (pendingApprovals.length > 0) {
-    codexTone = "warn";
-    codexShort = `Codex 待确认 (${pendingApprovals.length})`;
-    codexTitle = "Codex 有待审批操作";
-  } else if (activeTurnId) {
-    codexTone = "running";
-    codexShort = "Codex 执行中";
-    codexTitle = `Codex 正在执行 · ${effectiveCodexTooltip()}`;
-  } else if (!codexHealth.ready || codexBridgeError) {
-    codexTone = "offline";
-    codexShort = "Codex 未就绪";
-    codexTitle = "Codex 桥接未连接或发生异常";
-  } else {
-    codexTone = "ready";
-    codexShort = "Codex · 实施";
+    if (pendingApprovals.length > 0) {
+      codexTone = "warn";
+      codexShort = `Codex 待确认 (${pendingApprovals.length})`;
+      codexTitle = "Codex 有待审批操作";
+    } else if (activeTurnId) {
+      codexTone = "running";
+      codexShort = "Codex 执行中";
+      codexTitle = `Codex 正在执行 · ${effectiveCodexTooltip()}`;
+    } else if (!codexHealth.ready || codexBridgeError) {
+      codexTone = "offline";
+      codexShort = "Codex 未就绪";
+      codexTitle = "Codex 桥接未连接或发生异常";
+    } else {
+      codexTone = "ready";
+      codexShort = "Codex · 实施";
+    }
+
+    setBadge(els.codexTopBadge, els.codexTopText, codexTone, codexShort, codexTitle);
   }
-
-  setBadge(els.codexTopBadge, els.codexTopText, codexTone, codexShort, codexTitle);
   els.liveBar.classList.toggle("active", Boolean(activeTurnId || isClaudeRunning || agHealth.running));
 }
 
@@ -1735,27 +1738,75 @@ function renderTelemetry(): void {
     rowEl.title = tip;
   };
 
+  const formatResetBrief = (epochSec?: number | null): string => {
+    if (!epochSec || !Number.isFinite(epochSec) || epochSec <= 86400) return "";
+    const tsMs = epochSec * 1000;
+    const p = getClockParts(tsMs);
+    if (!p) return "";
+    const pad = (n: number) => String(n).padStart(2, "0");
+    const diffSec = Math.round((tsMs - Date.now()) / 1000);
+    const hm = `${pad(p.h)}:${pad(p.mi)}`;
+    if (diffSec <= 0) return `${hm}已重置`;
+    if (diffSec < 18 * 3600) {
+      const h = Math.floor(diffSec / 3600);
+      const m = Math.floor((diffSec % 3600) / 60);
+      const cd = h > 0 ? `${h}h${pad(m)}m` : `${Math.max(1, m)}m`;
+      return `${hm}重置 (${cd})`;
+    }
+    return `${pad(p.mo)}/${pad(p.da)} ${hm}重置`;
+  };
+  const formatResetChipTag = (epochSec?: number | null): string => {
+    if (!epochSec || !Number.isFinite(epochSec) || epochSec <= 86400) return "";
+    const tsMs = epochSec * 1000;
+    const p = getClockParts(tsMs);
+    if (!p) return "";
+    const pad = (n: number) => String(n).padStart(2, "0");
+    const diffSec = Math.round((tsMs - Date.now()) / 1000);
+    const hm = `${pad(p.h)}:${pad(p.mi)}`;
+    if (diffSec <= 0) return "";
+    if (diffSec < 18 * 3600) return `${hm}重置`;
+    return `${pad(p.mo)}/${pad(p.da)} ${hm}`;
+  };
+
   // 1) Antigravity Gemini & 3P buckets
   const agQ = telemetryData?.agQuota;
   const agGem = agQ?.gemini;
   const ag3p = agQ?.thirdParty;
   let agGemMin: number | null = null;
   let ag3pMin: number | null = null;
+  let agGemResetSec = 0;
+  let ag3pResetSec = 0;
   if (agGem && (typeof agGem.fiveHourRemainingPct === "number" || typeof agGem.weeklyRemainingPct === "number")) {
     const fmt = formatDualWin(agGem.fiveHourRemainingPct, agGem.weeklyRemainingPct);
     agGemMin = fmt.minVal;
+    agGemResetSec = Number(agGem.fiveHourResetsAt || agGem.weeklyResetsAt || 0);
+    const rBrief = formatResetBrief(agGemResetSec);
     const r5 = agGem.fiveHourResetsAt ? ` · 5h重置: ${formatFullDateTime(agGem.fiveHourResetsAt * 1000)}` : "";
     const r7 = agGem.weeklyResetsAt ? ` · 7天重置: ${formatFullDateTime(agGem.weeklyResetsAt * 1000)}` : "";
-    setQuotaRowVal(els.popAgGeminiVal, els.popAgGeminiRow, fmt.text, fmt.minVal, `Antigravity Gemini 组 · ${fmt.text}${r5}${r7}`);
+    setQuotaRowVal(
+      els.popAgGeminiVal,
+      els.popAgGeminiRow,
+      rBrief ? `${fmt.text} · ${rBrief}` : fmt.text,
+      fmt.minVal,
+      `Antigravity Gemini 组 · ${fmt.text}${r5}${r7}`
+    );
   } else {
     setQuotaRowVal(els.popAgGeminiVal, els.popAgGeminiRow, "点击 ↻ 刷新", null, "点击右上角 ↻ 刷新拉取 Antigravity 实时额度");
   }
   if (ag3p && (typeof ag3p.fiveHourRemainingPct === "number" || typeof ag3p.weeklyRemainingPct === "number")) {
     const fmt = formatDualWin(ag3p.fiveHourRemainingPct, ag3p.weeklyRemainingPct);
     ag3pMin = fmt.minVal;
+    ag3pResetSec = Number(ag3p.fiveHourResetsAt || ag3p.weeklyResetsAt || 0);
+    const rBrief = formatResetBrief(ag3pResetSec);
     const r5 = ag3p.fiveHourResetsAt ? ` · 5h重置: ${formatFullDateTime(ag3p.fiveHourResetsAt * 1000)}` : "";
     const r7 = ag3p.weeklyResetsAt ? ` · 7天重置: ${formatFullDateTime(ag3p.weeklyResetsAt * 1000)}` : "";
-    setQuotaRowVal(els.popAg3pVal, els.popAg3pRow, fmt.text, fmt.minVal, `Antigravity Claude/GPT 组 · ${fmt.text}${r5}${r7}`);
+    setQuotaRowVal(
+      els.popAg3pVal,
+      els.popAg3pRow,
+      rBrief ? `${fmt.text} · ${rBrief}` : fmt.text,
+      fmt.minVal,
+      `Antigravity Claude/GPT 组 · ${fmt.text}${r5}${r7}`
+    );
   } else {
     setQuotaRowVal(els.popAg3pVal, els.popAg3pRow, "--", null, "Antigravity Claude/GPT 配额池");
   }
@@ -1763,14 +1814,40 @@ function renderTelemetry(): void {
   // 2) Claude Pro (CLI passive)
   const cq = telemetryData?.claudeQuota;
   let claudeMin: number | null = null;
+  let claudeChipText = "--";
+  let claudeChipTone: "ok" | "low" | "muted" = "muted";
+  const claudeResetSec = Number(cq?.fiveHourResetsAt || cq?.resetsAt || cq?.sevenDayResetsAt || 0);
   if (cq && (typeof cq.fiveHourRemainingPct === "number" || typeof cq.remainingPct === "number")) {
     const rem5 = typeof cq.fiveHourRemainingPct === "number" ? cq.fiveHourRemainingPct : cq.remainingPct!;
     const rem7 = typeof cq.sevenDayRemainingPct === "number" ? cq.sevenDayRemainingPct : null;
     const fmt = formatDualWin(rem5, rem7);
     claudeMin = fmt.minVal;
+    claudeChipText = `${(claudeMin ?? rem5).toFixed(0)}%`;
+    claudeChipTone = (claudeMin ?? rem5) < 20 ? "low" : "ok";
+    const rBrief = formatResetBrief(claudeResetSec);
     const r5 = (cq.fiveHourResetsAt || cq.resetsAt) ? ` · 5h重置: ${formatFullDateTime((cq.fiveHourResetsAt || cq.resetsAt)! * 1000)}` : "";
     const r7 = cq.sevenDayResetsAt ? ` · 7天重置: ${formatFullDateTime(cq.sevenDayResetsAt * 1000)}` : "";
-    setQuotaRowVal(els.popClaudeQuotaVal, els.popClaudeQuotaRow, fmt.text, fmt.minVal, `Claude Pro (CLI 被动采集) · ${fmt.text}${r5}${r7}`);
+    setQuotaRowVal(
+      els.popClaudeQuotaVal,
+      els.popClaudeQuotaRow,
+      rBrief ? `${fmt.text} · ${rBrief}` : fmt.text,
+      fmt.minVal,
+      `Claude Pro (CLI 被动采集) · ${fmt.text}${r5}${r7}`
+    );
+  } else if (cq && (cq.status || claudeResetSec > 0)) {
+    const stLow = String(cq.status || "allowed").toLowerCase();
+    const isWarn = stLow.includes("warn") || stLow.includes("reject") || stLow.includes("limit");
+    const statusLabel = stLow.includes("reject") ? "已限额" : stLow.includes("warn") ? "接近限额" : "正常";
+    claudeChipText = statusLabel;
+    claudeChipTone = isWarn ? "low" : "ok";
+    const rBrief = formatResetBrief(claudeResetSec);
+    const rFull = claudeResetSec > 0 ? ` · 5h窗口重置: ${formatFullDateTime(claudeResetSec * 1000)}` : "";
+    const rowTxt = rBrief ? `${statusLabel} · ${rBrief}` : `${statusLabel} (Anthropic 未到阈值不返回%)`;
+    els.popClaudeQuotaVal.textContent = rowTxt;
+    els.popClaudeQuotaVal.classList.toggle("low", isWarn);
+    els.popClaudeQuotaVal.classList.toggle("muted", false);
+    els.popClaudeQuotaRow.title =
+      `Claude Pro (CLI 被动采集) · 状态: ${statusLabel}${rFull}\n说明：Anthropic CLI 在正常未接近限额时仅回传状态与重置时间，接近限额时会自动显示精确百分比。`;
   } else {
     const waitTxt = claudeEngine === "cli" ? "CLI 首轮后自动同步" : "桌面版不开放接口";
     setQuotaRowVal(
@@ -1779,7 +1856,7 @@ function renderTelemetry(): void {
       waitTxt,
       null,
       claudeEngine === "cli"
-        ? "Claude Code CLI 每次执行时会由 Anthropic 回传 5h/7天 限额（零额外轮询），首轮后自动展示。"
+        ? "Claude Code CLI 每次执行时会由 Anthropic 回传 5h/7天 限额状态与重置时间（零额外轮询）。"
         : "Claude Desktop 桌面端不向本地暴露订阅剩余额度接口；切为「Claude Code CLI (隔离)」后可被动采集。"
     );
   }
@@ -1787,12 +1864,15 @@ function renderTelemetry(): void {
   // 3) Codex (primary + secondary)
   const q = telemetryData?.quota;
   let codexMin: number | null = null;
+  let codexResetSec = 0;
   if (q && Number.isFinite(q.remainingPct)) {
     const isPrim7d = q.windowMinutes >= 10000;
     const rem5 = isPrim7d ? (typeof q.secondaryRemainingPct === "number" ? q.secondaryRemainingPct : null) : q.remainingPct;
     const rem7 = isPrim7d ? q.remainingPct : (typeof q.secondaryRemainingPct === "number" ? q.secondaryRemainingPct : null);
     const fmt = formatDualWin(rem5, rem7);
     codexMin = fmt.minVal ?? q.remainingPct;
+    codexResetSec = Number(q.resetsAt || q.secondaryResetsAt || 0);
+    const rBrief = formatResetBrief(codexResetSec);
     const resetText = q.resetsAt > 0 ? ` · 主窗口重置: ${formatFullDateTime(q.resetsAt * 1000)}` : "";
     const secReset = q.secondaryResetsAt && q.secondaryResetsAt > 0 ? ` · 7天重置: ${formatFullDateTime(q.secondaryResetsAt * 1000)}` : "";
     const planText = q.planType ? `Codex (${q.planType})` : "Codex";
@@ -1800,33 +1880,81 @@ function renderTelemetry(): void {
       typeof q.creditsBalance === "number" && Number.isFinite(q.creditsBalance)
         ? ` · Credits: ${q.creditsBalance.toLocaleString("en-US")}`
         : "";
-    setQuotaRowVal(els.popQuotaVal, els.popQuotaRow, fmt.text || `${q.remainingPct.toFixed(0)}%`, codexMin, `${planText} · ${fmt.text}${credText}${resetText}${secReset}`);
+    const baseTxt = fmt.text || `${q.remainingPct.toFixed(0)}%`;
+    setQuotaRowVal(
+      els.popQuotaVal,
+      els.popQuotaRow,
+      rBrief ? `${baseTxt} · ${rBrief}` : baseTxt,
+      codexMin,
+      `${planText} · ${baseTxt}${credText}${resetText}${secReset}`
+    );
   } else {
     setQuotaRowVal(els.popQuotaVal, els.popQuotaRow, "--", null, "暂无 Codex 本地额度记录");
   }
 
-  // Bottom bar role-aware prefixed quota chips (never ambiguous "额度 0%"!)
+  // Bottom bar role-aware prefixed quota chips (with reset clock in solo modes!)
   const activeAgModelLow = ((agEngine === "ide_chat" ? agHealth.model : agModel) || "").toLowerCase();
   const agActiveMin = (activeAgModelLow.includes("claude") || activeAgModelLow.includes("gpt"))
     ? (ag3pMin ?? agGemMin)
     : (agGemMin ?? ag3pMin);
+  const agActiveResetSec = (activeAgModelLow.includes("claude") || activeAgModelLow.includes("gpt"))
+    ? (ag3pResetSec || agGemResetSec)
+    : (agGemResetSec || ag3pResetSec);
 
-  const bottomChips: Array<{ prefix: string; pct: number | null; secondary?: boolean }> = [];
+  const bottomChips: Array<{
+    prefix: string;
+    valueText: string;
+    tone: "ok" | "low" | "muted";
+    resetTag?: string;
+    secondary?: boolean;
+  }> = [];
   if (mode === "claude") {
-    bottomChips.push({ prefix: "CL", pct: claudeMin });
+    bottomChips.push({
+      prefix: "CL",
+      valueText: claudeChipText,
+      tone: claudeChipTone,
+      resetTag: formatResetChipTag(claudeResetSec),
+    });
   } else if (mode !== "collab" || collabTarget === "codex") {
-    if (codexMin !== null) bottomChips.push({ prefix: "CX", pct: codexMin });
+    if (codexMin !== null) {
+      bottomChips.push({
+        prefix: "CX",
+        valueText: `${codexMin.toFixed(0)}%`,
+        tone: codexMin < 20 ? "low" : "ok",
+        resetTag: mode === "bridge" ? formatResetChipTag(codexResetSec) : "",
+      });
+    }
   } else if (collabTarget === "claude") {
-    bottomChips.push({ prefix: "CL", pct: claudeMin });
+    bottomChips.push({
+      prefix: "CL",
+      valueText: claudeChipText,
+      tone: claudeChipTone,
+      resetTag: formatResetChipTag(claudeResetSec),
+    });
   } else {
     // Antigravity commander mode: show AG + active executor (secondary hides on <440px narrow panes)
     if (agActiveMin !== null) {
-      bottomChips.push({ prefix: "AG", pct: agActiveMin });
+      bottomChips.push({
+        prefix: "AG",
+        valueText: `${agActiveMin.toFixed(0)}%`,
+        tone: agActiveMin < 20 ? "low" : "ok",
+        resetTag: formatResetChipTag(agActiveResetSec),
+      });
     }
     if (agExecutor === "claude") {
-      bottomChips.push({ prefix: "CL", pct: claudeMin, secondary: bottomChips.length > 0 });
+      bottomChips.push({
+        prefix: "CL",
+        valueText: claudeChipText,
+        tone: claudeChipTone,
+        secondary: bottomChips.length > 0,
+      });
     } else if (codexMin !== null) {
-      bottomChips.push({ prefix: "CX", pct: codexMin, secondary: bottomChips.length > 0 });
+      bottomChips.push({
+        prefix: "CX",
+        valueText: `${codexMin.toFixed(0)}%`,
+        tone: codexMin < 20 ? "low" : "ok",
+        secondary: bottomChips.length > 0,
+      });
     }
   }
 
@@ -1841,11 +1969,17 @@ function renderTelemetry(): void {
         els.teleQuotaChips.appendChild(sep);
       }
       const sp = document.createElement("span");
-      sp.className = `tele-quota-chip${chip.secondary ? " secondary" : ""}${chip.pct === null ? " muted" : chip.pct < 20 ? " low" : ""}`;
+      sp.className = `tele-quota-chip${chip.secondary ? " secondary" : ""}${chip.tone === "muted" ? " muted" : chip.tone === "low" ? " low" : ""}`;
       sp.textContent = `${chip.prefix} `;
       const st = document.createElement("strong");
-      st.textContent = chip.pct === null ? "--" : `${chip.pct.toFixed(0)}%`;
+      st.textContent = chip.valueText;
       sp.appendChild(st);
+      if (chip.resetTag) {
+        const rs = document.createElement("span");
+        rs.className = "tele-quota-reset";
+        rs.textContent = ` · ${chip.resetTag}`;
+        sp.appendChild(rs);
+      }
       els.teleQuotaChips.appendChild(sp);
     });
     const tipParts: string[] = [];
@@ -3999,6 +4133,30 @@ function resolveGroupUsage(
     const taskId = getGroupTaskId(grp);
     if (taskId && lastIdxByTask.get(`claude:${taskId}`) !== grpIdx) {
       return null;
+    }
+    if (isActive) {
+      const hasRunning = grp.items.some((i) => i.running);
+      const liveStart = claudeHealth.activeStartedAtMs || claudeTaskStartedAtMs || 0;
+      if ((hasRunning || (claudeHealth.running && taskId && taskId === activeClaudeTaskId)) && liveStart > 0) {
+        const liveTok = telemetryData?.session?.totalTokens || 0;
+        return {
+          usage: {
+            provider: "claude",
+            model: effectiveClaudeModelLabel(),
+            effort: claudeEffort || claudeHealth.activeEffort || undefined,
+            totalTokens: liveTok,
+            inputTokens: 0,
+            uncachedInputTokens: 0,
+            cachedInputTokens: 0,
+            outputTokens: 0,
+            cacheHitPct: telemetryData?.session?.cacheHitPct || 0,
+            tokPerSec: telemetryData?.currentTokPerSec || 0,
+            running: true,
+            startedAtMs: liveStart,
+          },
+          isLive: true,
+        };
+      }
     }
     for (let i = grp.items.length - 1; i >= 0; i--) {
       const it = grp.items[i];

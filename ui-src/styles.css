@@ -1784,6 +1784,12 @@ body[data-theme="light"] .md-code-head {
   opacity: 0.6;
 }
 
+.tele-quota-reset {
+  color: var(--text-3);
+  font-weight: 400;
+  font-size: 10.5px;
+}
+
 @container (max-width: 440px) {
   .tele-quota-chip.secondary,
   .tele-quota-sep {

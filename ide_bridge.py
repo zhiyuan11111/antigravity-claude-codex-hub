@@ -245,7 +245,8 @@ class IdeConversationBridge:
             if cached and cached[0] == mtime_ns and cached[1] == size:
                 return list(cached[2][-limit:]), dict(cached[3])
 
-        items: list[dict[str, Any]] = []
+        step_records: list[tuple[int, dict[str, Any]]] = []
+        max_step_seen = -1
         last_model = ""
         last_ctx_tokens = 0
         last_running = False
@@ -271,27 +272,40 @@ class IdeConversationBridge:
                 status = str(obj.get("status") or "")
                 step_idx = int(obj.get("step_index") or 0)
                 ts_ms = _parse_iso_ms(obj.get("created_at"))
+                if step_idx > 0:
+                    if step_idx < max_step_seen:
+                        # Antigravity IDE transcript.jsonl is append-only: undoing/rewinding a message
+                        # appends a lower step_index without deleting the superseded branch lines above.
+                        step_records = [(s, it) for (s, it) in step_records if s < step_idx]
+                        max_step_seen = step_idx
+                    elif step_idx > max_step_seen:
+                        max_step_seen = step_idx
                 if status == "RUNNING":
                     last_running = True
-                elif status == "DONE" and typ == "PLANNER_RESPONSE":
+                elif status in ("DONE", "CANCELED", "ERROR") and typ == "PLANNER_RESPONSE":
                     last_running = False
 
                 if src == "USER_EXPLICIT" and typ == "USER_INPUT":
                     txt = _extract_clean_user_text(str(obj.get("content") or ""))
                     if not txt:
                         continue
-                    items.append(
-                        {
-                            "key": f"ide:{short_id}:{step_idx}",
-                            "kind": "user",
-                            "sender": "panel",
-                            "senderName": "我 (IDE)",
-                            "title": "我 (IDE)",
-                            "meta": f"IDE #{step_idx}",
-                            "tsMs": ts_ms,
-                            "text": txt,
-                            "fromIde": True,
-                        }
+                    if step_idx > 0:
+                        step_records = [(s, it) for (s, it) in step_records if s < step_idx]
+                    step_records.append(
+                        (
+                            step_idx,
+                            {
+                                "key": f"ide:{short_id}:{step_idx}",
+                                "kind": "user",
+                                "sender": "panel",
+                                "senderName": "我 (IDE)",
+                                "title": "我 (IDE)",
+                                "meta": f"IDE #{step_idx}",
+                                "tsMs": ts_ms,
+                                "text": txt,
+                                "fromIde": True,
+                            },
+                        )
                     )
                 elif src == "MODEL" and typ == "PLANNER_RESPONSE":
                     content = str(obj.get("content") or "").strip()
@@ -320,24 +334,31 @@ class IdeConversationBridge:
                             "cacheHitPct": round(cache_rd / gross_in * 100.0, 1) if gross_in > 0 else 0.0,
                             "tokPerSec": 0.0,
                         }
-                    items.append(
-                        {
-                            "key": f"ide:{short_id}:{step_idx}",
-                            "kind": "assistant",
-                            "sender": "antigravity",
-                            "senderName": "Antigravity",
-                            "title": "Antigravity (IDE)",
-                            "meta": f"IDE #{step_idx}",
-                            # transcript.jsonl stores second-level ISO timestamps (.000); bump to .999 so
-                            # post-tool replies sort cleanly after same-second hub dispatch messages.
-                            "tsMs": (ts_ms + 999) if (ts_ms > 0 and ts_ms % 1000 == 0) else ts_ms,
-                            "text": content,
-                            "fromIde": True,
-                            "turnUsage": usage,
-                        }
+                    if step_idx > 0:
+                        step_records = [(s, it) for (s, it) in step_records if s < step_idx]
+                    step_records.append(
+                        (
+                            step_idx,
+                            {
+                                "key": f"ide:{short_id}:{step_idx}",
+                                "kind": "assistant",
+                                "sender": "antigravity",
+                                "senderName": "Antigravity",
+                                "title": "Antigravity (IDE)",
+                                "meta": f"IDE #{step_idx}",
+                                # transcript.jsonl stores second-level ISO timestamps (.000); bump to .999 so
+                                # post-tool replies sort cleanly after same-second hub dispatch messages.
+                                "tsMs": (ts_ms + 999) if (ts_ms > 0 and ts_ms % 1000 == 0) else ts_ms,
+                                "text": content,
+                                "fromIde": True,
+                                "turnUsage": usage,
+                            },
+                        )
                     )
         except OSError:
             return [], {"exists": False}
+
+        items = [it for _, it in step_records]
 
         # Only treat as running from disk heuristic if transcript touched within last 45s
         if last_running and (time.time() - (mtime_ns / 1e9)) > 45.0:

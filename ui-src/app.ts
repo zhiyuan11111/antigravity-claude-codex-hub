@@ -3882,11 +3882,43 @@ function applyRoomStatuses(raw: unknown): void {
   markVisibleRoomsSeen();
 }
 
+function extractIdeStepIndex(key: string, meta: string): number {
+  const km = /^ide:[^:]+:(\d+)$/.exec(key);
+  if (km) return Number(km[1]);
+  const mm = /^IDE #(\d+)$/.exec(meta);
+  if (mm) return Number(mm[1]);
+  return -1;
+}
+
 function parseIdeMessages(raw: unknown): FeedItem[] {
   if (!Array.isArray(raw)) return [];
   const out: FeedItem[] = [];
+  const outSteps: number[] = [];
   for (const item of raw as Array<Record<string, unknown>>) {
     const key = String(item.key || `ide:${out.length}`);
+    const meta = String(item.meta || "");
+    const stepIdx = extractIdeStepIndex(key, meta);
+    // Antigravity IDE transcript.jsonl is append-only: undoing/rewinding a message
+    // appends a lower or equal step_index without deleting old lines above.
+    // Rewind superseded branch entries (>= stepIdx) so the newest branch always wins.
+    if (stepIdx >= 0) {
+      let write = 0;
+      for (let i = 0; i < out.length; i++) {
+        if (outSteps[i] < 0 || outSteps[i] < stepIdx) {
+          out[write] = out[i];
+          outSteps[write] = outSteps[i];
+          write++;
+        }
+      }
+      out.length = write;
+      outSteps.length = write;
+    } else {
+      const dupIdx = out.findIndex((existing) => existing.key === key);
+      if (dupIdx !== -1) {
+        out.splice(dupIdx, 1);
+        outSteps.splice(dupIdx, 1);
+      }
+    }
     const kindRaw = String(item.kind || "assistant");
     const kind: FeedItem["kind"] = kindRaw === "user" ? "user" : "assistant";
     const sender = normalizeSender(item.sender, kind);
@@ -3902,12 +3934,13 @@ function parseIdeMessages(raw: unknown): FeedItem[] {
       sender,
       senderName,
       title: String(item.title || senderName),
-      meta: String(item.meta || ""),
+      meta,
       tsMs: adjTs,
       text: String(item.text || ""),
       running: false,
       turnUsage,
     });
+    outSteps.push(stepIdx);
   }
   return out;
 }

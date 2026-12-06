@@ -11,9 +11,10 @@ description: >-
 
 ## 执行步骤
 
-1. **定位绑定频道与核对 Codex 状态**
-   - 调用 `director_get_team_state`（留空 `roomId` 自动匹配当前 IDE 对话绑定的频道）。
-   - 核对返回的 `resolvedRoomId`（确认对应当前对话，绝不盲目派进不相关的频道）及 `health.codex` 在线状态。
+1. **先核对绑定频道和真实角色（严防串角色）**
+   - 每次派单前先调用 `director_get_team_state`（省略 `roomId`，自动匹配当前 IDE 对话）。确认 `resolvedRoomId` 对应当前对话，严格以返回的 `commander`、`executor`、`antigravityRole` 和 `roleDirective` 为准。
+   - 若 `antigravityRole == "executor"`，由 Antigravity 在工作区实施并自检。严禁调用 `director_dispatch_task(..., kind="implement")` 反向派单。确需请当前指挥端协助时，仅使用 `kind="plan"` 或 `kind="review"`，目标以 `commander` 为准。
+   - 若 `antigravityRole == "commander"`，核对 `health.codex` 后继续异步派单。
 
 2. **整理高信噪比实施任务书并异步派发**
    - 结合用户刚输入的内容及当前对话已确定的方案/文件路径/门禁口径，组装清晰、无歧义的 Codex 实施指令。

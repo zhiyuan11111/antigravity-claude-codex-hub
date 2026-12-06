@@ -141,10 +141,14 @@ class HubStore:
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(str(self.db_path), timeout=5.0, isolation_level=None)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL;")
-        conn.execute("PRAGMA synchronous=NORMAL;")
-        conn.execute("PRAGMA busy_timeout=5000;")
+        try:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("PRAGMA synchronous=NORMAL;")
+            conn.execute("PRAGMA busy_timeout=5000;")
+        except BaseException:
+            conn.close()
+            raise
         return conn
 
     def _init_db(self) -> None:
@@ -745,12 +749,20 @@ class HubStore:
         return self.list_rooms()
 
     def get_rooms_summary_meta(self) -> dict[str, dict[str, Any]]:
-        """Fast single-connection aggregate of latest msg seq & active/approval task flags per room."""
+        """Aggregate the latest message and task states for each room."""
+        approval_states = (
+            "awaiting_approval",
+            "awaiting_approval_ag",
+            "awaiting_dispatch_approval",
+            "awaiting_director_approval",
+        )
+        approval_params = ", ".join("?" for _ in approval_states)
         out: dict[str, dict[str, Any]] = {}
         with closing(self._connect()) as conn, conn:
             for r in conn.execute("SELECT id FROM rooms").fetchall():
                 out[r["id"]] = {
                     "latestSeq": 0,
+                    "hasPendingTask": False,
                     "hasActiveClaude": False,
                     "activeClaudeStartedAtMs": 0,
                     "hasPendingApproval": False,
@@ -760,27 +772,29 @@ class HubStore:
                 if rid in out:
                     out[rid]["latestSeq"] = int(r["max_seq"] or 0)
             for r in conn.execute(
-                """
-                SELECT room_id, target, status, handoff_status, created_at_ms
+                f"""
+                SELECT room_id, target, status, handoff_status, updated_at_ms
                 FROM tasks
-                WHERE status IN ('pending', 'in_progress', 'awaiting_approval')
-                   OR handoff_status IN ('awaiting_approval', 'awaiting_dispatch_approval')
-                """
-            ).fetchall():
-                rid = r["room_id"]
-                if rid not in out:
+                WHERE status IN ('pending', 'in_progress')
+                   OR status IN ({approval_params})
+                   OR handoff_status IN ({approval_params})
+                """,
+                (*approval_states, *approval_states),
+            ):
+                room_meta = out.get(r["room_id"])
+                if room_meta is None:
                     continue
-                if r["target"] == "claude" and r["status"] in ("pending", "in_progress"):
-                    out[rid]["hasActiveClaude"] = True
-                    c_ms = int(r["created_at_ms"] or 0)
-                    prev_ms = int(out[rid]["activeClaudeStartedAtMs"] or 0)
-                    if c_ms > 0 and (prev_ms == 0 or c_ms < prev_ms):
-                        out[rid]["activeClaudeStartedAtMs"] = c_ms
-                if r["status"] == "awaiting_approval" or r["handoff_status"] in (
-                    "awaiting_approval",
-                    "awaiting_dispatch_approval",
-                ):
-                    out[rid]["hasPendingApproval"] = True
+                if r["status"] in approval_states or r["handoff_status"] in approval_states:
+                    room_meta["hasPendingApproval"] = True
+                elif r["status"] == "pending":
+                    room_meta["hasPendingTask"] = True
+                elif r["target"] == "claude" and r["status"] == "in_progress":
+                    room_meta["hasActiveClaude"] = True
+                    # Claiming the task sets updated_at_ms as it enters in_progress.
+                    started_ms = int(r["updated_at_ms"] or 0)
+                    prev_ms = room_meta["activeClaudeStartedAtMs"]
+                    if started_ms > 0 and (prev_ms == 0 or started_ms < prev_ms):
+                        room_meta["activeClaudeStartedAtMs"] = started_ms
         return out
 
     def create_room(
@@ -1935,14 +1949,12 @@ class HubStore:
 
     def pop_next_wake_events(self) -> list[dict[str, Any]]:
         """Atomically pop queued @mention wake events while enforcing per-room max_relay_hops (0 = unlimited)."""
-        conn = self._connect()
-        try:
+        with closing(self._connect()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
             rows = conn.execute(
                 "SELECT * FROM wake_events WHERE status = 'queued' ORDER BY created_at_ms ASC LIMIT 12"
             ).fetchall()
             if not rows:
-                conn.execute("COMMIT")
                 return []
             ts = now_ms()
             results: list[dict[str, Any]] = []
@@ -2016,13 +2028,7 @@ class HubStore:
                         "maxRelayHops": max_hops,
                     }
                 )
-            conn.execute("COMMIT")
             return results
-        except Exception:
-            conn.execute("ROLLBACK")
-            raise
-        finally:
-            conn.close()
 
     def resume_paused_wake(self, wake_id: str) -> dict[str, Any]:
         with closing(self._connect()) as conn, conn:

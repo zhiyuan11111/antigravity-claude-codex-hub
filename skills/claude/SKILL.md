@@ -11,9 +11,10 @@ description: >-
 
 ## 执行步骤
 
-1. **定位绑定频道与核对 Claude 状态**
-   - 调用 `director_get_team_state`（留空 `roomId` 自动匹配当前 IDE 对话绑定的频道）。
-   - 检查返回的 `resolvedRoomId`、`room.claudePermMode`（`readonly_plan` 只读规划 vs `full_access` 实施）及 `health.claude` 在线状态。
+1. **先核对绑定频道和真实角色（严防串角色）**
+   - 每次派单前先调用 `director_get_team_state`（省略 `roomId`，自动匹配当前 IDE 对话）。确认 `resolvedRoomId` 对应当前对话，严格以返回的 `commander`、`executor`、`antigravityRole` 和 `roleDirective` 为准。
+   - 若 `antigravityRole == "executor"`，由 Antigravity 在工作区实施并自检。严禁调用 `director_dispatch_task(..., kind="implement")` 反向派单。确需请当前指挥端协助时，仅使用 `kind="plan"` 或 `kind="review"`，目标以 `commander` 为准。
+   - 若 `antigravityRole == "commander"`，核对 `health.claude` 与 `room.claudePermMode` 后继续异步派单。
 
 2. **整理任务书并注意 Pro 额度友好**
    - 结合当前对话上下文，给出明确边界（是否只读、输出目录、验收标准）。
@@ -21,6 +22,7 @@ description: >-
    - 调用 `director_dispatch_task`：
      - `roomId`: 匹配到的 `resolvedRoomId`
      - `target`: `"claude"`
+     - `kind`: 规划用 `"plan"`，复核用 `"review"`，只有 `room.claudePermMode == "full_access"` 时才能派发 `"implement"`。
      - `prompt`: 完整任务书
      - `wait`: `false`
 

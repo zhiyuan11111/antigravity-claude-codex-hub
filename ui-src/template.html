@@ -35,24 +35,24 @@
         </div>
 
         <div class="status-group">
-          <span id="agTopBadge" class="status-pill ready" data-persona="antigravity" title="Antigravity 总指挥状态">
+          <button id="agTopBadge" class="status-pill ready" type="button" data-persona="antigravity" title="Antigravity 总指挥状态">
             <img id="agTopAvatar" class="pill-avatar" alt="" />
             <span class="status-dot"></span>
             <span id="agTopText">Antigravity</span>
             <span id="agTimerLabel"></span>
-          </span>
-          <span id="claudeTopBadge" class="status-pill offline" data-persona="claude" title="Claude Desktop 状态">
+          </button>
+          <button id="claudeTopBadge" class="status-pill offline" type="button" data-persona="claude" title="Claude Desktop 状态">
             <img id="claudeTopAvatar" class="pill-avatar" alt="" />
             <span class="status-dot"></span>
             <span id="claudeTopText">Claude</span>
             <span id="claudeTimerLabel"></span>
-          </span>
-          <span id="codexTopBadge" class="status-pill ready" data-persona="codex" title="Codex 状态">
+          </button>
+          <button id="codexTopBadge" class="status-pill ready" type="button" data-persona="codex" title="Codex 状态">
             <img id="codexTopAvatar" class="pill-avatar" alt="" />
             <span class="status-dot"></span>
             <span id="codexTopText">Codex</span>
             <span id="timerLabel"></span>
-          </span>
+          </button>
         </div>
 
         <div class="header-actions">
@@ -68,7 +68,7 @@
               <polyline points="7 7 17 7 17 17"></polyline>
             </svg>
           </button>
-          <button id="openSettingsBtn" class="icon-btn" type="button" title="会话、模型与角色分工设置">
+          <button id="openSettingsBtn" class="icon-btn" type="button" title="会话、模型与角色分工设置" aria-haspopup="dialog">
             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
               <circle cx="12" cy="12" r="3"></circle>
               <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
@@ -82,13 +82,13 @@
         <div id="tabList" class="tab-list" role="tablist" aria-label="协同对话标签页"></div>
         <div class="tab-strip-actions">
           <div class="tab-add-wrap">
-            <button id="tabAddBtn" class="tab-action-btn" type="button" title="新建对话标签页或从已有会话打开" aria-label="添加对话标签页">
+            <button id="tabAddBtn" class="tab-action-btn" type="button" title="新建对话标签页或从已有会话打开" aria-label="添加对话标签页" aria-controls="tabAddPopover" aria-expanded="false">
               <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">
                 <line x1="12" y1="5" x2="12" y2="19"></line>
                 <line x1="5" y1="12" x2="19" y2="12"></line>
               </svg>
             </button>
-            <div id="tabAddPopover" class="tab-add-popover hidden" role="menu"></div>
+            <div id="tabAddPopover" class="tab-add-popover hidden" role="group" aria-label="添加对话标签页"></div>
           </div>
           <button id="splitToggleBtn" class="tab-action-btn split-btn" type="button" title="宽屏多栏分屏切换（单栏 / 2栏 / 3栏）">
             <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -278,7 +278,7 @@
           ></textarea>
           <div class="composer-toolbar">
             <div class="composer-hints">
-              <button id="routeSummaryBtn" class="route-chip" type="button" title="点击打开设置调整默认对象、流程与模型">
+              <button id="routeSummaryBtn" class="route-chip" type="button" title="点击打开设置调整默认对象、流程与模型" aria-haspopup="dialog">
                 Antigravity · Neon (High) → 全自动总包
               </button>
               <span id="footerInfo" class="footer-hint"></span>
@@ -743,13 +743,13 @@
           </div>
         </div>
         <div class="settings-foot">
-          <span id="settingsVersionLabel" class="settings-ver">多端协同台 v2.9.6</span>
+          <span id="settingsVersionLabel" class="settings-ver">多端协同台 v2.9.7</span>
           <button id="forceReloadBtn" class="ghost-link-btn" type="button" title="强制重新拉取完整会话、消息与统计数据">↻ 强制重载数据</button>
         </div>
       </section>
     </div>
 
-    <div id="personaModal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-label="角色设定名片">
+    <div id="personaModal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="personaCardName">
       <div id="personaModalBackdrop" class="modal-backdrop"></div>
       <section class="persona-card-dialog" id="personaCardDialog">
         <button id="closePersonaModalBtn" class="icon-btn square persona-close-btn" type="button" title="关闭 (ESC)" aria-label="关闭">

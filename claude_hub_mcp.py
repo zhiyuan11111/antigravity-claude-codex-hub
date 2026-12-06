@@ -356,8 +356,12 @@ TOOLS: list[dict[str, Any]] = [
                 "planMarkdown": {"type": "string", "description": "Complete, actionable Markdown plan or review."},
                 "handoffPromptForCodex": {
                     "type": "string",
-                    "description": "Optional concrete execution prompt / verification checklist for Codex.",
+                    "description": "Optional execution prompt / verification checklist for the receiving agent.",
                     "default": "",
+                },
+                "handoffPrompt": {
+                    "type": "string",
+                    "description": "Alias used when handoffPromptForCodex is omitted or empty.",
                 },
                 "requestCodexHandoff": {"type": "boolean", "default": True},
             },
@@ -540,7 +544,7 @@ def dispatch_tool(store: HubStore, name: str, args: dict[str, Any]) -> Any:
     if name == "claude_submit_plan":
         task_id = str(args["taskId"])
         plan_md = str(args["planMarkdown"])
-        handoff_prompt = str(args.get("handoffPromptForCodex") or "")
+        handoff_prompt = str(args.get("handoffPromptForCodex") or args.get("handoffPrompt") or "")
         req_handoff = bool(args.get("requestCodexHandoff", True))
         claim_token = str(_TASK_METRICS.get(task_id, {}).get("claim_token") or "")
         existing_task = store.get_claimed_claude_task(task_id, claim_token, "desktop")

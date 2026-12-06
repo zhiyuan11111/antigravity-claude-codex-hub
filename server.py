@@ -47,6 +47,8 @@ from token_telemetry import TokenTelemetryCollector  # noqa: E402
 CODEX_HOME = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex"))
 DISALLOWED_SERVICE_TIERS = {"fast", "priority"}
 DEFAULT_PROTOCOL_VERSION = "2024-11-05"
+DEFAULT_MONITOR_TURN_LIMIT = 6
+DEFAULT_THREAD_HISTORY_LIMIT = 8
 MAX_EVENT_BUFFER = 5000
 MAX_HISTORY_TEXT_LEN = 6000
 
@@ -787,7 +789,7 @@ class AppServerBridge:
         }
 
     def get_rooms_live_status(self) -> dict[str, dict[str, Any]]:
-        """Compute lightweight live running / pending-approval / latestSeq / activeStartedAtMs indicators for all rooms."""
+        """Compute live execution, queue and approval indicators for all rooms."""
         rooms = self.hub.list_rooms()
         meta_map = self.hub.get_rooms_summary_meta()
         pending_ide_wakes = self.hub.list_pending_ide_wakes()
@@ -840,11 +842,11 @@ class AppServerBridge:
             pending_app = (
                 bool(m.get("hasPendingApproval"))
                 or (bool(ctid) and (rid, ctid) in pending_scopes)
-                or (rid in pending_ide_rooms)
             )
             out[rid] = {
                 "latestSeq": int(m.get("latestSeq") or 0),
                 "running": len(running_agents) > 0,
+                "pending": bool(m.get("hasPendingTask")),
                 "pendingApproval": pending_app,
                 "pendingIdeWake": rid in pending_ide_rooms,
                 "runningAgents": running_agents,
@@ -2462,6 +2464,8 @@ TOOLS: list[dict[str, Any]] = [
                 "threadId": {"type": "string", "description": "Optional Codex threadId to focus on."},
                 "roomId": {"type": "string", "description": "Optional collaboration roomId to open directly."},
                 "ideConversationId": {"type": "string", "description": "Optional Antigravity IDE conversationId to focus its bound room."},
+                "cursor": {"type": "integer", "minimum": 0, "default": 0},
+                "turnLimit": {"type": "integer", "minimum": 1, "maximum": 30, "default": DEFAULT_MONITOR_TURN_LIMIT},
             },
         },
         "_meta": {
@@ -2534,7 +2538,7 @@ TOOLS: list[dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "threadId": {"type": "string"},
-                "limit": {"type": "integer", "minimum": 1, "maximum": 30, "default": 10},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 30, "default": DEFAULT_THREAD_HISTORY_LIMIT},
             },
             "required": ["threadId"],
         },
@@ -2814,6 +2818,7 @@ TOOLS: list[dict[str, Any]] = [
                         "open_ide_conv_as_room",
                         "new_ide_conversation",
                         "set_tab_open",
+                        "set_ui_prefs",
                         "open_thread_as_room",
                         "rename_room",
                         "clear_room_messages",
@@ -2832,6 +2837,8 @@ TOOLS: list[dict[str, Any]] = [
                 "sinceMs": {"type": "integer"},
                 "ideConversationId": {"type": "string"},
                 "tabOpen": {"type": "boolean"},
+                "personaStyle": {"type": "string", "enum": ["anime", "minimal"]},
+                "personaWatermark": {"type": "boolean"},
                 "autoMentionAgOnCodexDone": {"type": "boolean"},
                 "maxRelayHops": {"type": "integer", "minimum": 0},
                 "agEngine": {"type": "string", "enum": ["ide_chat", "agy_cli"]},
@@ -2874,6 +2881,7 @@ TOOLS: list[dict[str, Any]] = [
                 "roomId": {"type": "string", "default": DEFAULT_ROOM_ID},
                 "afterSeq": {"type": "integer", "minimum": 0, "default": 0},
                 "codexCursor": {"type": "integer", "minimum": 0, "default": 0},
+                "markActive": {"type": "boolean", "default": False, "description": "Remember this as the active room."},
             },
         },
     },
@@ -3489,7 +3497,7 @@ def dispatch_tool(
             ide_conv_id=args.get("ideConversationId"),
             request_meta=request_meta,
             cursor=int(args.get("cursor", 0)),
-            turn_limit=int(args.get("turnLimit", 6)),
+            turn_limit=int(args.get("turnLimit", DEFAULT_MONITOR_TURN_LIMIT)),
             max_items=150,
         )
 
@@ -3526,7 +3534,7 @@ def dispatch_tool(
         items = _fetch_history_items(
             bridge,
             thread_id,
-            limit=int(args.get("limit", 8)),
+            limit=int(args.get("limit", DEFAULT_THREAD_HISTORY_LIMIT)),
             max_items=200,
             thread_meta=meta,
         )
@@ -4610,6 +4618,13 @@ class McpStdioServer:
         if method == "initialize":
             client_proto = params.get("protocolVersion")
             proto = client_proto if isinstance(client_proto, str) and client_proto else DEFAULT_PROTOCOL_VERSION
+            try:
+                version = json.loads((_HERE / "plugin.json").read_text(encoding="utf-8-sig"))["version"]
+                if not isinstance(version, str) or not version.strip():
+                    raise ValueError("version must be a non-empty string")
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                self._send_error(req_id, -32603, f"Failed to read version from plugin.json: {exc}")
+                return
             self._send_result(
                 req_id,
                 {
@@ -4618,7 +4633,7 @@ class McpStdioServer:
                         "tools": {"listChanged": False},
                         "resources": {"subscribe": False, "listChanged": False},
                     },
-                    "serverInfo": {"name": "codex-app-bridge", "version": "2.5.1"},
+                    "serverInfo": {"name": "codex-app-bridge", "version": version},
                 },
             )
             return

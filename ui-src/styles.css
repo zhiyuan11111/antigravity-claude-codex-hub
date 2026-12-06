@@ -223,9 +223,11 @@ body[data-theme="light"] ::-webkit-scrollbar-thumb {
   gap: 6px;
   padding: 2px 8px;
   border-radius: 999px;
+  font-family: inherit;
   font-size: 11px;
   font-weight: 500;
   font-variant-numeric: tabular-nums;
+  line-height: inherit;
   background: var(--surface-elevated);
   color: var(--text-2);
   border: 1px solid var(--border-subtle);
@@ -2938,6 +2940,34 @@ body[data-theme="light"] .telemetry-popover {
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.16);
 }
 
+.tab-select {
+  display: inline-flex;
+  align-items: center;
+  gap: inherit;
+  min-width: 0;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.status-pill.clickable:focus-visible,
+.tab-select:focus-visible,
+.tab-close-btn:focus-visible,
+.tab-action-btn:focus-visible,
+.tab-add-item:focus-visible,
+button[aria-haspopup="dialog"]:focus-visible,
+.settings-modal button:focus-visible,
+.persona-card-dialog button:focus-visible,
+.img-lightbox button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
 .tab-dot {
   width: 6.5px;
   height: 6.5px;
@@ -2954,10 +2984,17 @@ body[data-theme="light"] .telemetry-popover {
   animation: pulse 1.2s ease-in-out infinite;
 }
 
-.tab-dot.warn {
+.tab-dot.warn,
+.tab-dot.pending {
   background: var(--warn);
   opacity: 1;
   box-shadow: 0 0 6px rgba(245, 158, 11, 0.65);
+}
+
+.tab-dot.approval {
+  background: var(--err);
+  opacity: 1;
+  box-shadow: 0 0 6px var(--err);
 }
 
 .tab-dot.unread {
@@ -3090,10 +3127,6 @@ body[data-theme="light"] .telemetry-popover {
   flex-shrink: 0;
 }
 
-.tab-add-wrap {
-  position: relative;
-}
-
 .tab-action-btn {
   display: inline-flex;
   align-items: center;
@@ -3129,8 +3162,8 @@ body[data-theme="light"] .telemetry-popover {
 .tab-add-popover {
   position: absolute;
   top: calc(100% + 6px);
-  right: 0;
-  width: min(290px, 86vw);
+  right: 10px;
+  width: min(290px, calc(100% - 20px));
   max-height: 360px;
   overflow-y: auto;
   padding: 6px;
@@ -3305,6 +3338,11 @@ body[data-theme="light"] .telemetry-popover {
 .split-pane-badge.warn {
   background: var(--warn-soft);
   color: var(--warn);
+}
+
+.split-pane-badge.approval {
+  background: var(--err-soft);
+  color: var(--err);
 }
 
 .split-pane-badge.focused-tag {

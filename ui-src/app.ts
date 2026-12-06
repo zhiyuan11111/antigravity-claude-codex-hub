@@ -3,6 +3,7 @@ import {
   applyDocumentTheme,
   applyHostStyleVariables,
 } from "@modelcontextprotocol/ext-apps";
+import { version as pluginVersion } from "../plugin.json";
 import { PERSONA_ASSETS, TRIO_BG_IMAGE, type PersonaKey } from "./personas";
 
 type Mode = "collab" | "bridge" | "claude" | "rollout";
@@ -168,6 +169,7 @@ interface FeedItem {
   title: string;
   meta: string;
   taskId?: string;
+  turnId?: string;
   tsMs: number;
   text: string;
   running?: boolean;
@@ -213,6 +215,7 @@ interface RoomSummary {
 interface RoomLiveStatus {
   latestSeq: number;
   running: boolean;
+  pending: boolean;
   pendingApproval: boolean;
   pendingIdeWake?: boolean;
   runningAgents: string[];
@@ -394,7 +397,7 @@ const EFFORT_LABELS: Record<string, string> = {
   none: "none · 关闭",
 };
 
-const app = new App({ name: "多端协同台", version: "2.5.1" }, {});
+const app = new App({ name: "多端协同台", version: pluginVersion }, {});
 
 const els = {
   appShell: document.querySelector(".app-shell") as HTMLElement,
@@ -413,7 +416,7 @@ const els = {
   claudeTopAvatar: document.getElementById("claudeTopAvatar") as HTMLImageElement,
   claudeTopText: document.getElementById("claudeTopText") as HTMLElement,
   claudeTimerLabel: document.getElementById("claudeTimerLabel") as HTMLElement,
-  codexTopBadge: document.getElementById("codexTopBadge") as HTMLElement,
+  codexTopBadge: document.getElementById("codexTopBadge") as HTMLButtonElement,
   codexTopAvatar: document.getElementById("codexTopAvatar") as HTMLImageElement,
   codexTopText: document.getElementById("codexTopText") as HTMLElement,
   timerLabel: document.getElementById("timerLabel") as HTMLElement,
@@ -681,6 +684,7 @@ let timeZoneMode: "utc8" | "local" = "utc8";
 let personaStyle: "anime" | "minimal" = "anime";
 let personaWatermark = true;
 let activePersonaModalKey: PersonaKey | null = null;
+const dialogOpeners = new WeakMap<HTMLElement, HTMLElement>();
 let personaGalleryBuilt = false;
 let threadPermissions: { approvalPolicy: string; sandbox: string } = {
   approvalPolicy: "on-request",
@@ -739,6 +743,7 @@ let roomSettingsGeneration = 0;
 const roomSettingsWrites = new Map<string, Promise<Record<string, unknown>>>();
 let multiCodexCursor = 0;
 let renamingTabRoomId = "";
+let renderedTabBarKey = "";
 let renderedSplitKey = "";
 let threads: ThreadSummary[] = [];
 let currentThreadMeta: Record<string, unknown> = {};
@@ -1063,6 +1068,7 @@ function updateTopBadges(): void {
       codexTitle += cxIsCmd ? "\n状态：当前主控/默认发送端" : "\n点击切换为 Codex 指挥";
     }
     setBadge(els.codexTopBadge, els.codexTopText, codexTone, codexShort, codexTitle, cxExtra);
+    els.codexTopBadge.disabled = !canClickSwap;
   }
   els.liveBar.classList.toggle("active", Boolean(activeTurnId || isClaudeRunning || agHealth.running));
 }
@@ -1120,13 +1126,62 @@ function applyHealthBundle(health: unknown): void {
   updateProgressStrip();
 }
 
-function openSettings(): void {
-  els.settingsModal.classList.remove("hidden");
+function syncDialogLayers(): void {
+  const personaOpen = !els.personaModal.classList.contains("hidden");
+  const settingsOpen = !els.settingsModal.classList.contains("hidden");
+  const previewOpen = dialogOpeners.has(els.imgLightboxModal);
+  els.personaModal.inert = previewOpen;
+  els.settingsModal.inert = personaOpen || previewOpen;
+  els.appShell.inert = settingsOpen || personaOpen || previewOpen;
+}
+
+function openFocusedDialog(dialog: HTMLElement, opener: HTMLElement, initialFocus: HTMLElement): void {
+  if (!dialog.classList.contains("hidden")) return;
+  dialogOpeners.set(dialog, opener);
+  dialog.classList.remove("hidden");
+  syncDialogLayers();
+  initialFocus.focus();
+}
+
+function closeFocusedDialog(dialog: HTMLElement): void {
+  if (dialog.classList.contains("hidden")) return;
+  dialog.classList.add("hidden");
+  let opener = dialogOpeners.get(dialog);
+  dialogOpeners.delete(dialog);
+  syncDialogLayers();
+  const key = opener?.dataset.dialogTrigger;
+  if (key && !opener?.getClientRects().length) {
+    // Polling can replace the feed and recreate the button that opened the dialog.
+    const candidates = els.appShell.querySelectorAll<HTMLElement>(`[data-dialog-trigger="${CSS.escape(key)}"]`);
+    opener = Array.from(candidates).find((el) => el.getClientRects().length > 0);
+  }
+  const fallback = !els.personaModal.classList.contains("hidden") ? els.closePersonaModalBtn
+    : !els.settingsModal.classList.contains("hidden") ? els.closeSettingsBtn : els.openSettingsBtn;
+  const focusTarget = opener?.isConnected && opener.getClientRects().length &&
+    !opener.closest("[inert]") && !opener.matches(":disabled") ? opener : fallback;
+  focusTarget.focus({ preventScroll: true });
+}
+
+function trapDialogTab(ev: KeyboardEvent): void {
+  if (ev.key !== "Tab" || !(ev.currentTarget instanceof HTMLElement)) return;
+  const focusable = [...ev.currentTarget.querySelectorAll<HTMLElement>(
+    "button, input, select, textarea, a[href], [tabindex]"
+  )].filter((el) => el.tabIndex >= 0 && !el.matches(":disabled") && el.getClientRects().length > 0);
+  const first = focusable[0];
+  const last = focusable[focusable.length - 1];
+  if (first && last && document.activeElement === (ev.shiftKey ? first : last)) {
+    ev.preventDefault();
+    (ev.shiftKey ? last : first).focus();
+  }
+}
+
+function openSettings(opener: HTMLElement): void {
   syncSettingsControls();
+  openFocusedDialog(els.settingsModal, opener, els.closeSettingsBtn);
 }
 
 function closeSettings(): void {
-  els.settingsModal.classList.add("hidden");
+  closeFocusedDialog(els.settingsModal);
   els.newThreadDrawer.classList.remove("open");
   els.newRoomDrawer.classList.remove("open");
   els.renameRoomDrawer.classList.remove("open");
@@ -1848,6 +1903,7 @@ function syncPersonaChrome(hasFeedMessages = true): void {
       chip.type = "button";
       chip.className = "persona-mini-chip";
       chip.title = `查看 ${p.name} 立绘与三视图设定图`;
+      chip.setAttribute("aria-haspopup", "dialog");
       const img = document.createElement("img");
       img.src = p.avatar;
       img.alt = p.name;
@@ -1855,10 +1911,7 @@ function syncPersonaChrome(hasFeedMessages = true): void {
       sp.textContent = p.name === "Antigravity" ? "AG" : p.name;
       chip.appendChild(img);
       chip.appendChild(sp);
-      chip.onclick = () => {
-        closeSettings();
-        openPersonaModal(pk);
-      };
+      chip.onclick = () => openPersonaModal(pk, chip);
       els.personaGalleryStrip.appendChild(chip);
     }
     const trioChip = document.createElement("button");
@@ -1873,11 +1926,10 @@ function syncPersonaChrome(hasFeedMessages = true): void {
     trioChip.appendChild(trioImg);
     trioChip.appendChild(trioSp);
     trioChip.onclick = () => {
-      closeSettings();
       openImageLightbox("多端协同台 · 三角色全员合影", "", {
         dataUrl: TRIO_BG_IMAGE,
         name: "Antigravity × Claude × Codex",
-      });
+      }, trioChip);
     };
     els.personaGalleryStrip.appendChild(trioChip);
   }
@@ -1920,7 +1972,7 @@ async function saveUiPrefs(patch: { personaStyle?: "anime" | "minimal"; personaW
   }
 }
 
-function openPersonaModal(key: PersonaKey): void {
+function openPersonaModal(key: PersonaKey, opener: HTMLElement): void {
   activePersonaModalKey = key;
   const asset = PERSONA_ASSETS[key];
   els.personaCardDialog.dataset.persona = key;
@@ -1942,12 +1994,12 @@ function openPersonaModal(key: PersonaKey): void {
   els.personaSetCommanderBtn.disabled = alreadyCommander;
   els.personaSetCommanderBtn.textContent = alreadyCommander ? "✓ 当前主控/指挥端" : "设为当前指挥端";
 
-  els.personaModal.classList.remove("hidden");
+  openFocusedDialog(els.personaModal, opener, els.closePersonaModalBtn);
 }
 
 function closePersonaModal(): void {
   activePersonaModalKey = null;
-  els.personaModal.classList.add("hidden");
+  closeFocusedDialog(els.personaModal);
 }
 
 function renderEmptyPersonaWelcome(container: HTMLElement): void {
@@ -1989,7 +2041,9 @@ function renderEmptyPersonaWelcome(container: HTMLElement): void {
     card.type = "button";
     card.className = `persona-roster-card${isCmd ? " is-commander" : ""}`;
     card.dataset.persona = key;
+    card.dataset.dialogTrigger = JSON.stringify([collabRoomId, "welcome", key]);
     card.title = `点击查看 ${asset.name} 角色详情与设定图`;
+    card.setAttribute("aria-haspopup", "dialog");
 
     const sWrap = document.createElement("div");
     sWrap.className = "persona-roster-sprite-wrap";
@@ -2015,7 +2069,7 @@ function renderEmptyPersonaWelcome(container: HTMLElement): void {
     mdl.textContent = getPersonaModelText(key);
     card.appendChild(mdl);
 
-    card.onclick = () => openPersonaModal(key);
+    card.onclick = () => openPersonaModal(key, card);
     grid.appendChild(card);
   }
 
@@ -3382,7 +3436,7 @@ async function fetchImagePreview(target: string, maxWidth = 1600): Promise<Cache
   return info;
 }
 
-function openImageLightbox(label: string, target: string, info: CachedImageInfo): void {
+function openImageLightbox(label: string, target: string, info: CachedImageInfo, opener?: HTMLElement): void {
   lightboxCurrentPath = target ? cleanLinkTarget(target) : "";
   els.imgLightboxTitle.textContent = label || info.name || "图片预览";
   els.imgLightboxMeta.textContent = formatImageMeta(info);
@@ -3390,11 +3444,13 @@ function openImageLightbox(label: string, target: string, info: CachedImageInfo)
   const hasLocalPath = Boolean(lightboxCurrentPath);
   els.imgLightboxOpenFileBtn.classList.toggle("hidden", !hasLocalPath);
   els.imgLightboxOpenOsBtn.classList.toggle("hidden", !hasLocalPath);
-  els.imgLightboxModal.classList.remove("hidden");
+  if (opener) openFocusedDialog(els.imgLightboxModal, opener, els.imgLightboxCloseBtn);
+  else els.imgLightboxModal.classList.remove("hidden");
 }
 
 function closeImageLightbox(): void {
-  els.imgLightboxModal.classList.add("hidden");
+  if (dialogOpeners.has(els.imgLightboxModal)) closeFocusedDialog(els.imgLightboxModal);
+  else els.imgLightboxModal.classList.add("hidden");
   els.imgLightboxImg.src = "";
   lightboxCurrentPath = "";
 }
@@ -3858,6 +3914,7 @@ function upsertItemInStore(
     item.title = itemData.title || item.title;
     item.meta = itemData.meta || item.meta;
     if (itemData.taskId) item.taskId = itemData.taskId;
+    if (itemData.turnId) item.turnId = itemData.turnId;
     if (itemData.tsMs && Number.isFinite(itemData.tsMs)) item.tsMs = itemData.tsMs;
     if (itemData.running !== undefined) item.running = itemData.running;
     if (itemData.fromHub !== undefined) item.fromHub = itemData.fromHub;
@@ -3893,6 +3950,13 @@ function extractCodexTurnId(raw?: string): string {
   if (!raw) return "";
   const m = /^(?:msg|cmd|file|reason|rsn|plan|mcp|summary|turnerr|clive:(?:msg|cmd|rsn)):([^:]+)(?::|$)/.exec(raw);
   return m ? m[1] : "";
+}
+
+function readFeedItemIds(raw: Record<string, unknown>): Pick<FeedItem, "taskId" | "turnId"> {
+  return {
+    taskId: typeof raw.taskId === "string" ? raw.taskId : undefined,
+    turnId: typeof raw.turnId === "string" ? raw.turnId : undefined,
+  };
 }
 
 function loadHistoryItems(items: Array<Record<string, unknown>>): void {
@@ -4087,6 +4151,7 @@ function applyRoomStatuses(raw: unknown): void {
     next[rid] = {
       latestSeq,
       running: Boolean(v.running),
+      pending: Boolean(v.pending),
       pendingApproval: Boolean(v.pendingApproval),
       pendingIdeWake: Boolean(v.pendingIdeWake),
       runningAgents: Array.isArray(v.runningAgents) ? (v.runningAgents as string[]) : [],
@@ -4154,6 +4219,7 @@ function parseIdeMessages(raw: unknown): FeedItem[] {
       senderName,
       title: String(item.title || senderName),
       meta,
+      ...readFeedItemIds(item),
       tsMs: adjTs,
       text: String(item.text || ""),
       running: false,
@@ -4399,7 +4465,7 @@ function applyCollabRoomState(
         senderName,
         title: String(m.title || senderName),
         meta: String(m.meta || ""),
-        taskId: typeof m.taskId === "string" ? m.taskId : undefined,
+        ...readFeedItemIds(m),
         tsMs: normalizeTsMs(m.tsMs),
         running: false,
       },
@@ -4496,7 +4562,7 @@ function applyCollabRoomState(
         senderName: "Antigravity",
         title: String(raw.title || "Antigravity"),
         meta: String(raw.meta || "streaming"),
-        taskId: typeof raw.taskId === "string" ? raw.taskId : undefined,
+        ...readFeedItemIds(raw),
         tsMs: normalizeTsMs(raw.tsMs),
         text: String(raw.text || ""),
         running: raw.running !== false,
@@ -4535,7 +4601,7 @@ function applyCollabRoomState(
         senderName: "Claude",
         title: String(raw.title || "Claude"),
         meta: String(raw.meta || "streaming"),
-        taskId: typeof raw.taskId === "string" ? raw.taskId : undefined,
+        ...readFeedItemIds(raw),
         tsMs: normalizeTsMs(raw.tsMs),
         text: String(raw.text || ""),
         running: raw.running !== false,
@@ -4854,6 +4920,25 @@ function activeFeedItems(): FeedItem[] {
   return rolloutItems;
 }
 
+const feedTextHashes = new WeakMap<FeedItem, { text: string; hash: number }>();
+
+function feedItemDigest(item: FeedItem): string {
+  let content = feedTextHashes.get(item);
+  if (content?.text !== item.text) {
+    let hash = 2166136261;
+    for (let i = 0; i < item.text.length; i++) {
+      hash = Math.imul(hash ^ item.text.charCodeAt(i), 16777619);
+    }
+    content = { text: item.text, hash: hash >>> 0 };
+    feedTextHashes.set(item, content);
+  }
+  const usage = item.turnUsage;
+  return JSON.stringify([
+    item.key, item.text.length, content.hash, item.meta, item.running, item.kind, item.sender, item.senderName,
+    item.taskId, item.turnId, usage?.turnId, usage?.totalTokens, usage?.durationMs, usage?.running, usage?.model, usage?.effort,
+  ]);
+}
+
 function computeDigest(items: FeedItem[]): string {
   const lt = telemetryData?.liveTurn;
   const alt = telemetryData?.agLiveTurn;
@@ -4864,7 +4949,7 @@ function computeDigest(items: FeedItem[]): string {
   const liveSig = `${lt ? `${lt.turnId || ""}:${lt.totalTokens}:${lt.tokPerSec}:${lt.model || ""}:${lt.effort || ""}` : ""}/${alt ? `${alt.turnId || ""}:${alt.totalTokens}:${alt.tokPerSec}` : ""}/${clTokSig}/${activeTurnId ? 1 : 0}/${agHealth.running ? 1 : 0}/${clActive ? 1 : 0}`;
   const modelSig = `${agEngine}:${agExecutor}:${claudeEngine}:${claudePermMode}:${agIdeConversationId}:${Object.keys(codexTurnModels).length}:${configDefaults.model}:${configDefaults.effort}:${personaStyle}:${personaWatermark ? 1 : 0}`;
   return `${mode}:${collabRoomId}:${timeZoneMode}:${items.length}:${dispatchedTaskIds.size}:${approvedTaskIds.size}:${Object.keys(taskTokenMap).length}:${liveSig}:${modelSig}:${items
-    .map((i) => `${i.key}:${i.text.length}:${i.meta}:${i.running ? 1 : 0}:${i.sender}:${i.turnUsage?.totalTokens || 0}:${i.turnUsage?.durationMs || 0}:${i.turnUsage?.running ? 1 : 0}:${i.turnUsage?.model || ""}:${i.turnUsage?.effort || ""}`)
+    .map(feedItemDigest)
     .join("|")}`;
 }
 
@@ -5147,6 +5232,8 @@ function buildApprovalGateCard(item: FeedItem): HTMLElement {
 interface SenderGroup {
   sender: SenderKind;
   senderName: string;
+  taskId: string;
+  turnId: string;
   firstTs: number;
   lastTs: number;
   items: FeedItem[];
@@ -5158,23 +5245,15 @@ function normalizeAgentTaskId(raw?: string): string {
   return m ? m[1] : raw;
 }
 
-function getGroupCodexTurnId(grp: SenderGroup): string {
-  for (let i = grp.items.length - 1; i >= 0; i--) {
-    const tid = extractCodexTurnId(grp.items[i].key) || extractCodexTurnId(grp.items[i].taskId);
-    if (tid) return tid;
-  }
-  return "";
+function getFeedItemTurnId(item: FeedItem): string {
+  return item.turnId || item.turnUsage?.turnId || extractCodexTurnId(item.key) || extractCodexTurnId(item.taskId);
 }
 
-function getGroupTaskId(grp: SenderGroup): string {
-  for (let i = grp.items.length - 1; i >= 0; i--) {
-    const it = grp.items[i];
-    const t1 = normalizeAgentTaskId(it.taskId);
-    if (t1) return t1;
-    const t2 = normalizeAgentTaskId(it.meta);
-    if (t2 && t2.startsWith("task_")) return t2;
-  }
-  return "";
+function getFeedItemTaskId(item: FeedItem): string {
+  // Codex hub messages can store the structured item key in taskId.
+  if (item.taskId && !extractCodexTurnId(item.taskId)) return normalizeAgentTaskId(item.taskId);
+  const metaTaskId = normalizeAgentTaskId(item.meta);
+  return metaTaskId.startsWith("task_") ? metaTaskId : "";
 }
 
 interface FeedRenderContext {
@@ -5205,7 +5284,7 @@ function resolveGroupUsage(
   const activeTurnUsages = ctx ? ctx.turnUsages : turnUsageByTurnId;
 
   if (grp.sender === "codex") {
-    const turnId = getGroupCodexTurnId(grp);
+    const turnId = grp.turnId;
     if (turnId && lastIdxByCodexTurn.get(turnId) !== grpIdx) {
       return null;
     }
@@ -5237,7 +5316,7 @@ function resolveGroupUsage(
     return null;
   }
   if (grp.sender === "antigravity") {
-    const taskId = getGroupTaskId(grp);
+    const taskId = grp.taskId;
     if (taskId && lastIdxByTask.get(`antigravity:${taskId}`) !== grpIdx) {
       return null;
     }
@@ -5266,7 +5345,7 @@ function resolveGroupUsage(
     return null;
   }
   if (grp.sender === "claude") {
-    const taskId = getGroupTaskId(grp);
+    const taskId = grp.taskId;
     if (taskId && lastIdxByTask.get(`claude:${taskId}`) !== grpIdx) {
       return null;
     }
@@ -5354,7 +5433,7 @@ function resolveGroupModelInfo(
     }
   }
   if (grp.sender === "codex") {
-    const tid = getGroupCodexTurnId(grp);
+    const tid = grp.turnId;
     if (tid) {
       const tu = activeTurnUsages.get(tid);
       if (tu?.model) return { model: tu.model, effort: tu.effort };
@@ -5366,7 +5445,7 @@ function resolveGroupModelInfo(
       }
     }
   } else if (grp.sender === "antigravity" || grp.sender === "claude") {
-    const taskId = getGroupTaskId(grp);
+    const taskId = grp.taskId;
     if (taskId && activeTaskTokens[taskId]?.model) {
       const tk = activeTaskTokens[taskId];
       return { model: tk.model, effort: tk.effort };
@@ -5420,58 +5499,52 @@ function resolveSenderModelTag(
   return "";
 }
 
+function groupFeedItems(items: FeedItem[]): SenderGroup[] {
+  const groups: SenderGroup[] = [];
+  for (const item of items) {
+    const taskId = getFeedItemTaskId(item);
+    const turnId = getFeedItemTurnId(item);
+    const prevGroup = groups[groups.length - 1];
+    if (
+      prevGroup &&
+      item.kind !== "relay_notice" &&
+      prevGroup.items[0].kind !== "relay_notice" &&
+      prevGroup.sender === item.sender &&
+      prevGroup.senderName === item.senderName
+    ) {
+      const taskChanged = taskId && prevGroup.taskId && taskId !== prevGroup.taskId;
+      const turnChanged = turnId && prevGroup.turnId && turnId !== prevGroup.turnId;
+      const sameExecution = isPersonaSender(item.sender) &&
+        ((taskId && taskId === prevGroup.taskId) || (turnId && turnId === prevGroup.turnId));
+      const nearby = Math.abs(item.tsMs - prevGroup.lastTs) < 2 * 60 * 1000 &&
+        !shouldInsertDivider(prevGroup.lastTs, item.tsMs);
+      if (!taskChanged && !turnChanged && (sameExecution || nearby)) {
+        prevGroup.items.push(item);
+        prevGroup.lastTs = item.tsMs;
+        prevGroup.taskId ||= taskId;
+        prevGroup.turnId ||= turnId;
+        continue;
+      }
+    }
+    groups.push({
+      sender: item.sender,
+      senderName: item.senderName,
+      taskId,
+      turnId,
+      firstTs: item.tsMs,
+      lastTs: item.tsMs,
+      items: [item],
+    });
+  }
+  return groups;
+}
+
 function renderFeedItemsToEl(
   containerEl: HTMLElement,
   items: FeedItem[],
   ctx: FeedRenderContext
 ): void {
-  const groups: SenderGroup[] = [];
-  for (const item of items) {
-    if (item.kind === "relay_notice") {
-      groups.push({
-        sender: item.sender,
-        senderName: item.senderName,
-        firstTs: item.tsMs,
-        lastTs: item.tsMs,
-        items: [item],
-      });
-      continue;
-    }
-    const prevGroup = groups[groups.length - 1];
-    const prevIsNotice = prevGroup?.items.length === 1 && prevGroup.items[0].kind === "relay_notice";
-    const prevCodexTid = prevGroup?.sender === "codex" ? getGroupCodexTurnId(prevGroup) : "";
-    const itemCodexTid = item.sender === "codex" ? extractCodexTurnId(item.key) || extractCodexTurnId(item.taskId) : "";
-    const sameCodexTurn = Boolean(prevCodexTid && itemCodexTid && prevCodexTid === itemCodexTid);
-    const prevTaskId =
-      prevGroup && (prevGroup.sender === "claude" || prevGroup.sender === "antigravity")
-        ? getGroupTaskId(prevGroup)
-        : "";
-    const itemTaskId =
-      item.sender === "claude" || item.sender === "antigravity"
-        ? normalizeAgentTaskId(item.taskId) || normalizeAgentTaskId(item.meta)
-        : "";
-    const sameTaskTurn = Boolean(prevTaskId && itemTaskId && prevTaskId === itemTaskId);
-    const gapOverTwoMin = prevGroup ? Math.abs(item.tsMs - prevGroup.lastTs) >= 2 * 60 * 1000 : false;
-    const needDivider = prevGroup ? shouldInsertDivider(prevGroup.lastTs, item.tsMs) : false;
-    const sameSenderAndName =
-      Boolean(prevGroup) &&
-      !prevIsNotice &&
-      prevGroup.sender === item.sender &&
-      prevGroup.senderName === item.senderName;
-    if (sameSenderAndName && (sameCodexTurn || sameTaskTurn || (!needDivider && !gapOverTwoMin))) {
-      prevGroup.items.push(item);
-      prevGroup.lastTs = item.tsMs;
-    } else {
-      groups.push({
-        sender: item.sender,
-        senderName: item.senderName,
-        firstTs: item.tsMs,
-        lastTs: item.tsMs,
-        items: [item],
-      });
-    }
-  }
-
+  const groups = groupFeedItems(items);
   const firstIdxByCodexTurn = new Map<string, number>();
   const lastIdxByCodexTurn = new Map<string, number>();
   const firstIdxByTask = new Map<string, number>();
@@ -5480,18 +5553,18 @@ function renderFeedItemsToEl(
   const getGroupTurnKey = (g: SenderGroup): string => {
     if (g.items.length === 1 && g.items[0].kind === "relay_notice") return "";
     if (g.sender === "codex") {
-      const tid = getGroupCodexTurnId(g);
+      const tid = g.turnId;
       return tid ? `codex:${tid}` : "";
     }
     if (g.sender === "antigravity" || g.sender === "claude") {
-      const tid = getGroupTaskId(g);
+      const tid = g.taskId;
       return tid ? `${g.sender}:${tid}` : "";
     }
     return "";
   };
   groups.forEach((g, idx) => {
     if (g.sender === "codex") {
-      const tid = getGroupCodexTurnId(g);
+      const tid = g.turnId;
       if (tid) {
         if (!firstIdxByCodexTurn.has(tid)) firstIdxByCodexTurn.set(tid, idx);
         lastIdxByCodexTurn.set(tid, idx);
@@ -5500,7 +5573,7 @@ function renderFeedItemsToEl(
       if (g.sender === "claude") {
         lastIdxByTask.set("claude:__last__", idx);
       }
-      const tid = getGroupTaskId(g);
+      const tid = g.taskId;
       if (tid) {
         const k = `${g.sender}:${tid}`;
         if (!firstIdxByTask.has(k)) firstIdxByTask.set(k, idx);
@@ -5603,7 +5676,8 @@ function renderFeedItemsToEl(
     const row = document.createElement("div");
     row.className = `wx-row ${isRight ? "right" : "left"}`;
 
-    const avatar = document.createElement("div");
+    const personaKey = personaStyle === "anime" && isPersonaSender(grp.sender) ? grp.sender : null;
+    const avatar = document.createElement(personaKey ? "button" : "div");
     const grpHasLive =
       grp.items.some((x) => Boolean(x.running)) ||
       (grpIdx === groups.length - 1 &&
@@ -5618,15 +5692,17 @@ function renderFeedItemsToEl(
           : grp.sender === "claude"
             ? effectiveClaudeTooltip()
             : grp.senderName;
-    if (personaStyle === "anime" && isPersonaSender(grp.sender)) {
-      const pKey = grp.sender;
-      avatar.className = `wx-avatar persona-img ${pKey}${grpHasLive ? " is-live" : ""}`;
+    if (personaKey && avatar instanceof HTMLButtonElement) {
+      avatar.type = "button";
+      avatar.dataset.dialogTrigger = JSON.stringify([ctx.roomId, "feed", grp.items[0].key]);
+      avatar.setAttribute("aria-haspopup", "dialog");
+      avatar.className = `wx-avatar persona-img ${personaKey}${grpHasLive ? " is-live" : ""}`;
       const img = document.createElement("img");
-      img.src = PERSONA_ASSETS[pKey].avatar;
-      img.alt = PERSONA_ASSETS[pKey].name;
+      img.src = PERSONA_ASSETS[personaKey].avatar;
+      img.alt = PERSONA_ASSETS[personaKey].name;
       avatar.appendChild(img);
       avatar.title = `${baseTip} · 点击查看角色立绘与三视图设定图`;
-      avatar.onclick = () => openPersonaModal(pKey);
+      avatar.onclick = () => openPersonaModal(personaKey, avatar);
     } else {
       avatar.className = `wx-avatar ${grp.sender}`;
       avatar.textContent = avatarLabel(grp.sender);
@@ -5655,7 +5731,7 @@ function renderFeedItemsToEl(
     metaRow.appendChild(nameSpan);
 
     const grpUsage = resolveGroupUsage(grp, grpIdx, lastIdxByCodexTurn, lastIdxByTask, ctx);
-    const codexTid = grp.sender === "codex" ? getGroupCodexTurnId(grp) : "";
+    const codexTid = grp.sender === "codex" ? grp.turnId : "";
     const firstCodexIdx = codexTid ? firstIdxByCodexTurn.get(codexTid) : undefined;
     const lastCodexIdx = codexTid ? lastIdxByCodexTurn.get(codexTid) : undefined;
     const isCodexSplitTurn = Boolean(
@@ -6013,15 +6089,17 @@ function ensureSplitRoomIds(count: number): void {
 
 function getRoomDotState(rid: string): { cls: string; tip: string } {
   const st = roomStatuses[rid];
+  const tips: string[] = [];
+  if (st?.pendingApproval) tips.push("有待确认审批");
+  if (st?.pendingIdeWake) tips.push("有待唤醒的 IDE 对话（防串台保护，点击查看）");
   if (st?.running) {
     const who = st.runningAgents.length ? st.runningAgents.join(" / ") : "AI";
-    return { cls: "running", tip: `运行中 (${who})` };
+    tips.push(`运行中 (${who})`);
   }
-  if (st?.pendingIdeWake) {
-    return { cls: "warn", tip: "有待唤醒的 IDE 对话（防串台保护，点击查看）" };
-  }
-  if (st?.pendingApproval) {
-    return { cls: "warn", tip: "有待确认审批" };
+  if (st?.pending) tips.push("有任务排队待领取");
+  if (tips.length) {
+    const cls = st?.pendingApproval ? "approval" : st?.pendingIdeWake ? "warn" : st?.running ? "running" : "pending";
+    return { cls, tip: tips.join("\n") };
   }
   const visible = getVisibleRoomIds();
   if (st && !visible.includes(rid) && st.latestSeq > (seenRoomSeqs[rid] || 0)) {
@@ -6032,6 +6110,7 @@ function getRoomDotState(rid: string): { cls: string; tip: string } {
 
 function renderTabBar(): void {
   if (mode === "rollout") {
+    toggleTabAddPopover(false);
     els.tabStrip.classList.add("hidden");
     return;
   }
@@ -6053,34 +6132,53 @@ function renderTabBar(): void {
     paneWidthPx <= 720
       ? "当前宽度 ≤720px，拉宽或切至全屏侧栏视图即可展开 2～3 栏分屏"
       : `切换多栏分屏视图（当前 ${effSplit} 栏，点击在 1 / 2 / 3 栏间循环）`;
+  updateTabAddPopoverHeight();
 
   // Skip rebuilding DOM if inline rename input is active inside tabList
   if (renamingTabRoomId && els.tabList.querySelector(".tab-rename-input")) {
     return;
   }
 
-  els.tabList.innerHTML = "";
-  const canCloseTab = openRooms.length > 1;
-
-  for (const r of openRooms) {
+  const tabs = openRooms.map((r) => {
     const isActive = r.id === collabRoomId;
-    const isInSplit = effSplit >= 2 && visibleSet.has(r.id) && !isActive;
+    const status = roomStatuses[r.id];
+    return {
+      id: r.id,
+      name: r.name || r.id,
+      isActive,
+      isInSplit: effSplit >= 2 && visibleSet.has(r.id) && !isActive,
+      dotState: getRoomDotState(r.id),
+      startedAtMs: status?.running ? status.activeStartedAtMs : null,
+    };
+  });
+  const key = JSON.stringify([timeZoneMode, renamingTabRoomId, tabs]);
+  if (key === renderedTabBarKey) return;
+  renderedTabBarKey = key;
+
+  const focused = document.activeElement;
+  const focusedRoomId = els.tabList.contains(focused)
+    ? focused?.closest<HTMLElement>(".room-tab")?.dataset.roomId
+    : undefined;
+  els.tabList.innerHTML = "";
+  const canCloseTab = tabs.length > 1;
+
+  for (const r of tabs) {
+    const { isActive, isInSplit, dotState, startedAtMs } = r;
     const tab = document.createElement("div");
     tab.className = `room-tab${isActive ? " active" : ""}${isInSplit ? " in-split" : ""}`;
-    tab.setAttribute("role", "tab");
-    tab.setAttribute("aria-selected", String(isActive));
-
-    const dotState = getRoomDotState(r.id);
+    tab.dataset.roomId = r.id;
     const dot = document.createElement("span");
     dot.className = `tab-dot ${dotState.cls}`;
-    dot.title = dotState.tip;
-    tab.appendChild(dot);
+    dot.setAttribute("aria-hidden", "true");
 
+    let tabContent: HTMLElement = tab;
     if (renamingTabRoomId === r.id) {
+      tab.appendChild(dot);
       const inp = document.createElement("input");
       inp.type = "text";
       inp.className = "tab-rename-input";
-      inp.value = r.name || r.id;
+      inp.value = r.name;
+      inp.setAttribute("aria-label", "标签页名称");
       let committed = false;
       const finishRename = async (save: boolean) => {
         if (committed) return;
@@ -6122,33 +6220,51 @@ function renderTabBar(): void {
         inp.select();
       }, 0);
     } else {
+      const select = document.createElement("button");
+      select.type = "button";
+      select.className = "tab-select";
+      select.setAttribute("role", "tab");
+      select.setAttribute("aria-selected", String(isActive));
+      select.setAttribute("aria-label", r.name);
+      select.title = `${r.name} · ${dotState.tip}（双击改名）`;
+      select.appendChild(dot);
+      select.onkeydown = (ev) => {
+        if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(ev.key)) return;
+        const buttons = [...els.tabList.querySelectorAll<HTMLButtonElement>(".tab-select")];
+        const index = buttons.indexOf(select);
+        const offset = ev.key === "ArrowLeft" ? -1 : 1;
+        const next = ev.key === "Home" ? 0 : ev.key === "End" ? buttons.length - 1
+          : (index + offset + buttons.length) % buttons.length;
+        ev.preventDefault();
+        buttons[next]?.focus();
+      };
       const title = document.createElement("span");
       title.className = "tab-title";
-      title.textContent = r.name || r.id;
-      title.title = `${r.name || r.id} · ${dotState.tip}（双击改名）`;
+      title.textContent = r.name;
       title.ondblclick = (ev) => {
         ev.stopPropagation();
         renamingTabRoomId = r.id;
         renderTabBar();
       };
-      tab.appendChild(title);
+      select.appendChild(title);
+      tab.appendChild(select);
+      tabContent = select;
     }
 
-    const rmSt = roomStatuses[r.id];
-    if (rmSt?.running && rmSt.activeStartedAtMs && rmSt.activeStartedAtMs > 0) {
+    if (startedAtMs && startedAtMs > 0) {
       const tSpan = document.createElement("span");
       tSpan.className = "tab-timer wx-live-dur";
-      tSpan.dataset.liveStartMs = String(rmSt.activeStartedAtMs);
-      tSpan.textContent = formatElapsedDuration(Math.max(0, (Date.now() - rmSt.activeStartedAtMs) / 1000));
-      tSpan.title = `当前对话已运行时间（起始于 ${formatFullDateTime(rmSt.activeStartedAtMs)}）`;
-      tab.appendChild(tSpan);
+      tSpan.dataset.liveStartMs = String(startedAtMs);
+      tSpan.textContent = formatElapsedDuration(Math.max(0, (Date.now() - startedAtMs) / 1000));
+      tSpan.title = `当前对话已运行时间（起始于 ${formatFullDateTime(startedAtMs)}）`;
+      tabContent.appendChild(tSpan);
     }
 
     if (isInSplit) {
       const sp = document.createElement("span");
       sp.className = "tab-split-tag";
       sp.textContent = "分屏";
-      tab.appendChild(sp);
+      tabContent.appendChild(sp);
     }
 
     if (canCloseTab) {
@@ -6156,6 +6272,7 @@ function renderTabBar(): void {
       closeBtn.type = "button";
       closeBtn.className = "tab-close-btn";
       closeBtn.textContent = "×";
+      closeBtn.setAttribute("aria-label", `收起标签页 ${r.name}`);
       closeBtn.title = "收起此标签页（保留历史记录，点 + 可重新打开）";
       closeBtn.onclick = (ev) => {
         ev.stopPropagation();
@@ -6179,15 +6296,35 @@ function renderTabBar(): void {
 
     els.tabList.appendChild(tab);
   }
+
+  if (focusedRoomId && !renamingTabRoomId) {
+    const replacement = els.tabList.querySelector(`.room-tab[data-room-id="${CSS.escape(focusedRoomId)}"]`);
+    const control = focused?.classList.contains("tab-close-btn") ? ".tab-close-btn" : ".tab-select";
+    const restored = replacement?.querySelector<HTMLElement>(control) ||
+      els.tabList.querySelector<HTMLElement>('.tab-select[aria-selected="true"]') || els.tabAddBtn;
+    restored.focus({ preventScroll: true });
+  }
+}
+
+function updateTabAddPopoverHeight(): void {
+  if (els.tabAddPopover.classList.contains("hidden")) return;
+  const bottom = Math.min(window.innerHeight, els.appShell.getBoundingClientRect().bottom);
+  const available = bottom - els.tabAddPopover.getBoundingClientRect().top - 8;
+  els.tabAddPopover.style.maxHeight = `${Math.max(0, Math.min(360, Math.floor(available)))}px`;
 }
 
 function toggleTabAddPopover(force?: boolean): void {
   const isHidden = els.tabAddPopover.classList.contains("hidden");
   const nextOpen = force !== undefined ? force : isHidden;
+  const restoreFocus = !nextOpen && els.tabAddPopover.contains(document.activeElement);
   els.tabAddPopover.classList.toggle("hidden", !nextOpen);
   els.tabAddBtn.classList.toggle("active", nextOpen);
+  els.tabAddBtn.setAttribute("aria-expanded", String(nextOpen));
   if (nextOpen) {
     renderTabAddPopover();
+    updateTabAddPopoverHeight();
+  } else if (restoreFocus) {
+    els.tabAddBtn.focus();
   }
 }
 
@@ -6607,7 +6744,7 @@ function computePaneDigest(roomId: string, items: FeedItem[]): string {
   const c = getOrCreatePaneCache(roomId);
   const st = roomStatuses[roomId];
   return `pane:${roomId}:${timeZoneMode}:${personaStyle}:${personaWatermark ? 1 : 0}:${items.length}:${Object.keys(c.taskTokenMap).length}:${Object.keys(c.codexTurnModels).length}:${st?.running ? 1 : 0}:${items
-    .map((i) => `${i.key}:${i.text.length}:${i.meta}:${i.running ? 1 : 0}:${i.turnUsage?.totalTokens || 0}:${i.turnUsage?.durationMs || 0}:${i.turnUsage?.running ? 1 : 0}:${i.turnUsage?.model || ""}:${i.turnUsage?.effort || ""}`)
+    .map(feedItemDigest)
     .join("|")}`;
 }
 
@@ -6752,7 +6889,13 @@ function renderSplitPanes(force = false): void {
     }
     if (badge) {
       const st = rid !== "__empty__" ? roomStatuses[rid] : undefined;
-      if (st?.running) {
+      if (st?.pendingApproval) {
+        badge.className = "split-pane-badge approval";
+        badge.textContent = "待审批";
+      } else if (st?.pendingIdeWake) {
+        badge.className = "split-pane-badge warn";
+        badge.textContent = "待唤醒";
+      } else if (st?.running) {
         badge.className = "split-pane-badge running";
         const who = st.runningAgents.length
           ? st.runningAgents
@@ -6770,9 +6913,9 @@ function renderSplitPanes(force = false): void {
         } else {
           badge.textContent = `${who} 运行中`;
         }
-      } else if (st?.pendingApproval) {
+      } else if (st?.pending) {
         badge.className = "split-pane-badge warn";
-        badge.textContent = "待确认";
+        badge.textContent = "待领取";
       } else if (isFocused) {
         badge.className = "split-pane-badge focused-tag";
         badge.textContent = "当前输入";
@@ -7022,7 +7165,7 @@ async function pollSecondarySplitRooms(): Promise<void> {
             senderName,
             title: String(m.title || senderName),
             meta: String(m.meta || ""),
-            taskId: typeof m.taskId === "string" ? m.taskId : undefined,
+            ...readFeedItemIds(m),
             tsMs: normalizeTsMs(m.tsMs),
             running: false,
           },
@@ -7043,7 +7186,7 @@ async function pollSecondarySplitRooms(): Promise<void> {
             senderName: "Antigravity",
             title: String(raw.title || "Antigravity"),
             meta: String(raw.meta || "streaming"),
-            taskId: typeof raw.taskId === "string" ? raw.taskId : undefined,
+            ...readFeedItemIds(raw),
             tsMs: normalizeTsMs(raw.tsMs),
             text: String(raw.text || ""),
             running: raw.running !== false,
@@ -7066,7 +7209,7 @@ async function pollSecondarySplitRooms(): Promise<void> {
             senderName: "Claude",
             title: String(raw.title || "Claude"),
             meta: String(raw.meta || "streaming"),
-            taskId: typeof raw.taskId === "string" ? raw.taskId : undefined,
+            ...readFeedItemIds(raw),
             tsMs: normalizeTsMs(raw.tsMs),
             text: String(raw.text || ""),
             running: raw.running !== false,
@@ -8099,6 +8242,7 @@ els.tabAddBtn.onclick = (ev) => {
 els.tabAddPopover.onclick = (ev) => {
   ev.stopPropagation();
 };
+window.addEventListener("resize", updateTabAddPopoverHeight);
 els.splitToggleBtn.onclick = () => {
   toggleTabAddPopover(false);
   if (paneWidthPx <= 720) {
@@ -8236,14 +8380,17 @@ els.openSettingsBtn.onclick = () => {
   toggleTelemetryPopover(false);
   toggleContextPopover(false);
   toggleSpeedPopover(false);
-  openSettings();
+  openSettings(els.openSettingsBtn);
 };
 els.routeSummaryBtn.onclick = () => {
   toggleTelemetryPopover(false);
   toggleContextPopover(false);
   toggleSpeedPopover(false);
-  openSettings();
+  openSettings(els.routeSummaryBtn);
 };
+els.settingsModal.addEventListener("keydown", trapDialogTab);
+els.personaModal.addEventListener("keydown", trapDialogTab);
+els.imgLightboxModal.addEventListener("keydown", trapDialogTab);
 els.closeSettingsBtn.onclick = () => closeSettings();
 els.settingsBackdrop.onclick = () => closeSettings();
 els.closePersonaModalBtn.onclick = () => closePersonaModal();
@@ -8257,11 +8404,10 @@ els.personaSetCommanderBtn.onclick = () => {
 els.personaViewSheetBtn.onclick = () => {
   if (!activePersonaModalKey) return;
   const asset = PERSONA_ASSETS[activePersonaModalKey];
-  closePersonaModal();
   openImageLightbox(`${asset.name} · 三视图设定图`, "", {
     dataUrl: asset.sheet,
     name: `${asset.name} (${asset.title})`,
-  });
+  }, els.personaViewSheetBtn);
 };
 els.personaStyleAnimeBtn.onclick = () => {
   if (personaStyle === "anime") return;
@@ -8301,13 +8447,15 @@ els.fileViewerOpenOsBtn.onclick = () => {
   if (fileViewerCurrentPath) void openLocalPathInOs(fileViewerCurrentPath);
 };
 window.addEventListener("keydown", (ev) => {
-  if (ev.key === "Escape") {
+  if (ev.key === "Escape" && !ev.defaultPrevented) {
     if (!els.imgLightboxModal.classList.contains("hidden")) {
       closeImageLightbox();
     } else if (!els.personaModal.classList.contains("hidden")) {
       closePersonaModal();
     } else if (!els.fileViewerModal.classList.contains("hidden")) {
       closeFileViewerModal();
+    } else if (!els.settingsModal.classList.contains("hidden")) {
+      closeSettings();
     } else if (!els.tabAddPopover.classList.contains("hidden")) {
       toggleTabAddPopover(false);
     } else if (!els.telemetryPopover.classList.contains("hidden")) {
@@ -8316,8 +8464,6 @@ window.addEventListener("keydown", (ev) => {
       toggleContextPopover(false);
     } else if (!els.speedPopover.classList.contains("hidden")) {
       toggleSpeedPopover(false);
-    } else if (!els.settingsModal.classList.contains("hidden")) {
-      closeSettings();
     }
   }
 });
@@ -8599,7 +8745,7 @@ els.forceReloadBtn.onclick = async () => {
       await pollSecondarySplitRooms();
       if (appliedContext !== viewGeneration || request !== snapshotGeneration) return;
     }
-    showTransientHint("✓ 已完整重载多端协同台 v2.5.1", 2500);
+    showTransientHint(`✓ 已完整重载多端协同台 v${pluginVersion}`, 2500);
   } catch (err) {
     showTransientHint(`重载失败: ${String(err)}`, 4000);
   } finally {
@@ -9184,8 +9330,18 @@ function initGlobalTooltips(): void {
   document.body.appendChild(tipEl);
 
   let activeTarget: HTMLElement | null = null;
+  let describedElement: HTMLElement | null = null;
   let showTimer: number | null = null;
   let visible = false;
+
+  const clearDescription = () => {
+    if (!describedElement) return;
+    const ids = (describedElement.getAttribute("aria-describedby") || "").split(/\s+/)
+      .filter((id) => id && id !== tipEl.id);
+    if (ids.length) describedElement.setAttribute("aria-describedby", ids.join(" "));
+    else describedElement.removeAttribute("aria-describedby");
+    describedElement = null;
+  };
 
   const hideTip = () => {
     if (showTimer !== null) {
@@ -9193,6 +9349,7 @@ function initGlobalTooltips(): void {
       showTimer = null;
     }
     activeTarget = null;
+    clearDescription();
     visible = false;
     tipEl.classList.remove("visible");
     tipEl.classList.add("hidden");
@@ -9216,12 +9373,14 @@ function initGlobalTooltips(): void {
     harvestTitle(el);
   }
   const titleObserver = new MutationObserver((mutations) => {
+    if (activeTarget && (!document.body.contains(activeTarget) || (describedElement && !describedElement.isConnected))) {
+      hideTip();
+    }
     for (const m of mutations) {
       if (m.type === "attributes" && m.target instanceof HTMLElement && m.target.hasAttribute("title")) {
         const nextText = harvestTitle(m.target);
-        if (m.target === activeTarget && visible) {
-          if (nextText) tipEl.textContent = nextText;
-          else hideTip();
+        if (m.target === activeTarget && visible && nextText !== tipEl.textContent) {
+          positionAndShow(m.target, describedElement || m.target);
         }
       } else if (m.type === "childList") {
         for (const node of Array.from(m.addedNodes)) {
@@ -9241,7 +9400,7 @@ function initGlobalTooltips(): void {
     attributeFilter: ["title"],
   });
 
-  const positionAndShow = (el: HTMLElement) => {
+  const positionAndShow = (el: HTMLElement, descriptionTarget = el) => {
     if (!document.body.contains(el)) {
       hideTip();
       return;
@@ -9251,7 +9410,7 @@ function initGlobalTooltips(): void {
       hideTip();
       return;
     }
-    tipEl.textContent = text;
+    if (tipEl.textContent !== text) tipEl.textContent = text;
     tipEl.classList.remove("hidden");
     tipEl.style.left = "0px";
     tipEl.style.top = "0px";
@@ -9274,12 +9433,19 @@ function initGlobalTooltips(): void {
     tipEl.style.top = `${Math.round(top)}px`;
     tipEl.classList.add("visible");
     visible = true;
+    if (describedElement !== descriptionTarget) {
+      clearDescription();
+      const ids: string[] = (descriptionTarget.getAttribute("aria-describedby") || "").match(/\S+/g) || [];
+      if (!ids.includes(tipEl.id)) ids.push(tipEl.id);
+      descriptionTarget.setAttribute("aria-describedby", ids.join(" "));
+      describedElement = descriptionTarget;
+    }
   };
 
   const findTipOwner = (node: EventTarget | null): HTMLElement | null => {
-    let cur = node instanceof HTMLElement ? node : null;
+    let cur = node instanceof Element ? node : null;
     while (cur && cur !== document.body) {
-      if (cur.hasAttribute("title") || cur.dataset.tip) {
+      if (cur instanceof HTMLElement && (cur.hasAttribute("title") || cur.dataset.tip)) {
         return cur;
       }
       cur = cur.parentElement;
@@ -9287,10 +9453,23 @@ function initGlobalTooltips(): void {
     return null;
   };
 
+  document.addEventListener("focusin", (ev) => {
+    hideTip();
+    const owner = findTipOwner(ev.target);
+    if (owner && ev.target instanceof HTMLElement) {
+      activeTarget = owner;
+      positionAndShow(owner, ev.target);
+    }
+  });
+
+  document.addEventListener("focusout", (ev) => {
+    if (ev.target === describedElement) hideTip();
+  });
+
   document.addEventListener("mouseover", (ev) => {
     const owner = findTipOwner(ev.target);
     if (!owner) {
-      hideTip();
+      if (describedElement !== document.activeElement) hideTip();
       return;
     }
     const text = harvestTitle(owner);
@@ -9299,7 +9478,7 @@ function initGlobalTooltips(): void {
       return;
     }
     if (owner === activeTarget && visible) {
-      tipEl.textContent = text;
+      if (text !== tipEl.textContent) positionAndShow(owner, describedElement || owner);
       return;
     }
     activeTarget = owner;
@@ -9315,7 +9494,7 @@ function initGlobalTooltips(): void {
   });
 
   document.addEventListener("mouseout", (ev) => {
-    if (!activeTarget) return;
+    if (!activeTarget || describedElement === document.activeElement) return;
     const rel = ev.relatedTarget as Node | null;
     if (rel && activeTarget.contains(rel)) return;
     const nextOwner = findTipOwner(rel);
@@ -9323,8 +9502,16 @@ function initGlobalTooltips(): void {
   });
 
   document.addEventListener("pointerdown", hideTip, true);
-  document.addEventListener("keydown", hideTip, true);
-  window.addEventListener("scroll", hideTip, true);
+  document.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape") hideTip();
+  }, true);
+  window.addEventListener("scroll", () => {
+    if (activeTarget && describedElement && document.activeElement === describedElement) {
+      positionAndShow(activeTarget, describedElement);
+    } else {
+      hideTip();
+    }
+  }, true);
   window.addEventListener("blur", hideTip);
 }
 

@@ -3894,7 +3894,11 @@ function applyCollabRoomState(
 
 function renderApprovals(): void {
   const manualIdeWakes = pendingIdeWakes.filter(
-    (w) => w.id && !deliveredIdeWakeIds.has(w.id) && !isSafeToAutoDeliverIdeWake(w)
+    (w) =>
+      w.id &&
+      w.roomId === collabRoomId &&
+      !deliveredIdeWakeIds.has(w.id) &&
+      !isSafeToAutoDeliverIdeWake(w)
   );
   if (!pendingApprovals.length && !manualIdeWakes.length) {
     els.approvalsArea.classList.add("empty");
@@ -3930,7 +3934,7 @@ function renderApprovals(): void {
       ? `当前宿主未开放自动注入消息能力，请复制下方唤醒文本发送到左侧 IDE 对话「${targetTitle}」。`
       : isOwnerMismatch
         ? `防串台强拦截：本侧栏归属左侧对话「${getIdeConvTitle(ownerCid)} (${ownerCid.slice(0, 8)})」，但此唤醒目标为「${targetTitle} (${targetCid.slice(0, 8)})」。请切到目标对话的侧栏接收，切勿在此处发送。`
-        : `防串台保护（尚未核验本侧栏归属）：请确认左侧 Antigravity IDE 正是「${targetTitle}」再点击发送；发送后将自动核验并锁定本侧栏归属。`;
+        : `防串台首次核验（重开侧栏后只需点这一次）：请确认左侧对话正是「${targetTitle}」再发送；锁定后本侧栏后续唤醒全部自动直达。`;
     card.appendChild(sub);
 
     const detail = document.createElement("pre");

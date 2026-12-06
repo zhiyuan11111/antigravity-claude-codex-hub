@@ -932,7 +932,38 @@ class HubStore:
             return
         cur = self.get_claude_quota() or {}
         merged = dict(cur)
+        now_sec = int(time.time())
+        rl_type = str(quota.get("rateLimitType") or "").strip().lower()
+        is_seven_day = "seven" in rl_type or "7d" in rl_type or "week" in rl_type
+        new_status = str(quota.get("status") or "").strip().lower()
+
+        old_5h_reset = int(cur.get("fiveHourResetsAt") or (cur.get("resetsAt") if not ("seven" in str(cur.get("rateLimitType") or "").lower()) else 0) or 0)
+        new_5h_reset = int(quota.get("fiveHourResetsAt") or (quota.get("resetsAt") if not is_seven_day else 0) or 0)
+        has_new_5h_pct = ("fiveHourRemainingPct" in quota) or (not is_seven_day and "remainingPct" in quota)
+        if not is_seven_day:
+            window_changed_5h = (new_5h_reset > 0 and old_5h_reset > 0 and abs(new_5h_reset - old_5h_reset) > 60)
+            window_expired_5h = (old_5h_reset > 0 and now_sec > old_5h_reset)
+            recovered_allowed_5h = (new_status == "allowed" and not has_new_5h_pct)
+            if window_changed_5h or window_expired_5h or recovered_allowed_5h:
+                for k in ("fiveHourUsedPct", "fiveHourRemainingPct", "fiveHourPctResetsAt", "usedPct", "remainingPct"):
+                    merged.pop(k, None)
+
+        old_7d_reset = int(cur.get("sevenDayResetsAt") or 0)
+        new_7d_reset = int(quota.get("sevenDayResetsAt") or (quota.get("resetsAt") if is_seven_day else 0) or 0)
+        has_new_7d_pct = ("sevenDayRemainingPct" in quota) or (is_seven_day and "remainingPct" in quota)
+        if is_seven_day:
+            window_changed_7d = (new_7d_reset > 0 and old_7d_reset > 0 and abs(new_7d_reset - old_7d_reset) > 60)
+            window_expired_7d = (old_7d_reset > 0 and now_sec > old_7d_reset)
+            recovered_allowed_7d = (new_status == "allowed" and not has_new_7d_pct)
+            if window_changed_7d or window_expired_7d or recovered_allowed_7d:
+                for k in ("sevenDayUsedPct", "sevenDayRemainingPct", "sevenDayPctResetsAt", "usedPct", "remainingPct"):
+                    merged.pop(k, None)
+
         merged.update(quota)
+        if has_new_5h_pct and new_5h_reset > 0:
+            merged["fiveHourPctResetsAt"] = new_5h_reset
+        if has_new_7d_pct and new_7d_reset > 0:
+            merged["sevenDayPctResetsAt"] = new_7d_reset
         merged["updatedAtMs"] = now_ms()
         with self._connect() as conn:
             conn.execute(
@@ -950,9 +981,52 @@ class HubStore:
                 return None
             try:
                 parsed = json.loads(raw)
-                return parsed if isinstance(parsed, dict) else None
+                if not isinstance(parsed, dict):
+                    return None
             except Exception:
                 return None
+
+        now_sec = int(time.time())
+        status = str(parsed.get("status") or "").strip().lower()
+        r5 = int(parsed.get("fiveHourResetsAt") or 0)
+        r7 = int(parsed.get("sevenDayResetsAt") or 0)
+        r_gen = int(parsed.get("resetsAt") or 0)
+
+        if r5 > 0 and now_sec > r5:
+            for k in ("fiveHourUsedPct", "fiveHourRemainingPct", "fiveHourPctResetsAt", "fiveHourResetsAt"):
+                parsed.pop(k, None)
+            if r_gen == r5:
+                for k in ("usedPct", "remainingPct", "resetsAt"):
+                    parsed.pop(k, None)
+                if status in ("allowed_warning", "rejected"):
+                    parsed["status"] = "allowed"
+        elif status == "allowed":
+            pct_r5 = int(parsed.get("fiveHourPctResetsAt") or 0)
+            rem5 = parsed.get("fiveHourRemainingPct")
+            if (pct_r5 > 0 and r5 > 0 and abs(pct_r5 - r5) > 60) or (
+                isinstance(rem5, (int, float)) and float(rem5) <= 20.0
+            ):
+                for k in ("fiveHourUsedPct", "fiveHourRemainingPct", "fiveHourPctResetsAt", "usedPct", "remainingPct"):
+                    parsed.pop(k, None)
+
+        if r7 > 0 and now_sec > r7:
+            for k in ("sevenDayUsedPct", "sevenDayRemainingPct", "sevenDayPctResetsAt", "sevenDayResetsAt"):
+                parsed.pop(k, None)
+            if r_gen == r7:
+                for k in ("usedPct", "remainingPct", "resetsAt"):
+                    parsed.pop(k, None)
+                if status in ("allowed_warning", "rejected"):
+                    parsed["status"] = "allowed"
+        elif status == "allowed":
+            pct_r7 = int(parsed.get("sevenDayPctResetsAt") or 0)
+            rem7 = parsed.get("sevenDayRemainingPct")
+            if (pct_r7 > 0 and r7 > 0 and abs(pct_r7 - r7) > 60) or (
+                isinstance(rem7, (int, float)) and float(rem7) <= 20.0
+            ):
+                for k in ("sevenDayUsedPct", "sevenDayRemainingPct", "sevenDayPctResetsAt"):
+                    parsed.pop(k, None)
+
+        return parsed
 
     def record_token_ledger(
         self,

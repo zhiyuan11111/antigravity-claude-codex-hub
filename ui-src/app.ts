@@ -2356,17 +2356,37 @@ function renderTelemetry(): void {
   let claudeMin: number | null = null;
   let claudeChipText = "--";
   let claudeChipTone: "ok" | "low" | "muted" = "muted";
-  const claudeResetSec = Number(cq?.fiveHourResetsAt || cq?.resetsAt || cq?.sevenDayResetsAt || 0);
-  if (cq && (typeof cq.fiveHourRemainingPct === "number" || typeof cq.remainingPct === "number")) {
-    const rem5 = typeof cq.fiveHourRemainingPct === "number" ? cq.fiveHourRemainingPct : cq.remainingPct!;
-    const rem7 = typeof cq.sevenDayRemainingPct === "number" ? cq.sevenDayRemainingPct : null;
+  const nowSec = Math.floor(Date.now() / 1000);
+  const cq5Reset = Number(cq?.fiveHourResetsAt || cq?.resetsAt || 0);
+  const cq7Reset = Number(cq?.sevenDayResetsAt || 0);
+  const cq5Expired = cq5Reset > 0 && nowSec > cq5Reset;
+  const cq7Expired = cq7Reset > 0 && nowSec > cq7Reset;
+  const claudeStatusLow = String(cq?.status || "allowed").toLowerCase();
+  let rawRem5 = typeof cq?.fiveHourRemainingPct === "number"
+    ? cq.fiveHourRemainingPct
+    : (typeof cq?.remainingPct === "number" ? cq.remainingPct : null);
+  let rawRem7 = typeof cq?.sevenDayRemainingPct === "number" ? cq.sevenDayRemainingPct : null;
+  // Guard against stale low percentages carried over after a 5h/7d window resets back to "allowed".
+  if (cq5Expired || (claudeStatusLow === "allowed" && rawRem5 !== null && rawRem5 <= 20)) {
+    rawRem5 = null;
+  }
+  if (cq7Expired || (claudeStatusLow === "allowed" && rawRem7 !== null && rawRem7 <= 20)) {
+    rawRem7 = null;
+  }
+  const activeCq5Reset = cq5Expired ? 0 : cq5Reset;
+  const activeCq7Reset = cq7Expired ? 0 : cq7Reset;
+  const claudeResetSec = activeCq5Reset || activeCq7Reset;
+  if (cq && (rawRem5 !== null || rawRem7 !== null)) {
+    const rem5 = rawRem5;
+    const rem7 = rawRem7;
     const fmt = formatDualWin(rem5, rem7);
     claudeMin = fmt.minVal;
-    claudeChipText = `${(claudeMin ?? rem5).toFixed(0)}%`;
-    claudeChipTone = (claudeMin ?? rem5) < 20 ? "low" : "ok";
+    const displayNum = claudeMin ?? rem5 ?? rem7 ?? 100;
+    claudeChipText = `${displayNum.toFixed(0)}%`;
+    claudeChipTone = displayNum < 20 ? "low" : "ok";
     const rBrief = formatResetBrief(claudeResetSec);
-    const r5 = (cq.fiveHourResetsAt || cq.resetsAt) ? ` · 5h重置: ${formatFullDateTime((cq.fiveHourResetsAt || cq.resetsAt)! * 1000)}` : "";
-    const r7 = cq.sevenDayResetsAt ? ` · 7天重置: ${formatFullDateTime(cq.sevenDayResetsAt * 1000)}` : "";
+    const r5 = activeCq5Reset ? ` · 5h重置: ${formatFullDateTime(activeCq5Reset * 1000)}` : "";
+    const r7 = activeCq7Reset ? ` · 7天重置: ${formatFullDateTime(activeCq7Reset * 1000)}` : "";
     setQuotaRowVal(
       els.popClaudeQuotaVal,
       els.popClaudeQuotaRow,
@@ -2375,7 +2395,7 @@ function renderTelemetry(): void {
       `Claude Pro (CLI 被动采集) · ${fmt.text}${r5}${r7}`
     );
   } else if (cq && (cq.status || claudeResetSec > 0)) {
-    const stLow = String(cq.status || "allowed").toLowerCase();
+    const stLow = (cq5Expired && cq7Expired) ? "allowed" : claudeStatusLow;
     const isWarn = stLow.includes("warn") || stLow.includes("reject") || stLow.includes("limit");
     const statusLabel = stLow.includes("reject") ? "已限额" : stLow.includes("warn") ? "接近限额" : "正常";
     claudeChipText = statusLabel;

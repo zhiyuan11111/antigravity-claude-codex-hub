@@ -1056,19 +1056,20 @@ class HubStore:
                     (room_id, after_seq, capped),
                 ).fetchall()
             else:
-                # Partition initial history into 3 dedicated buckets so a marathon Codex turn
-                # (hundreds of progress replies + thousands of shell commands) can NEVER
-                # push Antigravity, Claude, User, relay_notice, or approval_gate messages out!
-                non_codex_limit = max(80, capped)
-                codex_msg_limit = min(80, max(40, capped))
-                codex_tool_limit = min(45, max(20, capped // 2))
+                # Partition initial history into 4 dedicated buckets so marathon tool loops
+                # from Codex OR Claude (hundreds of shell/read steps) can NEVER crowd out
+                # actual dialogue (user, assistant, error, relay_notice, approval_gate)!
+                dialogue_limit = max(140, capped)
+                claude_tool_limit = min(90, max(50, capped))
+                codex_tool_limit = min(60, max(30, capped // 2))
+                ag_tool_limit = min(40, max(20, capped // 3))
                 rows = conn.execute(
                     """
                     SELECT * FROM (
                         SELECT * FROM (
                             SELECT * FROM messages
                             WHERE room_id = ?
-                              AND (sender != 'codex' OR kind IN ('relay_notice', 'approval_gate'))
+                              AND kind NOT IN ('tool', 'reasoning')
                             ORDER BY seq DESC
                             LIMIT ?
                         )
@@ -1076,8 +1077,8 @@ class HubStore:
                         SELECT * FROM (
                             SELECT * FROM messages
                             WHERE room_id = ?
-                              AND sender = 'codex'
-                              AND kind IN ('assistant', 'user', 'error')
+                              AND sender = 'claude'
+                              AND kind IN ('tool', 'reasoning')
                             ORDER BY seq DESC
                             LIMIT ?
                         )
@@ -1090,10 +1091,28 @@ class HubStore:
                             ORDER BY seq DESC
                             LIMIT ?
                         )
+                        UNION
+                        SELECT * FROM (
+                            SELECT * FROM messages
+                            WHERE room_id = ?
+                              AND sender NOT IN ('claude', 'codex')
+                              AND kind IN ('tool', 'reasoning')
+                            ORDER BY seq DESC
+                            LIMIT ?
+                        )
                     )
                     ORDER BY seq ASC
                     """,
-                    (room_id, non_codex_limit, room_id, codex_msg_limit, room_id, codex_tool_limit),
+                    (
+                        room_id,
+                        dialogue_limit,
+                        room_id,
+                        claude_tool_limit,
+                        room_id,
+                        codex_tool_limit,
+                        room_id,
+                        ag_tool_limit,
+                    ),
                 ).fetchall()
             return [self._row_to_message(r) for r in rows]
 

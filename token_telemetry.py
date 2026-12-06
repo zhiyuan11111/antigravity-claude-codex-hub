@@ -184,6 +184,7 @@ class TokenTelemetryCollector:
         self._threads_cache: tuple[float, list[dict[str, Any]]] = (0.0, [])
         self._claude_jsonl_cache: dict[str, tuple[int, int, list[dict[str, Any]]]] = {}
         self._ctx_breakdown_cache: dict[str, tuple[int, int, dict[str, Any]]] = {}
+        self._session_stats_cache: dict[str, tuple[int, int, dict[str, Any]]] = {}
 
     @staticmethod
     def _est_tok(text: str) -> int:
@@ -801,6 +802,454 @@ class TokenTelemetryCollector:
                         today_add += rec["total_tokens"]
                     extra_entries.append(rec)
         return today_add, month_add, extra_entries
+
+    @staticmethod
+    def _parse_iso_float(raw: Any) -> float:
+        if not isinstance(raw, str) or not raw:
+            return 0.0
+        s = raw.strip()
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        try:
+            return datetime.fromisoformat(s).timestamp()
+        except ValueError:
+            return 0.0
+
+    def _sample_claude_session_stats(self, session_id: str) -> dict[str, Any] | None:
+        sid = (session_id or "").strip()
+        if not sid:
+            return None
+        projects_dir = Path.home() / ".claude" / "projects"
+        if not projects_dir.is_dir():
+            return None
+        target: Path | None = None
+        try:
+            for p in projects_dir.glob(f"*/{sid}.jsonl"):
+                if p.is_file():
+                    target = p
+                    break
+        except OSError:
+            return None
+        if target is None:
+            return None
+        try:
+            st = target.stat()
+            mtime_ns, size = st.st_mtime_ns, st.st_size
+        except OSError:
+            return None
+        ckey = f"claude_stats:{target}"
+        with self._lock:
+            cached = self._session_stats_cache.get(ckey)
+        if cached and cached[0] == mtime_ns and cached[1] == size:
+            return cached[2]
+
+        turns = 0
+        steps = 0
+        model_time = 0.0
+        tool_time = 0.0
+        ttft_list: list[float] = []
+        tps_samples = 0
+        tps_out_sum = 0.0
+        tps_dur_sum = 0.0
+        latest_tps = 0.0
+        text_out_tok = 0
+        think_out_tok = 0
+
+        msg_stats: dict[str, dict[str, Any]] = {}
+        msg_order: list[str] = []
+        pending_req_ts = 0.0
+        pending_tool_ts = 0.0
+
+        try:
+            with target.open("r", encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    if not line.strip():
+                        continue
+                    try:
+                        obj = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(obj, dict):
+                        continue
+                    ts = self._parse_iso_float(obj.get("timestamp"))
+                    typ = str(obj.get("type") or "")
+                    msg = obj.get("message") if isinstance(obj.get("message"), dict) else None
+                    if not msg:
+                        continue
+                    role = str(msg.get("role") or "")
+                    content = msg.get("content")
+
+                    if typ == "user" or role == "user":
+                        is_tool_res = False
+                        if isinstance(content, list):
+                            is_tool_res = any(isinstance(b, dict) and b.get("type") == "tool_result" for b in content)
+                        if is_tool_res:
+                            steps += 1
+                            if pending_tool_ts > 0 and ts > pending_tool_ts:
+                                dt = ts - pending_tool_ts
+                                if 0.02 <= dt <= 600.0:
+                                    tool_time += dt
+                                pending_tool_ts = 0.0
+                            if ts > 0:
+                                pending_req_ts = ts
+                        else:
+                            turns += 1
+                            pending_tool_ts = 0.0
+                            if ts > 0:
+                                pending_req_ts = ts
+                    elif typ == "assistant" or role == "assistant":
+                        mid = str(msg.get("id") or f"anon_{steps}_{ts}")
+                        rec = msg_stats.get(mid)
+                        if rec is None:
+                            rec = {
+                                "req_ts": pending_req_ts,
+                                "first_ts": ts,
+                                "last_ts": ts,
+                                "out_tok": 0,
+                                "think_tok": 0,
+                                "est_think": 0,
+                                "est_text": 0,
+                            }
+                            msg_stats[mid] = rec
+                            msg_order.append(mid)
+                            if pending_req_ts > 0 and ts > pending_req_ts:
+                                dt_first = ts - pending_req_ts
+                                if 0.05 <= dt_first <= 300.0:
+                                    ttft_list.append(dt_first)
+                            pending_req_ts = 0.0
+                        else:
+                            if ts > rec["last_ts"]:
+                                rec["last_ts"] = ts
+
+                        if isinstance(content, list):
+                            for b in content:
+                                if not isinstance(b, dict):
+                                    continue
+                                bt = str(b.get("type") or "")
+                                if bt == "thinking":
+                                    rec["est_think"] += self._est_tok(str(b.get("thinking") or ""))
+                                elif bt == "text":
+                                    rec["est_text"] += self._est_tok(str(b.get("text") or ""))
+                                elif bt == "tool_use":
+                                    steps += 1
+                                    rec["est_text"] += self._est_tok(json.dumps(b.get("input") or {}, ensure_ascii=False))
+                                    if ts > 0:
+                                        pending_tool_ts = ts
+                        u = msg.get("usage") if isinstance(msg.get("usage"), dict) else None
+                        if u:
+                            out_t = int(u.get("output_tokens") or 0)
+                            if out_t > rec["out_tok"]:
+                                rec["out_tok"] = out_t
+                            det = u.get("output_tokens_details") if isinstance(u.get("output_tokens_details"), dict) else {}
+                            th_t = int(det.get("thinking_tokens") or 0)
+                            if th_t > rec["think_tok"]:
+                                rec["think_tok"] = th_t
+        except OSError:
+            return None
+
+        for mid in msg_order:
+            rec = msg_stats[mid]
+            out_t = int(rec["out_tok"])
+            if out_t > 0:
+                if rec["think_tok"] > 0:
+                    th = min(out_t, int(rec["think_tok"]))
+                    tx = max(0, out_t - th)
+                elif rec["est_think"] > 0 or rec["est_text"] > 0:
+                    tot_est = rec["est_think"] + rec["est_text"]
+                    th = int(round(out_t * (rec["est_think"] / tot_est))) if tot_est > 0 else 0
+                    tx = max(0, out_t - th)
+                else:
+                    th, tx = 0, out_t
+                think_out_tok += th
+                text_out_tok += tx
+
+            req_ts = float(rec["req_ts"] or 0.0)
+            first_ts = float(rec["first_ts"] or 0.0)
+            last_ts = float(rec["last_ts"] or 0.0)
+            span = (last_ts - req_ts) if (req_ts > 0 and last_ts > req_ts) else (last_ts - first_ts if last_ts > first_ts else 0.0)
+            if 0.05 <= span <= 600.0:
+                model_time += span
+            stream_dur = (last_ts - first_ts) if (last_ts - first_ts) >= 1.5 else span
+            if out_t >= 10 and 0.3 <= stream_dur <= 600.0:
+                tps = out_t / stream_dur
+                if 0.5 <= tps <= 220.0:
+                    tps_samples += 1
+                    tps_out_sum += out_t
+                    tps_dur_sum += stream_dur
+                    latest_tps = round(tps, 1)
+
+        if turns == 0 and steps == 0 and text_out_tok == 0 and think_out_tok == 0:
+            return None
+        avg_ttft = round(sum(ttft_list) / len(ttft_list), 2) if ttft_list else 0.0
+        session_tps = round(tps_out_sum / tps_dur_sum, 1) if tps_dur_sum > 0 else 0.0
+        res = {
+            "provider": "claude",
+            "turns": turns,
+            "steps": steps,
+            "samples": tps_samples,
+            "modelTimeSec": round(model_time, 1),
+            "toolTimeSec": round(tool_time, 1),
+            "avgTtftSec": avg_ttft,
+            "sessionTps": session_tps,
+            "latestTps": latest_tps,
+            "textOutputTokens": text_out_tok,
+            "thinkingOutputTokens": think_out_tok,
+        }
+        with self._lock:
+            self._session_stats_cache[ckey] = (mtime_ns, size, res)
+        return res
+
+    def _sample_codex_session_stats(self, rpath: str, session_tot: dict[str, int]) -> dict[str, Any] | None:
+        if not rpath:
+            return None
+        p = Path(rpath)
+        if not p.is_file():
+            return None
+        try:
+            st = p.stat()
+            mtime_ns, size = st.st_mtime_ns, st.st_size
+        except OSError:
+            return None
+        ckey = f"codex_stats:{p}"
+        with self._lock:
+            cached = self._session_stats_cache.get(ckey)
+        if cached and cached[0] == mtime_ns and cached[1] == size:
+            return cached[2]
+
+        turns = 0
+        steps = 0
+        model_time = 0.0
+        tool_time = 0.0
+        ttft_list: list[float] = []
+        tps_samples = 0
+        tps_out_sum = 0.0
+        tps_dur_sum = 0.0
+        latest_tps = 0.0
+        prev_out_total = 0
+        prev_tok_ts = 0.0
+        pending_req_ts = 0.0
+        pending_tool_ts = 0.0
+        got_first_after_req = False
+
+        try:
+            with p.open("r", encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    if '"response_item"' not in line and '"token_count"' not in line and '"task_started"' not in line:
+                        continue
+                    try:
+                        obj = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(obj, dict):
+                        continue
+                    ts = self._parse_iso_float(obj.get("timestamp"))
+                    typ = str(obj.get("type") or "")
+                    pl = obj.get("payload") if isinstance(obj.get("payload"), dict) else {}
+                    pt = str(pl.get("type") or "")
+
+                    if typ == "event_msg" and pt == "task_started":
+                        turns += 1
+                        pending_req_ts = ts
+                        pending_tool_ts = 0.0
+                        got_first_after_req = False
+                    elif typ == "event_msg" and pt == "token_count":
+                        info = pl.get("info") if isinstance(pl.get("info"), dict) else {}
+                        tot_u = info.get("total_token_usage") if isinstance(info.get("total_token_usage"), dict) else {}
+                        cur_out = int(tot_u.get("output_tokens") or 0)
+                        if cur_out > prev_out_total and prev_tok_ts > 0 and ts > prev_tok_ts:
+                            dt = ts - prev_tok_ts
+                            d_out = cur_out - prev_out_total
+                            if 0.2 <= dt <= 300.0 and d_out >= 15:
+                                tps = d_out / dt
+                                if 0.5 <= tps <= 400.0:
+                                    tps_samples += 1
+                                    tps_out_sum += d_out
+                                    tps_dur_sum += dt
+                                    latest_tps = round(tps, 1)
+                        if cur_out > 0:
+                            prev_out_total = cur_out
+                            prev_tok_ts = ts
+                    elif typ == "response_item":
+                        if pt == "message":
+                            role = str(pl.get("role") or "")
+                            if role == "user":
+                                if turns == 0:
+                                    turns += 1
+                                pending_req_ts = ts
+                                got_first_after_req = False
+                            elif role == "assistant":
+                                steps += 1
+                                if pending_req_ts > 0 and ts > pending_req_ts:
+                                    dt = ts - pending_req_ts
+                                    if 0.05 <= dt <= 600.0:
+                                        model_time += dt
+                                        if not got_first_after_req and dt <= 300.0:
+                                            ttft_list.append(dt)
+                                            got_first_after_req = True
+                                    pending_req_ts = 0.0
+                        elif pt == "reasoning":
+                            steps += 1
+                            if pending_req_ts > 0 and ts > pending_req_ts and not got_first_after_req:
+                                dt = ts - pending_req_ts
+                                if 0.05 <= dt <= 300.0:
+                                    ttft_list.append(dt)
+                                    got_first_after_req = True
+                        elif pt in ("function_call", "custom_tool_call"):
+                            steps += 1
+                            if pending_req_ts > 0 and ts > pending_req_ts:
+                                dt = ts - pending_req_ts
+                                if 0.05 <= dt <= 600.0:
+                                    model_time += dt
+                                    if not got_first_after_req and dt <= 300.0:
+                                        ttft_list.append(dt)
+                                        got_first_after_req = True
+                                pending_req_ts = 0.0
+                            if ts > 0:
+                                pending_tool_ts = ts
+                        elif pt in ("function_call_output", "custom_tool_call_output"):
+                            steps += 1
+                            if pending_tool_ts > 0 and ts > pending_tool_ts:
+                                dt = ts - pending_tool_ts
+                                if 0.02 <= dt <= 600.0:
+                                    tool_time += dt
+                                pending_tool_ts = 0.0
+                            if ts > 0:
+                                pending_req_ts = ts
+                                got_first_after_req = False
+        except OSError:
+            return None
+
+        tot_out = max(int(session_tot.get("output_tokens") or 0), prev_out_total)
+        reas_out = min(tot_out, int(session_tot.get("reasoning_output_tokens") or 0))
+        text_out = max(0, tot_out - reas_out)
+        avg_ttft = round(sum(ttft_list) / len(ttft_list), 2) if ttft_list else 0.0
+        session_tps = round(tps_out_sum / tps_dur_sum, 1) if tps_dur_sum > 0 else 0.0
+        res = {
+            "provider": "codex",
+            "turns": turns,
+            "steps": steps,
+            "samples": tps_samples,
+            "modelTimeSec": round(model_time, 1),
+            "toolTimeSec": round(tool_time, 1),
+            "avgTtftSec": avg_ttft,
+            "sessionTps": session_tps,
+            "latestTps": latest_tps,
+            "textOutputTokens": text_out,
+            "thinkingOutputTokens": reas_out,
+        }
+        with self._lock:
+            self._session_stats_cache[ckey] = (mtime_ns, size, res)
+        return res
+
+    def _sample_ag_session_stats(self, conv_id: str) -> dict[str, Any] | None:
+        cid = (conv_id or "").strip()
+        if not cid:
+            return None
+        tp = Path.home() / ".gemini" / "antigravity" / "brain" / cid / ".system_generated" / "logs" / "transcript.jsonl"
+        if not tp.is_file():
+            return None
+        try:
+            st = tp.stat()
+            mtime_ns, size = st.st_mtime_ns, st.st_size
+        except OSError:
+            return None
+        ckey = f"ag_stats:{tp}"
+        with self._lock:
+            cached = self._session_stats_cache.get(ckey)
+        if cached and cached[0] == mtime_ns and cached[1] == size:
+            return cached[2]
+
+        turns = 0
+        steps = 0
+        model_time = 0.0
+        tool_time = 0.0
+        ttft_list: list[float] = []
+        tps_samples = 0
+        tps_out_sum = 0.0
+        tps_dur_sum = 0.0
+        latest_tps = 0.0
+        text_out_tok = 0
+        think_out_tok = 0
+        prev_ts = 0.0
+        prev_kind = ""
+
+        try:
+            with tp.open("r", encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    if not line.strip():
+                        continue
+                    try:
+                        obj = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(obj, dict):
+                        continue
+                    typ = str(obj.get("type") or "")
+                    ts = self._parse_iso_float(obj.get("created_at"))
+                    if typ == "USER_INPUT":
+                        turns += 1
+                        prev_ts = ts
+                        prev_kind = "user"
+                    elif typ == "PLANNER_RESPONSE":
+                        steps += 1
+                        out_t = int(obj.get("output_tokens") or 0)
+                        th_est = self._est_tok(str(obj.get("thinking") or ""))
+                        tx_est = self._est_tok(str(obj.get("content") or ""))
+                        if out_t > 0:
+                            if th_est > 0 or tx_est > 0:
+                                tot_e = th_est + tx_est
+                                th = int(round(out_t * (th_est / tot_e)))
+                                tx = max(0, out_t - th)
+                            else:
+                                th, tx = 0, out_t
+                            think_out_tok += th
+                            text_out_tok += tx
+                        if prev_ts > 0 and ts > prev_ts and prev_kind in ("user", "tool"):
+                            dt = ts - prev_ts
+                            if 0.1 <= dt <= 600.0:
+                                model_time += dt
+                                if dt <= 300.0:
+                                    ttft_list.append(dt)
+                                if out_t >= 10 and dt >= 0.3:
+                                    tps = out_t / dt
+                                    if 0.5 <= tps <= 220.0:
+                                        tps_samples += 1
+                                        tps_out_sum += out_t
+                                        tps_dur_sum += dt
+                                        latest_tps = round(tps, 1)
+                        prev_ts = ts
+                        prev_kind = "model"
+                    elif typ == "GENERIC":
+                        steps += 1
+                        if prev_ts > 0 and ts > prev_ts and prev_kind in ("model", "tool"):
+                            dt = ts - prev_ts
+                            if 0.02 <= dt <= 600.0:
+                                tool_time += dt
+                        prev_ts = ts
+                        prev_kind = "tool"
+        except OSError:
+            return None
+
+        if turns == 0 and steps == 0:
+            return None
+        avg_ttft = round(sum(ttft_list) / len(ttft_list), 2) if ttft_list else 0.0
+        session_tps = round(tps_out_sum / tps_dur_sum, 1) if tps_dur_sum > 0 else 0.0
+        res = {
+            "provider": "antigravity",
+            "turns": turns,
+            "steps": steps,
+            "samples": tps_samples,
+            "modelTimeSec": round(model_time, 1),
+            "toolTimeSec": round(tool_time, 1),
+            "avgTtftSec": avg_ttft,
+            "sessionTps": session_tps,
+            "latestTps": latest_tps,
+            "textOutputTokens": text_out_tok,
+            "thinkingOutputTokens": think_out_tok,
+        }
+        with self._lock:
+            self._session_stats_cache[ckey] = (mtime_ns, size, res)
+        return res
 
     def get_thread_permissions(self, thread_id: str) -> dict[str, str]:
         """Read approval_mode & sandbox_policy for a Codex thread from state_5.sqlite."""
@@ -1960,6 +2409,38 @@ class TokenTelemetryCollector:
             context_used_pct = 0.0
             active_ctx_provider = "claude"
 
+        # Build per-provider Session Stats (model/tool duration, TTFT, weighted TPS, text/thinking output)
+        stats_by_provider: dict[str, dict[str, Any]] = {}
+        try:
+            if codex_rpath:
+                cs = self._sample_codex_session_stats(codex_rpath, session_usage)
+                if cs:
+                    stats_by_provider["codex"] = cs
+        except Exception:
+            pass
+        if room:
+            try:
+                cl_sid = str(room.get("claudeCliSessionId") or "").strip()
+                if cl_sid:
+                    cls = self._sample_claude_session_stats(cl_sid)
+                    if cls:
+                        stats_by_provider["claude"] = cls
+            except Exception:
+                pass
+            try:
+                ag_ide_cid = str(room.get("agIdeConversationId") or "").strip()
+                if ag_ide_cid:
+                    ags = self._sample_ag_session_stats(ag_ide_cid)
+                    if ags:
+                        stats_by_provider["antigravity"] = ags
+            except Exception:
+                pass
+
+        if view_mode == "claude" and "claude" in stats_by_provider:
+            cl_tps = float(stats_by_provider["claude"].get("latestTps") or stats_by_provider["claude"].get("sessionTps") or 0)
+            if cl_tps > 0:
+                current_rate = cl_tps
+
         if room and def_target == "antigravity":
             if latest_ledger_rate > 0 and current_rate <= 0:
                 current_rate = round(latest_ledger_rate, 1)
@@ -2025,6 +2506,10 @@ class TokenTelemetryCollector:
             "contextBreakdown": {
                 "activeProvider": active_ctx_provider,
                 "byProvider": ctx_by_provider,
+            },
+            "sessionStats": {
+                "activeProvider": active_ctx_provider,
+                "byProvider": stats_by_provider,
             },
             "currentTokPerSec": current_rate,
             "todayTokens": today_total,

@@ -136,6 +136,25 @@ interface TelemetrySummary {
       }
     >;
   } | null;
+  sessionStats?: {
+    activeProvider?: string;
+    byProvider?: Record<
+      string,
+      {
+        provider: string;
+        turns: number;
+        steps: number;
+        samples: number;
+        modelTimeSec: number;
+        toolTimeSec: number;
+        avgTtftSec: number;
+        sessionTps: number;
+        latestTps: number;
+        textOutputTokens: number;
+        thinkingOutputTokens: number;
+      }
+    >;
+  } | null;
 }
 
 interface FeedItem {
@@ -404,6 +423,15 @@ const els = {
   ctxCacheStrip: document.getElementById("ctxCacheStrip") as HTMLElement,
   ctxTopWrap: document.getElementById("ctxTopWrap") as HTMLElement,
   ctxTopList: document.getElementById("ctxTopList") as HTMLElement,
+  speedPopover: document.getElementById("speedPopover") as HTMLElement,
+  speedPopSummary: document.getElementById("speedPopSummary") as HTMLElement,
+  speedProviderTabs: document.getElementById("speedProviderTabs") as HTMLElement,
+  speedModelTime: document.getElementById("speedModelTime") as HTMLElement,
+  speedToolTime: document.getElementById("speedToolTime") as HTMLElement,
+  speedTtft: document.getElementById("speedTtft") as HTMLElement,
+  speedSessionTps: document.getElementById("speedSessionTps") as HTMLElement,
+  speedLatestTps: document.getElementById("speedLatestTps") as HTMLElement,
+  speedTextThink: document.getElementById("speedTextThink") as HTMLElement,
   refreshQuotaBtn: document.getElementById("refreshQuotaBtn") as HTMLButtonElement,
   popAgGeminiRow: document.getElementById("popAgGeminiRow") as HTMLElement,
   popAgGeminiVal: document.getElementById("popAgGeminiVal") as HTMLElement,
@@ -426,7 +454,7 @@ const els = {
   modelScopeMonthBtn: document.getElementById("modelScopeMonthBtn") as HTMLButtonElement,
   popModelList: document.getElementById("popModelList") as HTMLElement,
   telemetryBar: document.getElementById("telemetryBar") as HTMLElement,
-  teleSpeedWrap: document.getElementById("teleSpeedWrap") as HTMLElement,
+  teleSpeedWrap: document.getElementById("teleSpeedWrap") as HTMLButtonElement,
   teleSpeedVal: document.getElementById("teleSpeedVal") as HTMLElement,
   teleToggleBtn: document.getElementById("teleToggleBtn") as HTMLButtonElement,
   teleTotalVal: document.getElementById("teleTotalVal") as HTMLElement,
@@ -1753,10 +1781,20 @@ function renderTelemetry(): void {
     els.teleSpeedWrap.classList.remove("hidden");
     els.teleSpeedWrap.classList.toggle("is-live", isLiveSpeed);
     els.teleSpeedVal.textContent = speed.toFixed(1);
-    els.teleSpeedWrap.title = isLiveSpeed ? "实时流式生成速度" : "最近一轮生成均速";
+    els.teleSpeedWrap.title = isLiveSpeed
+      ? "实时流式生成速度 · 点击展开会话统计"
+      : "最近一轮生成速率 · 点击展开会话统计";
+  } else if (telemetryData?.sessionStats?.byProvider && Object.keys(telemetryData.sessionStats.byProvider).length > 0) {
+    els.teleSpeedWrap.classList.remove("hidden");
+    els.teleSpeedWrap.classList.remove("is-live");
+    els.teleSpeedVal.textContent = "0.0";
+    els.teleSpeedWrap.title = "点击展开会话速率与耗时统计";
   } else {
     els.teleSpeedWrap.classList.add("hidden");
     els.teleSpeedWrap.classList.remove("is-live");
+  }
+  if (!els.speedPopover.classList.contains("hidden")) {
+    renderSpeedPopover();
   }
   els.teleTotalVal.textContent = `${formatCompactTokens(s.totalTokens)} tok`;
   els.teleCacheVal.textContent = `${(s.cacheHitPct ?? 0).toFixed(1)}%`;
@@ -2329,11 +2367,103 @@ function renderContextPopover(): void {
   }
 }
 
+let selectedSpeedProvider = "";
+
+function formatCnDuration(totalSec: number): string {
+  const s = Math.max(0, Math.round(totalSec || 0));
+  if (s <= 0) return "0秒";
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const rem = s % 60;
+  if (h > 0) return `${h}小时${m}分${rem}秒`;
+  if (m > 0) return `${m}分${rem}秒`;
+  return `${rem}秒`;
+}
+
+function renderSpeedPopover(): void {
+  const ss = telemetryData?.sessionStats;
+  const byProv = ss?.byProvider && typeof ss.byProvider === "object" ? ss.byProvider : {};
+  const availableKeys = ["claude", "codex", "antigravity"].filter((k) => Boolean(byProv[k]));
+  const preferredDefault =
+    mode === "claude"
+      ? "claude"
+      : mode === "bridge"
+        ? "codex"
+        : String(ss?.activeProvider || telemetryData?.session?.contextProvider || "");
+  if (!selectedSpeedProvider || !byProv[selectedSpeedProvider]) {
+    selectedSpeedProvider =
+      preferredDefault && byProv[preferredDefault]
+        ? preferredDefault
+        : availableKeys[0] || preferredDefault || "claude";
+  }
+
+  const provLabels: Record<string, string> = {
+    claude: "Claude",
+    codex: "Codex",
+    antigravity: "AG",
+  };
+  els.speedProviderTabs.innerHTML = "";
+  if (availableKeys.length > 1) {
+    els.speedProviderTabs.classList.remove("hidden");
+    for (const pk of availableKeys) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = `seg-btn${pk === selectedSpeedProvider ? " active" : ""}`;
+      btn.textContent = provLabels[pk] || pk;
+      btn.onclick = (ev) => {
+        ev.stopPropagation();
+        selectedSpeedProvider = pk;
+        renderSpeedPopover();
+      };
+      els.speedProviderTabs.appendChild(btn);
+    }
+  } else {
+    els.speedProviderTabs.classList.add("hidden");
+  }
+
+  const st = byProv[selectedSpeedProvider];
+  if (!st) {
+    els.speedPopSummary.textContent = "0轮 0步 · 0 次采样";
+    els.speedModelTime.textContent = "--";
+    els.speedToolTime.textContent = "--";
+    els.speedTtft.textContent = "--";
+    els.speedSessionTps.textContent = "--";
+    els.speedLatestTps.textContent = "--";
+    els.speedTextThink.textContent = "--";
+    return;
+  }
+
+  els.speedPopSummary.textContent = `${st.turns}轮 ${st.steps}步 · ${st.samples} 次采样`;
+  els.speedModelTime.textContent = formatCnDuration(st.modelTimeSec);
+  els.speedToolTime.textContent = formatCnDuration(st.toolTimeSec);
+  els.speedTtft.textContent = st.avgTtftSec > 0 ? `${st.avgTtftSec.toFixed(2)} 秒` : "--";
+  els.speedSessionTps.textContent = st.sessionTps > 0 ? `${st.sessionTps.toFixed(1)} tok/s` : "--";
+  els.speedLatestTps.textContent = st.latestTps > 0 ? `${st.latestTps.toFixed(1)} tok/s` : "--";
+  els.speedTextThink.textContent = `${formatExactInt(st.textOutputTokens)} / ${formatExactInt(st.thinkingOutputTokens)} tok`;
+}
+
+function toggleSpeedPopover(force?: boolean): void {
+  const isHidden = els.speedPopover.classList.contains("hidden");
+  const nextOpen = force !== undefined ? force : isHidden;
+  if (nextOpen) {
+    toggleTelemetryPopover(false);
+    toggleContextPopover(false);
+    selectedSpeedProvider = "";
+  }
+  els.speedPopover.classList.toggle("hidden", !nextOpen);
+  els.teleSpeedWrap.classList.toggle("active", nextOpen);
+  if (nextOpen) {
+    renderSpeedPopover();
+  }
+}
+
 function toggleContextPopover(force?: boolean): void {
   const isHidden = els.contextPopover.classList.contains("hidden");
   const nextOpen = force !== undefined ? force : isHidden;
   if (nextOpen) {
     toggleTelemetryPopover(false);
+    els.speedPopover.classList.add("hidden");
+    els.teleSpeedWrap.classList.remove("active");
     selectedContextProvider = "";
   }
   els.contextPopover.classList.toggle("hidden", !nextOpen);
@@ -2349,6 +2479,8 @@ function toggleTelemetryPopover(force?: boolean): void {
   if (nextOpen) {
     els.contextPopover.classList.add("hidden");
     els.teleCtxWrap.classList.remove("active");
+    els.speedPopover.classList.add("hidden");
+    els.teleSpeedWrap.classList.remove("active");
   }
   els.telemetryPopover.classList.toggle("hidden", !nextOpen);
   els.teleToggleBtn.classList.toggle("active", nextOpen);
@@ -4946,7 +5078,8 @@ function restoreRoomFromCache(roomId: string): boolean {
   }
   collabItems = c.collabItems;
   collabItemIndex = c.collabItemIndex;
-  collabLastSeq = c.collabLastSeq;
+  // Never trust a non-zero cursor when cached collabItems is empty (prevents missing history on tab switch)
+  collabLastSeq = c.collabItems.length > 0 ? c.collabLastSeq : 0;
   ideItems = c.ideItems;
   bridgeItems = c.bridgeItems;
   bridgeItemIndex = c.bridgeItemIndex;
@@ -4962,7 +5095,7 @@ function restoreRoomFromCache(roomId: string): boolean {
     collabCodexThreadId = c.codexThreadId;
     selectedThreadId = c.codexThreadId;
   }
-  return c.collabLastSeq > 0 || c.bridgeItems.length > 0 || c.ideItems.length > 0;
+  return c.collabItems.length > 0 && c.collabLastSeq > 0;
 }
 
 function getOpenRooms(): RoomSummary[] {
@@ -6243,11 +6376,13 @@ async function switchActiveThread(newThreadId: string): Promise<void> {
 }
 
 async function pollCollabOnce(reset = false, allowViewSwitch = false): Promise<void> {
+  const reqRoomId = collabRoomId;
   const data = await callTool("collab_read_room", {
-    roomId: collabRoomId,
+    roomId: reqRoomId,
     afterSeq: reset ? 0 : collabLastSeq,
     codexCursor: collabCodexCursor,
   });
+  if (reqRoomId !== collabRoomId) return;
   codexBridgeError = false;
   applyCollabRoomState(data, reset, allowViewSwitch);
   renderFeed();
@@ -6927,6 +7062,13 @@ els.teleCtxWrap.onclick = (ev) => {
 els.contextPopover.onclick = (ev) => {
   ev.stopPropagation();
 };
+els.teleSpeedWrap.onclick = (ev) => {
+  ev.stopPropagation();
+  toggleSpeedPopover();
+};
+els.speedPopover.onclick = (ev) => {
+  ev.stopPropagation();
+};
 els.modelScopeSessionBtn.onclick = () => {
   modelScope = "session";
   renderTelemetry();
@@ -6962,17 +7104,27 @@ document.addEventListener("click", (ev) => {
   ) {
     toggleContextPopover(false);
   }
+  if (
+    !els.speedPopover.classList.contains("hidden") &&
+    target &&
+    !els.speedPopover.contains(target) &&
+    !els.teleSpeedWrap.contains(target)
+  ) {
+    toggleSpeedPopover(false);
+  }
 });
 
 // Header & Settings open/close
 els.openSettingsBtn.onclick = () => {
   toggleTelemetryPopover(false);
   toggleContextPopover(false);
+  toggleSpeedPopover(false);
   openSettings();
 };
 els.routeSummaryBtn.onclick = () => {
   toggleTelemetryPopover(false);
   toggleContextPopover(false);
+  toggleSpeedPopover(false);
   openSettings();
 };
 els.closeSettingsBtn.onclick = () => closeSettings();
@@ -7011,6 +7163,8 @@ window.addEventListener("keydown", (ev) => {
       toggleTelemetryPopover(false);
     } else if (!els.contextPopover.classList.contains("hidden")) {
       toggleContextPopover(false);
+    } else if (!els.speedPopover.classList.contains("hidden")) {
+      toggleSpeedPopover(false);
     } else if (!els.settingsModal.classList.contains("hidden")) {
       closeSettings();
     }

@@ -219,6 +219,50 @@
           <div class="ctx-footnote">总量取自官方 API 精确回执，分类占比与大户按当前会话记录采样估算。</div>
         </div>
 
+        <div id="speedPopover" class="telemetry-popover speed-popover hidden" role="dialog" aria-label="会话速率与耗时统计">
+          <div class="tele-pop-head">
+            <span class="tele-pop-title">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12 14l4-4"></path>
+                <path d="M3.34 19a10 10 0 1 1 17.32 0"></path>
+              </svg>
+              <span>会话统计</span>
+            </span>
+            <span id="speedPopSummary" class="speed-pop-summary">0轮 0步 · 0 次采样</span>
+          </div>
+
+          <div id="speedProviderTabs" class="segmented compact-seg speed-prov-tabs hidden"></div>
+
+          <div class="tele-pop-rows speed-pop-rows">
+            <div class="tele-pop-row">
+              <span class="tele-row-k">模型调用用时</span>
+              <span id="speedModelTime" class="tele-row-v">--</span>
+            </div>
+            <div class="tele-pop-row">
+              <span class="tele-row-k">工具调用用时</span>
+              <span id="speedToolTime" class="tele-row-v">--</span>
+            </div>
+            <div class="tele-pop-row">
+              <span class="tele-row-k">首 token 平均（TTFT）</span>
+              <span id="speedTtft" class="tele-row-v">--</span>
+            </div>
+            <div class="tele-pop-row">
+              <span class="tele-row-k">会话输出速率（TPS）</span>
+              <span id="speedSessionTps" class="tele-row-v">--</span>
+            </div>
+            <div class="tele-pop-row">
+              <span class="tele-row-k">最近一次请求</span>
+              <span id="speedLatestTps" class="tele-row-v">--</span>
+            </div>
+            <div class="tele-pop-row">
+              <span class="tele-row-k">正文 / 思考输出</span>
+              <span id="speedTextThink" class="tele-row-v">--</span>
+            </div>
+          </div>
+
+          <div class="ctx-footnote">统计方式：输出 Token ÷ 模型响应时长；会话 TPS 按总时长加权。</div>
+        </div>
+
         <div class="composer-card">
           <textarea
             id="promptInput"
@@ -235,14 +279,14 @@
             </div>
 
             <div id="telemetryBar" class="telemetry-bar">
-              <span id="teleSpeedWrap" class="tele-speed" title="最近生成速度">
+              <button id="teleSpeedWrap" class="tele-pill-btn tele-speed" type="button" title="点击展开会话速率与耗时统计">
                 <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                   <path d="M12 14l4-4"></path>
                   <path d="M3.34 19a10 10 0 1 1 17.32 0"></path>
                 </svg>
                 <strong id="teleSpeedVal">0.0</strong>
                 <span>tok/s</span>
-              </span>
+              </button>
               <button id="teleToggleBtn" class="tele-pill-btn" type="button" title="点击展开 Token 用量与各模型详细统计">
                 <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                   <ellipse cx="12" cy="5" rx="9" ry="3"></ellipse>
@@ -678,7 +722,7 @@
           </div>
         </div>
         <div class="settings-foot">
-          <span id="settingsVersionLabel" class="settings-ver">多端协同台 v2.6.0</span>
+          <span id="settingsVersionLabel" class="settings-ver">多端协同台 v2.6.1</span>
           <button id="forceReloadBtn" class="ghost-link-btn" type="button" title="强制重新拉取完整会话、消息与统计数据">↻ 强制重载数据</button>
         </div>
       </section>

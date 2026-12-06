@@ -1921,6 +1921,35 @@ body[data-theme="light"] .md-code-head {
   padding-top: 6px;
 }
 
+.speed-popover {
+  width: min(350px, calc(100vw - 24px));
+  gap: 10px;
+}
+
+.speed-pop-summary {
+  font-size: 11.5px;
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.speed-prov-tabs {
+  align-self: flex-start;
+}
+
+.speed-pop-rows {
+  gap: 8px;
+}
+
+.speed-pop-rows .tele-row-k {
+  font-size: 12.5px;
+}
+
+.speed-pop-rows .tele-row-v {
+  font-size: 12.5px;
+  font-weight: 550;
+}
+
 .ctx-ring {
   width: 12px;
   height: 12px;

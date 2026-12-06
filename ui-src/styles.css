@@ -2917,10 +2917,43 @@ body[data-theme="light"] .telemetry-popover {
   overflow-x: auto;
   overflow-y: hidden;
   scrollbar-width: none;
+  scroll-behavior: auto;
 }
 
 .tab-list::-webkit-scrollbar {
   height: 0;
+}
+
+.tab-scroll-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 24px;
+  padding: 0;
+  border-radius: 6px;
+  border: 1px solid var(--border-subtle);
+  background: var(--surface-1);
+  color: var(--text-2);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 0.14s, color 0.14s, border-color 0.14s, opacity 0.14s;
+}
+
+.tab-scroll-btn:hover:not(:disabled) {
+  background: var(--surface-2);
+  border-color: var(--border-strong);
+  color: var(--text-1);
+}
+
+.tab-scroll-btn:disabled {
+  opacity: 0.32;
+  cursor: default;
+}
+
+.tab-scroll-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
 }
 
 .room-tab {

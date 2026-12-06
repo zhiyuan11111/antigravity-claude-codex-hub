@@ -404,6 +404,8 @@ const els = {
   quickViewSelect: document.getElementById("quickViewSelect") as HTMLSelectElement,
   tabStrip: document.getElementById("tabStrip") as HTMLElement,
   tabList: document.getElementById("tabList") as HTMLElement,
+  tabScrollLeftBtn: document.getElementById("tabScrollLeftBtn") as HTMLButtonElement,
+  tabScrollRightBtn: document.getElementById("tabScrollRightBtn") as HTMLButtonElement,
   tabAddBtn: document.getElementById("tabAddBtn") as HTMLButtonElement,
   tabAddPopover: document.getElementById("tabAddPopover") as HTMLElement,
   splitToggleBtn: document.getElementById("splitToggleBtn") as HTMLButtonElement,
@@ -6159,6 +6161,7 @@ function renderTabBar(): void {
   const focusedRoomId = els.tabList.contains(focused)
     ? focused?.closest<HTMLElement>(".room-tab")?.dataset.roomId
     : undefined;
+  const prevScrollLeft = els.tabList.scrollLeft;
   els.tabList.innerHTML = "";
   const canCloseTab = tabs.length > 1;
 
@@ -6304,6 +6307,59 @@ function renderTabBar(): void {
       els.tabList.querySelector<HTMLElement>('.tab-select[aria-selected="true"]') || els.tabAddBtn;
     restored.focus({ preventScroll: true });
   }
+  els.tabList.scrollLeft = prevScrollLeft;
+  const activeTabEl = els.tabList.querySelector<HTMLElement>(".room-tab.active");
+  if (activeTabEl && activeTabEl.dataset.roomId !== lastScrolledTabRoomId) {
+    lastScrolledTabRoomId = activeTabEl.dataset.roomId || "";
+    activeTabEl.scrollIntoView({ behavior: "smooth", inline: "nearest", block: "nearest" });
+  }
+  updateTabScrollControls();
+  window.requestAnimationFrame(() => updateTabScrollControls());
+}
+
+let lastScrolledTabRoomId = "";
+
+function updateTabScrollControls(): void {
+  const list = els.tabList;
+  const overflow = list.scrollWidth > list.clientWidth + 2;
+  els.tabScrollLeftBtn.classList.toggle("hidden", !overflow);
+  els.tabScrollRightBtn.classList.toggle("hidden", !overflow);
+  if (!overflow) return;
+  const atLeft = list.scrollLeft <= 1;
+  const atRight = list.scrollLeft + list.clientWidth >= list.scrollWidth - 2;
+  els.tabScrollLeftBtn.disabled = atLeft;
+  els.tabScrollRightBtn.disabled = atRight;
+}
+
+function initTabStripScroll(): void {
+  const list = els.tabList;
+  const scrollByStep = (dir: -1 | 1) => {
+    const step = Math.max(140, Math.round(list.clientWidth * 0.65));
+    list.scrollBy({ left: dir * step, behavior: "smooth" });
+  };
+  els.tabScrollLeftBtn.onclick = () => scrollByStep(-1);
+  els.tabScrollRightBtn.onclick = () => scrollByStep(1);
+
+  list.addEventListener(
+    "wheel",
+    (ev: WheelEvent) => {
+      if (list.scrollWidth <= list.clientWidth + 2) return;
+      const delta = Math.abs(ev.deltaY) >= Math.abs(ev.deltaX) ? ev.deltaY : ev.deltaX;
+      if (delta === 0) return;
+      ev.preventDefault();
+      list.scrollLeft += delta;
+      updateTabScrollControls();
+    },
+    { passive: false }
+  );
+
+  list.addEventListener("scroll", () => updateTabScrollControls(), { passive: true });
+  if (typeof ResizeObserver !== "undefined") {
+    const ro = new ResizeObserver(() => updateTabScrollControls());
+    ro.observe(list);
+    ro.observe(els.tabStrip);
+  }
+  window.addEventListener("resize", () => updateTabScrollControls());
 }
 
 function updateTabAddPopoverHeight(): void {
@@ -9517,6 +9573,7 @@ function initGlobalTooltips(): void {
 
 async function boot(): Promise<void> {
   initGlobalTooltips();
+  initTabStripScroll();
   updateModeChrome();
   await app.connect();
   const ctx = app.getHostContext();

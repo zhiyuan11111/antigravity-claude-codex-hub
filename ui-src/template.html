@@ -79,7 +79,17 @@
       </header>
 
       <div id="tabStrip" class="tab-strip">
+        <button id="tabScrollLeftBtn" class="tab-scroll-btn hidden" type="button" title="向左滚动标签栏（也可直接用鼠标滚轮横向滑动）" aria-label="向左滚动标签栏">
+          <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+            <polyline points="15 18 9 12 15 6"></polyline>
+          </svg>
+        </button>
         <div id="tabList" class="tab-list" role="tablist" aria-label="协同对话标签页"></div>
+        <button id="tabScrollRightBtn" class="tab-scroll-btn hidden" type="button" title="向右滚动标签栏（也可直接用鼠标滚轮横向滑动）" aria-label="向右滚动标签栏">
+          <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+            <polyline points="9 18 15 12 9 6"></polyline>
+          </svg>
+        </button>
         <div class="tab-strip-actions">
           <div class="tab-add-wrap">
             <button id="tabAddBtn" class="tab-action-btn" type="button" title="新建对话标签页或从已有会话打开" aria-label="添加对话标签页" aria-controls="tabAddPopover" aria-expanded="false">
@@ -743,7 +753,7 @@
           </div>
         </div>
         <div class="settings-foot">
-          <span id="settingsVersionLabel" class="settings-ver">多端协同台 v2.9.8</span>
+          <span id="settingsVersionLabel" class="settings-ver">多端协同台 v2.9.9</span>
           <button id="forceReloadBtn" class="ghost-link-btn" type="button" title="强制重新拉取完整会话、消息与统计数据">↻ 强制重载数据</button>
         </div>
       </section>

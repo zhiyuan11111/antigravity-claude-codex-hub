@@ -2356,7 +2356,11 @@ function renderTelemetry(): void {
   // 2) Claude Pro/Max (Fail-Closed OAuth live usage + CLI passive fallback)
   const cq = telemetryData?.claudeQuota;
   if (cq?.planType && els.popClaudeQuotaLabel) {
-    els.popClaudeQuotaLabel.innerHTML = `<span class="quota-dot claude"></span>Claude (${escapeHtml(cq.planType)})`;
+    els.popClaudeQuotaLabel.textContent = "";
+    const dot = document.createElement("span");
+    dot.className = "quota-dot claude";
+    els.popClaudeQuotaLabel.appendChild(dot);
+    els.popClaudeQuotaLabel.appendChild(document.createTextNode(`Claude (${cq.planType})`));
   }
   let claudeMin: number | null = null;
   let claudeChipText = "--";

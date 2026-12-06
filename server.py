@@ -639,16 +639,19 @@ class AppServerBridge:
             "conversationId": "",
             "exists": False,
             "running": False,
+            "activeStartedAtMs": 0,
             "title": "",
             "model": "",
             "contextTokens": 0,
         }
+        is_running = bool(st.get("running"))
+        started_ms = int(st.get("activeStartedAtMs") or 0) if is_running else 0
         return {
             "ready": True,
             "connected": bool(st.get("exists")),
-            "running": bool(st.get("running")),
+            "running": is_running,
             "activeTaskId": None,
-            "activeStartedAtMs": None,
+            "activeStartedAtMs": started_ms if started_ms > 0 else None,
             "engine": "ide_chat",
             "ideConversationId": ide_cid,
             "ideTitle": str(st.get("title") or ""),

@@ -29,6 +29,16 @@ from urllib import request as urllib_request
 BRAIN_ROOT = Path.home() / ".gemini" / "antigravity" / "brain"
 _USER_REQ_RE = re.compile(r"<USER_REQUEST>\s*([\s\S]*?)\s*</USER_REQUEST>", re.IGNORECASE)
 _UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.IGNORECASE)
+_BG_TASK_ID_RE = re.compile(r"with task id:\s*([^\s\r\n]+)", re.IGNORECASE)
+_BG_TASK_DESC_RE = re.compile(r"Task Description:\s*([^\r\n]+)", re.IGNORECASE)
+_BG_TASK_DONE_RE = re.compile(
+    r'Task id\s+"([^"]+)"\s+(?:finished|failed|exited|cancelled|canceled|stopped)',
+    re.IGNORECASE,
+)
+_BG_MSG_SENDER_RE = re.compile(r"\[Message\][^\n]*?sender=([^\s]+)", re.IGNORECASE)
+_BG_TIMER_PREFIX_RE = re.compile(r"^(?:Timer|Cron)\s*:", re.IGNORECASE)
+_TURN_ACTIVE_STALE_SEC = 360.0
+_BG_TASK_STALE_SEC = 900.0
 
 
 def _parse_iso_ms(raw: Any) -> int:
@@ -89,6 +99,7 @@ class IdeConversationBridge:
         self._brain_root = brain_root or BRAIN_ROOT
         self._lock = threading.RLock()
         self._list_cache: tuple[float, list[dict[str, Any]]] = (0.0, [])
+        self._rpc_backoff_until: float = 0.0
         self._transcript_cache: dict[str, tuple[int, int, list[dict[str, Any]], dict[str, Any]]] = {}
         self._title_cache: dict[str, str] = {}
         self._fg_conv_cache: tuple[float, str] = (0.0, "")
@@ -137,8 +148,12 @@ class IdeConversationBridge:
 
         by_id: dict[str, dict[str, Any]] = {}
 
-        # 1) Prefer official ConversationService when LS env is present
-        rpc = _call_conversation_service("ListConversations", {"pageSize": max(20, limit), "includeArchived": False})
+        # 1) Prefer official ConversationService when LS env is present (with backoff on timeout/failure)
+        rpc = None
+        if force or now_m >= self._rpc_backoff_until:
+            rpc = _call_conversation_service("ListConversations", {"pageSize": max(20, limit), "includeArchived": False}, timeout=1.5)
+            if rpc is None and os.environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip():
+                self._rpc_backoff_until = time.monotonic() + 30.0
         if rpc and isinstance(rpc.get("conversations"), list):
             for c in rpc["conversations"]:
                 if not isinstance(c, dict):
@@ -156,6 +171,7 @@ class IdeConversationBridge:
                     "title": title,
                     "runState": run_state,
                     "running": run_state == "RUN_STATE_RUNNING",
+                    "fromRpc": True,
                     "updatedAtMs": upd_ms,
                     "source": "ide",
                 }
@@ -193,33 +209,94 @@ class IdeConversationBridge:
                     "title": title,
                     "runState": "RUN_STATE_IDLE",
                     "running": False,
+                    "fromRpc": False,
                     "updatedAtMs": upd_ms,
                     "source": "ide",
                 }
 
         items = sorted(by_id.values(), key=lambda x: int(x.get("updatedAtMs") or 0), reverse=True)
         with self._lock:
-            self._list_cache = (now_m, items)
+            self._list_cache = (time.monotonic(), items)
         return items[:limit]
 
     def get_conversation_status(self, conv_id: str) -> dict[str, Any]:
         cid = (conv_id or "").strip()
         if not cid:
-            return {"conversationId": "", "exists": False, "running": False, "title": "", "model": "", "contextTokens": 0}
+            return {
+                "conversationId": "",
+                "exists": False,
+                "running": False,
+                "activeStartedAtMs": 0,
+                "title": "",
+                "model": "",
+                "contextTokens": 0,
+            }
         convs = self.list_conversations(limit=40)
         found = next((c for c in convs if c["conversationId"] == cid), None)
         _, meta = self.read_transcript_items(cid, limit=40)
-        running = bool(found.get("running")) if found else bool(meta.get("running"))
+        if found and found.get("fromRpc"):
+            running = bool(found.get("running")) or bool(meta.get("hasActiveBgTask"))
+        else:
+            running = bool(meta.get("running"))
+        updated_ms = int((found or {}).get("updatedAtMs") or meta.get("updatedAtMs") or 0)
+        active_started_ms = int(meta.get("activeStartedAtMs") or 0) if running else 0
+        if running and active_started_ms <= 0:
+            active_started_ms = updated_ms
         title = (found.get("title") if found else "") or meta.get("title") or f"IDE 对话 {cid[:8]}"
         return {
             "conversationId": cid,
             "exists": bool(found or meta.get("exists")),
             "running": running,
+            "activeStartedAtMs": active_started_ms,
             "title": title,
             "model": str(meta.get("lastModel") or ""),
             "contextTokens": int(meta.get("contextTokens") or 0),
-            "updatedAtMs": int((found or {}).get("updatedAtMs") or meta.get("updatedAtMs") or 0),
+            "updatedAtMs": updated_ms,
         }
+
+    def _evaluate_live_running(
+        self,
+        cid: str,
+        raw_meta: dict[str, Any],
+        mtime_ns: int,
+    ) -> dict[str, Any]:
+        """Recompute live running/activeStartedAtMs from cached transcript state using current wall clock."""
+        out = dict(raw_meta)
+        now_s = time.time()
+        mtime_s = mtime_ns / 1e9
+        turn_active = bool(raw_meta.get("_turnActive"))
+        bg_tasks: dict[str, tuple[int, int]] = dict(raw_meta.get("_activeBgTasks") or {})
+        turn_started_ms = int(raw_meta.get("_activeTurnStartedMs") or 0)
+
+        has_active_bg = False
+        if bg_tasks:
+            latest_activity_s = mtime_s
+            tasks_dir = self._brain_root / cid / ".system_generated" / "tasks"
+            for tid, (_sidx, _ts) in bg_tasks.items():
+                short_tid = tid.rsplit("/", 1)[-1]
+                if short_tid:
+                    log_path = tasks_dir / f"{short_tid}.log"
+                    try:
+                        if log_path.is_file():
+                            latest_activity_s = max(latest_activity_s, log_path.stat().st_mtime)
+                    except OSError:
+                        pass
+            if (now_s - latest_activity_s) <= _BG_TASK_STALE_SEC:
+                has_active_bg = True
+
+        running = False
+        if turn_active and (now_s - mtime_s) <= _TURN_ACTIVE_STALE_SEC:
+            running = True
+        elif has_active_bg:
+            running = True
+
+        out["running"] = running
+        out["hasActiveBgTask"] = has_active_bg
+        out["activeStartedAtMs"] = turn_started_ms if (running and turn_started_ms > 0) else 0
+        out.pop("_turnActive", None)
+        out.pop("_activeBgTasks", None)
+        out.pop("_activeTurnStartedMs", None)
+        return out
 
     def read_transcript_items(
         self,
@@ -243,13 +320,16 @@ class IdeConversationBridge:
         with self._lock:
             cached = self._transcript_cache.get(cid)
             if cached and cached[0] == mtime_ns and cached[1] == size:
-                return list(cached[2][-limit:]), dict(cached[3])
+                return list(cached[2][-limit:]), self._evaluate_live_running(cid, cached[3], mtime_ns)
 
         step_records: list[tuple[int, dict[str, Any]]] = []
         max_step_seen = -1
         last_model = ""
         last_ctx_tokens = 0
-        last_running = False
+        turn_active = False
+        active_turn_started_ms = 0
+        active_bg_tasks: dict[str, tuple[int, int]] = {}
+        daemon_cmd_prefixes: set[str] = set()
         short_id = cid[:8]
         try:
             with tp.open("rb") as fh:
@@ -260,8 +340,6 @@ class IdeConversationBridge:
             for raw_line in raw_text.splitlines():
                 line = raw_line.strip()
                 if not line:
-                    continue
-                if '"USER_INPUT"' not in line and '"PLANNER_RESPONSE"' not in line and '"RUNNING"' not in line:
                     continue
                 try:
                     obj = json.loads(line)
@@ -277,18 +355,21 @@ class IdeConversationBridge:
                         # Antigravity IDE transcript.jsonl is append-only: undoing/rewinding a message
                         # appends a lower step_index without deleting the superseded branch lines above.
                         step_records = [(s, it) for (s, it) in step_records if s < step_idx]
+                        active_bg_tasks = {
+                            tid: (s, t) for tid, (s, t) in active_bg_tasks.items() if s < step_idx
+                        }
                         max_step_seen = step_idx
                     elif step_idx > max_step_seen:
                         max_step_seen = step_idx
-                if status == "RUNNING":
-                    last_running = True
-                elif status in ("DONE", "CANCELED", "ERROR") and typ == "PLANNER_RESPONSE":
-                    last_running = False
 
                 if src == "USER_EXPLICIT" and typ == "USER_INPUT":
                     txt = _extract_clean_user_text(str(obj.get("content") or ""))
                     if not txt:
                         continue
+                    turn_active = True
+                    active_bg_tasks.clear()
+                    if ts_ms > 0:
+                        active_turn_started_ms = ts_ms
                     if step_idx > 0:
                         step_records = [(s, it) for (s, it) in step_records if s < step_idx]
                     step_records.append(
@@ -307,7 +388,89 @@ class IdeConversationBridge:
                             },
                         )
                     )
+                elif typ == "SYSTEM_MESSAGE":
+                    sys_content = str(obj.get("content") or "")
+                    for rx in (_BG_TASK_DONE_RE, _BG_MSG_SENDER_RE):
+                        for m in rx.finditer(sys_content):
+                            active_bg_tasks.pop(m.group(1).strip(), None)
+                    if not turn_active and not active_bg_tasks and ts_ms > 0:
+                        active_turn_started_ms = ts_ms
+                    elif active_turn_started_ms <= 0 and ts_ms > 0:
+                        active_turn_started_ms = ts_ms
+                    turn_active = True
+                elif typ == "CHECKPOINT":
+                    if active_turn_started_ms <= 0 and ts_ms > 0:
+                        active_turn_started_ms = ts_ms
+                    turn_active = True
+                elif typ == "GENERIC":
+                    g_content = str(obj.get("content") or "")
+                    if status == "CANCELED":
+                        turn_active = False
+                        active_bg_tasks.clear()
+                    elif status == "RUNNING":
+                        tid_m = _BG_TASK_ID_RE.search(g_content)
+                        if tid_m:
+                            bg_tid = tid_m.group(1).strip()
+                            desc_m = _BG_TASK_DESC_RE.search(g_content)
+                            desc_line = desc_m.group(1).strip() if desc_m else ""
+                            is_timer = bool(_BG_TIMER_PREFIX_RE.match(desc_line))
+                            is_daemon = bool(desc_line) and any(
+                                desc_line.startswith(pfx) for pfx in daemon_cmd_prefixes
+                            )
+                            if not is_timer and not is_daemon:
+                                active_bg_tasks[bg_tid] = (step_idx, ts_ms)
+                                if active_turn_started_ms <= 0 and ts_ms > 0:
+                                    active_turn_started_ms = ts_ms
+                                turn_active = True
+                        else:
+                            if active_turn_started_ms <= 0 and ts_ms > 0:
+                                active_turn_started_ms = ts_ms
+                            turn_active = True
+                    else:
+                        for rx in (_BG_TASK_DONE_RE, _BG_MSG_SENDER_RE):
+                            for m in rx.finditer(g_content):
+                                active_bg_tasks.pop(m.group(1).strip(), None)
+                        if active_turn_started_ms <= 0 and ts_ms > 0:
+                            active_turn_started_ms = ts_ms
+                        turn_active = True
                 elif src == "MODEL" and typ == "PLANNER_RESPONSE":
+                    tool_calls = obj.get("tool_calls")
+                    tc_list = [tc for tc in tool_calls if isinstance(tc, dict)] if isinstance(tool_calls, list) else []
+                    for tc in tc_list:
+                        tc_name = str(tc.get("name") or "")
+                        tc_args = tc.get("args") if isinstance(tc.get("args"), dict) else {}
+                        if tc_name == "run_command":
+                            is_d = str(tc_args.get("IsDaemon") or "").strip().strip('"').lower()
+                            if is_d == "true":
+                                cmd_raw = str(tc_args.get("CommandLine") or "").strip().strip('"')
+                                first_ln = cmd_raw.splitlines()[0].strip()[:64] if cmd_raw else ""
+                                if first_ln:
+                                    daemon_cmd_prefixes.add(first_ln)
+                        elif tc_name == "manage_task":
+                            act = str(tc_args.get("Action") or "").strip().strip('"').lower()
+                            if act == "kill":
+                                k_tid = str(tc_args.get("TaskId") or "").strip().strip('"')
+                                if k_tid:
+                                    active_bg_tasks.pop(k_tid, None)
+                    if status == "RUNNING":
+                        if active_turn_started_ms <= 0 and ts_ms > 0:
+                            active_turn_started_ms = ts_ms
+                        turn_active = True
+                    elif tc_list:
+                        tc_names = [str(tc.get("name") or "") for tc in tc_list]
+                        waiting_user = all(n == "ask_question" for n in tc_names)
+                        if waiting_user:
+                            turn_active = False
+                        else:
+                            if active_turn_started_ms <= 0 and ts_ms > 0:
+                                active_turn_started_ms = ts_ms
+                            turn_active = True
+                    elif status in ("CANCELED", "ERROR"):
+                        turn_active = False
+                        active_bg_tasks.clear()
+                    elif status == "DONE":
+                        turn_active = False
+
                     content = str(obj.get("content") or "").strip()
                     model = str(obj.get("model") or "").strip()
                     if model:
@@ -360,21 +523,19 @@ class IdeConversationBridge:
 
         items = [it for _, it in step_records]
 
-        # Only treat as running from disk heuristic if transcript touched within last 45s
-        if last_running and (time.time() - (mtime_ns / 1e9)) > 45.0:
-            last_running = False
-
-        meta_out = {
+        raw_meta_cache = {
             "exists": True,
             "lastModel": last_model,
             "contextTokens": last_ctx_tokens,
-            "running": last_running,
             "updatedAtMs": int(mtime_ns // 1_000_000),
             "title": self._guess_disk_title(cid, tp),
+            "_turnActive": turn_active,
+            "_activeBgTasks": active_bg_tasks,
+            "_activeTurnStartedMs": active_turn_started_ms,
         }
         with self._lock:
-            self._transcript_cache[cid] = (mtime_ns, size, items, meta_out)
-        return items[-limit:], meta_out
+            self._transcript_cache[cid] = (mtime_ns, size, items, raw_meta_cache)
+        return items[-limit:], self._evaluate_live_running(cid, raw_meta_cache, mtime_ns)
 
     def create_conversation(self, title: str = "", model: str = "pro", prompt: str = "") -> dict[str, Any]:
         body: dict[str, Any] = {}

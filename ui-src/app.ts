@@ -1089,6 +1089,7 @@ function applyHealthBundle(health: unknown): void {
     };
   }
   updateTopBadges();
+  updateProgressStrip();
 }
 
 function openSettings(): void {
@@ -1577,6 +1578,7 @@ function syncSettingsControls(): void {
   syncClaudeSelectOptions();
   populateModelSelect();
   updateTopBadges();
+  updateProgressStrip();
 }
 
 function getActiveRoomName(): string {
@@ -1996,10 +1998,11 @@ function formatElapsedDuration(totalSecs: number): string {
 
 function updateProgressStrip(): void {
   const isClaudeRunning = Boolean(hasActiveClaudeTask || claudeHealth.running);
+  const canInterruptAg = agHealth.running && agEngine !== "ide_chat";
   const canInterrupt =
-    (mode === "collab" && (agHealth.running || Boolean(activeTurnId) || isClaudeRunning || hasPendingClaudeTask)) ||
-    (mode === "claude" && (agHealth.running || isClaudeRunning || hasPendingClaudeTask)) ||
-    (mode === "bridge" && (agHealth.running || Boolean(activeTurnId)));
+    (mode === "collab" && (canInterruptAg || Boolean(activeTurnId) || isClaudeRunning || hasPendingClaudeTask)) ||
+    (mode === "claude" && (canInterruptAg || isClaudeRunning || hasPendingClaudeTask)) ||
+    (mode === "bridge" && (canInterruptAg || Boolean(activeTurnId)));
   els.interruptBtn.classList.toggle("hidden", !canInterrupt);
   const rawInput = els.promptInput.value.trimStart();
   const isAgOverride = /^@(?:ag|antigravity)\b/i.test(rawInput);
@@ -3889,6 +3892,7 @@ function applyIncomingEvents(events: Array<Record<string, unknown>>): void {
     }
   }
   updateTopBadges();
+  updateProgressStrip();
 }
 
 function clearCollabLiveItems(): void {
@@ -7783,6 +7787,7 @@ app.ontoolresult = (result) => {
 app.ontoolcancelled = () => {
   codexBridgeError = true;
   updateTopBadges();
+  updateProgressStrip();
 };
 
 app.onhostcontextchanged = (ctx) => {
@@ -8826,7 +8831,7 @@ els.promptInput.addEventListener("keydown", (ev) => {
 els.interruptBtn.onclick = async () => {
   let interruptedAny = false;
   try {
-    if (mode !== "rollout" && agHealth.running) {
+    if (mode !== "rollout" && agHealth.running && agEngine !== "ide_chat") {
       const res = await callTool("collab_set_pipeline", {
         action: "interrupt_ag",
         roomId: collabRoomId,
@@ -8924,7 +8929,7 @@ async function boot(): Promise<void> {
     }
     if (
       (activeTurnId && turnStartedAtMs) ||
-      (hasActiveClaudeTask && claudeTaskStartedAtMs) ||
+      ((hasActiveClaudeTask || claudeHealth.running) && (claudeHealth.activeStartedAtMs || claudeTaskStartedAtMs)) ||
       (agHealth.running && agHealth.activeStartedAtMs)
     ) {
       updateProgressStrip();

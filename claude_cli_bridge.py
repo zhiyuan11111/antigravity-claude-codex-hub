@@ -551,6 +551,7 @@ class ClaudeCliBridgeManager:
         result_text = ""
         usage_info: dict[str, Any] = {}
         tool_id_map: dict[str, str] = {}
+        step_usage_by_msg: dict[str, tuple[int, int, int]] = {}
         step_seq = 0
         t0 = time.monotonic()
 
@@ -577,6 +578,34 @@ class ClaudeCliBridgeManager:
                     m_name = str(msg_obj.get("model") or "").strip()
                     if m_name:
                         usage_info["model"] = m_name
+                    m_usage = msg_obj.get("usage") if isinstance(msg_obj.get("usage"), dict) else None
+                    if m_usage:
+                        mid = str(msg_obj.get("id") or f"step_{step_seq}")
+                        m_in = int(m_usage.get("input_tokens") or 0)
+                        m_cr = int(m_usage.get("cache_read_input_tokens") or 0)
+                        m_cw = int(m_usage.get("cache_creation_input_tokens") or 0)
+                        m_out = int(m_usage.get("output_tokens") or 0)
+                        step_usage_by_msg[mid] = (m_in + m_cr + m_cw, m_cr, m_out)
+                        sum_in = sum(v[0] for v in step_usage_by_msg.values())
+                        sum_cr = sum(v[1] for v in step_usage_by_msg.values())
+                        sum_out = sum(v[2] for v in step_usage_by_msg.values())
+                        elapsed_s = max(0.2, time.monotonic() - t0)
+                        live_rate = round(sum_out / elapsed_s, 1) if sum_out > 0 else 0.0
+                        with st.lock:
+                            if st.live_usage is None:
+                                st.live_usage = {"provider": "claude", "turnId": task_id, "startedAtMs": st.started_at_ms, "running": True}
+                            st.live_usage.update({
+                                "model": usage_info.get("model") or model_arg or "",
+                                "effort": effort_arg or "",
+                                "inputTokens": sum_in,
+                                "cachedInputTokens": sum_cr,
+                                "uncachedInputTokens": max(0, sum_in - sum_cr),
+                                "outputTokens": sum_out,
+                                "totalTokens": sum_in + sum_out,
+                                "cacheHitPct": round(sum_cr / sum_in * 100.0, 1) if sum_in > 0 else 0.0,
+                                "tokPerSec": live_rate,
+                                "running": True,
+                            })
                     content = msg_obj.get("content") if isinstance(msg_obj.get("content"), list) else []
                     for block in content:
                         if not isinstance(block, dict):

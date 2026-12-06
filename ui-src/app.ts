@@ -265,6 +265,7 @@ interface ClaudeHealth {
   engine?: "desktop" | "cli" | string;
   permMode?: "readonly_plan" | "full_access" | string;
   running?: boolean;
+  activeTaskId?: string | null;
   activeStartedAtMs?: number | null;
   binaryInstalled?: boolean;
   sessionId?: string;
@@ -623,6 +624,12 @@ let collabLiveCodexItems: FeedItem[] = [];
 let collabLiveCodexIndex = new Map<string, number>();
 let collabLiveAgItems: FeedItem[] = [];
 let collabLiveClaudeItems: FeedItem[] = [];
+let claudeLiveRunning = false;
+let claudeLiveTaskId = "";
+let claudeLiveStartedAtMs = 0;
+let claudeLiveTurnUsage: TurnUsage | null = null;
+let claudeTurnBaseTaskId = "";
+let claudeTurnBaseTokens = 0;
 let approvedTaskIds = new Set<string>();
 let dispatchedTaskIds = new Set<string>();
 
@@ -889,6 +896,7 @@ function applyHealthBundle(health: unknown): void {
       engine: typeof c.engine === "string" ? c.engine : claudeEngine,
       permMode: typeof c.permMode === "string" ? c.permMode : claudePermMode,
       running: Boolean(c.running),
+      activeTaskId: typeof c.activeTaskId === "string" ? c.activeTaskId : null,
       activeStartedAtMs: typeof c.activeStartedAtMs === "number" ? c.activeStartedAtMs : null,
       binaryInstalled: typeof c.binaryInstalled === "boolean" ? c.binaryInstalled : undefined,
       sessionId: typeof c.sessionId === "string" ? c.sessionId : "",
@@ -3455,6 +3463,18 @@ function applyCollabRoomState(
     ? data.claudeEvents
     : null) as Record<string, unknown> | null;
   if (claudeEv && claudeEv.running && Array.isArray(claudeEv.liveItems)) {
+    claudeLiveRunning = true;
+    const nextClTid = typeof claudeEv.activeTaskId === "string" ? claudeEv.activeTaskId : "";
+    if (nextClTid && nextClTid !== claudeLiveTaskId) {
+      claudeTurnBaseTaskId = nextClTid;
+      claudeTurnBaseTokens = telemetryData?.session?.totalTokens || 0;
+    }
+    claudeLiveTaskId = nextClTid;
+    claudeLiveStartedAtMs =
+      typeof claudeEv.activeStartedAtMs === "number" && claudeEv.activeStartedAtMs > 0
+        ? claudeEv.activeStartedAtMs
+        : claudeHealth.activeStartedAtMs || 0;
+    claudeLiveTurnUsage = parseTurnUsage(claudeEv.liveTurnUsage) || null;
     const parsedClaudeLive: FeedItem[] = [];
     for (const raw of claudeEv.liveItems as Array<Record<string, unknown>>) {
       const kRaw = String(raw.kind || "assistant");
@@ -3475,6 +3495,10 @@ function applyCollabRoomState(
     }
     collabLiveClaudeItems = parsedClaudeLive;
   } else {
+    claudeLiveRunning = false;
+    claudeLiveTaskId = "";
+    claudeLiveStartedAtMs = 0;
+    claudeLiveTurnUsage = null;
     collabLiveClaudeItems = [];
   }
 
@@ -3734,7 +3758,11 @@ function activeFeedItems(): FeedItem[] {
 function computeDigest(items: FeedItem[]): string {
   const lt = telemetryData?.liveTurn;
   const alt = telemetryData?.agLiveTurn;
-  const liveSig = `${lt ? `${lt.turnId || ""}:${lt.totalTokens}:${lt.tokPerSec}:${lt.model || ""}:${lt.effort || ""}` : ""}/${alt ? `${alt.turnId || ""}:${alt.totalTokens}:${alt.tokPerSec}` : ""}/${activeTurnId ? 1 : 0}/${agHealth.running ? 1 : 0}/${claudeHealth.running ? 1 : 0}`;
+  const clActive = claudeHealth.running || claudeLiveRunning;
+  const clTokSig = clActive
+    ? `${claudeLiveTaskId}:${claudeLiveTurnUsage?.totalTokens || 0}:${telemetryData?.session?.totalTokens || 0}:${telemetryData?.currentTokPerSec || 0}`
+    : "";
+  const liveSig = `${lt ? `${lt.turnId || ""}:${lt.totalTokens}:${lt.tokPerSec}:${lt.model || ""}:${lt.effort || ""}` : ""}/${alt ? `${alt.turnId || ""}:${alt.totalTokens}:${alt.tokPerSec}` : ""}/${clTokSig}/${activeTurnId ? 1 : 0}/${agHealth.running ? 1 : 0}/${clActive ? 1 : 0}`;
   const modelSig = `${agEngine}:${agExecutor}:${claudeEngine}:${claudePermMode}:${agIdeConversationId}:${Object.keys(codexTurnModels).length}:${configDefaults.model}:${configDefaults.effort}`;
   return `${mode}:${collabRoomId}:${timeZoneMode}:${items.length}:${dispatchedTaskIds.size}:${approvedTaskIds.size}:${Object.keys(taskTokenMap).length}:${liveSig}:${modelSig}:${items
     .map((i) => `${i.key}:${i.text.length}:${i.meta}:${i.running ? 1 : 0}:${i.sender}:${i.turnUsage?.totalTokens || 0}:${i.turnUsage?.durationMs || 0}:${i.turnUsage?.running ? 1 : 0}:${i.turnUsage?.model || ""}:${i.turnUsage?.effort || ""}`)
@@ -4144,21 +4172,47 @@ function resolveGroupUsage(
     }
     if (isActive) {
       const hasRunning = grp.items.some((i) => i.running);
-      const liveStart = claudeHealth.activeStartedAtMs || claudeTaskStartedAtMs || 0;
-      if ((hasRunning || (claudeHealth.running && taskId && taskId === activeClaudeTaskId)) && liveStart > 0) {
-        const liveTok = telemetryData?.session?.totalTokens || 0;
+      const isClRunning = claudeLiveRunning || claudeHealth.running;
+      const curClTid = claudeLiveTaskId || claudeHealth.activeTaskId || "";
+      const isLastKnownClaudeTask = Boolean(
+        isClRunning &&
+          ((taskId && curClTid && taskId === curClTid) ||
+            (!curClTid && lastIdxByTask.get(`claude:__last__`) === grpIdx) ||
+            (!taskId && lastIdxByTask.get(`claude:__last__`) === grpIdx))
+      );
+      const liveStart =
+        (claudeLiveTurnUsage?.startedAtMs && claudeLiveTurnUsage.startedAtMs > 0 ? claudeLiveTurnUsage.startedAtMs : 0) ||
+        claudeLiveStartedAtMs ||
+        claudeHealth.activeStartedAtMs ||
+        claudeTaskStartedAtMs ||
+        grp.firstTs ||
+        0;
+      if ((hasRunning || isLastKnownClaudeTask) && liveStart > 0) {
+        const sessTok = telemetryData?.session?.totalTokens || 0;
+        const deltaTok =
+          claudeTurnBaseTaskId && claudeTurnBaseTaskId === curClTid && claudeTurnBaseTokens > 0 && sessTok >= claudeTurnBaseTokens
+            ? sessTok - claudeTurnBaseTokens
+            : sessTok;
+        const liveTok =
+          claudeLiveTurnUsage && claudeLiveTurnUsage.totalTokens > 0
+            ? claudeLiveTurnUsage.totalTokens
+            : deltaTok;
+        const liveRate =
+          claudeLiveTurnUsage && claudeLiveTurnUsage.tokPerSec > 0
+            ? claudeLiveTurnUsage.tokPerSec
+            : telemetryData?.currentTokPerSec || 0;
         return {
           usage: {
             provider: "claude",
-            model: effectiveClaudeModelLabel(),
-            effort: claudeEffort || claudeHealth.activeEffort || undefined,
+            model: claudeLiveTurnUsage?.model || effectiveClaudeModelLabel(),
+            effort: claudeLiveTurnUsage?.effort || claudeEffort || claudeHealth.activeEffort || undefined,
             totalTokens: liveTok,
-            inputTokens: 0,
-            uncachedInputTokens: 0,
-            cachedInputTokens: 0,
-            outputTokens: 0,
-            cacheHitPct: telemetryData?.session?.cacheHitPct || 0,
-            tokPerSec: telemetryData?.currentTokPerSec || 0,
+            inputTokens: claudeLiveTurnUsage?.inputTokens || 0,
+            uncachedInputTokens: claudeLiveTurnUsage?.uncachedInputTokens || 0,
+            cachedInputTokens: claudeLiveTurnUsage?.cachedInputTokens || 0,
+            outputTokens: claudeLiveTurnUsage?.outputTokens || 0,
+            cacheHitPct: claudeLiveTurnUsage?.cacheHitPct || telemetryData?.session?.cacheHitPct || 0,
+            tokPerSec: liveRate,
             running: true,
             startedAtMs: liveStart,
           },
@@ -4319,6 +4373,9 @@ function renderFeedItemsToEl(
         lastIdxByCodexTurn.set(tid, idx);
       }
     } else if (g.sender === "antigravity" || g.sender === "claude") {
+      if (g.sender === "claude") {
+        lastIdxByTask.set("claude:__last__", idx);
+      }
       const tid = getGroupTaskId(g);
       if (tid) {
         const k = `${g.sender}:${tid}`;

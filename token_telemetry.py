@@ -734,84 +734,118 @@ class TokenTelemetryCollector:
             self._ctx_breakdown_cache[ckey] = (mtime_ns, size, snap)
         return snap
 
-    def _scan_claude_cli_jsonl(self, month_epoch: int, today_epoch: int, recorded_session_ids: set[str]) -> tuple[int, int, list[dict[str, Any]]]:
-        """Incrementally read local ~/.claude/projects/**/*.jsonl for CLI sessions not in hub ledger."""
+    def _read_claude_jsonl_records(self, path: Path) -> list[dict[str, Any]]:
+        """Read exact per-API-call usage records from a Claude Code CLI JSONL (last-write-wins by message.id)."""
+        try:
+            st = path.stat()
+            mtime_ns, size = st.st_mtime_ns, st.st_size
+        except OSError:
+            return []
+        key = str(path)
+        with self._lock:
+            cached = self._claude_jsonl_cache.get(key)
+        if cached and cached[0] == mtime_ns and cached[1] == size:
+            return cached[2]
+
+        by_mid: dict[str, dict[str, Any]] = {}
+        order: list[str] = []
+        anon_idx = 0
+        try:
+            with path.open("r", encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    if '"usage"' not in line or '"assistant"' not in line:
+                        continue
+                    try:
+                        obj = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(obj, dict) or obj.get("type") != "assistant":
+                        continue
+                    msg = obj.get("message") if isinstance(obj.get("message"), dict) else {}
+                    model_name = str(msg.get("model") or "Claude CLI")
+                    if model_name == "<synthetic>":
+                        continue
+                    u = msg.get("usage") if isinstance(msg.get("usage"), dict) else None
+                    if not u:
+                        continue
+                    inp = int(u.get("input_tokens") or 0)
+                    c_rd = int(u.get("cache_read_input_tokens") or 0)
+                    c_wr = int(u.get("cache_creation_input_tokens") or 0)
+                    out = int(u.get("output_tokens") or 0)
+                    gross_in = inp + c_rd + c_wr
+                    tot = gross_in + out
+                    if tot <= 0:
+                        continue
+                    mid = str(msg.get("id") or "").strip()
+                    if not mid:
+                        anon_idx += 1
+                        mid = f"anon:{anon_idx}"
+                    ts_s = _parse_iso_ts_s(obj.get("timestamp")) or st.st_mtime
+                    if mid not in by_mid:
+                        order.append(mid)
+                    by_mid[mid] = {
+                        "ts": int(ts_s),
+                        "model": model_name,
+                        "input_tokens": gross_in,
+                        "cached_input_tokens": c_rd,
+                        "cache_write_tokens": c_wr,
+                        "output_tokens": out,
+                        "total_tokens": tot,
+                    }
+        except OSError:
+            return []
+
+        recs = [by_mid[m] for m in order]
+        with self._lock:
+            self._claude_jsonl_cache[key] = (mtime_ns, size, recs)
+        return recs
+
+    def _find_claude_cli_jsonl_path(self, session_id: str) -> Path | None:
+        sid = (session_id or "").strip()
+        if not sid:
+            return None
         projects_dir = Path.home() / ".claude" / "projects"
         if not projects_dir.is_dir():
-            return 0, 0, []
+            return None
+        try:
+            for p in projects_dir.glob(f"*/{sid}.jsonl"):
+                if p.is_file():
+                    return p
+        except OSError:
+            pass
+        return None
+
+    def _scan_claude_cli_jsonl(self, month_epoch: int, today_epoch: int, recorded_session_ids: set[str]) -> tuple[int, int, list[dict[str, Any]], set[str]]:
+        """Incrementally read local ~/.claude/projects/**/*.jsonl for CLI sessions (exact ground truth)."""
+        projects_dir = Path.home() / ".claude" / "projects"
+        if not projects_dir.is_dir():
+            return 0, 0, [], set()
         month_add = 0
         today_add = 0
         extra_entries: list[dict[str, Any]] = []
+        found_session_ids: set[str] = set()
         try:
             files = list(projects_dir.glob("*/*.jsonl"))
         except OSError:
-            return 0, 0, []
+            return 0, 0, [], set()
         for path in files[:200]:
+            found_session_ids.add(path.stem)
             if path.stem in recorded_session_ids:
                 continue
             try:
                 st = path.stat()
                 if st.st_mtime < month_epoch:
                     continue
-                mtime_ns, size = st.st_mtime_ns, st.st_size
             except OSError:
                 continue
-            key = str(path)
-            with self._lock:
-                cached = self._claude_jsonl_cache.get(key)
-            if cached and cached[0] == mtime_ns and cached[1] == size:
-                recs = cached[2]
-            else:
-                recs = []
-                seen_msg_ids: set[str] = set()
-                try:
-                    with path.open("r", encoding="utf-8", errors="replace") as fh:
-                        for line in fh:
-                            if '"usage"' not in line or '"assistant"' not in line:
-                                continue
-                            try:
-                                obj = json.loads(line)
-                            except json.JSONDecodeError:
-                                continue
-                            if not isinstance(obj, dict) or obj.get("type") != "assistant":
-                                continue
-                            msg = obj.get("message") if isinstance(obj.get("message"), dict) else {}
-                            mid = str(msg.get("id") or "")
-                            if mid and mid in seen_msg_ids:
-                                continue
-                            u = msg.get("usage") if isinstance(msg.get("usage"), dict) else None
-                            if not u:
-                                continue
-                            if mid:
-                                seen_msg_ids.add(mid)
-                            inp = int(u.get("input_tokens") or 0)
-                            c_rd = int(u.get("cache_read_input_tokens") or 0)
-                            c_wr = int(u.get("cache_creation_input_tokens") or 0)
-                            out = int(u.get("output_tokens") or 0)
-                            gross_in = inp + c_rd + c_wr
-                            tot = gross_in + out
-                            if tot <= 0:
-                                continue
-                            ts_s = _parse_iso_ts_s(obj.get("timestamp")) or st.st_mtime
-                            recs.append({
-                                "ts": int(ts_s),
-                                "model": str(msg.get("model") or "Claude CLI"),
-                                "input_tokens": gross_in,
-                                "cached_input_tokens": c_rd,
-                                "output_tokens": out,
-                                "total_tokens": tot,
-                            })
-                except OSError:
-                    recs = []
-                with self._lock:
-                    self._claude_jsonl_cache[key] = (mtime_ns, size, recs)
+            recs = self._read_claude_jsonl_records(path)
             for rec in recs:
                 if rec["ts"] >= month_epoch:
                     month_add += rec["total_tokens"]
                     if rec["ts"] >= today_epoch:
                         today_add += rec["total_tokens"]
                     extra_entries.append(rec)
-        return today_add, month_add, extra_entries
+        return today_add, month_add, extra_entries, found_session_ids
 
     @staticmethod
     def _parse_iso_float(raw: Any) -> float:
@@ -2399,14 +2433,27 @@ class TokenTelemetryCollector:
                 refresh_claude_oauth_quota_async(hub_store, min_interval_sec=180.0)
             except Exception:
                 pass
-            for rm in hub_store.list_rooms():
+            all_rooms = hub_store.list_rooms()
+            # Scan all Claude CLI JSONL files directly as exact ground truth (includes interrupted & rate-limited turns!)
+            cli_t_add, cli_m_add, cli_extra, claude_jsonl_sids = self._scan_claude_cli_jsonl(month_epoch, today_epoch, set())
+            rooms_with_claude_jsonl: set[str] = set()
+            for rm in all_rooms:
                 sid = str(rm.get("claudeCliSessionId") or "").strip()
-                if sid:
-                    recorded_cli_sessions.add(sid)
+                if sid and sid in claude_jsonl_sids:
+                    rooms_with_claude_jsonl.add(str(rm.get("id") or ""))
+
+            active_cl_sid = str((room or {}).get("claudeCliSessionId") or "").strip()
+            active_cl_path = self._find_claude_cli_jsonl_path(active_cl_sid) if (include_claude_session and active_cl_sid) else None
+            use_active_cl_jsonl = active_cl_path is not None
+
             room_ledger = hub_store.list_token_ledger(since_ms=0, room_id=room_id)
             for row in room_ledger:
                 prov = str(row.get("provider") or "").lower()
                 if prov == "claude" and not include_claude_session:
+                    continue
+                if prov == "claude" and use_active_cl_jsonl:
+                    if float(row.get("tokPerSec") or 0) > 0:
+                        latest_ledger_rate = float(row["tokPerSec"])
                     continue
                 if prov == "antigravity" and not include_ag_session:
                     continue
@@ -2426,6 +2473,29 @@ class TokenTelemetryCollector:
                 _add_model_bucket(session_models, row["model"], row["provider"], u, row["tokPerSec"])
                 if float(row.get("tokPerSec") or 0) > 0:
                     latest_ledger_rate = float(row["tokPerSec"])
+
+            if use_active_cl_jsonl and active_cl_path is not None:
+                cl_recs = self._read_claude_jsonl_records(active_cl_path)
+                if cl_recs:
+                    cl_stats_tmp = self._sample_claude_session_stats(active_cl_sid) or {}
+                    cl_tps_val = float(cl_stats_tmp.get("sessionTps") or cl_stats_tmp.get("latestTps") or latest_ledger_rate or 0.0)
+                    cl_by_m: dict[str, dict[str, int]] = {}
+                    for r in cl_recs:
+                        m = r["model"]
+                        bm = cl_by_m.get(m)
+                        if bm is None:
+                            bm = _zero_usage()
+                            cl_by_m[m] = bm
+                        bm["input_tokens"] += int(r["input_tokens"])
+                        bm["cached_input_tokens"] += int(r["cached_input_tokens"])
+                        bm["output_tokens"] += int(r["output_tokens"])
+                        bm["total_tokens"] += int(r["total_tokens"])
+                    for m, u in cl_by_m.items():
+                        session_usage["input_tokens"] += u["input_tokens"]
+                        session_usage["cached_input_tokens"] += u["cached_input_tokens"]
+                        session_usage["output_tokens"] += u["output_tokens"]
+                        session_usage["total_tokens"] += u["total_tokens"]
+                        _add_model_bucket(session_models, m, "claude", u, cl_tps_val)
 
             # Also include active room's Antigravity IDE conversation (transcript.jsonl) in current session!
             if include_ag_session and room and str(room.get("agEngine") or "ide_chat") != "agy_cli":
@@ -2456,6 +2526,9 @@ class TokenTelemetryCollector:
 
             month_ledger = hub_store.list_token_ledger(since_ms=month_epoch * 1000, room_id=None)
             for row in month_ledger:
+                if str(row.get("provider") or "").lower() == "claude" and str(row.get("roomId") or "") in rooms_with_claude_jsonl:
+                    # Ground-truth Claude CLI JSONL already accounts for this room without missing interrupted turns.
+                    continue
                 u = {
                     "input_tokens": row["inputTokens"],
                     "cached_input_tokens": row["cachedInputTokens"],
@@ -2468,8 +2541,6 @@ class TokenTelemetryCollector:
                     today_total += u["total_tokens"]
                 _add_model_bucket(month_models, row["model"], row["provider"], u, row["tokPerSec"])
 
-            # Also include standalone Claude Code CLI sessions outside hub ledger
-            cli_t_add, cli_m_add, cli_extra = self._scan_claude_cli_jsonl(month_epoch, today_epoch, recorded_cli_sessions)
             today_total += cli_t_add
             month_total += cli_m_add
             for rec in cli_extra:

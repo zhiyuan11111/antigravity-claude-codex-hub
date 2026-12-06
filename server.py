@@ -962,6 +962,28 @@ class AppServerBridge:
                 if ev:
                     enqueued.add(tgt)
 
+            # 2.5) Codex Commander -> auto handoff to Antigravity for implementation
+            if (
+                room.get("defaultTarget") == "codex"
+                and str(room.get("pipelineMode") or "") == "auto_relay_ag"
+                and "antigravity" not in enqueued
+            ):
+                ev = self.hub.enqueue_wake_event(
+                    room_id,
+                    "codex",
+                    "antigravity",
+                    reason="codex_command_ag",
+                    summary_text=(
+                        f"【Codex 指挥派单 → 请 Antigravity 按方案落地实施】（`{turn_id[:8]}`）：\n\n"
+                        f"{summary_body}\n\n"
+                        "请在当前工作区完成实施与验证；完成后在回复中写 `@codex` 汇报结果供 Codex 复核。"
+                    ),
+                    task_id=linked_task_id or turn_id,
+                    dedup_key=f"codex_cmd_ag:{turn_id or linked_task_id}",
+                )
+                if ev:
+                    enqueued.add("antigravity")
+
             # 3) Optional room toggle: auto @Antigravity to review every Codex completion
             if room.get("autoMentionAgOnCodexDone") and "antigravity" not in enqueued:
                 self.hub.enqueue_wake_event(
@@ -988,7 +1010,9 @@ class AppServerBridge:
         hop_tag = f"第 {hop_num}/{max_hops} 跳" if max_hops > 0 else f"第 {hop_num} 跳 · 无上限"
         reason = str(ev.get("reason") or "task_completed")
         action_verb = (
-            "完成任务"
+            "指挥派单"
+            if reason in ("claude_command_ag", "codex_command_ag")
+            else "完成任务"
             if reason == "task_completed"
             else "完成（自动验收）"
             if reason == "auto_review"
@@ -1023,12 +1047,21 @@ class AppServerBridge:
         summary = str(ev.get("summaryText") or "").strip()
         try:
             if tgt == "antigravity":
-                wake_prompt = (
-                    f"[Swarm 自动唤醒通知 · 来源: {src_lbl} · {hop_tag}]\n"
-                    f"{summary}\n\n"
-                    "请验收上述进展：若仍需追派返工，请调用 `director_dispatch_task(..., wait=false)` 后立刻结束本轮休眠；"
-                    "若已全部达标可向用户结项，请简明中文总结且回复中**不要**写 `@codex` 或 `@claude`。"
-                )
+                if reason in ("claude_command_ag", "codex_command_ag"):
+                    cmd_src = "claude" if reason == "claude_command_ag" else "codex"
+                    wake_prompt = (
+                        f"[Swarm 指挥派单唤醒 · 指挥端: {src_lbl} · {hop_tag}]\n"
+                        f"{summary}\n\n"
+                        f"当前频道处于「{src_lbl} 指挥 → Antigravity 实施」模式：请直接按上述方案动手执行并完成自检验证，"
+                        f"不要再把同一任务回派给 {src_lbl}；全部完成后简明汇报结果，并在需要 {src_lbl} 复核时于回复中写 `@{cmd_src}`。"
+                    )
+                else:
+                    wake_prompt = (
+                        f"[Swarm 自动唤醒通知 · 来源: {src_lbl} · {hop_tag}]\n"
+                        f"{summary}\n\n"
+                        "请验收上述进展：若仍需追派返工，请调用 `director_dispatch_task(..., wait=false)` 后立刻结束本轮休眠；"
+                        "若已全部达标可向用户结项，请简明中文总结且回复中**不要**写 `@codex` 或 `@claude`。"
+                    )
                 if str(room.get("agEngine") or "ide_chat") != "agy_cli":
                     # IDE local conversation mode: hand off to MCP App UI host (`app.sendMessage`)
                     # with strict anti-cross-talk verification instead of spawning standalone agy.exe!

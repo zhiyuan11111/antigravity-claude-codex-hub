@@ -381,8 +381,7 @@ class ClaudeCliBridgeManager:
                 reply_text = (final_text or "").strip() or "Claude Code CLI 已完成本轮执行。"
                 pipeline_mode = str(room.get("pipelineMode") or "")
                 want_ag_relay = (
-                    room.get("viewMode") != "claude"
-                    and room.get("defaultTarget") == "claude"
+                    room.get("defaultTarget") == "claude"
                     and pipeline_mode in ("plan_then_ag", "auto_relay_ag")
                 )
                 task_obj = self._hub.complete_claude_task(
@@ -442,7 +441,9 @@ class ClaudeCliBridgeManager:
                     )
                     if ev:
                         woken.add("antigravity")
-                elif task_obj.get("sender") == "antigravity_director" or (room.get("viewMode") != "claude" and (room.get("agExecutor") == "claude" or kind == "implement")):
+                elif task_obj.get("sender") == "antigravity_director" or (
+                    room.get("defaultTarget") == "antigravity" and (room.get("agExecutor") == "claude" or kind == "implement")
+                ):
                     ev = self._hub.enqueue_wake_event(
                         room_id,
                         "claude",

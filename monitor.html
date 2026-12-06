@@ -3703,19 +3703,28 @@ body[data-persona-style="anime"] .wx-gate-card.relay-pause {
   border-color: rgba(245, 158, 11, 0.5);
 }
 
-/* High-contrast Frosted Pills for Message Meta Row (sits directly over full-bleed artwork) */
+/* High-contrast Clean Meta Row & Unified Pill Geometry over Full-Bleed Artwork */
 body[data-persona-style="anime"] .wx-name {
   color: #f4f6ff;
   text-shadow: 0 1px 4px rgba(4, 6, 18, 0.92), 0 0 10px rgba(4, 6, 18, 0.72);
 }
 
 body[data-persona-style="anime"] .wx-time {
-  padding: 1px 6.5px;
+  padding: 0 2px;
+  border-radius: 0;
+  background: transparent;
+  border: none;
+  color: rgba(214, 224, 245, 0.76);
+  text-shadow: 0 1px 4px rgba(4, 6, 18, 0.94), 0 0 8px rgba(4, 6, 18, 0.78);
+}
+
+body[data-persona-style="anime"] .wx-model-badge,
+body[data-persona-style="anime"] .wx-cont-badge,
+body[data-persona-style="anime"] .wx-tok-badge {
+  height: 19px;
+  padding: 0 7.5px;
   border-radius: 999px;
-  background: rgba(12, 16, 30, 0.76);
-  backdrop-filter: blur(10px);
-  border: 1px solid rgba(195, 208, 255, 0.14);
-  color: #cbd5e1;
+  line-height: 1;
 }
 
 body[data-persona-style="anime"] .wx-tok-badge {
@@ -3768,16 +3777,18 @@ body[data-persona-style="anime"] .wx-cont-badge.codex {
 }
 
 body[data-persona-style="anime"] .wx-item-time {
-  padding: 1px 6px;
-  border-radius: 999px;
-  background: rgba(10, 14, 28, 0.58);
-  color: #d2dbf0;
+  padding: 0;
+  border-radius: 0;
+  background: transparent;
+  color: rgba(210, 220, 242, 0.68);
+  text-shadow: 0 1px 3px rgba(8, 10, 22, 0.92), 0 0 6px rgba(8, 10, 22, 0.78);
 }
 
 body[data-persona-style="anime"] .wx-row.right .wx-item-time {
-  background: rgba(255, 255, 255, 0.16);
-  color: #eef4ff;
-  opacity: 0.92;
+  background: transparent;
+  color: rgba(238, 244, 255, 0.78);
+  opacity: 1;
+  text-shadow: 0 1px 2px rgba(15, 28, 76, 0.42);
 }
 
 body[data-persona-style="anime"] .persona-welcome-head {
@@ -4050,9 +4061,10 @@ body[data-theme="light"][data-persona-style="anime"] .wx-name {
 
 :root[data-theme="light"] body[data-persona-style="anime"] .wx-time,
 body[data-theme="light"][data-persona-style="anime"] .wx-time {
-  background: rgba(255, 255, 255, 0.86);
-  border-color: rgba(100, 116, 168, 0.2);
-  color: #334155;
+  background: transparent;
+  border: none;
+  color: rgba(45, 56, 84, 0.82);
+  text-shadow: 0 1px 3px rgba(255, 255, 255, 0.96), 0 0 8px rgba(255, 255, 255, 0.88);
 }
 
 :root[data-theme="light"] body[data-persona-style="anime"] .wx-tok-badge,
@@ -4108,14 +4120,16 @@ body[data-theme="light"][data-persona-style="anime"] .wx-cont-badge.codex {
 
 :root[data-theme="light"] body[data-persona-style="anime"] .wx-item-time,
 body[data-theme="light"][data-persona-style="anime"] .wx-item-time {
-  background: rgba(255, 255, 255, 0.84);
-  color: #475569;
+  background: transparent;
+  color: rgba(71, 85, 105, 0.82);
+  text-shadow: 0 1px 2px rgba(255, 255, 255, 0.96), 0 0 6px rgba(255, 255, 255, 0.9);
 }
 
 :root[data-theme="light"] body[data-persona-style="anime"] .wx-row.right .wx-item-time,
 body[data-theme="light"][data-persona-style="anime"] .wx-row.right .wx-item-time {
-  background: rgba(255, 255, 255, 0.22);
-  color: #ffffff;
+  background: transparent;
+  color: rgba(255, 255, 255, 0.82);
+  text-shadow: 0 1px 2px rgba(25, 48, 120, 0.32);
 }
 
 :root[data-theme="light"] body[data-persona-style="anime"] .persona-welcome-head,
@@ -5566,7 +5580,7 @@ body[data-theme="light"] .persona-card-dialog[data-persona="codex"] .persona-car
           </div>
         </div>
         <div class="settings-foot">
-          <span id="settingsVersionLabel" class="settings-ver">多端协同台 v2.7.6</span>
+          <span id="settingsVersionLabel" class="settings-ver">多端协同台 v2.7.7</span>
           <button id="forceReloadBtn" class="ghost-link-btn" type="button" title="强制重新拉取完整会话、消息与统计数据">↻ 强制重载数据</button>
         </div>
       </section>

@@ -4189,14 +4189,16 @@ function resolveGroupUsage(
         0;
       if ((hasRunning || isLastKnownClaudeTask) && liveStart > 0) {
         const sessTok = telemetryData?.session?.totalTokens || 0;
-        const deltaTok =
-          claudeTurnBaseTaskId && claudeTurnBaseTaskId === curClTid && claudeTurnBaseTokens > 0 && sessTok >= claudeTurnBaseTokens
+        const rawDelta =
+          claudeTurnBaseTaskId && claudeTurnBaseTaskId === curClTid && claudeTurnBaseTokens > 0 && sessTok > claudeTurnBaseTokens
             ? sessTok - claudeTurnBaseTokens
-            : sessTok;
+            : 0;
         const liveTok =
           claudeLiveTurnUsage && claudeLiveTurnUsage.totalTokens > 0
             ? claudeLiveTurnUsage.totalTokens
-            : deltaTok;
+            : rawDelta > 0
+              ? rawDelta
+              : sessTok;
         const liveRate =
           claudeLiveTurnUsage && claudeLiveTurnUsage.tokPerSec > 0
             ? claudeLiveTurnUsage.tokPerSec
@@ -4340,6 +4342,15 @@ function renderFeedItemsToEl(
     const prevCodexTid = prevGroup?.sender === "codex" ? getGroupCodexTurnId(prevGroup) : "";
     const itemCodexTid = item.sender === "codex" ? extractCodexTurnId(item.key) || extractCodexTurnId(item.taskId) : "";
     const sameCodexTurn = Boolean(prevCodexTid && itemCodexTid && prevCodexTid === itemCodexTid);
+    const prevTaskId =
+      prevGroup && (prevGroup.sender === "claude" || prevGroup.sender === "antigravity")
+        ? getGroupTaskId(prevGroup)
+        : "";
+    const itemTaskId =
+      item.sender === "claude" || item.sender === "antigravity"
+        ? normalizeAgentTaskId(item.taskId) || normalizeAgentTaskId(item.meta)
+        : "";
+    const sameTaskTurn = Boolean(prevTaskId && itemTaskId && prevTaskId === itemTaskId);
     const gapOverTwoMin = prevGroup ? Math.abs(item.tsMs - prevGroup.lastTs) >= 2 * 60 * 1000 : false;
     const needDivider = prevGroup ? shouldInsertDivider(prevGroup.lastTs, item.tsMs) : false;
     const sameSenderAndName =
@@ -4347,7 +4358,7 @@ function renderFeedItemsToEl(
       !prevIsNotice &&
       prevGroup.sender === item.sender &&
       prevGroup.senderName === item.senderName;
-    if (sameSenderAndName && (sameCodexTurn || (!needDivider && !gapOverTwoMin))) {
+    if (sameSenderAndName && (sameCodexTurn || sameTaskTurn || (!needDivider && !gapOverTwoMin))) {
       prevGroup.items.push(item);
       prevGroup.lastTs = item.tsMs;
     } else {

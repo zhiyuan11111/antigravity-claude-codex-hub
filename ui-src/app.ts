@@ -3,7 +3,7 @@ import {
   applyDocumentTheme,
   applyHostStyleVariables,
 } from "@modelcontextprotocol/ext-apps";
-import { PERSONA_ASSETS, type PersonaKey } from "./personas";
+import { PERSONA_ASSETS, TRIO_BG_IMAGE, type PersonaKey } from "./personas";
 
 type Mode = "collab" | "bridge" | "claude" | "rollout";
 type SenderKind = "panel" | "antigravity" | "claude" | "codex" | "desktop" | "cli" | "exec";
@@ -1742,19 +1742,14 @@ function syncPersonaChrome(hasFeedMessages = true): void {
     els.claudeTopAvatar.src = PERSONA_ASSETS.claude.avatar;
     els.codexTopAvatar.src = PERSONA_ASSETS.codex.avatar;
   }
-  const showWm =
+  const showBackdrop =
     personaStyle === "anime" &&
     personaWatermark &&
-    mode !== "rollout" &&
-    hasFeedMessages;
-  els.personaWatermark.classList.toggle("hidden", !showWm);
-  if (showWm) {
-    const wmKey: PersonaKey = getEffectiveTarget();
-    const wantSrc = PERSONA_ASSETS[wmKey].stand;
-    if (els.personaWatermarkImg.getAttribute("src") !== wantSrc) {
-      els.personaWatermarkImg.src = wantSrc;
-    }
-    els.personaWatermark.dataset.persona = wmKey;
+    mode !== "rollout";
+  els.personaWatermark.classList.toggle("hidden", !showBackdrop);
+  els.personaWatermark.classList.toggle("is-empty", !hasFeedMessages);
+  if (showBackdrop && els.personaWatermarkImg.getAttribute("src") !== TRIO_BG_IMAGE) {
+    els.personaWatermarkImg.src = TRIO_BG_IMAGE;
   }
 
   els.personaStyleAnimeBtn.classList.toggle("active", personaStyle === "anime");
@@ -1785,6 +1780,25 @@ function syncPersonaChrome(hasFeedMessages = true): void {
       };
       els.personaGalleryStrip.appendChild(chip);
     }
+    const trioChip = document.createElement("button");
+    trioChip.type = "button";
+    trioChip.className = "persona-mini-chip";
+    trioChip.title = "查看三角色全员合影原图";
+    const trioImg = document.createElement("img");
+    trioImg.src = TRIO_BG_IMAGE;
+    trioImg.alt = "全员合影";
+    const trioSp = document.createElement("span");
+    trioSp.textContent = "合影";
+    trioChip.appendChild(trioImg);
+    trioChip.appendChild(trioSp);
+    trioChip.onclick = () => {
+      closeSettings();
+      openImageLightbox("多端协同台 · 三角色全员合影", "", {
+        dataUrl: TRIO_BG_IMAGE,
+        name: "Antigravity × Claude × Codex",
+      });
+    };
+    els.personaGalleryStrip.appendChild(trioChip);
   }
 }
 
@@ -4628,7 +4642,7 @@ function computeDigest(items: FeedItem[]): string {
     ? `${claudeLiveTaskId}:${claudeLiveTurnUsage?.totalTokens || 0}:${telemetryData?.session?.totalTokens || 0}:${telemetryData?.currentTokPerSec || 0}`
     : "";
   const liveSig = `${lt ? `${lt.turnId || ""}:${lt.totalTokens}:${lt.tokPerSec}:${lt.model || ""}:${lt.effort || ""}` : ""}/${alt ? `${alt.turnId || ""}:${alt.totalTokens}:${alt.tokPerSec}` : ""}/${clTokSig}/${activeTurnId ? 1 : 0}/${agHealth.running ? 1 : 0}/${clActive ? 1 : 0}`;
-  const modelSig = `${agEngine}:${agExecutor}:${claudeEngine}:${claudePermMode}:${agIdeConversationId}:${Object.keys(codexTurnModels).length}:${configDefaults.model}:${configDefaults.effort}:${personaStyle}`;
+  const modelSig = `${agEngine}:${agExecutor}:${claudeEngine}:${claudePermMode}:${agIdeConversationId}:${Object.keys(codexTurnModels).length}:${configDefaults.model}:${configDefaults.effort}:${personaStyle}:${personaWatermark ? 1 : 0}`;
   return `${mode}:${collabRoomId}:${timeZoneMode}:${items.length}:${dispatchedTaskIds.size}:${approvedTaskIds.size}:${Object.keys(taskTokenMap).length}:${liveSig}:${modelSig}:${items
     .map((i) => `${i.key}:${i.text.length}:${i.meta}:${i.running ? 1 : 0}:${i.sender}:${i.turnUsage?.totalTokens || 0}:${i.turnUsage?.durationMs || 0}:${i.turnUsage?.running ? 1 : 0}:${i.turnUsage?.model || ""}:${i.turnUsage?.effort || ""}`)
     .join("|")}`;
@@ -5465,6 +5479,20 @@ function renderFeedItemsToEl(
         flushSteps();
         const bubble = document.createElement("div");
         bubble.className = `wx-bubble ${item.kind === "error" ? "error" : item.sender}`;
+        if (
+          personaStyle === "anime" &&
+          personaWatermark &&
+          item.kind !== "error" &&
+          isPersonaSender(item.sender) &&
+          (item.text || "").length >= 18
+        ) {
+          const wmImg = document.createElement("img");
+          wmImg.className = "wx-bubble-watermark";
+          wmImg.src = PERSONA_ASSETS[item.sender].stand;
+          wmImg.alt = "";
+          wmImg.setAttribute("aria-hidden", "true");
+          bubble.appendChild(wmImg);
+        }
         const mdRes = renderMarkdown(item.text || "(等待输出...)", `${ctx.roomId}:${item.key}`);
         bubble.appendChild(mdRes.root);
         const foot = document.createElement("div");
@@ -6243,7 +6271,7 @@ function computePaneDigest(roomId: string, items: FeedItem[]): string {
   }
   const c = getOrCreatePaneCache(roomId);
   const st = roomStatuses[roomId];
-  return `pane:${roomId}:${timeZoneMode}:${personaStyle}:${items.length}:${Object.keys(c.taskTokenMap).length}:${Object.keys(c.codexTurnModels).length}:${st?.running ? 1 : 0}:${items
+  return `pane:${roomId}:${timeZoneMode}:${personaStyle}:${personaWatermark ? 1 : 0}:${items.length}:${Object.keys(c.taskTokenMap).length}:${Object.keys(c.codexTurnModels).length}:${st?.running ? 1 : 0}:${items
     .map((i) => `${i.key}:${i.text.length}:${i.meta}:${i.running ? 1 : 0}:${i.turnUsage?.totalTokens || 0}:${i.turnUsage?.durationMs || 0}:${i.turnUsage?.running ? 1 : 0}:${i.turnUsage?.model || ""}:${i.turnUsage?.effort || ""}`)
     .join("|")}`;
 }
@@ -7720,7 +7748,7 @@ els.personaStyleMinimalBtn.onclick = () => {
 els.personaWatermarkToggleBtn.onclick = () => {
   const next = !personaWatermark;
   void saveUiPrefs({ personaWatermark: next });
-  showTransientHint(next ? "已开启右下角指挥端立绘水印" : "已关闭右下角立绘水印", 2000);
+  showTransientHint(next ? "已开启全员合影背景与气泡角色水印" : "已关闭背景合影与气泡水印", 2000);
 };
 els.imgLightboxCloseBtn.onclick = () => closeImageLightbox();
 els.imgLightboxBackdrop.onclick = () => closeImageLightbox();

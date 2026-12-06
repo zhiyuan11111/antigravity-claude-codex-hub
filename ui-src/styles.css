@@ -3308,16 +3308,70 @@ body[data-theme="light"] .telemetry-popover {
   animation: personaHaloCodex 1.9s ease-in-out infinite;
 }
 
+body[data-persona-style="anime"] .wx-bubble {
+  position: relative;
+  overflow: hidden;
+  backdrop-filter: blur(8px);
+}
+
+body[data-persona-style="anime"] .wx-bubble > :not(.wx-bubble-watermark) {
+  position: relative;
+  z-index: 1;
+}
+
 body[data-persona-style="anime"] .wx-bubble.antigravity {
-  border-color: rgba(155, 140, 255, 0.22);
+  background: rgba(24, 22, 46, 0.82);
+  border-color: rgba(155, 140, 255, 0.28);
 }
 
 body[data-persona-style="anime"] .wx-bubble.claude {
-  border-color: rgba(232, 120, 70, 0.22);
+  background: rgba(34, 24, 22, 0.82);
+  border-color: rgba(232, 120, 70, 0.28);
 }
 
 body[data-persona-style="anime"] .wx-bubble.codex {
-  border-color: rgba(203, 215, 255, 0.2);
+  background: rgba(20, 24, 34, 0.84);
+  border-color: rgba(203, 215, 255, 0.24);
+}
+
+:root[data-theme="light"] body[data-persona-style="anime"] .wx-bubble.antigravity,
+body[data-theme="light"][data-persona-style="anime"] .wx-bubble.antigravity {
+  background: rgba(244, 242, 255, 0.88);
+  border-color: rgba(124, 107, 255, 0.28);
+}
+
+:root[data-theme="light"] body[data-persona-style="anime"] .wx-bubble.claude,
+body[data-theme="light"][data-persona-style="anime"] .wx-bubble.claude {
+  background: rgba(255, 246, 242, 0.9);
+  border-color: rgba(232, 120, 70, 0.28);
+}
+
+:root[data-theme="light"] body[data-persona-style="anime"] .wx-bubble.codex,
+body[data-theme="light"][data-persona-style="anime"] .wx-bubble.codex {
+  background: rgba(245, 247, 255, 0.9);
+  border-color: rgba(120, 140, 210, 0.28);
+}
+
+.wx-bubble-watermark {
+  position: absolute;
+  right: 4px;
+  bottom: -10px;
+  z-index: 0;
+  pointer-events: none;
+  user-select: none;
+  height: min(92%, 195px);
+  max-width: 44%;
+  object-fit: contain;
+  object-position: right bottom;
+  opacity: 0.095;
+  filter: saturate(0.9);
+  -webkit-mask-image: linear-gradient(to left, rgba(0, 0, 0, 1) 18%, rgba(0, 0, 0, 0.72) 68%, rgba(0, 0, 0, 0) 100%);
+  mask-image: linear-gradient(to left, rgba(0, 0, 0, 1) 18%, rgba(0, 0, 0, 0.72) 68%, rgba(0, 0, 0, 0) 100%);
+}
+
+:root[data-theme="light"] .wx-bubble-watermark,
+body[data-theme="light"] .wx-bubble-watermark {
+  opacity: 0.11;
 }
 
 .feed-stage {
@@ -3332,35 +3386,53 @@ body[data-persona-style="anime"] .wx-bubble.codex {
 
 .persona-watermark {
   position: absolute;
-  right: 6px;
-  bottom: 0;
+  inset: 0;
   z-index: 0;
   pointer-events: none;
   user-select: none;
-  height: min(64%, 360px);
-  max-width: 46%;
-  display: flex;
-  align-items: flex-end;
-  justify-content: flex-end;
-  opacity: 0.085;
-  filter: saturate(0.88) drop-shadow(0 0 24px rgba(0, 0, 0, 0.3));
-  -webkit-mask-image: linear-gradient(to top, rgba(0, 0, 0, 0.2) 0%, rgba(0, 0, 0, 1) 24%, rgba(0, 0, 0, 0.92) 88%, rgba(0, 0, 0, 0) 100%);
-  mask-image: linear-gradient(to top, rgba(0, 0, 0, 0.2) 0%, rgba(0, 0, 0, 1) 24%, rgba(0, 0, 0, 0.92) 88%, rgba(0, 0, 0, 0) 100%);
+  overflow: hidden;
   transition: opacity 0.35s ease;
 }
 
-:root[data-theme="light"] .persona-watermark,
-body[data-theme="light"] .persona-watermark {
-  opacity: 0.11;
-  filter: saturate(0.92);
+.persona-watermark::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background:
+    radial-gradient(ellipse at 50% 35%, rgba(10, 12, 22, 0.14) 0%, rgba(10, 12, 22, 0.62) 82%),
+    linear-gradient(to bottom, rgba(10, 12, 22, 0.35) 0%, rgba(10, 12, 22, 0.06) 28%, rgba(10, 12, 22, 0.42) 100%);
+  pointer-events: none;
+}
+
+:root[data-theme="light"] .persona-watermark::after,
+body[data-theme="light"] .persona-watermark::after {
+  background:
+    radial-gradient(ellipse at 50% 35%, rgba(255, 255, 255, 0.45) 0%, rgba(246, 248, 252, 0.82) 82%);
 }
 
 .persona-watermark img {
-  max-height: 100%;
-  max-width: 100%;
-  object-fit: contain;
-  object-position: right bottom;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: center 18%;
   display: block;
+  opacity: 0.18;
+  filter: saturate(0.92);
+  transition: opacity 0.35s ease;
+}
+
+.persona-watermark.is-empty img {
+  opacity: 0.3;
+}
+
+:root[data-theme="light"] .persona-watermark img,
+body[data-theme="light"] .persona-watermark img {
+  opacity: 0.16;
+}
+
+:root[data-theme="light"] .persona-watermark.is-empty img,
+body[data-theme="light"] .persona-watermark.is-empty img {
+  opacity: 0.25;
 }
 
 /* Empty-state Persona Welcome Roster */
@@ -3504,7 +3576,7 @@ body[data-theme="light"] .persona-watermark {
 /* Settings Mini Gallery Strip */
 .persona-gallery-strip {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
+  grid-template-columns: repeat(4, 1fr);
   gap: 6px;
   margin-top: 8px;
 }
@@ -3688,9 +3760,9 @@ body[data-theme="light"] .persona-watermark {
 }
 
 @media (max-width: 720px) {
-  .persona-watermark {
-    height: min(54%, 260px);
-    max-width: 55%;
+  .wx-bubble-watermark {
+    height: min(86%, 150px);
+    max-width: 48%;
   }
 }
 

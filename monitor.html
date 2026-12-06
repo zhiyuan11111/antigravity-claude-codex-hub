@@ -3958,24 +3958,30 @@ body[data-theme="light"][data-persona-style="anime"] .wx-row.right .wx-bubble {
 .wx-bubble-watermark {
   position: absolute;
   right: 4px;
-  bottom: -10px;
+  bottom: -8px;
   z-index: 0;
   pointer-events: none;
   user-select: none;
-  height: min(94%, 205px);
-  max-width: 44%;
+  height: min(96%, 220px);
+  max-width: 46%;
   object-fit: contain;
   object-position: right bottom;
-  opacity: 0.155;
-  filter: saturate(1.04) drop-shadow(0 0 12px rgba(0, 0, 0, 0.25));
-  -webkit-mask-image: linear-gradient(to left, rgba(0, 0, 0, 1) 24%, rgba(0, 0, 0, 0.78) 68%, rgba(0, 0, 0, 0) 100%);
-  mask-image: linear-gradient(to left, rgba(0, 0, 0, 1) 24%, rgba(0, 0, 0, 0.78) 68%, rgba(0, 0, 0, 0) 100%);
+  opacity: 0.3;
+  filter: saturate(1.12) contrast(1.06) drop-shadow(0 0 12px rgba(0, 0, 0, 0.28));
+  -webkit-mask-image: linear-gradient(to left, rgba(0, 0, 0, 1) 46%, rgba(0, 0, 0, 0.86) 78%, rgba(0, 0, 0, 0) 100%);
+  mask-image: linear-gradient(to left, rgba(0, 0, 0, 1) 46%, rgba(0, 0, 0, 0.86) 78%, rgba(0, 0, 0, 0) 100%);
 }
 
 :root[data-theme="light"] .wx-bubble-watermark,
 body[data-theme="light"] .wx-bubble-watermark {
-  opacity: 0.14;
-  filter: saturate(1.04);
+  opacity: 0.3;
+  filter: saturate(1.18) contrast(1.14) brightness(0.96);
+}
+
+:root[data-theme="light"] .wx-bubble.codex .wx-bubble-watermark,
+body[data-theme="light"] .wx-bubble.codex .wx-bubble-watermark {
+  opacity: 0.44;
+  filter: contrast(1.28) brightness(0.92) saturate(1.22) drop-shadow(0 0 5px rgba(72, 96, 186, 0.36));
 }
 
 .feed-stage {
@@ -5175,7 +5181,7 @@ body[data-theme="light"] .persona-card-dialog[data-persona="codex"] .persona-car
           </div>
         </div>
         <div class="settings-foot">
-          <span id="settingsVersionLabel" class="settings-ver">多端协同台 v2.7.4</span>
+          <span id="settingsVersionLabel" class="settings-ver">多端协同台 v2.7.5</span>
           <button id="forceReloadBtn" class="ghost-link-btn" type="button" title="强制重新拉取完整会话、消息与统计数据">↻ 强制重载数据</button>
         </div>
       </section>

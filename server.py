@@ -2589,6 +2589,7 @@ def _build_collab_room_state(
         "ideMessages": ide_messages,
         "codexTurnModels": codex_turn_models,
         "pendingIdeWakes": bridge.hub.list_pending_ide_wakes(),
+        "uiPrefs": bridge.hub.get_ui_prefs(),
         "claudeStandingBy": standing_by,
         "health": {
             "antigravity": bridge.get_effective_ag_health(room_id),
@@ -2807,6 +2808,7 @@ def _build_snapshot(
         "hostIdeConvId": collab.get("hostIdeConvId") or "",
         "resolvedRoomId": active_room_id,
         "autoMatchedIdeConvId": auto_matched_cid,
+        "uiPrefs": collab.get("uiPrefs") or bridge.hub.get_ui_prefs(),
         "pendingIdeWakes": collab.get("pendingIdeWakes") or [],
         "health": collab.get("health") or {},
         "telemetry": telemetry,
@@ -3580,6 +3582,13 @@ def dispatch_tool(
                 "pendingIdeWakes": bridge.hub.list_pending_ide_wakes(),
                 "roomStatuses": bridge.get_rooms_live_status(),
             }
+
+        if action == "set_ui_prefs":
+            prefs = bridge.hub.set_ui_prefs(
+                persona_style=str(args["personaStyle"]) if "personaStyle" in args else None,
+                persona_watermark=bool(args["personaWatermark"]) if "personaWatermark" in args else None,
+            )
+            return {"ok": True, "uiPrefs": prefs}
 
         if action == "detect_ide_delivery":
             sent_text = str(args.get("sentText") or "").strip()

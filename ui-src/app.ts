@@ -3,6 +3,7 @@ import {
   applyDocumentTheme,
   applyHostStyleVariables,
 } from "@modelcontextprotocol/ext-apps";
+import { PERSONA_ASSETS, type PersonaKey } from "./personas";
 
 type Mode = "collab" | "bridge" | "claude" | "rollout";
 type SenderKind = "panel" | "antigravity" | "claude" | "codex" | "desktop" | "cli" | "exec";
@@ -393,12 +394,15 @@ const els = {
   splitToggleBtn: document.getElementById("splitToggleBtn") as HTMLButtonElement,
   splitToggleLabel: document.getElementById("splitToggleLabel") as HTMLElement,
   agTopBadge: document.getElementById("agTopBadge") as HTMLElement,
+  agTopAvatar: document.getElementById("agTopAvatar") as HTMLImageElement,
   agTopText: document.getElementById("agTopText") as HTMLElement,
   agTimerLabel: document.getElementById("agTimerLabel") as HTMLElement,
   claudeTopBadge: document.getElementById("claudeTopBadge") as HTMLElement,
+  claudeTopAvatar: document.getElementById("claudeTopAvatar") as HTMLImageElement,
   claudeTopText: document.getElementById("claudeTopText") as HTMLElement,
   claudeTimerLabel: document.getElementById("claudeTimerLabel") as HTMLElement,
   codexTopBadge: document.getElementById("codexTopBadge") as HTMLElement,
+  codexTopAvatar: document.getElementById("codexTopAvatar") as HTMLImageElement,
   codexTopText: document.getElementById("codexTopText") as HTMLElement,
   timerLabel: document.getElementById("timerLabel") as HTMLElement,
   liveBar: document.getElementById("liveBar") as HTMLElement,
@@ -406,6 +410,8 @@ const els = {
   shareSummaryBtn: document.getElementById("shareSummaryBtn") as HTMLButtonElement,
   openSettingsBtn: document.getElementById("openSettingsBtn") as HTMLButtonElement,
   approvalsArea: document.getElementById("approvalsArea") as HTMLElement,
+  personaWatermark: document.getElementById("personaWatermark") as HTMLElement,
+  personaWatermarkImg: document.getElementById("personaWatermarkImg") as HTMLImageElement,
   feed: document.getElementById("feed") as HTMLElement,
   splitGrid: document.getElementById("splitGrid") as HTMLElement,
   scrollBottomBtn: document.getElementById("scrollBottomBtn") as HTMLButtonElement,
@@ -588,6 +594,24 @@ const els = {
   fileViewerOpenOsBtn: document.getElementById("fileViewerOpenOsBtn") as HTMLButtonElement,
   fileViewerCloseBtn: document.getElementById("fileViewerCloseBtn") as HTMLButtonElement,
   fileViewerBody: document.getElementById("fileViewerBody") as HTMLElement,
+  personaStyleAnimeBtn: document.getElementById("personaStyleAnimeBtn") as HTMLButtonElement,
+  personaStyleMinimalBtn: document.getElementById("personaStyleMinimalBtn") as HTMLButtonElement,
+  personaWatermarkRow: document.getElementById("personaWatermarkRow") as HTMLElement,
+  personaWatermarkToggleBtn: document.getElementById("personaWatermarkToggleBtn") as HTMLButtonElement,
+  personaGalleryStrip: document.getElementById("personaGalleryStrip") as HTMLElement,
+  personaModal: document.getElementById("personaModal") as HTMLElement,
+  personaModalBackdrop: document.getElementById("personaModalBackdrop") as HTMLElement,
+  personaCardDialog: document.getElementById("personaCardDialog") as HTMLElement,
+  closePersonaModalBtn: document.getElementById("closePersonaModalBtn") as HTMLButtonElement,
+  personaCardStandImg: document.getElementById("personaCardStandImg") as HTMLImageElement,
+  personaCardEyebrow: document.getElementById("personaCardEyebrow") as HTMLElement,
+  personaCardName: document.getElementById("personaCardName") as HTMLElement,
+  personaCardTagline: document.getElementById("personaCardTagline") as HTMLElement,
+  personaCardRole: document.getElementById("personaCardRole") as HTMLElement,
+  personaCardModel: document.getElementById("personaCardModel") as HTMLElement,
+  personaCardStatus: document.getElementById("personaCardStatus") as HTMLElement,
+  personaSetCommanderBtn: document.getElementById("personaSetCommanderBtn") as HTMLButtonElement,
+  personaViewSheetBtn: document.getElementById("personaViewSheetBtn") as HTMLButtonElement,
 };
 
 let mode: Mode = "collab";
@@ -617,6 +641,10 @@ let maxRelayHops = 8;
 let relayHopCount = 0;
 let resumedWakeIds = new Set<string>();
 let timeZoneMode: "utc8" | "local" = "utc8";
+let personaStyle: "anime" | "minimal" = "anime";
+let personaWatermark = true;
+let activePersonaModalKey: PersonaKey | null = null;
+let personaGalleryBuilt = false;
 let threadPermissions: { approvalPolicy: string; sandbox: string } = {
   approvalPolicy: "on-request",
   sandbox: "workspace-write",
@@ -1657,6 +1685,250 @@ function updateRouteChip(): void {
   els.routeSummaryBtn.title = `点击打开设置 · 当前频道: ${getActiveRoomName()} · ${effectiveAgTooltip()} · ${effectiveClaudeTooltip()} · ${effectiveCodexTooltip()} · 目录: ${roomCwd || "默认"}`;
 }
 
+function isPersonaSender(s: SenderKind): s is PersonaKey {
+  return s === "antigravity" || s === "claude" || s === "codex";
+}
+
+function getPersonaRoleText(key: PersonaKey): string {
+  const effTarget = getEffectiveTarget();
+  const isClaudeCmdAg =
+    (mode === "collab" || mode === "claude") &&
+    effTarget === "claude" &&
+    (collabPipelineMode === "plan_then_ag" || collabPipelineMode === "auto_relay_ag");
+  const isCodexCmdAg =
+    mode === "bridge" &&
+    effTarget === "codex" &&
+    (collabPipelineMode === "plan_then_ag" || collabPipelineMode === "auto_relay_ag");
+  if (key === "antigravity") {
+    if (isClaudeCmdAg || isCodexCmdAg) return "实施执行";
+    return effTarget === "antigravity" ? "总指挥" : "协同联动";
+  }
+  if (key === "claude") {
+    if (isClaudeCmdAg) return "指挥策划";
+    return claudePermMode === "full_access" ? "全权限执行" : "只读规划";
+  }
+  return isCodexCmdAg ? "指挥策划" : "编码实施";
+}
+
+function getPersonaModelText(key: PersonaKey): string {
+  if (key === "antigravity") return effectiveAgModelLabel();
+  if (key === "claude") {
+    const eff = claudeEffort || claudeHealth.activeEffort || "";
+    return eff ? `${effectiveClaudeModelLabel()} (${eff})` : effectiveClaudeModelLabel();
+  }
+  const eff = codexEffort || configDefaults.effort || "";
+  return eff ? `${effectiveCodexModelLabel()} (${eff})` : effectiveCodexModelLabel();
+}
+
+function getPersonaStatusText(key: PersonaKey): string {
+  if (key === "antigravity") {
+    if (agHealth.running) return "运行中";
+    if (agEngine === "ide_chat") return agIdeConversationId ? "已联动左侧 IDE" : "未绑定 IDE 对话";
+    return agHealth.ready ? "CLI 就绪" : "未就绪";
+  }
+  if (key === "claude") {
+    if (hasActiveClaudeTask || claudeHealth.running) return "执行中";
+    if (claudeEngine === "cli") return claudeHealth.binaryInstalled === false ? "CLI 未安装" : "CLI 隔离就绪";
+    return claudeHealth.online ? "桌面端在线" : "未就绪";
+  }
+  if (activeTurnId) return "执行中";
+  return codexHealth.ready && !codexBridgeError ? "桥接就绪" : "未就绪";
+}
+
+function syncPersonaChrome(hasFeedMessages = true): void {
+  document.body.dataset.personaStyle = personaStyle;
+  if (!els.agTopAvatar.getAttribute("src")) {
+    els.agTopAvatar.src = PERSONA_ASSETS.antigravity.avatar;
+    els.claudeTopAvatar.src = PERSONA_ASSETS.claude.avatar;
+    els.codexTopAvatar.src = PERSONA_ASSETS.codex.avatar;
+  }
+  const showWm =
+    personaStyle === "anime" &&
+    personaWatermark &&
+    mode !== "rollout" &&
+    hasFeedMessages;
+  els.personaWatermark.classList.toggle("hidden", !showWm);
+  if (showWm) {
+    const wmKey: PersonaKey = getEffectiveTarget();
+    const wantSrc = PERSONA_ASSETS[wmKey].stand;
+    if (els.personaWatermarkImg.getAttribute("src") !== wantSrc) {
+      els.personaWatermarkImg.src = wantSrc;
+    }
+    els.personaWatermark.dataset.persona = wmKey;
+  }
+
+  els.personaStyleAnimeBtn.classList.toggle("active", personaStyle === "anime");
+  els.personaStyleMinimalBtn.classList.toggle("active", personaStyle === "minimal");
+  els.personaWatermarkRow.classList.toggle("hidden", personaStyle !== "anime");
+  els.personaWatermarkToggleBtn.classList.toggle("active", personaWatermark);
+  els.personaWatermarkToggleBtn.textContent = personaWatermark ? "开启" : "关闭";
+
+  if (!personaGalleryBuilt) {
+    personaGalleryBuilt = true;
+    els.personaGalleryStrip.innerHTML = "";
+    for (const pk of ["antigravity", "claude", "codex"] as PersonaKey[]) {
+      const p = PERSONA_ASSETS[pk];
+      const chip = document.createElement("button");
+      chip.type = "button";
+      chip.className = "persona-mini-chip";
+      chip.title = `查看 ${p.name} 立绘与三视图设定图`;
+      const img = document.createElement("img");
+      img.src = p.avatar;
+      img.alt = p.name;
+      const sp = document.createElement("span");
+      sp.textContent = p.name === "Antigravity" ? "AG" : p.name;
+      chip.appendChild(img);
+      chip.appendChild(sp);
+      chip.onclick = () => {
+        closeSettings();
+        openPersonaModal(pk);
+      };
+      els.personaGalleryStrip.appendChild(chip);
+    }
+  }
+}
+
+function applyUiPrefs(raw: unknown): void {
+  if (!raw || typeof raw !== "object") return;
+  const p = raw as Record<string, unknown>;
+  let changed = false;
+  if (p.personaStyle === "anime" || p.personaStyle === "minimal") {
+    if (personaStyle !== p.personaStyle) {
+      personaStyle = p.personaStyle;
+      changed = true;
+    }
+  }
+  if (typeof p.personaWatermark === "boolean" && personaWatermark !== p.personaWatermark) {
+    personaWatermark = p.personaWatermark;
+    changed = true;
+  }
+  syncPersonaChrome(activeFeedItems().length > 0);
+  if (changed) {
+    renderFeed(true);
+  }
+}
+
+async function saveUiPrefs(patch: { personaStyle?: "anime" | "minimal"; personaWatermark?: boolean }): Promise<void> {
+  if (patch.personaStyle) personaStyle = patch.personaStyle;
+  if (typeof patch.personaWatermark === "boolean") personaWatermark = patch.personaWatermark;
+  syncPersonaChrome(activeFeedItems().length > 0);
+  renderFeed(true);
+  try {
+    const res = await callTool("collab_set_pipeline", {
+      action: "set_ui_prefs",
+      roomId: collabRoomId,
+      ...patch,
+    });
+    if (res.uiPrefs) applyUiPrefs(res.uiPrefs);
+  } catch {
+    // Keep optimistic local visual preference if backend is older
+  }
+}
+
+function openPersonaModal(key: PersonaKey): void {
+  activePersonaModalKey = key;
+  const asset = PERSONA_ASSETS[key];
+  els.personaCardDialog.dataset.persona = key;
+  els.personaCardStandImg.src = asset.stand;
+  els.personaCardStandImg.alt = asset.name;
+  els.personaCardEyebrow.textContent = asset.title;
+  els.personaCardName.textContent = asset.name;
+  els.personaCardTagline.textContent = asset.tagline;
+  els.personaCardRole.textContent = getPersonaRoleText(key);
+  els.personaCardModel.textContent = getPersonaModelText(key);
+  els.personaCardStatus.textContent = getPersonaStatusText(key);
+
+  const unavailableInMode =
+    mode === "rollout" ||
+    (mode === "claude" && key === "codex") ||
+    (mode === "bridge" && key === "claude");
+  const alreadyCommander = !unavailableInMode && getEffectiveTarget() === key;
+  els.personaSetCommanderBtn.classList.toggle("hidden", unavailableInMode);
+  els.personaSetCommanderBtn.disabled = alreadyCommander;
+  els.personaSetCommanderBtn.textContent = alreadyCommander ? "✓ 当前主控/指挥端" : "设为当前指挥端";
+
+  els.personaModal.classList.remove("hidden");
+}
+
+function closePersonaModal(): void {
+  activePersonaModalKey = null;
+  els.personaModal.classList.add("hidden");
+}
+
+function renderEmptyPersonaWelcome(container: HTMLElement): void {
+  const keys: PersonaKey[] =
+    mode === "claude"
+      ? ["antigravity", "claude"]
+      : mode === "bridge"
+        ? ["antigravity", "codex"]
+        : ["antigravity", "claude", "codex"];
+  const effTarget = getEffectiveTarget();
+
+  const wrap = document.createElement("div");
+  wrap.className = "persona-welcome";
+
+  const head = document.createElement("div");
+  head.className = "persona-welcome-head";
+  const title = document.createElement("div");
+  title.className = "persona-welcome-title";
+  title.textContent =
+    mode === "claude"
+      ? "Antigravity × Claude 双向协同就绪"
+      : mode === "bridge"
+        ? "Antigravity × Codex 双向协同就绪"
+        : "多端协同台 · 三端就绪";
+  const sub = document.createElement("div");
+  sub.className = "persona-welcome-sub";
+  sub.textContent = "点击角色卡可查看立绘与三视图设定图，或点击顶部状态胶囊一键切换谁指挥谁";
+  head.appendChild(title);
+  head.appendChild(sub);
+  wrap.appendChild(head);
+
+  const grid = document.createElement("div");
+  grid.className = "persona-welcome-grid";
+
+  for (const key of keys) {
+    const asset = PERSONA_ASSETS[key];
+    const isCmd = effTarget === key;
+    const card = document.createElement("button");
+    card.type = "button";
+    card.className = `persona-roster-card${isCmd ? " is-commander" : ""}`;
+    card.dataset.persona = key;
+    card.title = `点击查看 ${asset.name} 角色详情与设定图`;
+
+    const sWrap = document.createElement("div");
+    sWrap.className = "persona-roster-sprite-wrap";
+    const img = document.createElement("img");
+    img.className = "persona-roster-sprite";
+    img.src = asset.stand;
+    img.alt = asset.name;
+    sWrap.appendChild(img);
+    card.appendChild(sWrap);
+
+    const nm = document.createElement("div");
+    nm.className = "persona-roster-name";
+    nm.textContent = asset.name;
+    card.appendChild(nm);
+
+    const role = document.createElement("div");
+    role.className = "persona-roster-role";
+    role.textContent = isCmd ? `★ ${getPersonaRoleText(key)}` : getPersonaRoleText(key);
+    card.appendChild(role);
+
+    const mdl = document.createElement("div");
+    mdl.className = "persona-roster-model";
+    mdl.textContent = getPersonaModelText(key);
+    card.appendChild(mdl);
+
+    card.onclick = () => openPersonaModal(key);
+    grid.appendChild(card);
+  }
+
+  wrap.appendChild(grid);
+  container.innerHTML = "";
+  container.appendChild(wrap);
+}
+
 function updateModeChrome(): void {
   if (els.quickViewSelect.value !== mode) {
     els.quickViewSelect.value = mode;
@@ -1668,6 +1940,7 @@ function updateModeChrome(): void {
   updateRouteChip();
   updateProgressStrip();
   renderTelemetry();
+  syncPersonaChrome(activeFeedItems().length > 0);
 }
 
 function formatElapsedDuration(totalSecs: number): string {
@@ -2877,10 +3150,13 @@ async function fetchImagePreview(target: string, maxWidth = 1600): Promise<Cache
 }
 
 function openImageLightbox(label: string, target: string, info: CachedImageInfo): void {
-  lightboxCurrentPath = cleanLinkTarget(target);
+  lightboxCurrentPath = target ? cleanLinkTarget(target) : "";
   els.imgLightboxTitle.textContent = label || info.name || "图片预览";
   els.imgLightboxMeta.textContent = formatImageMeta(info);
   els.imgLightboxImg.src = info.dataUrl;
+  const hasLocalPath = Boolean(lightboxCurrentPath);
+  els.imgLightboxOpenFileBtn.classList.toggle("hidden", !hasLocalPath);
+  els.imgLightboxOpenOsBtn.classList.toggle("hidden", !hasLocalPath);
   els.imgLightboxModal.classList.remove("hidden");
 }
 
@@ -3765,6 +4041,9 @@ function applyCollabRoomState(
   } else if (reset) {
     ideItems = [];
   }
+  if (data.uiPrefs) {
+    applyUiPrefs(data.uiPrefs);
+  }
   if (Array.isArray(data.pendingIdeWakes)) {
     pendingIdeWakes = data.pendingIdeWakes as PendingIdeWake[];
     const activeIds = new Set(pendingIdeWakes.map((w) => w.id));
@@ -4349,7 +4628,7 @@ function computeDigest(items: FeedItem[]): string {
     ? `${claudeLiveTaskId}:${claudeLiveTurnUsage?.totalTokens || 0}:${telemetryData?.session?.totalTokens || 0}:${telemetryData?.currentTokPerSec || 0}`
     : "";
   const liveSig = `${lt ? `${lt.turnId || ""}:${lt.totalTokens}:${lt.tokPerSec}:${lt.model || ""}:${lt.effort || ""}` : ""}/${alt ? `${alt.turnId || ""}:${alt.totalTokens}:${alt.tokPerSec}` : ""}/${clTokSig}/${activeTurnId ? 1 : 0}/${agHealth.running ? 1 : 0}/${clActive ? 1 : 0}`;
-  const modelSig = `${agEngine}:${agExecutor}:${claudeEngine}:${claudePermMode}:${agIdeConversationId}:${Object.keys(codexTurnModels).length}:${configDefaults.model}:${configDefaults.effort}`;
+  const modelSig = `${agEngine}:${agExecutor}:${claudeEngine}:${claudePermMode}:${agIdeConversationId}:${Object.keys(codexTurnModels).length}:${configDefaults.model}:${configDefaults.effort}:${personaStyle}`;
   return `${mode}:${collabRoomId}:${timeZoneMode}:${items.length}:${dispatchedTaskIds.size}:${approvedTaskIds.size}:${Object.keys(taskTokenMap).length}:${liveSig}:${modelSig}:${items
     .map((i) => `${i.key}:${i.text.length}:${i.meta}:${i.running ? 1 : 0}:${i.sender}:${i.turnUsage?.totalTokens || 0}:${i.turnUsage?.durationMs || 0}:${i.turnUsage?.running ? 1 : 0}:${i.turnUsage?.model || ""}:${i.turnUsage?.effort || ""}`)
     .join("|")}`;
@@ -5023,9 +5302,13 @@ function renderFeedItemsToEl(
     row.className = `wx-row ${isRight ? "right" : "left"}`;
 
     const avatar = document.createElement("div");
-    avatar.className = `wx-avatar ${grp.sender}`;
-    avatar.textContent = avatarLabel(grp.sender);
-    avatar.title =
+    const grpHasLive =
+      grp.items.some((x) => Boolean(x.running)) ||
+      (grpIdx === groups.length - 1 &&
+        ((grp.sender === "antigravity" && agHealth.running) ||
+          (grp.sender === "claude" && (claudeHealth.running || hasActiveClaudeTask)) ||
+          (grp.sender === "codex" && Boolean(activeTurnId))));
+    const baseTip =
       grp.sender === "codex"
         ? effectiveCodexTooltip()
         : grp.sender === "antigravity"
@@ -5033,6 +5316,20 @@ function renderFeedItemsToEl(
           : grp.sender === "claude"
             ? effectiveClaudeTooltip()
             : grp.senderName;
+    if (personaStyle === "anime" && isPersonaSender(grp.sender)) {
+      const pKey = grp.sender;
+      avatar.className = `wx-avatar persona-img ${pKey}${grpHasLive ? " is-live" : ""}`;
+      const img = document.createElement("img");
+      img.src = PERSONA_ASSETS[pKey].avatar;
+      img.alt = PERSONA_ASSETS[pKey].name;
+      avatar.appendChild(img);
+      avatar.title = `${baseTip} · 点击查看角色立绘与三视图设定图`;
+      avatar.onclick = () => openPersonaModal(pKey);
+    } else {
+      avatar.className = `wx-avatar ${grp.sender}`;
+      avatar.textContent = avatarLabel(grp.sender);
+      avatar.title = baseTip;
+    }
     row.appendChild(avatar);
 
     const col = document.createElement("div");
@@ -5946,7 +6243,7 @@ function computePaneDigest(roomId: string, items: FeedItem[]): string {
   }
   const c = getOrCreatePaneCache(roomId);
   const st = roomStatuses[roomId];
-  return `pane:${roomId}:${timeZoneMode}:${items.length}:${Object.keys(c.taskTokenMap).length}:${Object.keys(c.codexTurnModels).length}:${st?.running ? 1 : 0}:${items
+  return `pane:${roomId}:${timeZoneMode}:${personaStyle}:${items.length}:${Object.keys(c.taskTokenMap).length}:${Object.keys(c.codexTurnModels).length}:${st?.running ? 1 : 0}:${items
     .map((i) => `${i.key}:${i.text.length}:${i.meta}:${i.running ? 1 : 0}:${i.turnUsage?.totalTokens || 0}:${i.turnUsage?.durationMs || 0}:${i.turnUsage?.running ? 1 : 0}:${i.turnUsage?.model || ""}:${i.turnUsage?.effort || ""}`)
     .join("|")}`;
 }
@@ -6470,21 +6767,28 @@ function renderFeed(force = false): void {
   syncSplitLayout(false);
 
   const items = activeFeedItems();
+  syncPersonaChrome(items.length > 0);
   if (!items.length) {
     const emptyMsg =
       mode === "collab"
         ? "当前频道暂无消息，直接发消息或在右上角「设置」切换频道与会话。"
         : mode === "bridge"
           ? "当前会话暂无消息，直接发消息或在「设置」中切换历史会话。"
-          : "正在等待桌面端日志记录...";
-    const emptyDigest = `empty:${mode}:${collabRoomId}:${emptyMsg}`;
+          : mode === "claude"
+            ? "当前频道暂无消息，直接发消息或在右上角「设置」管理会话。"
+            : "正在等待桌面端日志记录...";
+    const emptyDigest = `empty:${mode}:${collabRoomId}:${personaStyle}:${getEffectiveTarget()}:${collabPipelineMode}:${emptyMsg}`;
     if (!force && lastRenderDigest === emptyDigest) {
       updateProgressStrip();
       return;
     }
     lastRenderDigest = emptyDigest;
     lastRenderedCount = 0;
-    els.feed.innerHTML = `<div class="empty-state">${emptyMsg}</div>`;
+    if (personaStyle === "anime" && mode !== "rollout") {
+      renderEmptyPersonaWelcome(els.feed);
+    } else {
+      els.feed.innerHTML = `<div class="empty-state">${emptyMsg}</div>`;
+    }
     updateProgressStrip();
     return;
   }
@@ -7095,6 +7399,9 @@ function hydrateFromSnapshot(data: Record<string, unknown>): void {
   if (typeof data.hostIdeConvId === "string" && data.hostIdeConvId) {
     hostIdeConvId = data.hostIdeConvId;
   }
+  if (data.uiPrefs) {
+    applyUiPrefs(data.uiPrefs);
+  }
   if (Array.isArray(data.pendingIdeWakes)) {
     pendingIdeWakes = data.pendingIdeWakes as PendingIdeWake[];
   }
@@ -7383,6 +7690,38 @@ els.routeSummaryBtn.onclick = () => {
 };
 els.closeSettingsBtn.onclick = () => closeSettings();
 els.settingsBackdrop.onclick = () => closeSettings();
+els.closePersonaModalBtn.onclick = () => closePersonaModal();
+els.personaModalBackdrop.onclick = () => closePersonaModal();
+els.personaSetCommanderBtn.onclick = () => {
+  if (!activePersonaModalKey) return;
+  const k = activePersonaModalKey;
+  closePersonaModal();
+  selectCommanderTarget(k, true);
+};
+els.personaViewSheetBtn.onclick = () => {
+  if (!activePersonaModalKey) return;
+  const asset = PERSONA_ASSETS[activePersonaModalKey];
+  closePersonaModal();
+  openImageLightbox(`${asset.name} · 三视图设定图`, "", {
+    dataUrl: asset.sheet,
+    name: `${asset.name} (${asset.title})`,
+  });
+};
+els.personaStyleAnimeBtn.onclick = () => {
+  if (personaStyle === "anime") return;
+  void saveUiPrefs({ personaStyle: "anime" });
+  showTransientHint("已切换为「角色立绘」视觉风格", 2000);
+};
+els.personaStyleMinimalBtn.onclick = () => {
+  if (personaStyle === "minimal") return;
+  void saveUiPrefs({ personaStyle: "minimal" });
+  showTransientHint("已切换为「极简字母」视觉风格", 2000);
+};
+els.personaWatermarkToggleBtn.onclick = () => {
+  const next = !personaWatermark;
+  void saveUiPrefs({ personaWatermark: next });
+  showTransientHint(next ? "已开启右下角指挥端立绘水印" : "已关闭右下角立绘水印", 2000);
+};
 els.imgLightboxCloseBtn.onclick = () => closeImageLightbox();
 els.imgLightboxBackdrop.onclick = () => closeImageLightbox();
 els.imgLightboxOpenFileBtn.onclick = () => {
@@ -7409,6 +7748,8 @@ window.addEventListener("keydown", (ev) => {
   if (ev.key === "Escape") {
     if (!els.imgLightboxModal.classList.contains("hidden")) {
       closeImageLightbox();
+    } else if (!els.personaModal.classList.contains("hidden")) {
+      closePersonaModal();
     } else if (!els.fileViewerModal.classList.contains("hidden")) {
       closeFileViewerModal();
     } else if (!els.tabAddPopover.classList.contains("hidden")) {

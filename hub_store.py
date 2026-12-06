@@ -259,6 +259,8 @@ class HubStore:
                 ("ui_bridge_alive_until_ms", "INTEGER NOT NULL DEFAULT 0"),
                 ("ui_bridge_pid", "INTEGER NOT NULL DEFAULT 0"),
                 ("last_active_room_id", "TEXT NOT NULL DEFAULT ''"),
+                ("persona_style", "TEXT NOT NULL DEFAULT 'anime'"),
+                ("persona_watermark", "INTEGER NOT NULL DEFAULT 1"),
             ):
                 if col_name not in rt_cols:
                     conn.execute(f"ALTER TABLE runtime_state ADD COLUMN {col_name} {col_def}")
@@ -785,6 +787,41 @@ class HubStore:
                 }
                 for r in rows
             ]
+
+    def get_ui_prefs(self) -> dict[str, Any]:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT persona_style, persona_watermark FROM runtime_state WHERE id = 1"
+            ).fetchone()
+            if row is None:
+                return {"personaStyle": "anime", "personaWatermark": True}
+            st = str(row["persona_style"] or "anime").strip().lower()
+            if st not in ("anime", "minimal"):
+                st = "anime"
+            wm = bool(int(row["persona_watermark"]) if row["persona_watermark"] is not None else 1)
+            return {"personaStyle": st, "personaWatermark": wm}
+
+    def set_ui_prefs(
+        self,
+        *,
+        persona_style: str | None = None,
+        persona_watermark: bool | None = None,
+    ) -> dict[str, Any]:
+        cur = self.get_ui_prefs()
+        next_style = cur["personaStyle"]
+        next_wm = cur["personaWatermark"]
+        if persona_style is not None:
+            cand = str(persona_style).strip().lower()
+            if cand in ("anime", "minimal"):
+                next_style = cand
+        if persona_watermark is not None:
+            next_wm = bool(persona_watermark)
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE runtime_state SET persona_style = ?, persona_watermark = ?, updated_at_ms = ? WHERE id = 1",
+                (next_style, 1 if next_wm else 0, now_ms()),
+            )
+        return {"personaStyle": next_style, "personaWatermark": next_wm}
 
     def get_last_active_room_id(self) -> str:
         with self._connect() as conn:

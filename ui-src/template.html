@@ -32,17 +32,20 @@
         </div>
 
         <div class="status-group">
-          <span id="agTopBadge" class="status-pill ready" title="Antigravity 总指挥状态">
+          <span id="agTopBadge" class="status-pill ready" data-persona="antigravity" title="Antigravity 总指挥状态">
+            <img id="agTopAvatar" class="pill-avatar" alt="" />
             <span class="status-dot"></span>
             <span id="agTopText">Antigravity</span>
             <span id="agTimerLabel"></span>
           </span>
-          <span id="claudeTopBadge" class="status-pill offline" title="Claude Desktop 状态">
+          <span id="claudeTopBadge" class="status-pill offline" data-persona="claude" title="Claude Desktop 状态">
+            <img id="claudeTopAvatar" class="pill-avatar" alt="" />
             <span class="status-dot"></span>
             <span id="claudeTopText">Claude</span>
             <span id="claudeTimerLabel"></span>
           </span>
-          <span id="codexTopBadge" class="status-pill ready" title="Codex 状态">
+          <span id="codexTopBadge" class="status-pill ready" data-persona="codex" title="Codex 状态">
+            <img id="codexTopAvatar" class="pill-avatar" alt="" />
             <span class="status-dot"></span>
             <span id="codexTopText">Codex</span>
             <span id="timerLabel"></span>
@@ -98,6 +101,9 @@
       <div id="approvalsArea" class="approvals-area empty"></div>
 
       <div id="feedStage" class="feed-stage">
+        <div id="personaWatermark" class="persona-watermark hidden" aria-hidden="true">
+          <img id="personaWatermarkImg" alt="" />
+        </div>
         <main id="feed" class="feed">
           <div class="empty-state">输入需求即可开始协作，点右上角「设置」管理频道与模型。</div>
         </main>
@@ -604,6 +610,21 @@
               </div>
             </div>
             <div class="settings-field">
+              <div class="settings-label">界面视觉与角色立绘</div>
+              <div class="segmented full">
+                <button id="personaStyleAnimeBtn" class="seg-btn active" type="button">角色立绘</button>
+                <button id="personaStyleMinimalBtn" class="seg-btn" type="button">极简字母</button>
+              </div>
+              <div id="personaWatermarkRow" class="settings-row-inline" style="margin-top: 6px;">
+                <div>
+                  <div class="settings-label">右下角指挥端立绘水印</div>
+                  <div class="settings-desc">极淡半透展示当前指挥端全身立绘，不影响正文阅读</div>
+                </div>
+                <button id="personaWatermarkToggleBtn" class="pill-toggle active" type="button">开启</button>
+              </div>
+              <div id="personaGalleryStrip" class="persona-gallery-strip"></div>
+            </div>
+            <div class="settings-field">
               <div class="settings-label">时间显示时区</div>
               <div class="segmented full">
                 <button id="tzUtc8Btn" class="seg-btn active" type="button">北京时间 (UTC+8)</button>
@@ -722,8 +743,47 @@
           </div>
         </div>
         <div class="settings-foot">
-          <span id="settingsVersionLabel" class="settings-ver">多端协同台 v2.6.6</span>
+          <span id="settingsVersionLabel" class="settings-ver">多端协同台 v2.7.0</span>
           <button id="forceReloadBtn" class="ghost-link-btn" type="button" title="强制重新拉取完整会话、消息与统计数据">↻ 强制重载数据</button>
+        </div>
+      </section>
+    </div>
+
+    <div id="personaModal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-label="角色设定名片">
+      <div id="personaModalBackdrop" class="modal-backdrop"></div>
+      <section class="persona-card-dialog" id="personaCardDialog">
+        <button id="closePersonaModalBtn" class="icon-btn square persona-close-btn" type="button" title="关闭 (ESC)" aria-label="关闭">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <line x1="18" y1="6" x2="6" y2="18"></line>
+            <line x1="6" y1="6" x2="18" y2="18"></line>
+          </svg>
+        </button>
+        <div class="persona-card-stage">
+          <div class="persona-card-aura"></div>
+          <img id="personaCardStandImg" class="persona-card-stand" alt="" />
+        </div>
+        <div class="persona-card-info">
+          <div class="persona-card-eyebrow" id="personaCardEyebrow">星芒总指挥 · Gemini</div>
+          <h3 class="persona-card-name" id="personaCardName">Antigravity</h3>
+          <p class="persona-card-tagline" id="personaCardTagline"></p>
+          <div class="persona-card-meta-list">
+            <div class="persona-meta-row">
+              <span class="persona-meta-k">当前身份</span>
+              <span class="persona-meta-v" id="personaCardRole">--</span>
+            </div>
+            <div class="persona-meta-row">
+              <span class="persona-meta-k">运行模型</span>
+              <span class="persona-meta-v" id="personaCardModel">--</span>
+            </div>
+            <div class="persona-meta-row">
+              <span class="persona-meta-k">实时状态</span>
+              <span class="persona-meta-v" id="personaCardStatus">--</span>
+            </div>
+          </div>
+          <div class="persona-card-actions">
+            <button id="personaSetCommanderBtn" class="icon-btn primary" type="button">设为当前指挥端</button>
+            <button id="personaViewSheetBtn" class="icon-btn" type="button">查看三视图设定图</button>
+          </div>
         </div>
       </section>
     </div>

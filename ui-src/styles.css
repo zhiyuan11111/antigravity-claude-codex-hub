@@ -4834,6 +4834,41 @@ body[data-theme="light"] .persona-card-dialog[data-persona="codex"] .persona-car
   }
 }
 
+/* Global Compact Frosted-Glass Tooltip (replaces ugly skinny OS native title tooltips) */
+.ui-tooltip {
+  position: fixed;
+  z-index: 9999;
+  pointer-events: none;
+  max-width: min(276px, calc(100vw - 16px));
+  padding: 7px 10px;
+  border-radius: 10px;
+  background: rgba(16, 20, 30, 0.94);
+  border: 1px solid rgba(255, 255, 255, 0.13);
+  color: #edf1fc;
+  font-size: 11.5px;
+  line-height: 1.5;
+  white-space: pre-line;
+  word-break: break-word;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.44), 0 1px 0 rgba(255, 255, 255, 0.06) inset;
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  opacity: 0;
+  transform: translateY(3px);
+  transition: opacity 0.12s ease, transform 0.12s ease;
+}
+
+.ui-tooltip.visible {
+  opacity: 1;
+  transform: translateY(0);
+}
+
+html[data-theme="light"] .ui-tooltip {
+  background: rgba(255, 255, 255, 0.96);
+  border: 1px solid rgba(15, 23, 42, 0.12);
+  color: #161b2a;
+  box-shadow: 0 10px 26px rgba(15, 23, 42, 0.16), 0 1px 0 rgba(255, 255, 255, 0.9) inset;
+}
+
 .hidden {
   display: none !important;
 }

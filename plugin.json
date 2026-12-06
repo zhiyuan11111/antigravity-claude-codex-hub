@@ -1,7 +1,7 @@
 {
   "name": "codex-app-bridge",
   "displayName": "多端协同台",
-  "version": "2.9.3",
+  "version": "2.9.4",
   "description": "3-AI command & collaboration hub featuring Antigravity (IDE 2-way sync / agy CLI), Claude (Desktop full-access / isolated Claude Code CLI), and Codex app-server.",
   "suggestedPrompts": [
     "打开多端协同台（Antigravity 总指挥 + Claude + Codex）",

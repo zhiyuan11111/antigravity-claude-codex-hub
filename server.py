@@ -412,6 +412,7 @@ class AppServerBridge:
         self._codex_turn_steps: dict[str, list[str]] = {}
         self._all_codex_turn_texts: dict[str, list[str]] = {}
         self._seen_completed_codex_turns: dict[str, str] = {}
+        self._recent_started_threads: dict[str, dict[str, Any]] = {}
         self._last_ext_check_mono: float = 0.0
         self._handoff_orphan_since: float = 0.0
         self._handoff_stop = threading.Event()
@@ -423,6 +424,51 @@ class AppServerBridge:
             self.hub.touch_ui_bridge_heartbeat(os.getpid(), ttl_ms=6000)
         except Exception:
             pass
+
+    def record_started_thread(self, thread_obj: Any, fallback_cwd: str = "") -> None:
+        """Remember newly started (still-empty) Codex threads so thread/list shows them immediately."""
+        if not isinstance(thread_obj, dict):
+            return
+        tid = str(thread_obj.get("id") or "").strip()
+        if not tid:
+            return
+        now_s = int(time.time())
+        entry = {
+            "id": tid,
+            "name": str(thread_obj.get("name") or "").strip() or f"新空白会话 · {tid[:8]}",
+            "preview": str(thread_obj.get("preview") or ""),
+            "cwd": str(thread_obj.get("cwd") or fallback_cwd or ""),
+            "createdAt": int(thread_obj.get("createdAt") or now_s),
+            "updatedAt": int(thread_obj.get("updatedAt") or now_s),
+            "ephemeral": bool(thread_obj.get("ephemeral", False)),
+            "_recordedAt": time.time(),
+        }
+        with self._lock:
+            self._recent_started_threads[tid] = entry
+            if len(self._recent_started_threads) > 24:
+                oldest = sorted(self._recent_started_threads.items(), key=lambda kv: float(kv[1].get("_recordedAt") or 0))
+                for old_id, _ in oldest[: len(self._recent_started_threads) - 24]:
+                    self._recent_started_threads.pop(old_id, None)
+
+    def merge_recent_threads(self, raw_list: Any) -> list[dict[str, Any]]:
+        """Prepend recently started empty Codex threads missing from app-server's thread/list."""
+        base = [t for t in raw_list if isinstance(t, dict)] if isinstance(raw_list, list) else []
+        seen_ids = {str(t.get("id") or "") for t in base if t.get("id")}
+        now_t = time.time()
+        prepended: list[dict[str, Any]] = []
+        with self._lock:
+            for tid in list(self._recent_started_threads.keys()):
+                rec = self._recent_started_threads[tid]
+                if tid in seen_ids:
+                    # Native thread/list now includes this thread; no longer needs synthetic entry.
+                    self._recent_started_threads.pop(tid, None)
+                    continue
+                if now_t - float(rec.get("_recordedAt") or 0) > 14400:
+                    self._recent_started_threads.pop(tid, None)
+                    continue
+                prepended.append({k: v for k, v in rec.items() if not k.startswith("_")})
+        prepended.sort(key=lambda x: int(x.get("updatedAt") or 0), reverse=True)
+        return prepended + base
 
     def get_claude_health(self, room_id: str = DEFAULT_ROOM_ID) -> dict[str, Any]:
         room = self.hub.get_or_create_room(room_id)
@@ -793,6 +839,7 @@ class AppServerBridge:
         if not tid:
             started = self.request("thread/start", start_params)
             if isinstance(started, dict) and isinstance(started.get("thread"), dict):
+                self.record_started_thread(started["thread"], effective_cwd)
                 tid = str(started["thread"].get("id") or "")
             if tid:
                 room = self.hub.update_room(room_id, codexThreadId=tid, cwd=effective_cwd)
@@ -808,6 +855,7 @@ class AppServerBridge:
                 log_err(f"Resume room Codex thread {tid} failed, starting fresh: {exc}")
                 started = self.request("thread/start", start_params)
                 if isinstance(started, dict) and isinstance(started.get("thread"), dict):
+                    self.record_started_thread(started["thread"], effective_cwd)
                     tid = str(started["thread"].get("id") or "")
                 if tid:
                     room = self.hub.update_room(room_id, codexThreadId=tid, cwd=effective_cwd)
@@ -2845,7 +2893,7 @@ def _build_snapshot(
 ) -> dict[str, Any]:
     bridge.mark_ui_host()
     thread_res = bridge.request("thread/list", {"limit": 25, "sortKey": "updated_at"})
-    threads = thread_res.get("data", []) if isinstance(thread_res, dict) else []
+    threads = bridge.merge_recent_threads(thread_res.get("data", []) if isinstance(thread_res, dict) else [])
 
     active_room_id, auto_matched_cid = _resolve_initial_room_id(
         bridge,
@@ -2996,7 +3044,11 @@ def dispatch_tool(
         }
         if args.get("cursor"):
             params["cursor"] = args["cursor"]
-        return bridge.request("thread/list", params)
+        res = bridge.request("thread/list", params)
+        if isinstance(res, dict):
+            res = dict(res)
+            res["data"] = bridge.merge_recent_threads(res.get("data", []))
+        return res
 
     if name == "codex_thread_start":
         params = {
@@ -3006,6 +3058,7 @@ def dispatch_tool(
         }
         res = bridge.request("thread/start", params)
         if isinstance(res, dict) and isinstance(res.get("thread"), dict):
+            bridge.record_started_thread(res["thread"], str(params.get("cwd") or ""))
             bridge.note_thread_activity(res["thread"].get("id"))
         return res
 
@@ -3902,6 +3955,7 @@ def dispatch_tool(
                     start_params["model"] = base["codexModel"]
                 started = bridge.request("thread/start", start_params)
                 if isinstance(started, dict) and isinstance(started.get("thread"), dict):
+                    bridge.record_started_thread(started["thread"], eff_cwd)
                     new_tid = str(started["thread"].get("id") or "")
                     if new_tid:
                         bridge.note_thread_activity(new_tid)

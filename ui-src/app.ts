@@ -893,20 +893,20 @@ function updateTopBadges(): void {
       if (agHealth.running) {
         agTone = "running";
         agShort = `AG (IDE) ${agRoleVerb}`;
-        agTitle = `左侧 IDE 对话正在${agRoleVerb} · ${effectiveAgTooltip()}`;
+        agTitle = `左侧 IDE 对话正在${agRoleVerb}\n${effectiveAgTooltip()}`;
       } else if (agIdeConversationId) {
         agTone = "ready";
         agShort = `AG (IDE) · ${agIdleRole}`;
-        agTitle = `已联动左侧 IDE 对话（${agIdleRole}）· ${effectiveAgTooltip()}`;
+        agTitle = `已联动左侧 IDE 对话（${agIdleRole}）\n${effectiveAgTooltip()}`;
       } else {
         agTone = "warn";
         agShort = "AG (IDE) 未绑定";
-        agTitle = "请在设置中选择要同步的左侧 Antigravity IDE 对话";
+        agTitle = "请在设置中选择要同步的左侧 IDE 对话";
       }
     } else if (agHealth.running) {
       agTone = "running";
       agShort = `Antigravity ${agRoleVerb}`;
-      agTitle = `Antigravity 正在${agRoleVerb} · ${effectiveAgTooltip()}`;
+      agTitle = `Antigravity 正在${agRoleVerb}\n${effectiveAgTooltip()}`;
     } else if (!agHealth.ready) {
       agTone = "offline";
       agShort = "Antigravity 未就绪";
@@ -914,7 +914,7 @@ function updateTopBadges(): void {
     }
     const agExtra = canClickSwap ? (isAgCommander ? "clickable is-commander" : "clickable") : "";
     if (canClickSwap) {
-      agTitle += isAgCommander ? " · 当前指挥端" : " · 点击切换为 Antigravity 指挥";
+      agTitle += isAgCommander ? "\n状态：当前指挥端" : "\n点击切换为 Antigravity 指挥";
     }
     setBadge(els.agTopBadge, els.agTopText, agTone, agShort, agTitle, agExtra);
   }
@@ -994,7 +994,7 @@ function updateTopBadges(): void {
     const clIsCmd = effTarget === "claude";
     const clExtra = canClickSwap ? (clIsCmd ? "clickable is-commander" : "clickable") : "";
     const clTip = canClickSwap
-      ? `${claudeTitle} · ${clIsCmd ? "当前主控/默认发送端" : "点击切换为 Claude 指挥"}`
+      ? `${claudeTitle}\n${clIsCmd ? "状态：当前主控/默认发送端" : "点击切换为 Claude 指挥"}`
       : claudeTitle;
     setBadge(els.claudeTopBadge, els.claudeTopText, claudeTone, claudeShort, clTip, clExtra);
   }
@@ -1019,7 +1019,7 @@ function updateTopBadges(): void {
     } else if (activeTurnId) {
       codexTone = "running";
       codexShort = `Codex ${codexRunVerb}`;
-      codexTitle = `Codex 正在${codexRunVerb} · ${effectiveCodexTooltip()}`;
+      codexTitle = `Codex 正在${codexRunVerb}\n${effectiveCodexTooltip()}`;
     } else if (!codexHealth.ready || codexBridgeError) {
       codexTone = "offline";
       codexShort = "Codex 未就绪";
@@ -1032,7 +1032,7 @@ function updateTopBadges(): void {
     const cxIsCmd = effTarget === "codex" && mode !== "rollout";
     const cxExtra = canClickSwap ? (cxIsCmd ? "clickable is-commander" : "clickable") : "";
     if (canClickSwap) {
-      codexTitle += cxIsCmd ? " · 当前主控/默认发送端" : " · 点击切换为 Codex 指挥";
+      codexTitle += cxIsCmd ? "\n状态：当前主控/默认发送端" : "\n点击切换为 Codex 指挥";
     }
     setBadge(els.codexTopBadge, els.codexTopText, codexTone, codexShort, codexTitle, cxExtra);
   }
@@ -1111,19 +1111,25 @@ function effectiveAgModelLabel(): string {
   return full.replace(/^Gemini 4\s+/i, "").replace(/^Claude\s+/i, "");
 }
 
+function shortenTipText(raw: string, maxLen = 24): string {
+  const clean = (raw || "").replace(/\s+/g, " ").trim();
+  if (clean.length <= maxLen) return clean;
+  return `${clean.slice(0, maxLen - 1)}…`;
+}
+
 function effectiveAgTooltip(): string {
   if (agEngine === "ide_chat") {
     const bound = ideConversations.find((c) => c.conversationId === agIdeConversationId);
-    const title = bound?.title || agHealth.ideTitle || (agIdeConversationId ? agIdeConversationId.slice(0, 8) : "未绑定");
+    const rawTitle = bound?.title || agHealth.ideTitle || (agIdeConversationId ? agIdeConversationId.slice(0, 8) : "未绑定");
     const mName = agHealth.model ? ` · ${effectiveAgModelLabel()}` : "";
-    return `Antigravity (IDE 主对话) · ${title}${mName}`;
+    return `AG (IDE)${mName}\n对话：${shortenTipText(rawTitle, 24)}`;
   }
   const id = agModel || DEFAULT_AG_MODEL;
   const found = agModels.find((m) => m.id === id);
   const name = found ? found.displayName : id;
   const perm = agPermMode === "full_access" ? "全权限" : "只读指挥";
   const orch = agOrchestrateMode === "confirm_before_dispatch" ? "确认后派发" : "全自动总包";
-  return `Antigravity (CLI) · ${name}${agEffort ? ` · ${agEffort}` : ""} · ${orch} · ${perm}`;
+  return `AG (CLI) · ${name}${agEffort ? ` (${agEffort})` : ""}\n模式：${orch} · ${perm}`;
 }
 
 function populateAgModelSelect(): void {
@@ -1709,7 +1715,26 @@ function updateRouteChip(): void {
     els.promptInput.placeholder = "输入消息以接入 Codex 会话（Ctrl+Enter 发送）...";
   }
 
-  els.routeSummaryBtn.title = `点击打开设置 · 当前频道: ${getActiveRoomName()} · ${effectiveAgTooltip()} · ${effectiveClaudeTooltip()} · ${effectiveCodexTooltip()} · 目录: ${roomCwd || "默认"}`;
+  const routeTipLines: string[] = [`频道：${getActiveRoomName()}`];
+  if (mode !== "rollout") {
+    const agM = agHealth.model ? ` · ${effectiveAgModelLabel()}` : "";
+    routeTipLines.push(`AG：${agEngine === "ide_chat" ? "IDE 主对话" : "CLI"}${agM}`);
+  }
+  if (mode === "collab" || mode === "claude") {
+    const clM = claudeModel || claudeHealth.activeModel || "窗口当前";
+    const clE = claudeEffort || claudeHealth.activeEffort || "";
+    routeTipLines.push(`Claude：${clM}${clE ? ` (${clE})` : ""}`);
+  }
+  if (mode === "collab" || mode === "bridge" || mode === "rollout") {
+    const cxM = codexModel || configDefaults.model || String(currentThreadMeta.model || "默认");
+    const cxE = codexEffort || configDefaults.effort || "";
+    routeTipLines.push(`Codex：${cxM}${cxE ? ` (${cxE})` : ""}`);
+  }
+  if (roomCwd) {
+    routeTipLines.push(`目录：${shortenTipText(roomCwd, 30)}`);
+  }
+  routeTipLines.push("点击打开频道与模型设置");
+  els.routeSummaryBtn.title = routeTipLines.join("\n");
 }
 
 function isPersonaSender(s: SenderKind): s is PersonaKey {
@@ -6114,16 +6139,16 @@ function renderTabAddPopover(): void {
   newBtn.className = "tab-add-item primary-item";
   const newTabTitle =
     mode === "bridge"
-      ? "+ 新建空白 Codex 会话标签"
+      ? "+ 新建空白频道标签"
       : mode === "claude"
-        ? "+ 新建空白 Claude 对话标签"
-        : "+ 新建空白协同对话";
+        ? "+ 新建空白频道标签"
+        : "+ 新建空白协同频道";
   const newTabSub =
     mode === "bridge"
-      ? "独立 Antigravity + Codex 会话标签"
+      ? "开启独立的 AG ↔ Codex 协同频道（自动新建空白会话）"
       : mode === "claude"
-        ? "独立 Antigravity + Claude 会话标签"
-        : "独立三端协同会话标签";
+        ? "开启独立的 AG ↔ Claude 协同频道"
+        : "开启独立的 AG + Claude + Codex 三端频道";
   newBtn.innerHTML = `<span class="tab-add-item-main"><span class="tab-add-item-title">${newTabTitle}</span><span class="tab-add-item-sub">${newTabSub}</span></span>`;
   newBtn.onclick = () => {
     toggleTabAddPopover(false);
@@ -6275,6 +6300,10 @@ async function quickCreateRoomTab(placeInSlot?: number): Promise<void> {
     if (Array.isArray(res.agSessions)) agSessions = res.agSessions as AgSessionSummary[];
     const newRoom = (res.room && typeof res.room === "object" ? res.room : null) as Record<string, unknown> | null;
     const newId = newRoom && typeof newRoom.id === "string" ? newRoom.id : "";
+    const newTid = newRoom && typeof newRoom.codexThreadId === "string" ? newRoom.codexThreadId : "";
+    if (newTid) {
+      rememberLocalStartedThread(newTid, undefined, roomCwd);
+    }
     await refreshThreads();
     if (newId) {
       if (placeInSlot !== undefined && placeInSlot >= 0) {
@@ -7095,17 +7124,64 @@ function renderFeed(force = false): void {
   updateProgressStrip();
 }
 
+const localStartedThreads = new Map<string, ThreadSummary>();
+
+function rememberLocalStartedThread(tid: string, meta?: Record<string, unknown>, fallbackCwd?: string): void {
+  const cleanId = (tid || "").trim();
+  if (!cleanId) return;
+  const nowSec = Math.floor(Date.now() / 1000);
+  const existing = localStartedThreads.get(cleanId);
+  localStartedThreads.set(cleanId, {
+    id: cleanId,
+    name:
+      (meta && typeof meta.name === "string" && meta.name.trim()) ||
+      existing?.name ||
+      `新空白会话 · ${cleanId.slice(0, 8)}`,
+    preview: (meta && typeof meta.preview === "string" ? meta.preview : existing?.preview) || "",
+    cwd: (meta && typeof meta.cwd === "string" ? meta.cwd : fallbackCwd || existing?.cwd) || "",
+    createdAt: (meta && typeof meta.createdAt === "number" ? meta.createdAt : existing?.createdAt) || nowSec,
+    updatedAt: (meta && typeof meta.updatedAt === "number" ? meta.updatedAt : nowSec) || nowSec,
+  });
+}
+
+function mergeLocalStartedThreads(serverThreads: ThreadSummary[]): ThreadSummary[] {
+  const seen = new Set(serverThreads.map((t) => t.id));
+  const extra: ThreadSummary[] = [];
+  for (const [tid, summary] of localStartedThreads.entries()) {
+    if (seen.has(tid)) {
+      localStartedThreads.delete(tid);
+      continue;
+    }
+    extra.push(summary);
+  }
+  extra.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+  return [...extra, ...serverThreads];
+}
+
 function populateThreadSelect(): void {
   const current = mode === "collab" || mode === "bridge" ? collabCodexThreadId || selectedThreadId : selectedThreadId;
   els.threadSelect.innerHTML = "";
-  if (!threads.length) {
+  const list = [...threads];
+  if (current && !list.some((t) => t.id === current)) {
+    const localRec = localStartedThreads.get(current);
+    list.unshift(
+      localRec || {
+        id: current,
+        name: `新空白会话 · ${current.slice(0, 8)}`,
+        preview: "",
+        cwd: roomCwd || "",
+        updatedAt: Math.floor(Date.now() / 1000),
+      }
+    );
+  }
+  if (!list.length) {
     const opt = document.createElement("option");
     opt.value = "";
     opt.textContent = "(暂无本地会话)";
     els.threadSelect.appendChild(opt);
     return;
   }
-  for (const t of threads) {
+  for (const t of list) {
     const opt = document.createElement("option");
     opt.value = t.id;
     const label = t.name || (t.preview || "").replace(/\s+/g, " ").slice(0, 36) || t.id.slice(0, 12);
@@ -7113,10 +7189,10 @@ function populateThreadSelect(): void {
     opt.textContent = `${label}${cwdShort}`;
     els.threadSelect.appendChild(opt);
   }
-  if (current && threads.some((t) => t.id === current)) {
+  if (current && list.some((t) => t.id === current)) {
     els.threadSelect.value = current;
-  } else if (threads[0]) {
-    selectedThreadId = threads[0].id;
+  } else if (list[0]) {
+    selectedThreadId = list[0].id;
     els.threadSelect.value = selectedThreadId;
   }
 }
@@ -7124,7 +7200,8 @@ function populateThreadSelect(): void {
 async function refreshThreads(): Promise<void> {
   try {
     const data = await callTool("codex_thread_list", { limit: 25, sortKey: "updated_at" });
-    threads = Array.isArray(data.data) ? (data.data as ThreadSummary[]) : [];
+    const rawList = Array.isArray(data.data) ? (data.data as ThreadSummary[]) : [];
+    threads = mergeLocalStartedThreads(rawList);
     populateThreadSelect();
   } catch (err) {
     showTransientHint(`加载会话失败: ${String(err)}`, 4000);
@@ -7544,20 +7621,24 @@ async function handleCreateThread(): Promise<void> {
     if (codexModel) args.model = codexModel;
     const res = await callTool("codex_thread_start", args);
     const thread = (res.thread && typeof res.thread === "object" ? res.thread : {}) as Record<string, unknown>;
-    if (typeof thread.id === "string") {
+    if (typeof thread.id === "string" && thread.id) {
       selectedThreadId = thread.id;
+      collabCodexThreadId = thread.id;
       currentThreadMeta = thread;
+      rememberLocalStartedThread(thread.id, thread, cwd);
+      threads = mergeLocalStartedThreads(threads);
       lastKnownThreadUpdatedAt = 0;
       bridgeItems = [];
       bridgeItemIndex.clear();
       activeTurnId = null;
       els.newThreadDrawer.classList.remove("open");
-      if (mode === "collab" || mode === "bridge") {
+      populateThreadSelect();
+      if (mode !== "rollout") {
         await saveRoomSettings({ codexThreadId: thread.id, cwd }, true);
       }
       await refreshThreads();
       updateTopBadges();
-      showTransientHint("已创建并绑定新 Codex 会话", 2500);
+      showTransientHint(`已创建并绑定新 Codex 会话 (${thread.id.slice(0, 8)})`, 2500);
       renderFeed(true);
     }
   } catch (err) {
@@ -7591,6 +7672,9 @@ async function handleCreateRoom(): Promise<void> {
       const r = res.room as Record<string, unknown>;
       applyRoomFields(r, false);
       selectedThreadId = collabCodexThreadId;
+      if (newCodexThread && collabCodexThreadId) {
+        rememberLocalStartedThread(collabCodexThreadId, undefined, els.cwdInput.value.trim() || roomCwd);
+      }
     }
     els.newRoomNameInput.value = "";
     els.newRoomDrawer.classList.remove("open");
@@ -8876,7 +8960,160 @@ els.shareSummaryBtn.onclick = async () => {
   });
 };
 
+function initGlobalTooltips(): void {
+  const tipEl = document.createElement("div");
+  tipEl.id = "uiTooltip";
+  tipEl.className = "ui-tooltip hidden";
+  tipEl.setAttribute("role", "tooltip");
+  document.body.appendChild(tipEl);
+
+  let activeTarget: HTMLElement | null = null;
+  let showTimer: number | null = null;
+  let visible = false;
+
+  const hideTip = () => {
+    if (showTimer !== null) {
+      window.clearTimeout(showTimer);
+      showTimer = null;
+    }
+    activeTarget = null;
+    visible = false;
+    tipEl.classList.remove("visible");
+    tipEl.classList.add("hidden");
+  };
+
+  const harvestTitle = (el: HTMLElement): string => {
+    if (el.hasAttribute("title")) {
+      const raw = el.getAttribute("title") || "";
+      el.removeAttribute("title");
+      if (raw.trim()) {
+        el.dataset.tip = raw;
+      } else {
+        delete el.dataset.tip;
+      }
+    }
+    return (el.dataset.tip || "").trim();
+  };
+
+  // Sweep static titles and intercept any dynamic `.title = ...` mutations so OS native tooltips never appear.
+  for (const el of Array.from(document.querySelectorAll<HTMLElement>("[title]"))) {
+    harvestTitle(el);
+  }
+  const titleObserver = new MutationObserver((mutations) => {
+    for (const m of mutations) {
+      if (m.type === "attributes" && m.target instanceof HTMLElement && m.target.hasAttribute("title")) {
+        const nextText = harvestTitle(m.target);
+        if (m.target === activeTarget && visible) {
+          if (nextText) tipEl.textContent = nextText;
+          else hideTip();
+        }
+      } else if (m.type === "childList") {
+        for (const node of Array.from(m.addedNodes)) {
+          if (!(node instanceof HTMLElement)) continue;
+          if (node.hasAttribute("title")) harvestTitle(node);
+          for (const child of Array.from(node.querySelectorAll<HTMLElement>("[title]"))) {
+            harvestTitle(child);
+          }
+        }
+      }
+    }
+  });
+  titleObserver.observe(document.body, {
+    subtree: true,
+    childList: true,
+    attributes: true,
+    attributeFilter: ["title"],
+  });
+
+  const positionAndShow = (el: HTMLElement) => {
+    if (!document.body.contains(el)) {
+      hideTip();
+      return;
+    }
+    const text = harvestTitle(el);
+    if (!text) {
+      hideTip();
+      return;
+    }
+    tipEl.textContent = text;
+    tipEl.classList.remove("hidden");
+    tipEl.style.left = "0px";
+    tipEl.style.top = "0px";
+
+    const rect = el.getBoundingClientRect();
+    const tipRect = tipEl.getBoundingClientRect();
+    const pad = 8;
+    let left = rect.left + rect.width / 2 - tipRect.width / 2;
+    left = Math.max(pad, Math.min(window.innerWidth - tipRect.width - pad, left));
+
+    let top = rect.top - tipRect.height - 8;
+    if (top < pad) {
+      top = rect.bottom + 8;
+    }
+    if (top + tipRect.height > window.innerHeight - pad) {
+      top = Math.max(pad, window.innerHeight - tipRect.height - pad);
+    }
+
+    tipEl.style.left = `${Math.round(left)}px`;
+    tipEl.style.top = `${Math.round(top)}px`;
+    tipEl.classList.add("visible");
+    visible = true;
+  };
+
+  const findTipOwner = (node: EventTarget | null): HTMLElement | null => {
+    let cur = node instanceof HTMLElement ? node : null;
+    while (cur && cur !== document.body) {
+      if (cur.hasAttribute("title") || cur.dataset.tip) {
+        return cur;
+      }
+      cur = cur.parentElement;
+    }
+    return null;
+  };
+
+  document.addEventListener("mouseover", (ev) => {
+    const owner = findTipOwner(ev.target);
+    if (!owner) {
+      hideTip();
+      return;
+    }
+    const text = harvestTitle(owner);
+    if (!text) {
+      hideTip();
+      return;
+    }
+    if (owner === activeTarget && visible) {
+      tipEl.textContent = text;
+      return;
+    }
+    activeTarget = owner;
+    if (showTimer !== null) window.clearTimeout(showTimer);
+    if (visible) {
+      positionAndShow(owner);
+    } else {
+      showTimer = window.setTimeout(() => {
+        showTimer = null;
+        if (activeTarget === owner) positionAndShow(owner);
+      }, 240);
+    }
+  });
+
+  document.addEventListener("mouseout", (ev) => {
+    if (!activeTarget) return;
+    const rel = ev.relatedTarget as Node | null;
+    if (rel && activeTarget.contains(rel)) return;
+    const nextOwner = findTipOwner(rel);
+    if (!nextOwner) hideTip();
+  });
+
+  document.addEventListener("pointerdown", hideTip, true);
+  document.addEventListener("keydown", hideTip, true);
+  window.addEventListener("scroll", hideTip, true);
+  window.addEventListener("blur", hideTip);
+}
+
 async function boot(): Promise<void> {
+  initGlobalTooltips();
   updateModeChrome();
   await app.connect();
   const ctx = app.getHostContext();

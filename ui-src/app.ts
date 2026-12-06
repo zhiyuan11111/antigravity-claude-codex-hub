@@ -629,6 +629,10 @@ let roomCwd = "";
 let autoFollow = true;
 let settingsHydrated = false;
 let explicitThreadArg = false;
+let explicitRoomArg = "";
+let explicitIdeConvArg = "";
+let hydratedFromToolResult = false;
+let userSwitchedRoom = false;
 let confirmClearUntil = 0;
 let confirmDeleteUntil = 0;
 let cwdSavedTimer: number | undefined;
@@ -6454,13 +6458,19 @@ async function switchActiveThread(newThreadId: string): Promise<void> {
   await loadThreadHistory(selectedThreadId);
 }
 
-async function pollCollabOnce(reset = false, allowViewSwitch = false): Promise<void> {
+async function pollCollabOnce(
+  reset = false,
+  allowViewSwitch = false,
+  markActive = false
+): Promise<void> {
   const reqRoomId = collabRoomId;
-  const data = await callTool("collab_read_room", {
+  const reqArgs: Record<string, unknown> = {
     roomId: reqRoomId,
     afterSeq: reset ? 0 : collabLastSeq,
     codexCursor: collabCodexCursor,
-  });
+  };
+  if (markActive) reqArgs.markActive = true;
+  const data = await callTool("collab_read_room", reqArgs);
   if (reqRoomId !== collabRoomId) return;
   codexBridgeError = false;
   applyCollabRoomState(data, reset, allowViewSwitch);
@@ -6889,6 +6899,7 @@ async function handleCreateRoom(): Promise<void> {
 
 async function switchRoom(nextRoomId: string): Promise<void> {
   if (!nextRoomId || nextRoomId === collabRoomId) return;
+  userSwitchedRoom = true;
   syncActiveRoomToCache();
   collabRoomId = nextRoomId;
   activeTurnId = null;
@@ -6910,7 +6921,7 @@ async function switchRoom(nextRoomId: string): Promise<void> {
   markVisibleRoomsSeen();
   updateModeChrome();
   renderFeed(true);
-  await pollCollabOnce(!hadCache, true);
+  await pollCollabOnce(!hadCache, true, true);
   selectedThreadId = collabCodexThreadId;
   populateThreadSelect();
   const activeCache = getOrCreatePaneCache(collabRoomId);
@@ -7017,8 +7028,17 @@ function hydrateFromSnapshot(data: Record<string, unknown>): void {
 }
 
 app.ontoolinput = ({ arguments: args }) => {
-  if (args && typeof args === "object" && typeof (args as Record<string, unknown>).threadId === "string") {
-    selectedThreadId = String((args as Record<string, unknown>).threadId);
+  if (!args || typeof args !== "object") return;
+  const a = args as Record<string, unknown>;
+  if (typeof a.roomId === "string" && a.roomId.trim()) {
+    explicitRoomArg = a.roomId.trim();
+    collabRoomId = explicitRoomArg;
+  }
+  if (typeof a.ideConversationId === "string" && a.ideConversationId.trim()) {
+    explicitIdeConvArg = a.ideConversationId.trim();
+  }
+  if (typeof a.threadId === "string" && a.threadId.trim()) {
+    selectedThreadId = a.threadId.trim();
     explicitThreadArg = true;
     mode = "bridge";
     updateModeChrome();
@@ -7026,8 +7046,10 @@ app.ontoolinput = ({ arguments: args }) => {
 };
 
 app.ontoolresult = (result) => {
+  if (userSwitchedRoom) return;
   const payload = parseToolPayload(result);
   if (payload) {
+    hydratedFromToolResult = true;
     hydrateFromSnapshot(payload);
   }
 };
@@ -8013,17 +8035,30 @@ async function boot(): Promise<void> {
     els.shareSummaryBtn.classList.remove("hidden");
   }
 
-  try {
-    const snap = await callTool("codex_ui_snapshot", {
-      threadId: selectedThreadId || undefined,
-      roomId: collabRoomId,
-      cursor: eventCursor,
-      turnLimit: 8,
-    });
-    hydrateFromSnapshot(snap);
-  } catch {
-    await refreshThreads();
-    await pollCollabOnce(true);
+  const ctxObj = (ctx && typeof ctx === "object" ? ctx : {}) as Record<string, unknown>;
+  const hostCtxConvId =
+    (typeof ctxObj.conversationId === "string" && ctxObj.conversationId.trim()) ||
+    (typeof ctxObj.cascadeId === "string" && ctxObj.cascadeId.trim()) ||
+    "";
+
+  if (!hydratedFromToolResult) {
+    try {
+      const snapArgs: Record<string, unknown> = {
+        cursor: eventCursor,
+        turnLimit: 8,
+      };
+      if (selectedThreadId) snapArgs.threadId = selectedThreadId;
+      if (explicitRoomArg) snapArgs.roomId = explicitRoomArg;
+      const bootIdeCid = explicitIdeConvArg || hostCtxConvId;
+      if (bootIdeCid) snapArgs.ideConversationId = bootIdeCid;
+      const snap = await callTool("codex_ui_snapshot", snapArgs);
+      if (!userSwitchedRoom) {
+        hydrateFromSnapshot(snap);
+      }
+    } catch {
+      await refreshThreads();
+      await pollCollabOnce(true);
+    }
   }
 
   window.setInterval(() => {

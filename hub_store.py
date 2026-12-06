@@ -258,6 +258,7 @@ class HubStore:
                 ("claude_quota_json", "TEXT NOT NULL DEFAULT ''"),
                 ("ui_bridge_alive_until_ms", "INTEGER NOT NULL DEFAULT 0"),
                 ("ui_bridge_pid", "INTEGER NOT NULL DEFAULT 0"),
+                ("last_active_room_id", "TEXT NOT NULL DEFAULT ''"),
             ):
                 if col_name not in rt_cols:
                     conn.execute(f"ALTER TABLE runtime_state ADD COLUMN {col_name} {col_def}")
@@ -784,6 +785,23 @@ class HubStore:
                 }
                 for r in rows
             ]
+
+    def get_last_active_room_id(self) -> str:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT last_active_room_id FROM runtime_state WHERE id = 1"
+            ).fetchone()
+            return str(row["last_active_room_id"] or "").strip() if row else ""
+
+    def set_last_active_room_id(self, room_id: str) -> None:
+        rid = (room_id or "").strip()
+        if not rid:
+            return
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE runtime_state SET last_active_room_id = ?, updated_at_ms = ? WHERE id = 1",
+                (rid, now_ms()),
+            )
 
     def touch_ui_bridge_heartbeat(self, pid: int, ttl_ms: int = 6000) -> None:
         ts = now_ms()

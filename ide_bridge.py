@@ -12,10 +12,13 @@ Allows the 3-AI Collaboration Hub to:
 from __future__ import annotations
 
 from datetime import datetime
+import ctypes
+from ctypes import wintypes
 import json
 import os
 from pathlib import Path
 import re
+import subprocess
 import threading
 import time
 from typing import Any
@@ -88,6 +91,7 @@ class IdeConversationBridge:
         self._list_cache: tuple[float, list[dict[str, Any]]] = (0.0, [])
         self._transcript_cache: dict[str, tuple[int, int, list[dict[str, Any]], dict[str, Any]]] = {}
         self._title_cache: dict[str, str] = {}
+        self._fg_conv_cache: tuple[float, str] = (0.0, "")
 
     def get_current_env_conv_id(self) -> str:
         return os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "").strip()
@@ -443,3 +447,214 @@ class IdeConversationBridge:
             time.sleep(0.25)
 
         return {"matched": False, "conversationId": "", "title": ""}
+
+    @staticmethod
+    def _match_header_texts_to_conv(
+        texts: list[str],
+        candidates: list[tuple[str, str]],
+    ) -> str:
+        """Match visible header/title text strings against (cid, title) pairs, preferring longest exact match."""
+        norm_texts = [" ".join(t.split()).strip() for t in texts if isinstance(t, str) and t.strip()]
+        if not norm_texts or not candidates:
+            return ""
+        # Sort candidates by title length descending so more specific titles win.
+        ordered = sorted(
+            [(cid, " ".join(title.split()).strip()) for cid, title in candidates if cid and title and len(title.strip()) >= 2],
+            key=lambda x: len(x[1]),
+            reverse=True,
+        )
+        for cid, title in ordered:
+            t_low = title.lower()
+            for raw in norm_texts:
+                r_low = raw.lower()
+                if r_low == t_low or t_low in r_low:
+                    return cid
+                # Handle breadcrumb format like "Workspace / Conversation Title"
+                if "/" in raw:
+                    tail = raw.rsplit("/", 1)[-1].strip()
+                    tail_low = tail.lower()
+                    if tail_low and (tail_low == t_low or t_low in tail_low):
+                        return cid
+                    if len(tail_low) >= 8 and tail_low.endswith(("...", "…")):
+                        pref = tail_low.rstrip(".…").strip()
+                        if len(pref) >= 6 and t_low.startswith(pref):
+                            return cid
+                if len(r_low) >= 8 and r_low.endswith(("...", "…")):
+                    pref = r_low.rstrip(".…").strip()
+                    if len(pref) >= 6 and t_low.startswith(pref):
+                        return cid
+        return ""
+
+    @staticmethod
+    def _read_windows_antigravity_titles() -> list[str]:
+        """Fast (<1ms) Win32 read-only scan of foreground & visible Antigravity window titles."""
+        if os.name != "nt":
+            return []
+        try:
+            user32 = ctypes.WinDLL("user32", use_last_error=False)
+            titles: list[str] = []
+
+            def _get_title(hwnd: int) -> str:
+                if not hwnd:
+                    return ""
+                n = user32.GetWindowTextLengthW(hwnd)
+                if n <= 0 or n > 512:
+                    return ""
+                buf = ctypes.create_unicode_buffer(n + 1)
+                user32.GetWindowTextW(hwnd, buf, n + 1)
+                return buf.value.strip()
+
+            fg = user32.GetForegroundWindow()
+            fg_title = _get_title(fg)
+            if fg_title:
+                titles.append(fg_title)
+
+            WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+            def _cb(hwnd: int, _lp: int) -> bool:
+                if hwnd != fg and user32.IsWindowVisible(hwnd):
+                    t = _get_title(hwnd)
+                    if t and "antigravity" in t.lower():
+                        titles.append(t)
+                return True
+
+            user32.EnumWindows(WNDENUMPROC(_cb), 0)
+            return titles
+        except Exception:
+            return []
+
+    @staticmethod
+    def _read_windows_antigravity_header_texts() -> list[str]:
+        """Read-only Windows UIA scan pruned strictly to the top conversation header strip (~60-140ms)."""
+        if os.name != "nt":
+            return []
+        ps_script = r"""
+$ErrorActionPreference = 'SilentlyContinue'
+Add-Type -AssemblyName UIAutomationClient
+Add-Type -AssemblyName UIAutomationTypes
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public class AgWin {
+  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
+}
+"@
+$hwnd = [AgWin]::GetForegroundWindow()
+$useHwnd = [IntPtr]::Zero
+if ($hwnd -ne [IntPtr]::Zero) {
+  $fgPid = [uint32]0
+  [void][AgWin]::GetWindowThreadProcessId($hwnd, [ref]$fgPid)
+  $fgProc = Get-Process -Id $fgPid -ErrorAction SilentlyContinue
+  if ($fgProc -and ($fgProc.ProcessName -match 'antigravity|electron')) {
+    $useHwnd = $hwnd
+  }
+}
+if ($useHwnd -eq [IntPtr]::Zero) {
+  $agProc = Get-Process | Where-Object { $_.MainWindowHandle -ne 0 -and ($_.ProcessName -match 'antigravity' -or $_.MainWindowTitle -match 'Antigravity') } | Select-Object -First 1
+  if ($agProc) { $useHwnd = $agProc.MainWindowHandle }
+}
+if ($useHwnd -eq [IntPtr]::Zero) { exit 0 }
+$root = [System.Windows.Automation.AutomationElement]::FromHandle($useHwnd)
+if (-not $root) { exit 0 }
+$wr = $root.Current.BoundingRectangle
+if ($wr.IsEmpty -or $wr.Width -lt 200 -or $wr.Height -lt 200) { exit 0 }
+$minY = $wr.Top + 16
+$maxY = $wr.Top + 112
+$minX = $wr.Left + 36
+$maxX = $wr.Left + ($wr.Width * 0.72)
+$walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
+$q = New-Object System.Collections.Generic.Queue[object]
+$q.Enqueue(@($root, 0))
+$visited = 0
+$seen = New-Object System.Collections.Generic.HashSet[string]
+$results = New-Object System.Collections.Generic.List[string]
+while ($q.Count -gt 0 -and $visited -lt 450) {
+  $pair = $q.Dequeue()
+  $el = $pair[0]
+  $depth = [int]$pair[1]
+  $visited++
+  $r = $el.Current.BoundingRectangle
+  $hasRect = (-not $r.IsEmpty) -and ($r.Width -gt 0) -and ($r.Height -gt 0)
+  if ($depth -gt 0 -and $hasRect) {
+    if ($r.Top -gt ($maxY + 24) -or $r.Bottom -lt ($minY - 24) -or $r.Left -gt ($maxX + 48)) {
+      continue
+    }
+    if ($r.Top -ge ($minY - 6) -and $r.Top -le $maxY -and $r.Left -ge $minX -and $r.Left -le $maxX -and $r.Height -le 70) {
+      $nm = $el.Current.Name
+      if ($nm) {
+        $nm = $nm.Trim()
+        if ($nm.Length -ge 2 -and $nm.Length -le 180 -and $seen.Add($nm)) {
+          $results.Add($nm)
+        }
+      }
+    }
+  }
+  if ($depth -lt 18) {
+    $child = $walker.GetFirstChild($el)
+    while ($child -ne $null) {
+      $q.Enqueue(@($child, $depth + 1))
+      $child = $walker.GetNextSibling($child)
+    }
+  }
+}
+$results | ConvertTo-Json -Compress
+"""
+        try:
+            creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            res = subprocess.run(
+                [
+                    "powershell",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-Command",
+                    ps_script,
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=1.6,
+                creationflags=creation_flags,
+            )
+            raw = (res.stdout or "").strip()
+            if not raw:
+                return []
+            parsed = json.loads(raw)
+            if isinstance(parsed, str):
+                return [parsed]
+            if isinstance(parsed, list):
+                return [str(x) for x in parsed if isinstance(x, str) and x.strip()]
+            return []
+        except Exception:
+            return []
+
+    def detect_foreground_conversation_id(
+        self,
+        candidate_convs: list[tuple[str, str]],
+        cache_ttl_sec: float = 1.5,
+    ) -> str:
+        """Best-effort read-only detection of the currently visible Antigravity IDE conversation."""
+        if not candidate_convs:
+            return ""
+        now = time.monotonic()
+        with self._lock:
+            ts, cached_cid = self._fg_conv_cache
+            if (now - ts) < cache_ttl_sec:
+                if not cached_cid or any(cid == cached_cid for cid, _ in candidate_convs):
+                    return cached_cid
+
+        # Tier 1: Ultra-fast (<1ms) Win32 window title match
+        win_titles = self._read_windows_antigravity_titles()
+        matched = self._match_header_texts_to_conv(win_titles, candidate_convs)
+
+        # Tier 2: Pruned top-header breadcrumb UIA read-only scan
+        if not matched and os.name == "nt":
+            header_texts = self._read_windows_antigravity_header_texts()
+            matched = self._match_header_texts_to_conv(header_texts, candidate_convs)
+
+        with self._lock:
+            self._fg_conv_cache = (time.monotonic(), matched)
+        return matched

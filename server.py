@@ -2035,6 +2035,8 @@ TOOLS: list[dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "threadId": {"type": "string", "description": "Optional Codex threadId to focus on."},
+                "roomId": {"type": "string", "description": "Optional collaboration roomId to open directly."},
+                "ideConversationId": {"type": "string", "description": "Optional Antigravity IDE conversationId to focus its bound room."},
             },
         },
         "_meta": {
@@ -2055,6 +2057,7 @@ TOOLS: list[dict[str, Any]] = [
             "properties": {
                 "threadId": {"type": "string"},
                 "roomId": {"type": "string"},
+                "ideConversationId": {"type": "string"},
                 "cursor": {"type": "integer", "minimum": 0, "default": 0},
                 "turnLimit": {"type": "integer", "minimum": 1, "maximum": 30, "default": 8},
             },
@@ -2607,10 +2610,129 @@ def _norm_cwd(path_str: str | None) -> str:
     return (path_str or "").strip().replace("/", "\\").rstrip("\\").lower()
 
 
+def _extract_meta_conv_id(request_meta: dict[str, Any] | None) -> str:
+    if not isinstance(request_meta, dict):
+        return ""
+    for key in (
+        "conversationId",
+        "conversation_id",
+        "cascadeId",
+        "cascade_id",
+        "com.google.antigravity/conversationId",
+    ):
+        val = request_meta.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    nested = request_meta.get("com.google.antigravity/context")
+    if isinstance(nested, dict):
+        for key in ("conversationId", "cascadeId"):
+            val = nested.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    return ""
+
+
+def _resolve_initial_room_id(
+    bridge: AppServerBridge,
+    *,
+    room_id: str | None = None,
+    ide_conv_id: str | None = None,
+    thread_id: str | None = None,
+    request_meta: dict[str, Any] | None = None,
+) -> tuple[str, str]:
+    """Resolve which room to focus when opening the monitor without an explicit roomId.
+
+    Priority:
+      1. Explicit roomId argument
+      2. Explicit ideConversationId / MCP request _meta / ANTIGRAVITY_CONVERSATION_ID matching a bound room
+      3. Explicit threadId matching a bound room
+      4. Read-only detection of the foreground Antigravity IDE conversation matching a bound room
+      5. Last active room remembered in hub_store
+      6. First open room or DEFAULT_ROOM_ID
+    """
+    explicit_rid = (room_id or "").strip()
+    if explicit_rid:
+        return explicit_rid, ""
+
+    rooms = bridge.hub.list_rooms()
+    open_rooms = [r for r in rooms if r.get("tabOpen") is not False]
+    ordered_rooms = open_rooms + [r for r in rooms if r.get("tabOpen") is False]
+
+    def _find_by_ide_cid(cid: str) -> str:
+        clean = (cid or "").strip()
+        if not clean:
+            return ""
+        for r in ordered_rooms:
+            if str(r.get("agIdeConversationId") or "").strip() == clean:
+                return str(r.get("id") or "")
+        return ""
+
+    def _find_by_codex_tid(tid: str) -> str:
+        clean = (tid or "").strip()
+        if not clean:
+            return ""
+        for r in ordered_rooms:
+            if str(r.get("codexThreadId") or "").strip() == clean:
+                return str(r.get("id") or "")
+        return ""
+
+    # Priority 2: explicit ideConversationId / _meta / env
+    for cand_cid in (
+        (ide_conv_id or "").strip(),
+        _extract_meta_conv_id(request_meta),
+        bridge.ide.get_current_env_conv_id(),
+    ):
+        matched_rid = _find_by_ide_cid(cand_cid)
+        if matched_rid:
+            return matched_rid, cand_cid
+
+    # Priority 3: explicit threadId
+    if thread_id:
+        matched_rid = _find_by_codex_tid(thread_id)
+        if matched_rid:
+            return matched_rid, ""
+
+    # Priority 4: foreground Antigravity IDE window / top header breadcrumb match
+    bound_cids: list[str] = []
+    for r in ordered_rooms:
+        cid = str(r.get("agIdeConversationId") or "").strip()
+        if cid and cid not in bound_cids:
+            bound_cids.append(cid)
+    if bound_cids:
+        convs = bridge.ide.list_conversations(limit=40)
+        title_map = {
+            str(c.get("conversationId") or "").strip(): str(c.get("title") or "").strip()
+            for c in convs
+            if isinstance(c, dict)
+        }
+        candidates: list[tuple[str, str]] = []
+        for cid in bound_cids:
+            title = title_map.get(cid, "")
+            if title:
+                candidates.append((cid, title))
+        if candidates:
+            fg_cid = bridge.ide.detect_foreground_conversation_id(candidates)
+            matched_rid = _find_by_ide_cid(fg_cid)
+            if matched_rid:
+                return matched_rid, fg_cid
+
+    # Priority 5: last active room remembered in hub_store
+    last_rid = bridge.hub.get_last_active_room_id()
+    if last_rid and any(str(r.get("id") or "") == last_rid for r in open_rooms):
+        return last_rid, ""
+
+    # Priority 6: first open room or DEFAULT_ROOM_ID
+    if open_rooms:
+        return str(open_rooms[0].get("id") or DEFAULT_ROOM_ID), ""
+    return DEFAULT_ROOM_ID, ""
+
+
 def _build_snapshot(
     bridge: AppServerBridge,
     thread_id: str | None = None,
     room_id: str | None = None,
+    ide_conv_id: str | None = None,
+    request_meta: dict[str, Any] | None = None,
     cursor: int = 0,
     turn_limit: int = 8,
     max_items: int = 200,
@@ -2619,7 +2741,13 @@ def _build_snapshot(
     thread_res = bridge.request("thread/list", {"limit": 25, "sortKey": "updated_at"})
     threads = thread_res.get("data", []) if isinstance(thread_res, dict) else []
 
-    active_room_id = (room_id or DEFAULT_ROOM_ID).strip() or DEFAULT_ROOM_ID
+    active_room_id, auto_matched_cid = _resolve_initial_room_id(
+        bridge,
+        room_id=room_id,
+        ide_conv_id=ide_conv_id,
+        thread_id=thread_id,
+        request_meta=request_meta,
+    )
     room = bridge.hub.get_or_create_room(active_room_id)
     if not room.get("codexThreadId") and threads and active_room_id == DEFAULT_ROOM_ID:
         room_cwd_norm = _norm_cwd(room.get("cwd"))
@@ -2677,6 +2805,8 @@ def _build_snapshot(
         "agSessions": collab.get("agSessions") or [],
         "ideConversations": collab.get("ideConversations") or [],
         "hostIdeConvId": collab.get("hostIdeConvId") or "",
+        "resolvedRoomId": active_room_id,
+        "autoMatchedIdeConvId": auto_matched_cid,
         "pendingIdeWakes": collab.get("pendingIdeWakes") or [],
         "health": collab.get("health") or {},
         "telemetry": telemetry,
@@ -2686,7 +2816,13 @@ def _build_snapshot(
     }
 
 
-def dispatch_tool(bridge: AppServerBridge, name: str, args: dict[str, Any]) -> Any:
+def dispatch_tool(
+    bridge: AppServerBridge,
+    name: str,
+    args: dict[str, Any],
+    *,
+    request_meta: dict[str, Any] | None = None,
+) -> Any:
     _check_service_tier(args)
 
     if name == "codex_open_monitor":
@@ -2694,6 +2830,8 @@ def dispatch_tool(bridge: AppServerBridge, name: str, args: dict[str, Any]) -> A
             bridge,
             thread_id=args.get("threadId"),
             room_id=args.get("roomId"),
+            ide_conv_id=args.get("ideConversationId"),
+            request_meta=request_meta,
             cursor=int(args.get("cursor", 0)),
             turn_limit=int(args.get("turnLimit", 6)),
             max_items=150,
@@ -2704,6 +2842,8 @@ def dispatch_tool(bridge: AppServerBridge, name: str, args: dict[str, Any]) -> A
             bridge,
             thread_id=args.get("threadId"),
             room_id=args.get("roomId"),
+            ide_conv_id=args.get("ideConversationId"),
+            request_meta=request_meta,
             cursor=int(args.get("cursor", 0)),
             turn_limit=int(args.get("turnLimit", 8)),
             max_items=200,
@@ -3750,9 +3890,12 @@ def dispatch_tool(bridge: AppServerBridge, name: str, args: dict[str, Any]) -> A
         return res_out
 
     if name == "collab_read_room":
+        rid = str(args.get("roomId") or DEFAULT_ROOM_ID)
+        if args.get("markActive"):
+            bridge.hub.set_last_active_room_id(rid)
         return _build_collab_room_state(
             bridge,
-            room_id=str(args.get("roomId") or DEFAULT_ROOM_ID),
+            room_id=rid,
             after_seq=int(args.get("afterSeq", 0)),
             codex_cursor=int(args.get("codexCursor", 0)),
             msg_limit=100,
@@ -3907,8 +4050,9 @@ class McpStdioServer:
         if method == "tools/call":
             tool_name = params.get("name", "")
             tool_args = params.get("arguments") or {}
+            req_meta = params.get("_meta") if isinstance(params.get("_meta"), dict) else None
             try:
-                output = dispatch_tool(self._bridge, tool_name, tool_args)
+                output = dispatch_tool(self._bridge, tool_name, tool_args, request_meta=req_meta)
                 if tool_name == "codex_open_monitor":
                     summary_text = (
                         f"Codex Monitor opened (selectedThreadId={output.get('selectedThreadId')}, "

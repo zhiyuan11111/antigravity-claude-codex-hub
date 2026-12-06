@@ -82,6 +82,8 @@ interface TelemetrySummary {
     updatedAtMs?: number;
   } | null;
   claudeQuota?: {
+    source?: string;
+    planType?: string;
     status?: string;
     rateLimitType?: string;
     usedPct?: number;
@@ -2351,8 +2353,11 @@ function renderTelemetry(): void {
     setQuotaRowVal(els.popAg3pVal, els.popAg3pRow, "--", null, "Antigravity Claude/GPT 配额池");
   }
 
-  // 2) Claude Pro (CLI passive)
+  // 2) Claude Pro/Max (Fail-Closed OAuth live usage + CLI passive fallback)
   const cq = telemetryData?.claudeQuota;
+  if (cq?.planType && els.popClaudeQuotaLabel) {
+    els.popClaudeQuotaLabel.innerHTML = `<span class="quota-dot claude"></span>Claude (${escapeHtml(cq.planType)})`;
+  }
   let claudeMin: number | null = null;
   let claudeChipText = "--";
   let claudeChipTone: "ok" | "low" | "muted" = "muted";
@@ -2362,15 +2367,16 @@ function renderTelemetry(): void {
   const cq5Expired = cq5Reset > 0 && nowSec > cq5Reset;
   const cq7Expired = cq7Reset > 0 && nowSec > cq7Reset;
   const claudeStatusLow = String(cq?.status || "allowed").toLowerCase();
+  const isOauthLive = String(cq?.source || "").toLowerCase() === "oauth_usage";
   let rawRem5 = typeof cq?.fiveHourRemainingPct === "number"
     ? cq.fiveHourRemainingPct
     : (typeof cq?.remainingPct === "number" ? cq.remainingPct : null);
   let rawRem7 = typeof cq?.sevenDayRemainingPct === "number" ? cq.sevenDayRemainingPct : null;
-  // Guard against stale low percentages carried over after a 5h/7d window resets back to "allowed".
-  if (cq5Expired || (claudeStatusLow === "allowed" && rawRem5 !== null && rawRem5 <= 20)) {
+  // Guard against stale low percentages carried over after a 5h/7d window resets back to "allowed" (passive only).
+  if (cq5Expired || (!isOauthLive && claudeStatusLow === "allowed" && rawRem5 !== null && rawRem5 <= 20)) {
     rawRem5 = null;
   }
-  if (cq7Expired || (claudeStatusLow === "allowed" && rawRem7 !== null && rawRem7 <= 20)) {
+  if (cq7Expired || (!isOauthLive && claudeStatusLow === "allowed" && rawRem7 !== null && rawRem7 <= 20)) {
     rawRem7 = null;
   }
   const activeCq5Reset = cq5Expired ? 0 : cq5Reset;
@@ -2387,12 +2393,13 @@ function renderTelemetry(): void {
     const rBrief = formatResetBrief(claudeResetSec);
     const r5 = activeCq5Reset ? ` · 5h重置: ${formatFullDateTime(activeCq5Reset * 1000)}` : "";
     const r7 = activeCq7Reset ? ` · 7天重置: ${formatFullDateTime(activeCq7Reset * 1000)}` : "";
+    const srcLabel = isOauthLive ? "隔离网关实时 OAuth 采集" : "CLI 被动采集";
     setQuotaRowVal(
       els.popClaudeQuotaVal,
       els.popClaudeQuotaRow,
       rBrief ? `${fmt.text} · ${rBrief}` : fmt.text,
       fmt.minVal,
-      `Claude Pro (CLI 被动采集) · ${fmt.text}${r5}${r7}`
+      `Claude ${cq.planType || "Pro"} (${srcLabel}) · ${fmt.text}${r5}${r7}`
     );
   } else if (cq && (cq.status || claudeResetSec > 0)) {
     const stLow = (cq5Expired && cq7Expired) ? "allowed" : claudeStatusLow;

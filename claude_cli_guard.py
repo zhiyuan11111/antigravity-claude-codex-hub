@@ -8,19 +8,31 @@ files — and enforces fail-closed preflight verification before launching `clau
 
 from __future__ import annotations
 
+from datetime import datetime
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import socket
 import subprocess
+import threading
 import time
 from typing import Any
+from urllib import error as urllib_error
+from urllib import request as urllib_request
 from urllib.parse import urlparse
 
 
 DEFAULT_GUARD_PROXY = "http://127.0.0.1:27894"
 _WFP_CACHE: tuple[float, bool] = (0.0, False)
+_CLAUDE_VER_CACHE: str | None = None
+_CLAUDE_OAUTH_LOCK = threading.Lock()
+_CLAUDE_OAUTH_LAST_OK_MONO = 0.0
+_CLAUDE_OAUTH_LAST_ATTEMPT_MONO = 0.0
+_CLAUDE_OAUTH_BACKOFF_UNTIL_MONO = 0.0
+_CLAUDE_OAUTH_INFLIGHT = False
+_CLAUDE_OAUTH_LAST_DATA: dict[str, Any] | None = None
 
 
 def resolve_claude_cli_binary() -> str | None:
@@ -241,6 +253,249 @@ def build_isolated_cli_env(
     if extra_env:
         env.update(extra_env)
     return env
+
+
+def _parse_iso_unix(raw: Any) -> int:
+    if not isinstance(raw, str) or not raw.strip():
+        return 0
+    s = raw.strip()
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        return int(datetime.fromisoformat(s).timestamp())
+    except ValueError:
+        return 0
+
+
+def _detect_claude_code_ua() -> str:
+    global _CLAUDE_VER_CACHE
+    if _CLAUDE_VER_CACHE is not None:
+        return _CLAUDE_VER_CACHE
+    ver = "2.1.0"
+    binary = resolve_claude_cli_binary()
+    if binary:
+        try:
+            kwargs: dict[str, Any] = {
+                "capture_output": True,
+                "text": True,
+                "encoding": "utf-8",
+                "errors": "replace",
+                "timeout": 2.5,
+            }
+            if os.name == "nt":
+                kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            proc = subprocess.run([binary, "--version"], **kwargs)
+            m = re.search(r"(\d+\.\d+\.\d+)", (proc.stdout or "") + " " + (proc.stderr or ""))
+            if m:
+                ver = m.group(1)
+        except Exception:
+            pass
+    _CLAUDE_VER_CACHE = f"claude-code/{ver}"
+    return _CLAUDE_VER_CACHE
+
+
+def _read_claude_oauth_credentials() -> tuple[str, str]:
+    """Read local Claude Code CLI OAuth access token and subscription type from ~/.claude/.credentials.json."""
+    cred_path = Path.home() / ".claude" / ".credentials.json"
+    if not cred_path.is_file():
+        return "", ""
+    try:
+        raw = json.loads(cred_path.read_text(encoding="utf-8-sig"))
+    except Exception:
+        return "", ""
+    if not isinstance(raw, dict):
+        return "", ""
+    oauth = raw.get("claudeAiOauth")
+    if not isinstance(oauth, dict):
+        return "", ""
+    tok = str(oauth.get("accessToken") or "").strip()
+    sub = str(oauth.get("subscriptionType") or "").strip()
+    exp_ms = int(oauth.get("expiresAt") or 0)
+    if exp_ms > 0 and int(time.time() * 1000) > exp_ms + 30_000:
+        return "", sub
+    return tok, sub
+
+
+def _parse_oauth_usage_payload(data: dict[str, Any], sub_type: str = "") -> dict[str, Any] | None:
+    if not isinstance(data, dict):
+        return None
+    fh = data.get("five_hour") if isinstance(data.get("five_hour"), dict) else None
+    sd = data.get("seven_day") if isinstance(data.get("seven_day"), dict) else None
+    if not fh and not sd:
+        return None
+
+    out: dict[str, Any] = {
+        "source": "oauth_usage",
+        "rateLimitType": "five_hour",
+    }
+    if sub_type:
+        out["planType"] = sub_type.capitalize() if sub_type.islower() else sub_type
+
+    max_used = 0.0
+    if fh:
+        raw_u = fh.get("utilization_precise")
+        if raw_u is None:
+            raw_u = fh.get("utilization")
+        if raw_u is not None:
+            try:
+                u5 = round(max(0.0, min(100.0, float(raw_u))), 1)
+                rem5 = round(max(0.0, 100.0 - u5), 1)
+                out["fiveHourUsedPct"] = u5
+                out["fiveHourRemainingPct"] = rem5
+                out["usedPct"] = u5
+                out["remainingPct"] = rem5
+                max_used = max(max_used, u5)
+            except (ValueError, TypeError):
+                pass
+        r5 = _parse_iso_unix(fh.get("resets_at"))
+        if r5 > 0:
+            out["fiveHourResetsAt"] = r5
+            out["resetsAt"] = r5
+            if "fiveHourRemainingPct" in out:
+                out["fiveHourPctResetsAt"] = r5
+
+    if sd:
+        raw_u7 = sd.get("utilization_precise")
+        if raw_u7 is None:
+            raw_u7 = sd.get("utilization")
+        if raw_u7 is not None:
+            try:
+                u7 = round(max(0.0, min(100.0, float(raw_u7))), 1)
+                rem7 = round(max(0.0, 100.0 - u7), 1)
+                out["sevenDayUsedPct"] = u7
+                out["sevenDayRemainingPct"] = rem7
+                if "remainingPct" not in out:
+                    out["usedPct"] = u7
+                    out["remainingPct"] = rem7
+                max_used = max(max_used, u7)
+            except (ValueError, TypeError):
+                pass
+        r7 = _parse_iso_unix(sd.get("resets_at"))
+        if r7 > 0:
+            out["sevenDayResetsAt"] = r7
+            if "resetsAt" not in out:
+                out["resetsAt"] = r7
+            if "sevenDayRemainingPct" in out:
+                out["sevenDayPctResetsAt"] = r7
+
+    if "fiveHourRemainingPct" not in out and "sevenDayRemainingPct" not in out:
+        return None
+    if max_used >= 100.0:
+        out["status"] = "rejected"
+    elif max_used >= 80.0:
+        out["status"] = "allowed_warning"
+    else:
+        out["status"] = "allowed"
+    return out
+
+
+def fetch_claude_oauth_quota(
+    force_refresh: bool = False,
+    min_interval_sec: float = 180.0,
+    timeout: float = 6.0,
+) -> dict[str, Any] | None:
+    """Query Anthropic's official Claude Code OAuth usage endpoint strictly via the fail-closed guard proxy.
+
+    Safety guarantees:
+    - Fail-Closed: if `~/.claude-network-guard` (or `CLAUDE_GUARD_PROXY`) is configured,
+      refuses any network call unless `check_cli_network_guard()["ready"]` is True, and
+      pins urllib exclusively to `guard["proxy"]` (zero direct IP fallback).
+    - Gentle cadence: 180s default cache TTL, 15s minimum cooldown on manual refresh,
+      and automatic 600s backoff on HTTP 429/401/403.
+    """
+    global _CLAUDE_OAUTH_LAST_OK_MONO, _CLAUDE_OAUTH_LAST_ATTEMPT_MONO
+    global _CLAUDE_OAUTH_BACKOFF_UNTIL_MONO, _CLAUDE_OAUTH_INFLIGHT, _CLAUDE_OAUTH_LAST_DATA
+
+    now_m = time.monotonic()
+    with _CLAUDE_OAUTH_LOCK:
+        if not force_refresh and now_m < _CLAUDE_OAUTH_BACKOFF_UNTIL_MONO:
+            return dict(_CLAUDE_OAUTH_LAST_DATA) if _CLAUDE_OAUTH_LAST_DATA else None
+        cooldown = 15.0 if force_refresh else max(30.0, float(min_interval_sec))
+        if _CLAUDE_OAUTH_LAST_DATA and (now_m - _CLAUDE_OAUTH_LAST_OK_MONO) < cooldown:
+            return dict(_CLAUDE_OAUTH_LAST_DATA)
+        if not force_refresh and (now_m - _CLAUDE_OAUTH_LAST_ATTEMPT_MONO) < min(30.0, cooldown):
+            return dict(_CLAUDE_OAUTH_LAST_DATA) if _CLAUDE_OAUTH_LAST_DATA else None
+        if _CLAUDE_OAUTH_INFLIGHT:
+            return dict(_CLAUDE_OAUTH_LAST_DATA) if _CLAUDE_OAUTH_LAST_DATA else None
+        _CLAUDE_OAUTH_INFLIGHT = True
+        _CLAUDE_OAUTH_LAST_ATTEMPT_MONO = now_m
+
+    try:
+        guard = check_cli_network_guard(wait_sec=0.0)
+        if not guard.get("ready"):
+            return None
+        proxy = str(guard.get("proxy") or "").strip()
+        if guard.get("isolated") and not proxy:
+            return None
+
+        tok, sub_type = _read_claude_oauth_credentials()
+        if not tok:
+            return None
+
+        handlers: list[Any] = []
+        if proxy:
+            handlers.append(urllib_request.ProxyHandler({"http": proxy, "https": proxy}))
+        opener = urllib_request.build_opener(*handlers)
+        req = urllib_request.Request(
+            "https://api.anthropic.com/api/oauth/usage",
+            method="GET",
+            headers={
+                "Authorization": f"Bearer {tok}",
+                "anthropic-beta": "oauth-2025-04-20",
+                "Accept": "application/json",
+                "User-Agent": _detect_claude_code_ua(),
+            },
+        )
+        with opener.open(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+        parsed_json = json.loads(raw)
+        quota = _parse_oauth_usage_payload(parsed_json, sub_type=sub_type)
+        if quota:
+            with _CLAUDE_OAUTH_LOCK:
+                _CLAUDE_OAUTH_LAST_DATA = dict(quota)
+                _CLAUDE_OAUTH_LAST_OK_MONO = time.monotonic()
+                _CLAUDE_OAUTH_BACKOFF_UNTIL_MONO = 0.0
+        return quota
+    except urllib_error.HTTPError as exc:
+        if exc.code in (401, 403, 429):
+            with _CLAUDE_OAUTH_LOCK:
+                _CLAUDE_OAUTH_BACKOFF_UNTIL_MONO = time.monotonic() + 600.0
+        return None
+    except Exception:
+        return None
+    finally:
+        with _CLAUDE_OAUTH_LOCK:
+            _CLAUDE_OAUTH_INFLIGHT = False
+
+
+def refresh_claude_oauth_quota_async(
+    hub_store: Any,
+    *,
+    force_refresh: bool = False,
+    min_interval_sec: float = 180.0,
+) -> None:
+    """Trigger a non-blocking background Claude OAuth quota fetch and persist to hub_store."""
+    now_m = time.monotonic()
+    with _CLAUDE_OAUTH_LOCK:
+        if _CLAUDE_OAUTH_INFLIGHT:
+            return
+        if not force_refresh and now_m < _CLAUDE_OAUTH_BACKOFF_UNTIL_MONO:
+            return
+        cooldown = 15.0 if force_refresh else max(30.0, float(min_interval_sec))
+        if _CLAUDE_OAUTH_LAST_DATA and (now_m - _CLAUDE_OAUTH_LAST_OK_MONO) < cooldown:
+            return
+        if not force_refresh and (now_m - _CLAUDE_OAUTH_LAST_ATTEMPT_MONO) < min(30.0, cooldown):
+            return
+
+    def _worker() -> None:
+        try:
+            q = fetch_claude_oauth_quota(force_refresh=force_refresh, min_interval_sec=min_interval_sec)
+            if q and hub_store is not None:
+                hub_store.set_claude_quota(q)
+        except Exception:
+            pass
+
+    threading.Thread(target=_worker, name="claude-oauth-quota", daemon=True).start()
 
 
 if __name__ == "__main__":

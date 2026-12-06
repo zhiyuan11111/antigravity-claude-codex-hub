@@ -2393,6 +2393,12 @@ class TokenTelemetryCollector:
         recorded_cli_sessions: set[str] = set()
         try:
             claude_quota_info = hub_store.get_claude_quota()
+            try:
+                from claude_cli_guard import refresh_claude_oauth_quota_async
+
+                refresh_claude_oauth_quota_async(hub_store, min_interval_sec=180.0)
+            except Exception:
+                pass
             for rm in hub_store.list_rooms():
                 sid = str(rm.get("claudeCliSessionId") or "").strip()
                 if sid:

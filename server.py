@@ -3767,7 +3767,14 @@ def dispatch_tool(
                 import agy_bridge
                 agy_bridge.get_agy_quota_cached(force_refresh=True, wait_sec=8.0)
             except Exception as exc:
-                log_err(f"refresh_quota failed: {exc}")
+                log_err(f"refresh_quota (ag) failed: {exc}")
+            try:
+                from claude_cli_guard import fetch_claude_oauth_quota
+                cq_fresh = fetch_claude_oauth_quota(force_refresh=True, timeout=6.0)
+                if cq_fresh:
+                    bridge.hub.set_claude_quota(cq_fresh)
+            except Exception as exc:
+                log_err(f"refresh_quota (claude) failed: {exc}")
             room_cur = bridge.hub.get_or_create_room(room_id)
             tid_cur = str(args.get("threadId") or room_cur.get("codexThreadId") or bridge.get_last_active_thread_id() or "").strip()
             return {

@@ -21,6 +21,7 @@ from typing import Any
 from claude_cli_guard import (
     build_isolated_cli_env,
     check_cli_network_guard,
+    refresh_claude_oauth_quota_async,
     resolve_claude_cli_binary,
 )
 from hub_store import DEFAULT_CWD, DEFAULT_ROOM_ID, HubStore, estimate_text_tokens, extract_mentions, now_ms
@@ -375,6 +376,7 @@ class ClaudeCliBridgeManager:
                         output_tokens=out_tok,
                         duration_ms=dur_ms,
                     )
+                refresh_claude_oauth_quota_async(self._hub, min_interval_sec=45.0)
                 pipeline_mode = str(room.get("pipelineMode") or "")
                 want_ag_relay = (
                     room.get("viewMode") != "claude"

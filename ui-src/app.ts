@@ -761,15 +761,14 @@ function updateTopBadges(): void {
 
   if (isClaudeCli) {
     const g = claudeHealth.guard || null;
-    const lockTag = g?.isolated ? "🔒" : "";
     const wfpTag = g?.wfpLocked ? " · WFP已锁" : "";
     const sessTag = claudeCliSessionId || claudeHealth.sessionId ? ` · ${(claudeCliSessionId || claudeHealth.sessionId || "").slice(0, 8)}` : "";
     const permTag = claudePermMode === "full_access" ? "全权限" : "只读";
     if (isClaudeRunning) {
       claudeTone = "running";
-      claudeShort = `Claude (CLI) ${lockTag}${claudeRunVerb}`;
+      claudeShort = `Claude (CLI) ${claudeRunVerb}`;
       claudeTitle = `Claude Code CLI 正在隔离后台${claudeRunVerb} (${permTag}${wfpTag})`;
-      claudeSessionLabel = `${lockTag} ${claudeRunVerb} (${permTag})${sessTag}`;
+      claudeSessionLabel = `隔离${claudeRunVerb} (${permTag})${sessTag}`;
     } else if (claudeHealth.binaryInstalled === false) {
       claudeTone = "offline";
       claudeShort = "Claude (CLI) 未安装";
@@ -779,13 +778,13 @@ function updateTopBadges(): void {
       claudeTone = "warn";
       claudeShort = "Claude (CLI) 隔离拦截";
       claudeTitle = `Fail-Closed 网络隔离拦截：${g.reason || "安全网关未就绪"}`;
-      claudeSessionLabel = `⛔ 网关拦截：${g.reason || "请先启动『Claude 安全联网』"}`;
+      claudeSessionLabel = `网关拦截：${g.reason || "请先启动『Claude 安全联网』"}`;
     } else {
       claudeTone = "ready";
-      claudeShort = `Claude (CLI) ${lockTag}${claudeIdleRole}`;
+      claudeShort = `Claude (CLI) · ${claudeIdleRole}`;
       const gwInfo = g?.isolated ? `安全网关 ${g.proxy || "127.0.0.1:27894"}${wfpTag}` : "直连模式";
       claudeTitle = `Claude Code CLI 后台就绪（${claudeIdleRole}）· ${gwInfo} · ${permTag}${sessTag}`;
-      claudeSessionLabel = `${lockTag} CLI 就绪 · ${g?.isolated ? "安全网关已锁定" : "直连"}${wfpTag}${sessTag}`;
+      claudeSessionLabel = `CLI 就绪 · ${g?.isolated ? "安全网关已锁定" : "直连"}${wfpTag}${sessTag}`;
     }
   } else if (isClaudeRunning) {
     claudeTone = "running";

@@ -325,7 +325,7 @@ const app = new App({ name: "多端协同台", version: "2.5.1" }, {});
 
 const els = {
   appShell: document.querySelector(".app-shell") as HTMLElement,
-  headerTitle: document.getElementById("headerTitle") as HTMLElement,
+  quickViewSelect: document.getElementById("quickViewSelect") as HTMLSelectElement,
   tabStrip: document.getElementById("tabStrip") as HTMLElement,
   tabList: document.getElementById("tabList") as HTMLElement,
   tabAddBtn: document.getElementById("tabAddBtn") as HTMLButtonElement,
@@ -394,6 +394,7 @@ const els = {
   settingsBackdrop: document.getElementById("settingsBackdrop") as HTMLElement,
   closeSettingsBtn: document.getElementById("closeSettingsBtn") as HTMLButtonElement,
   collabChannelField: document.getElementById("collabChannelField") as HTMLElement,
+  collabChannelLabel: document.getElementById("collabChannelLabel") as HTMLElement,
   roomSelect: document.getElementById("roomSelect") as HTMLSelectElement,
   toggleNewRoomBtn: document.getElementById("toggleNewRoomBtn") as HTMLButtonElement,
   toggleRenameRoomBtn: document.getElementById("toggleRenameRoomBtn") as HTMLButtonElement,
@@ -462,6 +463,7 @@ const els = {
   pipelineField: document.getElementById("pipelineField") as HTMLElement,
   pipelineSelect: document.getElementById("pipelineSelect") as HTMLSelectElement,
   swarmRelayField: document.getElementById("swarmRelayField") as HTMLElement,
+  relayHopsWrap: document.getElementById("relayHopsWrap") as HTMLElement,
   autoMentionAgToggleBtn: document.getElementById("autoMentionAgToggleBtn") as HTMLButtonElement,
   maxRelayHopsSelect: document.getElementById("maxRelayHopsSelect") as HTMLSelectElement,
   relayHopStatus: document.getElementById("relayHopStatus") as HTMLElement,
@@ -1261,7 +1263,9 @@ function syncSettingsControls(): void {
   }
 
   // Context-aware visibility & smart folding by default target & engine
-  els.collabChannelField.classList.toggle("hidden", !isCollab);
+  const isRollout = mode === "rollout";
+  els.collabChannelField.classList.toggle("hidden", isRollout);
+  els.collabChannelLabel.textContent = isCollab ? "当前协同频道" : "当前会话标签";
   els.agSessionField.classList.toggle("hidden", !isCollab);
   els.claudeSessionField.classList.toggle("hidden", !(isCollab || isClaudeSolo));
   els.codexSessionField.classList.toggle("hidden", !showCodexControls);
@@ -1270,7 +1274,8 @@ function syncSettingsControls(): void {
   els.agOrchestrateField.classList.toggle("hidden", !isAgTarget);
   els.agCliPermWrap.classList.toggle("hidden", !showAgCliOpts);
   els.pipelineField.classList.toggle("hidden", !showLegacyPipeline);
-  els.swarmRelayField.classList.toggle("hidden", !isCollab);
+  els.swarmRelayField.classList.toggle("hidden", isRollout);
+  els.relayHopsWrap.classList.toggle("hidden", !isCollab);
   els.agModelField.classList.toggle("hidden", !showAgCliOpts);
   els.agEffortField.classList.toggle("hidden", !showAgCliOpts);
   els.agModelDivider.classList.toggle("hidden", !showAgCliOpts);
@@ -1390,12 +1395,32 @@ function updateRouteChip(): void {
       : "输入消息（Ctrl+Enter 发送，@ag / @claude / @codex 可临时点名）...";
   } else if (mode === "claude") {
     const claudeTag = claudeEngine === "cli" ? "Claude (CLI)" : "Claude (App)";
+    const effRaw = claudeEffort || claudeHealth.activeEffort || "";
+    const effTag = effRaw ? ` (${effRaw})` : "";
     const permTag = claudePermMode === "full_access" ? "全权限" : "只读";
-    els.routeSummaryBtn.textContent = `${claudeTag} · ${claudeLbl} · ${permTag}`;
-    els.promptInput.placeholder = "输入发给 Claude 的消息（Ctrl+Enter 发送）...";
+    els.routeSummaryBtn.textContent = `${roomPrefix}${claudeTag} · ${claudeLbl}${effTag} · ${permTag}`;
+    els.promptInput.placeholder = inSplit
+      ? `发送给【${getActiveRoomName()}】的 Claude（Ctrl+Enter 发送）...`
+      : "输入发给 Claude 的消息（Ctrl+Enter 发送）...";
   } else if (mode === "bridge") {
-    els.routeSummaryBtn.textContent = `Codex · ${effectiveCodexModelLabel()}`;
-    els.promptInput.placeholder = "输入发给 Codex 的消息（Ctrl+Enter 发送）...";
+    const effRaw = codexEffort || configDefaults.effort || "";
+    const effTag = effRaw ? ` (${effRaw})` : "";
+    const apprShort =
+      threadPermissions.approvalPolicy === "never"
+        ? "免审批"
+        : threadPermissions.approvalPolicy === "untrusted"
+          ? "严格审批"
+          : "按需审批";
+    const sbShort =
+      threadPermissions.sandbox === "danger-full-access"
+        ? "全权限"
+        : threadPermissions.sandbox === "read-only"
+          ? "只读"
+          : "工作区可写";
+    els.routeSummaryBtn.textContent = `${roomPrefix}Codex · ${effectiveCodexModelLabel()}${effTag} · ${apprShort}/${sbShort}`;
+    els.promptInput.placeholder = inSplit
+      ? `发送给【${getActiveRoomName()}】的 Codex（Ctrl+Enter 发送）...`
+      : "输入发给 Codex 的消息（Ctrl+Enter 发送）...";
   } else {
     els.routeSummaryBtn.textContent = `桌面日志 · ${effectiveCodexModelLabel()}`;
     els.promptInput.placeholder = "输入消息以接入 Codex 会话（Ctrl+Enter 发送）...";
@@ -1405,15 +1430,10 @@ function updateRouteChip(): void {
 }
 
 function updateModeChrome(): void {
-  els.headerTitle.textContent =
-    mode === "collab"
-      ? "多端协同台"
-      : mode === "claude"
-        ? "Claude 会话"
-        : mode === "bridge"
-          ? "Codex 会话"
-          : "桌面日志";
-  els.tabStrip.classList.toggle("hidden", mode !== "collab");
+  if (els.quickViewSelect.value !== mode) {
+    els.quickViewSelect.value = mode;
+  }
+  els.tabStrip.classList.toggle("hidden", mode === "rollout");
   syncSettingsControls();
   renderTabBar();
   syncSplitLayout();
@@ -4472,7 +4492,7 @@ function getOpenRooms(): RoomSummary[] {
 }
 
 function getEffectiveSplitCount(): 1 | 2 | 3 {
-  if (mode !== "collab") return 1;
+  if (mode === "rollout") return 1;
   if (desiredSplitCount === 1) return 1;
   if (paneWidthPx <= 720) return 1;
   if (desiredSplitCount === 3 && paneWidthPx <= 960) return 2;
@@ -4547,7 +4567,7 @@ function getRoomDotState(rid: string): { cls: string; tip: string } {
 }
 
 function renderTabBar(): void {
-  if (mode !== "collab") {
+  if (mode === "rollout") {
     els.tabStrip.classList.add("hidden");
     return;
   }
@@ -4714,7 +4734,19 @@ function renderTabAddPopover(): void {
   const newBtn = document.createElement("button");
   newBtn.type = "button";
   newBtn.className = "tab-add-item primary-item";
-  newBtn.innerHTML = '<span class="tab-add-item-main"><span class="tab-add-item-title">+ 新建空白协同对话</span><span class="tab-add-item-sub">独立 Antigravity + Codex 会话标签</span></span>';
+  const newTabTitle =
+    mode === "bridge"
+      ? "+ 新建空白 Codex 会话标签"
+      : mode === "claude"
+        ? "+ 新建空白 Claude 对话标签"
+        : "+ 新建空白协同对话";
+  const newTabSub =
+    mode === "bridge"
+      ? "独立 Codex 会话标签页"
+      : mode === "claude"
+        ? "独立 Claude 会话标签页"
+        : "独立 Antigravity + Codex 会话标签";
+  newBtn.innerHTML = `<span class="tab-add-item-main"><span class="tab-add-item-title">${newTabTitle}</span><span class="tab-add-item-sub">${newTabSub}</span></span>`;
   newBtn.onclick = () => {
     toggleTabAddPopover(false);
     void quickCreateRoomTab();
@@ -4756,91 +4788,95 @@ function renderTabAddPopover(): void {
     }
   }
 
-  // 3. Pull existing local Antigravity IDE conversation into a tab
-  const openBoundIdeConvs = new Set(
-    getOpenRooms()
-      .map((r) => r.agIdeConversationId || "")
-      .filter(Boolean)
-  );
-  const availIdeConvs = ideConversations
-    .filter((c) => c.conversationId && !openBoundIdeConvs.has(c.conversationId))
-    .slice(0, 8);
-  if (availIdeConvs.length) {
-    const divIde = document.createElement("div");
-    divIde.className = "tab-add-divider";
-    els.tabAddPopover.appendChild(divIde);
+  // 3. Pull existing local Antigravity IDE conversation into a tab (collab mode)
+  if (mode === "collab") {
+    const openBoundIdeConvs = new Set(
+      getOpenRooms()
+        .map((r) => r.agIdeConversationId || "")
+        .filter(Boolean)
+    );
+    const availIdeConvs = ideConversations
+      .filter((c) => c.conversationId && !openBoundIdeConvs.has(c.conversationId))
+      .slice(0, 8);
+    if (availIdeConvs.length) {
+      const divIde = document.createElement("div");
+      divIde.className = "tab-add-divider";
+      els.tabAddPopover.appendChild(divIde);
 
-    const secIde = document.createElement("div");
-    secIde.className = "tab-add-section";
-    secIde.textContent = "从本地 Antigravity IDE 对话拉成标签页";
-    els.tabAddPopover.appendChild(secIde);
+      const secIde = document.createElement("div");
+      secIde.className = "tab-add-section";
+      secIde.textContent = "从本地 Antigravity IDE 对话拉成标签页";
+      els.tabAddPopover.appendChild(secIde);
 
-    for (const ic of availIdeConvs) {
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = "tab-add-item";
-      const main = document.createElement("span");
-      main.className = "tab-add-item-main";
-      const t = document.createElement("span");
-      t.className = "tab-add-item-title";
-      t.textContent = `${ic.running ? "● " : ""}${(ic.title || ic.conversationId.slice(0, 12)).slice(0, 32)}`;
-      const sub = document.createElement("span");
-      sub.className = "tab-add-item-sub";
-      sub.textContent = `IDE 本地对话 · ${ic.conversationId.slice(0, 8)}`;
-      main.appendChild(t);
-      main.appendChild(sub);
-      btn.appendChild(main);
-      btn.onclick = () => {
-        toggleTabAddPopover(false);
-        void openIdeConvAsTab(ic.conversationId);
-      };
-      els.tabAddPopover.appendChild(btn);
+      for (const ic of availIdeConvs) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "tab-add-item";
+        const main = document.createElement("span");
+        main.className = "tab-add-item-main";
+        const t = document.createElement("span");
+        t.className = "tab-add-item-title";
+        t.textContent = `${ic.running ? "● " : ""}${(ic.title || ic.conversationId.slice(0, 12)).slice(0, 32)}`;
+        const sub = document.createElement("span");
+        sub.className = "tab-add-item-sub";
+        sub.textContent = `IDE 本地对话 · ${ic.conversationId.slice(0, 8)}`;
+        main.appendChild(t);
+        main.appendChild(sub);
+        btn.appendChild(main);
+        btn.onclick = () => {
+          toggleTabAddPopover(false);
+          void openIdeConvAsTab(ic.conversationId);
+        };
+        els.tabAddPopover.appendChild(btn);
+      }
     }
   }
 
-  // 4. Pull existing local Codex thread into a tab
-  const openBoundThreads = new Set(
-    getOpenRooms()
-      .map((r) => r.codexThreadId || "")
-      .filter(Boolean)
-  );
-  const availThreads = threads.filter((t) => t.id && !openBoundThreads.has(t.id)).slice(0, 10);
-  const div2 = document.createElement("div");
-  div2.className = "tab-add-divider";
-  els.tabAddPopover.appendChild(div2);
+  // 4. Pull existing local Codex thread into a tab (collab & Codex solo)
+  if (mode === "collab" || mode === "bridge") {
+    const openBoundThreads = new Set(
+      getOpenRooms()
+        .map((r) => r.codexThreadId || "")
+        .filter(Boolean)
+    );
+    const availThreads = threads.filter((t) => t.id && !openBoundThreads.has(t.id)).slice(0, 10);
+    const div2 = document.createElement("div");
+    div2.className = "tab-add-divider";
+    els.tabAddPopover.appendChild(div2);
 
-  const sec2 = document.createElement("div");
-  sec2.className = "tab-add-section";
-  sec2.textContent = "从已有 Codex 会话拉成标签页";
-  els.tabAddPopover.appendChild(sec2);
+    const sec2 = document.createElement("div");
+    sec2.className = "tab-add-section";
+    sec2.textContent = "从已有 Codex 会话拉成标签页";
+    els.tabAddPopover.appendChild(sec2);
 
-  if (!availThreads.length) {
-    const emp = document.createElement("div");
-    emp.className = "tab-add-empty";
-    emp.textContent = "当前所有近期 Codex 会话均已打开";
-    els.tabAddPopover.appendChild(emp);
-  } else {
-    for (const th of availThreads) {
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = "tab-add-item";
-      const main = document.createElement("span");
-      main.className = "tab-add-item-main";
-      const t = document.createElement("span");
-      t.className = "tab-add-item-title";
-      t.textContent = th.name || (th.preview || "").replace(/\s+/g, " ").slice(0, 32) || th.id.slice(0, 12);
-      const sub = document.createElement("span");
-      sub.className = "tab-add-item-sub";
-      const cwdShort = th.cwd ? th.cwd.split(/[\\/]/).filter(Boolean).pop() : "";
-      sub.textContent = [cwdShort, th.id.slice(0, 8)].filter(Boolean).join(" · ");
-      main.appendChild(t);
-      main.appendChild(sub);
-      btn.appendChild(main);
-      btn.onclick = () => {
-        toggleTabAddPopover(false);
-        void openThreadAsTab(th.id);
-      };
-      els.tabAddPopover.appendChild(btn);
+    if (!availThreads.length) {
+      const emp = document.createElement("div");
+      emp.className = "tab-add-empty";
+      emp.textContent = "当前所有近期 Codex 会话均已打开";
+      els.tabAddPopover.appendChild(emp);
+    } else {
+      for (const th of availThreads) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "tab-add-item";
+        const main = document.createElement("span");
+        main.className = "tab-add-item-main";
+        const t = document.createElement("span");
+        t.className = "tab-add-item-title";
+        t.textContent = th.name || (th.preview || "").replace(/\s+/g, " ").slice(0, 32) || th.id.slice(0, 12);
+        const sub = document.createElement("span");
+        sub.className = "tab-add-item-sub";
+        const cwdShort = th.cwd ? th.cwd.split(/[\\/]/).filter(Boolean).pop() : "";
+        sub.textContent = [cwdShort, th.id.slice(0, 8)].filter(Boolean).join(" · ");
+        main.appendChild(t);
+        main.appendChild(sub);
+        btn.appendChild(main);
+        btn.onclick = () => {
+          toggleTabAddPopover(false);
+          void openThreadAsTab(th.id);
+        };
+        els.tabAddPopover.appendChild(btn);
+      }
     }
   }
 }
@@ -5015,6 +5051,17 @@ function getPaneFeedItems(roomId: string): FeedItem[] {
     return activeFeedItems();
   }
   const c = getOrCreatePaneCache(roomId);
+  if (mode === "bridge") {
+    return buildMergedCollabItems(c.bridgeItems, c.bridgeItemIndex, [], c.liveCodexItems, [], [], []);
+  }
+  if (mode === "claude") {
+    const claudeOnly = c.collabItems.filter(
+      (i) =>
+        i.sender === "claude" ||
+        (i.kind === "user" && (i.sender === "panel" || i.title.includes("Claude")))
+    );
+    return buildMergedCollabItems([], new Map(), claudeOnly, [], [], [], c.liveClaudeItems);
+  }
   const paneEngine = String(c.roomMeta?.agEngine || "ide_chat");
   return buildMergedCollabItems(
     c.bridgeItems,
@@ -5868,6 +5915,11 @@ async function pollOnce(): Promise<void> {
       await pollCollabOnce(false);
     } else if (mode === "bridge") {
       await pollBridgeOnce();
+      if (getEffectiveSplitCount() >= 2) {
+        await pollSecondarySplitRooms();
+        renderSplitPanes(false);
+      }
+      renderTabBar();
     } else {
       await pollRolloutOnce();
     }
@@ -6487,6 +6539,12 @@ async function switchViewMode(nextMode: Mode): Promise<void> {
   }
 }
 
+els.quickViewSelect.onchange = () => {
+  const v = els.quickViewSelect.value;
+  if (v === "collab" || v === "bridge" || v === "claude" || v === "rollout") {
+    void switchViewMode(v);
+  }
+};
 els.modeCollabBtn.onclick = () => void switchViewMode("collab");
 els.modeBridgeBtn.onclick = () => void switchViewMode("bridge");
 els.modeClaudeBtn.onclick = () => void switchViewMode("claude");
@@ -7087,6 +7145,9 @@ els.threadSelect.onchange = async () => {
     await loadThreadHistory(tid);
     showTransientHint("已切换并绑定 Codex 会话", 2000);
     return;
+  }
+  if (mode === "bridge") {
+    void saveRoomSettings({ codexThreadId: tid }, true);
   }
   activeTurnId = null;
   turnStartedAtMs = null;

@@ -163,6 +163,48 @@ body[data-theme="light"] ::-webkit-scrollbar-thumb {
   white-space: nowrap;
 }
 
+.brand-view-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.brand-view-select {
+  appearance: none;
+  -webkit-appearance: none;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  padding: 3px 22px 3px 6px;
+  font-family: inherit;
+  font-weight: 600;
+  font-size: 13px;
+  letter-spacing: -0.015em;
+  color: var(--text-1);
+  cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease;
+}
+
+.brand-view-select:hover,
+.brand-view-select:focus-visible {
+  background: var(--surface-2);
+  border-color: var(--border-subtle);
+  outline: none;
+}
+
+.brand-view-select option {
+  background: var(--surface-1);
+  color: var(--text-1);
+  font-weight: 500;
+}
+
+.brand-view-caret {
+  position: absolute;
+  right: 6px;
+  pointer-events: none;
+  color: var(--text-3);
+}
+
 .status-group {
   display: flex;
   align-items: center;

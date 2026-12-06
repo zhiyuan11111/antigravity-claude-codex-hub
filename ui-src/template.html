@@ -18,7 +18,17 @@
               <line x1="12" y1="19" x2="20" y2="19"></line>
             </svg>
           </span>
-          <span id="headerTitle" class="brand-title">多端协同台</span>
+          <div class="brand-view-wrap">
+            <select id="quickViewSelect" class="brand-view-select" title="一键切换工作视图（多端协同 / Codex 单端 / Claude 单端 / 桌面日志）" aria-label="切换工作视图">
+              <option value="collab">多端协同台</option>
+              <option value="bridge">Codex 单端</option>
+              <option value="claude">Claude 单端</option>
+              <option value="rollout">桌面日志</option>
+            </select>
+            <svg class="brand-view-caret" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polyline points="6 9 12 15 18 9"></polyline>
+            </svg>
+          </div>
         </div>
 
         <div class="status-group">
@@ -252,7 +262,7 @@
             <div class="settings-section-title">会话与工作区</div>
 
             <div id="collabChannelField" class="settings-field">
-              <label class="settings-label" for="roomSelect">当前协同频道</label>
+              <label id="collabChannelLabel" class="settings-label" for="roomSelect">当前协同频道</label>
               <div class="thread-row">
                 <div class="select-wrap">
                   <select id="roomSelect" class="thread-select">
@@ -495,24 +505,26 @@
                 </div>
                 <button id="autoMentionAgToggleBtn" class="pill-toggle" type="button">关闭</button>
               </div>
-              <div class="settings-row-inline" style="margin-top: 4px;">
-                <label class="settings-label" for="maxRelayHopsSelect">AI 互相 @ 自动接力上限</label>
-                <span id="relayHopStatus" class="settings-desc">当前 0 / 8 次</span>
+              <div id="relayHopsWrap">
+                <div class="settings-row-inline" style="margin-top: 4px;">
+                  <label class="settings-label" for="maxRelayHopsSelect">AI 互相 @ 自动接力上限</label>
+                  <span id="relayHopStatus" class="settings-desc">当前 0 / 8 次</span>
+                </div>
+                <div class="select-wrap">
+                  <select id="maxRelayHopsSelect" class="thread-select" title="单轮用户指令内 AI 自动互相唤醒的最大跳数，0 为无上限">
+                    <option value="3">最多 3 次</option>
+                    <option value="5">最多 5 次</option>
+                    <option value="8">最多 8 次（推荐）</option>
+                    <option value="15">最多 15 次</option>
+                    <option value="30">最多 30 次</option>
+                    <option value="0">无上限（不自动熔断）</option>
+                  </select>
+                  <svg class="select-caret" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <polyline points="6 9 12 15 18 9"></polyline>
+                  </svg>
+                </div>
+                <div class="settings-desc">空闲 AI 零额度休眠；派单完成或回复写 @ag / @claude / @codex 时宿主自动唤醒，无需轮询。</div>
               </div>
-              <div class="select-wrap">
-                <select id="maxRelayHopsSelect" class="thread-select" title="单轮用户指令内 AI 自动互相唤醒的最大跳数，0 为无上限">
-                  <option value="3">最多 3 次</option>
-                  <option value="5">最多 5 次</option>
-                  <option value="8">最多 8 次（推荐）</option>
-                  <option value="15">最多 15 次</option>
-                  <option value="30">最多 30 次</option>
-                  <option value="0">无上限（不自动熔断）</option>
-                </select>
-                <svg class="select-caret" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                  <polyline points="6 9 12 15 18 9"></polyline>
-                </svg>
-              </div>
-              <div class="settings-desc">空闲 AI 零额度休眠；派单完成或回复写 @ag / @claude / @codex 时宿主自动唤醒，无需轮询。</div>
             </div>
             <div class="settings-field">
               <div class="settings-label">时间显示时区</div>
@@ -633,7 +645,7 @@
           </div>
         </div>
         <div class="settings-foot">
-          <span id="settingsVersionLabel" class="settings-ver">多端协同台 v2.5.1</span>
+          <span id="settingsVersionLabel" class="settings-ver">多端协同台 v2.5.3</span>
           <button id="forceReloadBtn" class="ghost-link-btn" type="button" title="强制重新拉取完整会话、消息与统计数据">↻ 强制重载数据</button>
         </div>
       </section>

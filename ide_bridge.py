@@ -328,7 +328,9 @@ class IdeConversationBridge:
                             "senderName": "Antigravity",
                             "title": "Antigravity (IDE)",
                             "meta": f"IDE #{step_idx}",
-                            "tsMs": ts_ms,
+                            # transcript.jsonl stores second-level ISO timestamps (.000); bump to .999 so
+                            # post-tool replies sort cleanly after same-second hub dispatch messages.
+                            "tsMs": (ts_ms + 999) if (ts_ms > 0 and ts_ms % 1000 == 0) else ts_ms,
                             "text": content,
                             "fromIde": True,
                             "turnUsage": usage,

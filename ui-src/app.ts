@@ -786,30 +786,54 @@ function showTransientHint(text: string, ttlMs = 3000): void {
   }
 }
 
-function setBadge(el: HTMLElement, textEl: HTMLElement, tone: BadgeTone, text: string, title: string): void {
-  el.className = `status-pill ${tone}`;
+function setBadge(
+  el: HTMLElement,
+  textEl: HTMLElement,
+  tone: BadgeTone,
+  text: string,
+  title: string,
+  extraClass = ""
+): void {
+  el.className = `status-pill ${tone}${extraClass ? ` ${extraClass}` : ""}`;
   textEl.textContent = text;
   el.title = title;
 }
 
+function getEffectiveTarget(): "antigravity" | "claude" | "codex" {
+  if (mode === "claude") {
+    return collabTarget === "antigravity" ? "antigravity" : "claude";
+  }
+  if (mode === "bridge") {
+    return collabTarget === "antigravity" ? "antigravity" : "codex";
+  }
+  return collabTarget;
+}
+
 function updateTopBadges(): void {
+  const effTarget = getEffectiveTarget();
   const isClaudeCmdAg =
-    mode === "collab" &&
-    collabTarget === "claude" &&
+    (mode === "collab" || mode === "claude") &&
+    effTarget === "claude" &&
     (collabPipelineMode === "plan_then_ag" || collabPipelineMode === "auto_relay_ag");
-  const isAgExecRole = isClaudeCmdAg;
+  const isCodexCmdAg =
+    mode === "bridge" &&
+    effTarget === "codex" &&
+    (collabPipelineMode === "plan_then_ag" || collabPipelineMode === "auto_relay_ag");
+  const isAgExecRole = isClaudeCmdAg || isCodexCmdAg;
+  const isAgCommander = mode !== "rollout" && effTarget === "antigravity";
   const isClaudeExecRole =
     claudePermMode === "full_access" ||
     activeClaudeTaskKind === "implement" ||
-    (mode === "collab" && collabTarget === "antigravity" && agExecutor === "claude");
+    (effTarget === "antigravity" && (mode === "claude" || agExecutor === "claude"));
+  const canClickSwap = mode !== "rollout";
 
   // Antigravity Commander/Executor badge (shown in collab, Claude solo, and Codex solo)
   const showAgTop = mode !== "rollout";
   els.agTopBadge.classList.toggle("hidden", !showAgTop);
   if (showAgTop) {
     let agTone: BadgeTone = "ready";
-    const agRoleVerb = isAgExecRole ? "执行中" : "指挥中";
-    const agIdleRole = isAgExecRole ? "实施" : "指挥";
+    const agRoleVerb = isAgExecRole ? "执行中" : isAgCommander ? "指挥中" : "运行中";
+    const agIdleRole = isAgExecRole ? "实施" : isAgCommander ? "指挥" : "协同";
     let agShort = `Antigravity · ${agIdleRole}`;
     let agTitle = effectiveAgTooltip();
     if (agEngine === "ide_chat") {
@@ -835,7 +859,11 @@ function updateTopBadges(): void {
       agShort = "Antigravity 未就绪";
       agTitle = "未找到 agy.exe，请检查 Antigravity CLI 安装";
     }
-    setBadge(els.agTopBadge, els.agTopText, agTone, agShort, agTitle);
+    const agExtra = canClickSwap ? (isAgCommander ? "clickable is-commander" : "clickable") : "";
+    if (canClickSwap) {
+      agTitle += isAgCommander ? " · 当前指挥端" : " · 点击切换为 Antigravity 指挥";
+    }
+    setBadge(els.agTopBadge, els.agTopText, agTone, agShort, agTitle, agExtra);
   }
 
   // Claude badge (shown in collab and Claude single-client modes)
@@ -910,7 +938,12 @@ function updateTopBadges(): void {
   }
 
   if (showClaudeTop) {
-    setBadge(els.claudeTopBadge, els.claudeTopText, claudeTone, claudeShort, claudeTitle);
+    const clIsCmd = effTarget === "claude";
+    const clExtra = canClickSwap ? (clIsCmd ? "clickable is-commander" : "clickable") : "";
+    const clTip = canClickSwap
+      ? `${claudeTitle} · ${clIsCmd ? "当前主控/默认发送端" : "点击切换为 Claude 指挥"}`
+      : claudeTitle;
+    setBadge(els.claudeTopBadge, els.claudeTopText, claudeTone, claudeShort, clTip, clExtra);
   }
   els.claudeSessionDot.className = `peer-dot ${claudeTone}`;
   els.claudeSessionInfo.textContent = claudeSessionLabel;
@@ -920,8 +953,10 @@ function updateTopBadges(): void {
   const showCodexTop = mode !== "claude";
   els.codexTopBadge.classList.toggle("hidden", !showCodexTop);
   if (showCodexTop) {
+    const codexIdleRole = isCodexCmdAg ? "指挥" : "实施";
+    const codexRunVerb = isCodexCmdAg ? "指挥中" : "执行中";
     let codexTone: BadgeTone = "ready";
-    let codexShort = "Codex · 实施";
+    let codexShort = `Codex · ${codexIdleRole}`;
     let codexTitle = effectiveCodexTooltip();
 
     if (pendingApprovals.length > 0) {
@@ -930,18 +965,23 @@ function updateTopBadges(): void {
       codexTitle = "Codex 有待审批操作";
     } else if (activeTurnId) {
       codexTone = "running";
-      codexShort = "Codex 执行中";
-      codexTitle = `Codex 正在执行 · ${effectiveCodexTooltip()}`;
+      codexShort = `Codex ${codexRunVerb}`;
+      codexTitle = `Codex 正在${codexRunVerb} · ${effectiveCodexTooltip()}`;
     } else if (!codexHealth.ready || codexBridgeError) {
       codexTone = "offline";
       codexShort = "Codex 未就绪";
       codexTitle = "Codex 桥接未连接或发生异常";
     } else {
       codexTone = "ready";
-      codexShort = "Codex · 实施";
+      codexShort = `Codex · ${codexIdleRole}`;
     }
 
-    setBadge(els.codexTopBadge, els.codexTopText, codexTone, codexShort, codexTitle);
+    const cxIsCmd = effTarget === "codex" && mode !== "rollout";
+    const cxExtra = canClickSwap ? (cxIsCmd ? "clickable is-commander" : "clickable") : "";
+    if (canClickSwap) {
+      codexTitle += cxIsCmd ? " · 当前主控/默认发送端" : " · 点击切换为 Codex 指挥";
+    }
+    setBadge(els.codexTopBadge, els.codexTopText, codexTone, codexShort, codexTitle, cxExtra);
   }
   els.liveBar.classList.toggle("active", Boolean(activeTurnId || isClaudeRunning || agHealth.running));
 }
@@ -1300,13 +1340,18 @@ function syncPermissionSelects(): void {
 function syncSettingsControls(): void {
   const isCollab = mode === "collab";
   const isClaudeSolo = mode === "claude";
+  const isBridgeSolo = mode === "bridge";
   const isRollout = mode === "rollout";
-  const isAgTarget = isCollab && collabTarget === "antigravity";
+  const effTarget = getEffectiveTarget();
+  const isAgTarget = !isRollout && effTarget === "antigravity";
   const isAgCli = agEngine === "agy_cli";
   const isClaudeCli = claudeEngine === "cli";
-  const showAgCliOpts = !isRollout && isAgCli && (!isCollab || isAgTarget);
+  const showAgCliOpts = isAgTarget && isAgCli;
   const showClaudeControls = isClaudeSolo || (isCollab && (collabTarget === "claude" || collabTarget === "antigravity"));
-  const showLegacyPipeline = isCollab && collabTarget === "claude";
+  const showPipelineField =
+    (isCollab && collabTarget === "claude") ||
+    (isClaudeSolo && effTarget === "claude") ||
+    (isBridgeSolo && effTarget === "codex");
   const showCodexControls = !isClaudeSolo;
 
   els.modeCollabBtn.classList.toggle("active", isCollab);
@@ -1346,8 +1391,56 @@ function syncSettingsControls(): void {
   els.claudeModelHint.textContent = isClaudeCli
     ? "CLI 模式下将通过 --model 与 --effort 参数传递给隔离后台 claude.exe 进程。"
     : "切换时通过安全 UIA 自动同步到已打开的 Claude 窗口。";
-  els.targetClaudeBtn.textContent =
-    claudePermMode === "full_access" || agExecutor === "claude" ? "Claude · 执行" : "Claude · 规划";
+  const isClaudeCmdAg =
+    effTarget === "claude" && (collabPipelineMode === "plan_then_ag" || collabPipelineMode === "auto_relay_ag");
+  const isCodexCmdAg =
+    isBridgeSolo && effTarget === "codex" && (collabPipelineMode === "plan_then_ag" || collabPipelineMode === "auto_relay_ag");
+  if (isClaudeSolo) {
+    els.targetAgBtn.textContent = "AG 指挥 → Claude";
+    els.targetClaudeBtn.textContent = isClaudeCmdAg ? "Claude 指挥 → AG" : "直发 Claude";
+  } else if (isBridgeSolo) {
+    els.targetAgBtn.textContent = "AG 指挥 → Codex";
+    els.targetCodexBtn.textContent = isCodexCmdAg ? "Codex 指挥 → AG" : "直发 Codex";
+  } else {
+    els.targetAgBtn.textContent = "AG · 指挥";
+    els.targetClaudeBtn.textContent =
+      claudePermMode === "full_access" || agExecutor === "claude" ? "Claude · 执行" : "Claude · 规划";
+    els.targetCodexBtn.textContent = "Codex · 实施";
+  }
+  els.targetAgBtn.classList.remove("hidden");
+  els.targetClaudeBtn.classList.toggle("hidden", isBridgeSolo);
+  els.targetCodexBtn.classList.toggle("hidden", isClaudeSolo);
+
+  // Sync pipelineSelect options per mode so solo modes only show their 2-end options
+  const pipeOpts = Array.from(els.pipelineSelect.options);
+  for (const opt of pipeOpts) {
+    if (isClaudeSolo) {
+      const keep = opt.value === "plan_then_ag" || opt.value === "auto_relay_ag" || opt.value === "free";
+      opt.hidden = !keep;
+      opt.disabled = !keep;
+      if (opt.value === "plan_then_ag") opt.textContent = "Claude 指挥 → 确认后交 Antigravity 实施";
+      else if (opt.value === "auto_relay_ag") opt.textContent = "Claude 指挥 → 自动交 Antigravity 实施";
+      else if (opt.value === "free") opt.textContent = "自由单发（直发 Claude，不自动转交）";
+    } else if (isBridgeSolo) {
+      const keep = opt.value === "plan_then_ag" || opt.value === "auto_relay_ag" || opt.value === "free";
+      opt.hidden = !keep;
+      opt.disabled = !keep;
+      if (opt.value === "plan_then_ag") opt.textContent = "Codex 指挥 → 确认后交 Antigravity 实施";
+      else if (opt.value === "auto_relay_ag") opt.textContent = "Codex 指挥 → 自动交 Antigravity 实施";
+      else if (opt.value === "free") opt.textContent = "自由单发（直发 Codex，支持实时插话）";
+    } else {
+      opt.hidden = false;
+      opt.disabled = false;
+      if (opt.value === "plan_then_exec") opt.textContent = "Claude 出计划 → 确认后交 Codex 实施";
+      else if (opt.value === "auto_relay") opt.textContent = "Claude 出计划 → 自动交 Codex 实施";
+      else if (opt.value === "plan_then_ag") opt.textContent = "Claude 指挥 → 确认后交 Antigravity 实施";
+      else if (opt.value === "auto_relay_ag") opt.textContent = "Claude 指挥 → 自动交 Antigravity 实施";
+      else if (opt.value === "free") opt.textContent = "自由单发（不自动转交下一步）";
+    }
+  }
+  if ((isClaudeSolo || isBridgeSolo) && (collabPipelineMode === "plan_then_exec" || collabPipelineMode === "auto_relay")) {
+    collabPipelineMode = "auto_relay_ag";
+  }
   if (agExecutor === "claude") {
     const engLabel = isClaudeCli ? "Claude Code CLI (隔离后台)" : "Claude Desktop (App)";
     const permLabel = claudePermMode === "full_access" ? "全权限执行" : "仅只读规划（如需改代码请在上方切换为全权限）";
@@ -1364,13 +1457,13 @@ function syncSettingsControls(): void {
   els.agSessionField.classList.toggle("hidden", isRollout);
   els.claudeSessionField.classList.toggle("hidden", !(isCollab || isClaudeSolo));
   els.codexSessionField.classList.toggle("hidden", !showCodexControls);
-  els.defaultTargetField.classList.toggle("hidden", !isCollab);
-  els.agExecutorField.classList.toggle("hidden", !isAgTarget);
+  els.defaultTargetField.classList.toggle("hidden", isRollout);
+  els.agExecutorField.classList.toggle("hidden", !(isCollab && collabTarget === "antigravity"));
   els.agOrchestrateField.classList.toggle("hidden", !isAgTarget);
   els.agCliPermWrap.classList.toggle("hidden", !showAgCliOpts);
-  els.pipelineField.classList.toggle("hidden", !showLegacyPipeline);
+  els.pipelineField.classList.toggle("hidden", !showPipelineField);
   els.swarmRelayField.classList.toggle("hidden", isRollout);
-  els.relayHopsWrap.classList.toggle("hidden", !isCollab);
+  els.relayHopsWrap.classList.toggle("hidden", isRollout);
   els.agModelField.classList.toggle("hidden", !showAgCliOpts);
   els.agEffortField.classList.toggle("hidden", !showAgCliOpts);
   els.agModelDivider.classList.toggle("hidden", !showAgCliOpts);
@@ -1384,9 +1477,9 @@ function syncSettingsControls(): void {
   els.codexPermField.classList.toggle("hidden", mode === "rollout" || isClaudeSolo);
   els.autoFollowRow.classList.toggle("hidden", mode !== "bridge");
 
-  els.targetAgBtn.classList.toggle("active", collabTarget === "antigravity");
-  els.targetClaudeBtn.classList.toggle("active", collabTarget === "claude");
-  els.targetCodexBtn.classList.toggle("active", collabTarget === "codex");
+  els.targetAgBtn.classList.toggle("active", effTarget === "antigravity");
+  els.targetClaudeBtn.classList.toggle("active", effTarget === "claude");
+  els.targetCodexBtn.classList.toggle("active", effTarget === "codex");
   els.agExecCodexBtn.classList.toggle("active", agExecutor === "codex");
   els.agExecClaudeBtn.classList.toggle("active", agExecutor === "claude");
   els.agExecAutoBtn.classList.toggle("active", agExecutor === "auto");
@@ -1489,24 +1582,40 @@ function updateRouteChip(): void {
       ? `发送给【${getActiveRoomName()}】（Ctrl+Enter 发送，点击任意分屏栏即可切换焦点）...`
       : "输入消息（Ctrl+Enter 发送，@ag / @claude / @codex 可临时点名）...";
   } else if (mode === "claude") {
+    const effTarget = getEffectiveTarget();
     const agModeTag = agEngine === "ide_chat" ? `AG (IDE) · ${agLbl}` : `AG · ${agLbl}`;
     const claudeTag = claudeEngine === "cli" ? "Claude (CLI)" : "Claude (App)";
     const effRaw = claudeEffort || claudeHealth.activeEffort || "";
     const effTag = effRaw ? ` (${effRaw})` : "";
     const permTag = claudePermMode === "full_access" ? "全权限" : "只读";
+    const modeShort = agOrchestrateMode === "confirm_before_dispatch" ? "确认派发" : "全自动";
     if (/^@(?:ag|antigravity)\b/.test(raw)) {
       els.routeSummaryBtn.textContent = `${roomPrefix}本次 → @${agModeTag}`;
       els.routeSummaryBtn.classList.add("override-ag");
+    } else if (/^@claude\b/.test(raw)) {
+      els.routeSummaryBtn.textContent = `${roomPrefix}本次 → @${claudeTag} · ${claudeLbl}${effTag}`;
+      els.routeSummaryBtn.classList.add("override-claude");
+    } else if (effTarget === "antigravity") {
+      const agHead = agEngine === "ide_chat" ? "AG (IDE)" : `AG · ${agLbl}`;
+      els.routeSummaryBtn.textContent = `${roomPrefix}${agHead} → ${claudeTag}·${permTag} · ${modeShort}`;
+    } else if (collabPipelineMode === "auto_relay_ag") {
+      els.routeSummaryBtn.textContent = `${roomPrefix}${claudeTag} · ${claudeLbl}${effTag} → 自动交 AG`;
+    } else if (collabPipelineMode === "plan_then_ag") {
+      els.routeSummaryBtn.textContent = `${roomPrefix}${claudeTag} · ${claudeLbl}${effTag} → 确认交 AG`;
     } else {
       els.routeSummaryBtn.textContent = `${roomPrefix}${claudeTag} · ${claudeLbl}${effTag} · ${permTag}`;
     }
+    const targetName = effTarget === "antigravity" ? "Antigravity" : "Claude";
+    const altMention = effTarget === "antigravity" ? "@claude" : "@ag";
     els.promptInput.placeholder = inSplit
-      ? `发送给【${getActiveRoomName()}】的 Claude（@ag 可点名 Antigravity，Ctrl+Enter 发送）...`
-      : "输入发给 Claude 的消息（@ag 可点名 Antigravity，Ctrl+Enter 发送）...";
+      ? `发送给【${getActiveRoomName()}】的 ${targetName}（${altMention} 可临时点名，Ctrl+Enter 发送）...`
+      : `输入发给 ${targetName} 的消息（${altMention} 可临时点名，Ctrl+Enter 发送）...`;
   } else if (mode === "bridge") {
+    const effTarget = getEffectiveTarget();
     const agModeTag = agEngine === "ide_chat" ? `AG (IDE) · ${agLbl}` : `AG · ${agLbl}`;
     const effRaw = codexEffort || configDefaults.effort || "";
     const effTag = effRaw ? ` (${effRaw})` : "";
+    const modeShort = agOrchestrateMode === "confirm_before_dispatch" ? "确认派发" : "全自动";
     const apprShort =
       threadPermissions.approvalPolicy === "never"
         ? "免审批"
@@ -1522,12 +1631,24 @@ function updateRouteChip(): void {
     if (/^@(?:ag|antigravity)\b/.test(raw)) {
       els.routeSummaryBtn.textContent = `${roomPrefix}本次 → @${agModeTag}`;
       els.routeSummaryBtn.classList.add("override-ag");
+    } else if (/^@codex\b/.test(raw)) {
+      els.routeSummaryBtn.textContent = `${roomPrefix}本次 → @Codex · ${effectiveCodexModelLabel()}${effTag}`;
+      els.routeSummaryBtn.classList.add("override-codex");
+    } else if (effTarget === "antigravity") {
+      const agHead = agEngine === "ide_chat" ? "AG (IDE)" : `AG · ${agLbl}`;
+      els.routeSummaryBtn.textContent = `${roomPrefix}${agHead} → Codex · ${effectiveCodexModelLabel()}${effTag} · ${modeShort}`;
+    } else if (collabPipelineMode === "auto_relay_ag") {
+      els.routeSummaryBtn.textContent = `${roomPrefix}Codex · ${effectiveCodexModelLabel()}${effTag} → 自动交 AG`;
+    } else if (collabPipelineMode === "plan_then_ag") {
+      els.routeSummaryBtn.textContent = `${roomPrefix}Codex · ${effectiveCodexModelLabel()}${effTag} → 确认交 AG`;
     } else {
       els.routeSummaryBtn.textContent = `${roomPrefix}Codex · ${effectiveCodexModelLabel()}${effTag} · ${apprShort}/${sbShort}`;
     }
+    const targetName = effTarget === "antigravity" ? "Antigravity" : "Codex";
+    const altMention = effTarget === "antigravity" ? "@codex" : "@ag";
     els.promptInput.placeholder = inSplit
-      ? `发送给【${getActiveRoomName()}】的 Codex（@ag 可点名 Antigravity，Ctrl+Enter 发送）...`
-      : "输入发给 Codex 的消息（@ag 可点名 Antigravity，Ctrl+Enter 发送）...";
+      ? `发送给【${getActiveRoomName()}】的 ${targetName}（${altMention} 可临时点名，Ctrl+Enter 发送）...`
+      : `输入发给 ${targetName} 的消息（${altMention} 可临时点名，Ctrl+Enter 发送）...`;
   } else {
     els.routeSummaryBtn.textContent = `桌面日志 · ${effectiveCodexModelLabel()}`;
     els.promptInput.placeholder = "输入消息以接入 Codex 会话（Ctrl+Enter 发送）...";
@@ -1567,8 +1688,12 @@ function updateProgressStrip(): void {
     (mode === "claude" && (agHealth.running || isClaudeRunning || hasPendingClaudeTask)) ||
     (mode === "bridge" && (agHealth.running || Boolean(activeTurnId)));
   els.interruptBtn.classList.toggle("hidden", !canInterrupt);
-  const isAgOverride = /^@(?:ag|antigravity)\b/i.test(els.promptInput.value.trimStart());
-  els.sendBtnLabel.textContent = mode === "bridge" && activeTurnId && !isAgOverride ? "插话" : "发送";
+  const rawInput = els.promptInput.value.trimStart();
+  const isAgOverride = /^@(?:ag|antigravity)\b/i.test(rawInput);
+  const isCodexOverride = /^@codex\b/i.test(rawInput);
+  const sendingToCodexInBridge =
+    mode === "bridge" && (isCodexOverride || (getEffectiveTarget() === "codex" && !isAgOverride));
+  els.sendBtnLabel.textContent = sendingToCodexInBridge && activeTurnId ? "插话" : "发送";
 
   if (agHealth.running && agHealth.activeStartedAtMs) {
     const aSecs = Math.max(0, Math.floor((Date.now() - agHealth.activeStartedAtMs) / 1000));
@@ -3476,6 +3601,10 @@ function parseIdeMessages(raw: unknown): FeedItem[] {
     const sender = normalizeSender(item.sender, kind);
     const senderName = String(item.senderName || (kind === "user" ? "我 (IDE)" : "Antigravity"));
     const turnUsage = parseTurnUsage(item.turnUsage);
+    const rawTs = normalizeTsMs(item.tsMs);
+    // IDE transcript.jsonl stores second-precision ISO timestamps (.000); bump assistant replies
+    // to .999 so post-dispatch replies sort cleanly after same-second hub dispatch messages.
+    const adjTs = kind === "assistant" && rawTs > 0 && rawTs % 1000 === 0 ? rawTs + 999 : rawTs;
     out.push({
       key,
       kind,
@@ -3483,7 +3612,7 @@ function parseIdeMessages(raw: unknown): FeedItem[] {
       senderName,
       title: String(item.title || senderName),
       meta: String(item.meta || ""),
-      tsMs: normalizeTsMs(item.tsMs),
+      tsMs: adjTs,
       text: String(item.text || ""),
       running: false,
       turnUsage,
@@ -4092,6 +4221,8 @@ function buildMergedCollabItems(
 ): FeedItem[] {
   const merged: Array<{ item: FeedItem; order: number; ts: number }> = [];
   const seenKeys = new Set<string>();
+  const completedAgTaskIds = new Set<string>();
+  const completedClaudeTaskIds = new Set<string>();
   let ord = 0;
   for (const bi of bridgeList) {
     if (bi.fromHub) continue;
@@ -4108,9 +4239,15 @@ function buildMergedCollabItems(
       continue;
     }
     if (ci.taskId) {
-      seenKeys.add(ci.taskId);
-      if (ci.taskId.startsWith("reason:")) {
-        seenKeys.add(`rsn:${ci.taskId.slice(7)}`);
+      if (ci.sender === "codex") {
+        seenKeys.add(ci.taskId);
+        if (ci.taskId.startsWith("reason:")) {
+          seenKeys.add(`rsn:${ci.taskId.slice(7)}`);
+        }
+      } else if (ci.sender === "antigravity" && ci.kind === "assistant") {
+        completedAgTaskIds.add(ci.taskId);
+      } else if (ci.sender === "claude" && ci.kind === "assistant") {
+        completedClaudeTaskIds.add(ci.taskId);
       }
     }
     merged.push({ item: ci, order: ord++, ts: ci.tsMs });
@@ -4122,11 +4259,11 @@ function buildMergedCollabItems(
     merged.push({ item: li, order: ord++, ts: li.tsMs });
   }
   for (const ai of liveAgList) {
-    if (ai.taskId && seenKeys.has(ai.taskId)) continue;
+    if (ai.taskId && completedAgTaskIds.has(ai.taskId)) continue;
     merged.push({ item: ai, order: ord++, ts: ai.tsMs });
   }
   for (const cli of liveClaudeList) {
-    if (cli.taskId && seenKeys.has(cli.taskId)) continue;
+    if (cli.taskId && completedClaudeTaskIds.has(cli.taskId)) continue;
     merged.push({ item: cli, order: ord++, ts: cli.tsMs });
   }
   merged.sort((a, b) => (a.ts !== b.ts ? a.ts - b.ts : a.order - b.order));
@@ -6667,29 +6804,34 @@ async function handleSend(): Promise<void> {
   if (!rawText) return;
 
   const isAgMention = /^@(?:ag|antigravity)\b/i.test(rawText);
-  if (mode === "collab" || mode === "claude" || (mode === "bridge" && isAgMention)) {
+  const isClaudeMention = /^@claude\b/i.test(rawText);
+  const isCodexMention = /^@codex\b/i.test(rawText);
+  const effTarget = getEffectiveTarget();
+  const routeViaCollabHub =
+    mode === "collab" ||
+    mode === "claude" ||
+    (mode === "bridge" && (isAgMention || (effTarget === "antigravity" && !isCodexMention)));
+
+  if (routeViaCollabHub) {
     els.sendBtn.disabled = true;
     try {
-      let target: "antigravity" | "claude" | "codex" =
-        mode === "claude" ? "claude" : mode === "bridge" ? "antigravity" : collabTarget;
+      let target: "antigravity" | "claude" | "codex" = effTarget;
       let prompt = rawText;
       if (isAgMention) {
         target = "antigravity";
         prompt = rawText.replace(/^@(?:ag|antigravity)\b[:：\s]*/i, "").trim() || rawText;
-      } else if (mode === "collab") {
-        if (/^@claude\b/i.test(rawText)) {
-          target = "claude";
-          prompt = rawText.replace(/^@claude\b[:：\s]*/i, "").trim() || rawText;
-        } else if (/^@codex\b/i.test(rawText)) {
-          target = "codex";
-          prompt = rawText.replace(/^@codex\b[:：\s]*/i, "").trim() || rawText;
-        }
+      } else if (isClaudeMention && (mode === "collab" || mode === "claude")) {
+        target = "claude";
+        prompt = rawText.replace(/^@claude\b[:：\s]*/i, "").trim() || rawText;
+      } else if (isCodexMention && mode === "collab") {
+        target = "codex";
+        prompt = rawText.replace(/^@codex\b[:：\s]*/i, "").trim() || rawText;
       }
       const assignArgs: Record<string, unknown> = {
         target,
         prompt,
         roomId: collabRoomId,
-        pipelineMode: mode === "claude" ? "free" : collabPipelineMode,
+        pipelineMode: collabPipelineMode,
         kind:
           target === "antigravity"
             ? "orchestrate"
@@ -6758,6 +6900,10 @@ async function handleSend(): Promise<void> {
     return;
   }
 
+  const codexText = isCodexMention
+    ? rawText.replace(/^@codex\b[:：\s]*/i, "").trim() || rawText
+    : rawText;
+
   if (!selectedThreadId) {
     showTransientHint("请先在「设置」中选择或新建一个会话", 3500);
     return;
@@ -6771,21 +6917,21 @@ async function handleSend(): Promise<void> {
     }
 
     if (activeTurnId) {
-      pendingLocalUsers.push(rawText);
+      pendingLocalUsers.push(codexText);
       await callTool("codex_steer_turn", {
         threadId: selectedThreadId,
         expectedTurnId: activeTurnId,
-        text: rawText,
+        text: codexText,
         sender: "panel",
       });
-      upsertBridgeItem(`user:${Date.now()}`, "user", "panel", "我", "我", activeTurnId.slice(0, 8), rawText, true, Date.now(), false);
+      upsertBridgeItem(`user:${Date.now()}`, "user", "panel", "我", "我", activeTurnId.slice(0, 8), codexText, true, Date.now(), false);
     } else {
-      pendingLocalUsers.push(rawText);
-      upsertBridgeItem(`user:${Date.now()}`, "user", "panel", "我", "我", selectedThreadId.slice(0, 8), rawText, true, Date.now(), false);
+      pendingLocalUsers.push(codexText);
+      upsertBridgeItem(`user:${Date.now()}`, "user", "panel", "我", "我", selectedThreadId.slice(0, 8), codexText, true, Date.now(), false);
       turnStartedAtMs = Date.now();
       const turnArgs: Record<string, unknown> = {
         threadId: selectedThreadId,
-        text: rawText,
+        text: codexText,
         sender: "panel",
         wait_ms: 0,
       };
@@ -7296,8 +7442,16 @@ els.headerRefreshBtn.onclick = async () => {
 // Settings controls
 async function switchViewMode(nextMode: Mode): Promise<void> {
   mode = nextMode;
+  const patch: Record<string, unknown> = { viewMode: nextMode };
+  if (nextMode === "claude" && collabTarget === "codex") {
+    collabTarget = "claude";
+    patch.defaultTarget = "claude";
+  } else if (nextMode === "bridge" && collabTarget === "claude") {
+    collabTarget = "codex";
+    patch.defaultTarget = "codex";
+  }
   updateModeChrome();
-  void saveRoomSettings({ viewMode: nextMode }, true);
+  void saveRoomSettings(patch, true);
   if (nextMode === "collab" || nextMode === "claude") {
     await pollCollabOnce(false);
     renderFeed(true);
@@ -7687,19 +7841,97 @@ els.newAgSessionBtn.onclick = async () => {
   }
 };
 
-els.targetAgBtn.onclick = () => {
-  collabTarget = "antigravity";
-  void saveRoomSettings({ defaultTarget: "antigravity" });
-};
+function selectCommanderTarget(nextTarget: "antigravity" | "claude" | "codex", fromTopPill = false): void {
+  if (mode === "rollout") return;
+  if (mode === "claude" && nextTarget === "codex") return;
+  if (mode === "bridge" && nextTarget === "claude") return;
 
-els.targetClaudeBtn.onclick = () => {
-  collabTarget = "claude";
-  void saveRoomSettings({ defaultTarget: "claude" });
-};
+  collabTarget = nextTarget;
+  const patch: Record<string, unknown> = { defaultTarget: nextTarget };
+  let hint = "";
 
-els.targetCodexBtn.onclick = () => {
-  collabTarget = "codex";
-  void saveRoomSettings({ defaultTarget: "codex" });
+  if (nextTarget === "antigravity") {
+    if (mode === "claude" && agExecutor !== "claude") {
+      agExecutor = "claude";
+      patch.agExecutor = "claude";
+    } else if (mode === "bridge" && agExecutor !== "codex") {
+      agExecutor = "codex";
+      patch.agExecutor = "codex";
+    }
+    hint =
+      mode === "claude"
+        ? "已切换：Antigravity 指挥 → Claude 执行"
+        : mode === "bridge"
+          ? "已切换：Antigravity 指挥 → Codex 实施"
+          : "已切换默认指挥端：Antigravity";
+  } else if (nextTarget === "claude") {
+    if (mode === "claude") {
+      if (
+        fromTopPill &&
+        collabPipelineMode !== "auto_relay_ag" &&
+        collabPipelineMode !== "plan_then_ag"
+      ) {
+        collabPipelineMode = "auto_relay_ag";
+        patch.pipelineMode = "auto_relay_ag";
+      } else if (collabPipelineMode === "plan_then_exec" || collabPipelineMode === "auto_relay") {
+        collabPipelineMode = "auto_relay_ag";
+        patch.pipelineMode = "auto_relay_ag";
+      }
+      hint =
+        collabPipelineMode === "auto_relay_ag"
+          ? "已切换：Claude 指挥 → 自动交 Antigravity 实施"
+          : collabPipelineMode === "plan_then_ag"
+            ? "已切换：Claude 指挥 → 确认交 Antigravity 实施"
+            : "已切换：直发 Claude（不自动转交）";
+    } else {
+      hint = "已切换默认发送对象：Claude";
+    }
+  } else if (nextTarget === "codex") {
+    if (mode === "bridge") {
+      if (
+        fromTopPill &&
+        collabPipelineMode !== "auto_relay_ag" &&
+        collabPipelineMode !== "plan_then_ag"
+      ) {
+        collabPipelineMode = "auto_relay_ag";
+        patch.pipelineMode = "auto_relay_ag";
+        if (!autoMentionAgOnCodexDone) {
+          autoMentionAgOnCodexDone = true;
+          patch.autoMentionAgOnCodexDone = true;
+        }
+      } else if (collabPipelineMode === "plan_then_exec" || collabPipelineMode === "auto_relay") {
+        collabPipelineMode = "auto_relay_ag";
+        patch.pipelineMode = "auto_relay_ag";
+      }
+      hint =
+        collabPipelineMode === "auto_relay_ag"
+          ? "已切换：Codex 指挥 → 自动交 Antigravity 实施"
+          : collabPipelineMode === "plan_then_ag"
+            ? "已切换：Codex 指挥 → 确认交 Antigravity 实施"
+            : "已切换：直发 Codex（支持实时插话）";
+    } else {
+      hint = "已切换默认发送对象：Codex";
+    }
+  }
+
+  updateModeChrome();
+  void saveRoomSettings(patch, true).then(() => {
+    if (hint) showTransientHint(hint, 2600);
+  });
+}
+
+els.targetAgBtn.onclick = () => selectCommanderTarget("antigravity", false);
+els.targetClaudeBtn.onclick = () => selectCommanderTarget("claude", false);
+els.targetCodexBtn.onclick = () => selectCommanderTarget("codex", false);
+
+els.agTopBadge.onclick = () => {
+  if (mode !== "rollout") selectCommanderTarget("antigravity", true);
+};
+els.claudeTopBadge.onclick = () => {
+  if (mode === "collab" || mode === "claude") selectCommanderTarget("claude", true);
+};
+els.codexTopBadge.onclick = () => {
+  if (mode === "collab" || mode === "bridge") selectCommanderTarget("codex", true);
 };
 
 els.agExecCodexBtn.onclick = () => {
@@ -7767,7 +7999,13 @@ els.agEffortSelect.onchange = () => {
 
 els.pipelineSelect.onchange = () => {
   collabPipelineMode = els.pipelineSelect.value;
-  void saveRoomSettings({ pipelineMode: collabPipelineMode });
+  const patch: Record<string, unknown> = { pipelineMode: collabPipelineMode };
+  if (mode === "bridge" && collabPipelineMode === "auto_relay_ag" && !autoMentionAgOnCodexDone) {
+    autoMentionAgOnCodexDone = true;
+    patch.autoMentionAgOnCodexDone = true;
+  }
+  updateModeChrome();
+  void saveRoomSettings(patch);
 };
 
 els.autoMentionAgToggleBtn.onclick = () => {

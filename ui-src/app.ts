@@ -799,9 +799,10 @@ function updateTopBadges(): void {
     activeClaudeTaskKind === "implement" ||
     (mode === "collab" && collabTarget === "antigravity" && agExecutor === "claude");
 
-  // Antigravity Commander/Executor badge (shown in collab mode)
-  els.agTopBadge.classList.toggle("hidden", mode !== "collab");
-  if (mode === "collab") {
+  // Antigravity Commander/Executor badge (shown in collab, Claude solo, and Codex solo)
+  const showAgTop = mode !== "rollout";
+  els.agTopBadge.classList.toggle("hidden", !showAgTop);
+  if (showAgTop) {
     let agTone: BadgeTone = "ready";
     const agRoleVerb = isAgExecRole ? "执行中" : "指挥中";
     const agIdleRole = isAgExecRole ? "实施" : "指挥";
@@ -1295,10 +1296,11 @@ function syncPermissionSelects(): void {
 function syncSettingsControls(): void {
   const isCollab = mode === "collab";
   const isClaudeSolo = mode === "claude";
+  const isRollout = mode === "rollout";
   const isAgTarget = isCollab && collabTarget === "antigravity";
   const isAgCli = agEngine === "agy_cli";
   const isClaudeCli = claudeEngine === "cli";
-  const showAgCliOpts = isAgTarget && isAgCli;
+  const showAgCliOpts = !isRollout && isAgCli && (!isCollab || isAgTarget);
   const showClaudeControls = isClaudeSolo || (isCollab && (collabTarget === "claude" || collabTarget === "antigravity"));
   const showLegacyPipeline = isCollab && collabTarget === "claude";
   const showCodexControls = !isClaudeSolo;
@@ -1353,10 +1355,9 @@ function syncSettingsControls(): void {
   }
 
   // Context-aware visibility & smart folding by default target & engine
-  const isRollout = mode === "rollout";
   els.collabChannelField.classList.toggle("hidden", isRollout);
   els.collabChannelLabel.textContent = isCollab ? "当前协同频道" : "当前会话标签";
-  els.agSessionField.classList.toggle("hidden", !isCollab);
+  els.agSessionField.classList.toggle("hidden", isRollout);
   els.claudeSessionField.classList.toggle("hidden", !(isCollab || isClaudeSolo));
   els.codexSessionField.classList.toggle("hidden", !showCodexControls);
   els.defaultTargetField.classList.toggle("hidden", !isCollab);
@@ -1484,15 +1485,22 @@ function updateRouteChip(): void {
       ? `发送给【${getActiveRoomName()}】（Ctrl+Enter 发送，点击任意分屏栏即可切换焦点）...`
       : "输入消息（Ctrl+Enter 发送，@ag / @claude / @codex 可临时点名）...";
   } else if (mode === "claude") {
+    const agModeTag = agEngine === "ide_chat" ? `AG (IDE) · ${agLbl}` : `AG · ${agLbl}`;
     const claudeTag = claudeEngine === "cli" ? "Claude (CLI)" : "Claude (App)";
     const effRaw = claudeEffort || claudeHealth.activeEffort || "";
     const effTag = effRaw ? ` (${effRaw})` : "";
     const permTag = claudePermMode === "full_access" ? "全权限" : "只读";
-    els.routeSummaryBtn.textContent = `${roomPrefix}${claudeTag} · ${claudeLbl}${effTag} · ${permTag}`;
+    if (/^@(?:ag|antigravity)\b/.test(raw)) {
+      els.routeSummaryBtn.textContent = `${roomPrefix}本次 → @${agModeTag}`;
+      els.routeSummaryBtn.classList.add("override-ag");
+    } else {
+      els.routeSummaryBtn.textContent = `${roomPrefix}${claudeTag} · ${claudeLbl}${effTag} · ${permTag}`;
+    }
     els.promptInput.placeholder = inSplit
-      ? `发送给【${getActiveRoomName()}】的 Claude（Ctrl+Enter 发送）...`
-      : "输入发给 Claude 的消息（Ctrl+Enter 发送）...";
+      ? `发送给【${getActiveRoomName()}】的 Claude（@ag 可点名 Antigravity，Ctrl+Enter 发送）...`
+      : "输入发给 Claude 的消息（@ag 可点名 Antigravity，Ctrl+Enter 发送）...";
   } else if (mode === "bridge") {
+    const agModeTag = agEngine === "ide_chat" ? `AG (IDE) · ${agLbl}` : `AG · ${agLbl}`;
     const effRaw = codexEffort || configDefaults.effort || "";
     const effTag = effRaw ? ` (${effRaw})` : "";
     const apprShort =
@@ -1507,10 +1515,15 @@ function updateRouteChip(): void {
         : threadPermissions.sandbox === "read-only"
           ? "只读"
           : "工作区可写";
-    els.routeSummaryBtn.textContent = `${roomPrefix}Codex · ${effectiveCodexModelLabel()}${effTag} · ${apprShort}/${sbShort}`;
+    if (/^@(?:ag|antigravity)\b/.test(raw)) {
+      els.routeSummaryBtn.textContent = `${roomPrefix}本次 → @${agModeTag}`;
+      els.routeSummaryBtn.classList.add("override-ag");
+    } else {
+      els.routeSummaryBtn.textContent = `${roomPrefix}Codex · ${effectiveCodexModelLabel()}${effTag} · ${apprShort}/${sbShort}`;
+    }
     els.promptInput.placeholder = inSplit
-      ? `发送给【${getActiveRoomName()}】的 Codex（Ctrl+Enter 发送）...`
-      : "输入发给 Codex 的消息（Ctrl+Enter 发送）...";
+      ? `发送给【${getActiveRoomName()}】的 Codex（@ag 可点名 Antigravity，Ctrl+Enter 发送）...`
+      : "输入发给 Codex 的消息（@ag 可点名 Antigravity，Ctrl+Enter 发送）...";
   } else {
     els.routeSummaryBtn.textContent = `桌面日志 · ${effectiveCodexModelLabel()}`;
     els.promptInput.placeholder = "输入消息以接入 Codex 会话（Ctrl+Enter 发送）...";
@@ -1547,10 +1560,11 @@ function updateProgressStrip(): void {
   const isClaudeRunning = Boolean(hasActiveClaudeTask || claudeHealth.running);
   const canInterrupt =
     (mode === "collab" && (agHealth.running || Boolean(activeTurnId) || isClaudeRunning || hasPendingClaudeTask)) ||
-    (mode === "claude" && (isClaudeRunning || hasPendingClaudeTask)) ||
-    (mode === "bridge" && Boolean(activeTurnId));
+    (mode === "claude" && (agHealth.running || isClaudeRunning || hasPendingClaudeTask)) ||
+    (mode === "bridge" && (agHealth.running || Boolean(activeTurnId)));
   els.interruptBtn.classList.toggle("hidden", !canInterrupt);
-  els.sendBtnLabel.textContent = mode === "bridge" && activeTurnId ? "插话" : "发送";
+  const isAgOverride = /^@(?:ag|antigravity)\b/i.test(els.promptInput.value.trimStart());
+  els.sendBtnLabel.textContent = mode === "bridge" && activeTurnId && !isAgOverride ? "插话" : "发送";
 
   if (agHealth.running && agHealth.activeStartedAtMs) {
     const aSecs = Math.max(0, Math.floor((Date.now() - agHealth.activeStartedAtMs) / 1000));
@@ -3760,7 +3774,7 @@ function applyCollabRoomState(
     } else if (!turnStartedAtMs) {
       turnStartedAtMs = Date.now();
     }
-  } else if (mode === "collab") {
+  } else if (mode === "collab" || mode === "bridge") {
     activeTurnId = null;
     turnStartedAtMs = null;
   }
@@ -4115,6 +4129,38 @@ function buildMergedCollabItems(
   return merged.map((m) => m.item);
 }
 
+function isVisibleInClaudeSolo(item: FeedItem): boolean {
+  if (item.sender === "codex") return false;
+  if (
+    item.kind === "user" &&
+    item.sender === "panel" &&
+    /Codex/i.test(item.title) &&
+    !/Claude|Antigravity/i.test(item.title)
+  ) {
+    return false;
+  }
+  if (item.kind === "relay_notice" && /Codex/i.test(item.title) && !/Claude/i.test(item.title)) {
+    return false;
+  }
+  return true;
+}
+
+function isVisibleInCodexSolo(item: FeedItem): boolean {
+  if (item.sender === "claude") return false;
+  if (
+    item.kind === "user" &&
+    item.sender === "panel" &&
+    /Claude/i.test(item.title) &&
+    !/Codex|Antigravity/i.test(item.title)
+  ) {
+    return false;
+  }
+  if (item.kind === "relay_notice" && /Claude/i.test(item.title) && !/Codex/i.test(item.title)) {
+    return false;
+  }
+  return true;
+}
+
 function activeFeedItems(): FeedItem[] {
   if (mode === "collab") {
     return buildMergedCollabItems(
@@ -4128,14 +4174,30 @@ function activeFeedItems(): FeedItem[] {
     );
   }
   if (mode === "claude") {
-    const claudeOnly = collabItems.filter(
-      (i) =>
-        i.sender === "claude" ||
-        (i.kind === "user" && (i.sender === "panel" || i.title.includes("Claude")))
+    const visibleCollab = collabItems.filter(isVisibleInClaudeSolo);
+    return buildMergedCollabItems(
+      [],
+      new Map(),
+      visibleCollab,
+      [],
+      collabLiveAgItems,
+      agEngine === "ide_chat" ? ideItems : [],
+      collabLiveClaudeItems
     );
-    return buildMergedCollabItems([], new Map(), claudeOnly, [], [], [], collabLiveClaudeItems);
   }
-  return mode === "bridge" ? bridgeItems : rolloutItems;
+  if (mode === "bridge") {
+    const visibleCollab = collabItems.filter(isVisibleInCodexSolo);
+    return buildMergedCollabItems(
+      bridgeItems,
+      bridgeItemIndex,
+      visibleCollab,
+      collabLiveCodexItems,
+      collabLiveAgItems,
+      agEngine === "ide_chat" ? ideItems : [],
+      []
+    );
+  }
+  return rolloutItems;
 }
 
 function computeDigest(items: FeedItem[]): string {
@@ -5360,10 +5422,10 @@ function renderTabAddPopover(): void {
         : "+ 新建空白协同对话";
   const newTabSub =
     mode === "bridge"
-      ? "独立 Codex 会话标签页"
+      ? "独立 Antigravity + Codex 会话标签"
       : mode === "claude"
-        ? "独立 Claude 会话标签页"
-        : "独立 Antigravity + Codex 会话标签";
+        ? "独立 Antigravity + Claude 会话标签"
+        : "独立三端协同会话标签";
   newBtn.innerHTML = `<span class="tab-add-item-main"><span class="tab-add-item-title">${newTabTitle}</span><span class="tab-add-item-sub">${newTabSub}</span></span>`;
   newBtn.onclick = () => {
     toggleTabAddPopover(false);
@@ -5406,8 +5468,8 @@ function renderTabAddPopover(): void {
     }
   }
 
-  // 3. Pull existing local Antigravity IDE conversation into a tab (collab mode)
-  if (mode === "collab") {
+  // 3. Pull existing local Antigravity IDE conversation into a tab (all active room modes)
+  if (mode !== "rollout") {
     const openBoundIdeConvs = new Set(
       getOpenRooms()
         .map((r) => r.agIdeConversationId || "")
@@ -5671,18 +5733,31 @@ function getPaneFeedItems(roomId: string): FeedItem[] {
   const c = getOrCreatePaneCache(roomId);
   const rmSummary = rooms.find((x) => x.id === roomId);
   const paneMode = String(c.roomMeta?.viewMode || rmSummary?.viewMode || mode);
+  const paneEngine = String(c.roomMeta?.agEngine || "ide_chat");
   if (paneMode === "bridge") {
-    return buildMergedCollabItems(c.bridgeItems, c.bridgeItemIndex, [], c.liveCodexItems, [], [], []);
+    const visibleCollab = c.collabItems.filter(isVisibleInCodexSolo);
+    return buildMergedCollabItems(
+      c.bridgeItems,
+      c.bridgeItemIndex,
+      visibleCollab,
+      c.liveCodexItems,
+      c.liveAgItems,
+      paneEngine === "ide_chat" ? c.ideItems : [],
+      []
+    );
   }
   if (paneMode === "claude") {
-    const claudeOnly = c.collabItems.filter(
-      (i) =>
-        i.sender === "claude" ||
-        (i.kind === "user" && (i.sender === "panel" || i.title.includes("Claude")))
+    const visibleCollab = c.collabItems.filter(isVisibleInClaudeSolo);
+    return buildMergedCollabItems(
+      [],
+      new Map(),
+      visibleCollab,
+      [],
+      c.liveAgItems,
+      paneEngine === "ide_chat" ? c.ideItems : [],
+      c.liveClaudeItems
     );
-    return buildMergedCollabItems([], new Map(), claudeOnly, [], [], [], c.liveClaudeItems);
   }
-  const paneEngine = String(c.roomMeta?.agEngine || "ide_chat");
   return buildMergedCollabItems(
     c.bridgeItems,
     c.bridgeItemIndex,
@@ -6304,7 +6379,7 @@ function renderFeed(force = false): void {
 }
 
 function populateThreadSelect(): void {
-  const current = mode === "collab" ? collabCodexThreadId || selectedThreadId : selectedThreadId;
+  const current = mode === "collab" || mode === "bridge" ? collabCodexThreadId || selectedThreadId : selectedThreadId;
   els.threadSelect.innerHTML = "";
   if (!threads.length) {
     const opt = document.createElement("option");
@@ -6515,7 +6590,7 @@ async function syncExternalThreadUpdatesIfNeeded(): Promise<void> {
   if (activeTurnId || mode === "rollout") return;
   idlePollTicks += 1;
   if (idlePollTicks % 6 !== 0) return;
-  const boundTid = mode === "collab" ? collabCodexThreadId || selectedThreadId : selectedThreadId;
+  const boundTid = mode === "collab" || mode === "bridge" ? collabCodexThreadId || selectedThreadId : selectedThreadId;
   if (!boundTid) return;
   try {
     const data = await callTool("codex_thread_list", { limit: 10, sortKey: "updated_at" });
@@ -6538,12 +6613,16 @@ async function pollOnce(): Promise<void> {
     if (mode === "collab" || mode === "claude") {
       await pollCollabOnce(false);
     } else if (mode === "bridge") {
-      await pollBridgeOnce();
-      if (getEffectiveSplitCount() >= 2) {
-        await pollSecondarySplitRooms();
-        renderSplitPanes(false);
+      if (explicitThreadArg && selectedThreadId && selectedThreadId !== collabCodexThreadId) {
+        await pollBridgeOnce();
+        if (getEffectiveSplitCount() >= 2) {
+          await pollSecondarySplitRooms();
+          renderSplitPanes(false);
+        }
+        renderTabBar();
+      } else {
+        await pollCollabOnce(false);
       }
-      renderTabBar();
     } else {
       await pollRolloutOnce();
     }
@@ -6570,22 +6649,25 @@ function autoResizeComposer(): void {
   els.promptInput.style.height = "auto";
   els.promptInput.style.height = `${Math.min(130, Math.max(32, els.promptInput.scrollHeight))}px`;
   updateRouteChip();
+  updateProgressStrip();
 }
 
 async function handleSend(): Promise<void> {
   const rawText = els.promptInput.value.trim();
   if (!rawText) return;
 
-  if (mode === "collab" || mode === "claude") {
+  const isAgMention = /^@(?:ag|antigravity)\b/i.test(rawText);
+  if (mode === "collab" || mode === "claude" || (mode === "bridge" && isAgMention)) {
     els.sendBtn.disabled = true;
     try {
-      let target: "antigravity" | "claude" | "codex" = mode === "claude" ? "claude" : collabTarget;
+      let target: "antigravity" | "claude" | "codex" =
+        mode === "claude" ? "claude" : mode === "bridge" ? "antigravity" : collabTarget;
       let prompt = rawText;
-      if (mode === "collab") {
-        if (/^@(?:ag|antigravity)\b/i.test(rawText)) {
-          target = "antigravity";
-          prompt = rawText.replace(/^@(?:ag|antigravity)\b[:：\s]*/i, "").trim() || rawText;
-        } else if (/^@claude\b/i.test(rawText)) {
+      if (isAgMention) {
+        target = "antigravity";
+        prompt = rawText.replace(/^@(?:ag|antigravity)\b[:：\s]*/i, "").trim() || rawText;
+      } else if (mode === "collab") {
+        if (/^@claude\b/i.test(rawText)) {
           target = "claude";
           prompt = rawText.replace(/^@claude\b[:：\s]*/i, "").trim() || rawText;
         } else if (/^@codex\b/i.test(rawText)) {
@@ -6738,7 +6820,7 @@ async function handleCreateThread(): Promise<void> {
       bridgeItemIndex.clear();
       activeTurnId = null;
       els.newThreadDrawer.classList.remove("open");
-      if (mode === "collab") {
+      if (mode === "collab" || mode === "bridge") {
         await saveRoomSettings({ codexThreadId: thread.id, cwd }, true);
       }
       await refreshThreads();
@@ -7177,13 +7259,12 @@ window.addEventListener("keydown", (ev) => {
 
 els.headerRefreshBtn.onclick = async () => {
   await refreshThreads();
-  if (mode === "collab") {
+  if (mode === "collab" || mode === "bridge") {
     const tid = collabCodexThreadId || selectedThreadId;
     if (tid) await loadThreadHistory(tid);
     await pollCollabOnce(true);
-  } else if (mode === "bridge" && selectedThreadId) {
-    await loadThreadHistory(selectedThreadId);
-    await pollOnce();
+  } else if (mode === "claude") {
+    await pollCollabOnce(true);
   } else {
     await pollOnce();
   }
@@ -7199,12 +7280,13 @@ async function switchViewMode(nextMode: Mode): Promise<void> {
     await pollCollabOnce(false);
     renderFeed(true);
   } else if (nextMode === "bridge") {
-    if (selectedThreadId && !bridgeItems.length) {
-      await loadThreadHistory(selectedThreadId);
+    await pollCollabOnce(false);
+    const tid = collabCodexThreadId || selectedThreadId;
+    if (tid && !bridgeItems.length) {
+      await loadThreadHistory(tid);
     } else {
       renderFeed(true);
     }
-    await pollOnce();
   } else {
     rolloutNextLine = undefined;
     rolloutItems = [];
@@ -7820,7 +7902,7 @@ els.threadSelect.onchange = async () => {
     return;
   }
   if (mode === "bridge") {
-    void saveRoomSettings({ codexThreadId: tid }, true);
+    await saveRoomSettings({ codexThreadId: tid }, true);
   }
   activeTurnId = null;
   turnStartedAtMs = null;
@@ -7870,7 +7952,7 @@ els.promptInput.addEventListener("keydown", (ev) => {
 els.interruptBtn.onclick = async () => {
   let interruptedAny = false;
   try {
-    if (mode === "collab" && agHealth.running) {
+    if (mode !== "rollout" && agHealth.running) {
       const res = await callTool("collab_set_pipeline", {
         action: "interrupt_ag",
         roomId: collabRoomId,

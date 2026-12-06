@@ -974,7 +974,7 @@ class AgyRoomRunner:
                                 "antigravity",
                                 tgt,
                                 reason="explicit_mention",
-                                summary_text=reply_for_mentions[:1400],
+                                summary_text=reply_for_mentions[:12000],
                                 task_id=task_id,
                                 msg_seq=posted_seq,
                                 dedup_key=f"ag_mention:{task_id}:{tgt}",

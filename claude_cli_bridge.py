@@ -414,11 +414,16 @@ class ClaudeCliBridgeManager:
                         task_id=task_id,
                     )
                 woken: set[str] = set()
-                summary = f"Claude Code CLI 已完成任务（`{task_id}`，消息 `#{msg_seq}`）：\n\n{reply_text[:1500]}"
+                clip_reply = (
+                    reply_text
+                    if len(reply_text) <= 12000
+                    else f"{reply_text[:12000]}\n\n…（正文超过 12,000 字已截断，完整内容请调用 `collab_read_room` 查看消息 `#{msg_seq}`）"
+                )
+                summary = f"Claude Code CLI 已完成任务（`{task_id}`，消息 `#{msg_seq}`）：\n\n{clip_reply}"
                 if task_obj.get("handoffStatus") == "dispatched_to_ag":
                     ag_cmd = (
                         f"【Claude (CLI) 指挥派单 → 请 Antigravity 按方案落地实施】（任务 `{task_id}`，消息 `#{msg_seq}`）：\n\n"
-                        f"{reply_text[:1800]}\n\n"
+                        f"{clip_reply}\n\n"
                         "请在当前工作区完成实施与验证；完成后在回复中写 `@claude` 汇报结果供 Claude 复核。"
                     )
                     ev = self._hub.enqueue_wake_event(

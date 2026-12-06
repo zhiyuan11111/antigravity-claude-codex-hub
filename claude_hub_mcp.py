@@ -620,14 +620,19 @@ def dispatch_tool(store: HubStore, name: str, args: dict[str, Any]) -> Any:
         woken_targets: list[str] = []
         plan_seq = int(plan_msg.get("seq") or 0)
         action_label = "已完成实施执行" if (is_claude_exec and str(room.get("claudePermMode") or "") == "full_access") else "已完成方案规划"
+        clip_plan = (
+            plan_md
+            if len(plan_md) <= 12000
+            else f"{plan_md[:12000]}\n\n…（正文超过 12,000 字已截断，完整内容见消息 `#{plan_seq}`）"
+        )
         summary_snippet = (
-            f"Claude {action_label}（任务 `{task_id}`，消息 `#{plan_seq}`）：\n\n{plan_md[:1400]}"
-            + (f"\n\n[交接执行要点]\n{handoff_prompt[:800]}" if handoff_prompt else "")
+            f"Claude {action_label}（任务 `{task_id}`，消息 `#{plan_seq}`）：\n\n{clip_plan}"
+            + (f"\n\n[交接执行要点]\n{handoff_prompt[:4000]}" if handoff_prompt else "")
         )
         if task.get("handoffStatus") == "dispatched_to_ag":
             ag_cmd_summary = (
                 f"【Claude 指挥派单 → 请 Antigravity 按方案落地实施】（任务 `{task_id}`，消息 `#{plan_seq}`）：\n\n"
-                f"{handoff_prompt or plan_md[:1800]}\n\n"
+                f"{handoff_prompt or clip_plan}\n\n"
                 "请在当前工作区完成实施与验证；完成后在回复中写 `@claude` 汇报结果供 Claude 复核。"
             )
             ev = store.enqueue_wake_event(
@@ -709,7 +714,7 @@ def dispatch_tool(store: HubStore, name: str, args: dict[str, Any]) -> Any:
                 "claude",
                 tgt,
                 reason="explicit_mention",
-                summary_text=f"Claude 在消息 `#{msg_seq}` 中 @ 了你：\n\n{text_val[:1400]}",
+                summary_text=f"Claude 在消息 `#{msg_seq}` 中 @ 了你：\n\n{text_val[:12000]}",
                 task_id=synthetic_tid,
                 msg_seq=msg_seq,
                 dedup_key=f"clmsg_mention:{msg_seq}:{tgt}",

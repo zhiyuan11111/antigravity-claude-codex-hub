@@ -918,7 +918,15 @@ class AppServerBridge:
 
             linked_task = self.hub.get_task(linked_task_id) if linked_task_id else None
             sender = str((linked_task or {}).get("sender") or "")
-            summary_body = final_text.strip()[:1600] if final_text else "Codex 已完成本轮执行。"
+            raw_final = final_text.strip() if final_text else ""
+            if raw_final:
+                summary_body = (
+                    raw_final
+                    if len(raw_final) <= 12000
+                    else f"{raw_final[:12000]}\n\n…（正文超过 12,000 字已截断，完整内容请读取 Codex 会话历史）"
+                )
+            else:
+                summary_body = "Codex 已完成本轮执行。"
             if turn_err:
                 err_s = json.dumps(turn_err, ensure_ascii=False) if not isinstance(turn_err, str) else turn_err
                 summary_body = f"Codex 本轮执行发生错误：\n{err_s[:800]}\n\n{summary_body}"

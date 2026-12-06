@@ -1773,6 +1773,13 @@ class HubStore:
     def mark_wake_awaiting_ide_host(self, wake_id: str, prompt_text: str) -> None:
         ts = now_ms()
         with self._connect() as conn:
+            row = conn.execute("SELECT room_id FROM wake_events WHERE id = ?", (wake_id,)).fetchone()
+            if row is not None:
+                # Supersede any older un-delivered IDE wakes in the same room so stale wakes never pile up.
+                conn.execute(
+                    "UPDATE wake_events SET status = 'superseded', updated_at_ms = ? WHERE room_id = ? AND status = 'awaiting_ide_host' AND id != ?",
+                    (ts, row["room_id"], wake_id),
+                )
             conn.execute(
                 "UPDATE wake_events SET status = 'awaiting_ide_host', summary_text = ?, updated_at_ms = ? WHERE id = ?",
                 (prompt_text, ts, wake_id),
@@ -1819,14 +1826,16 @@ class HubStore:
                 for r in rows
             ]
 
-    def ack_ide_wake(self, wake_id: str) -> dict[str, Any]:
+    def ack_ide_wake(self, wake_id: str, new_status: str = "dispatched") -> dict[str, Any]:
         ts = now_ms()
+        st = new_status if new_status in ("dispatched", "superseded", "cancelled") else "dispatched"
         with self._connect() as conn:
-            conn.execute(
-                "UPDATE wake_events SET status = 'dispatched', updated_at_ms = ? WHERE id = ? AND status = 'awaiting_ide_host'",
-                (ts, wake_id),
+            cur = conn.execute(
+                "UPDATE wake_events SET status = ?, updated_at_ms = ? WHERE id = ? AND status = 'awaiting_ide_host'",
+                (st, ts, wake_id),
             )
-        return {"ok": True, "wakeId": wake_id}
+            claimed = bool(cur.rowcount and cur.rowcount > 0)
+        return {"ok": True, "wakeId": wake_id, "claimed": claimed, "status": st}
 
     def cancel_queued_wakes(self, room_id: str = DEFAULT_ROOM_ID) -> int:
         ts = now_ms()

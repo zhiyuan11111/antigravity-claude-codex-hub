@@ -2551,6 +2551,66 @@ def _extract_codex_turn_ids_from_messages(messages: list[dict[str, Any]]) -> lis
     return out
 
 
+def _get_fresh_pending_ide_wakes(bridge: AppServerBridge) -> list[dict[str, Any]]:
+    """Return pending IDE wakes after pruning any already-delivered or superseded wakes."""
+    wakes = bridge.hub.list_pending_ide_wakes()
+    if not wakes:
+        return []
+    fresh: list[dict[str, Any]] = []
+    by_cid_items: dict[str, list[dict[str, Any]]] = {}
+    for w in wakes:
+        cid = str(w.get("ideConversationId") or "").strip()
+        tid = str(w.get("taskId") or "").strip()
+        created_ms = int(w.get("createdAtMs") or 0)
+        stale = False
+        if cid:
+            if cid not in by_cid_items:
+                try:
+                    by_cid_items[cid], _ = bridge.ide.read_transcript_items(cid, limit=18)
+                except Exception:
+                    by_cid_items[cid] = []
+            for it in by_cid_items[cid]:
+                it_ts = int(it.get("tsMs") or 0)
+                it_txt = str(it.get("text") or "")
+                # 1) Already injected into this IDE conversation
+                if tid and it.get("kind") == "user" and tid in it_txt and "[Swarm 自动唤醒通知" in it_txt:
+                    stale = True
+                    break
+                # 2) Antigravity already woke up & replied after this wake was created (e.g. via guardian timer)
+                if created_ms > 0 and it.get("kind") == "assistant" and it_ts > created_ms + 15_000:
+                    stale = True
+                    break
+        if stale:
+            bridge.hub.ack_ide_wake(str(w.get("id") or ""), new_status="superseded")
+            continue
+        fresh.append(w)
+    return fresh
+
+
+def _detect_active_ide_conv_id(
+    bridge: AppServerBridge,
+    ide_convs: list[dict[str, Any]],
+    *,
+    only_if_needed: bool = False,
+) -> str:
+    env_cid = bridge.ide.get_current_env_conv_id()
+    if env_cid:
+        return env_cid
+    if only_if_needed:
+        return ""
+    candidates: list[tuple[str, str]] = [
+        (str(c.get("conversationId") or ""), str(c.get("title") or ""))
+        for c in ide_convs
+        if c.get("conversationId")
+    ]
+    if not candidates:
+        return ""
+    try:
+        return bridge.ide.detect_foreground_conversation_id(candidates, cache_ttl_sec=1.5)
+    except Exception:
+        return ""
+
+
 def _build_collab_room_state(
     bridge: AppServerBridge,
     room_id: str = DEFAULT_ROOM_ID,
@@ -2579,16 +2639,23 @@ def _build_collab_room_state(
         ide_messages, _ = bridge.ide.read_transcript_items(ide_cid, limit=60)
     codex_turn_ids = _extract_codex_turn_ids_from_messages(messages)
     codex_turn_models = bridge.telemetry.get_turns_model_map(codex_tid, codex_turn_ids) if (codex_tid and codex_turn_ids) else {}
+    ide_convs = bridge.ide.list_conversations(limit=25)
+    pending_wakes = _get_fresh_pending_ide_wakes(bridge)
+    env_ide_cid = bridge.ide.get_current_env_conv_id()
+    active_ide_cid = env_ide_cid or _detect_active_ide_conv_id(
+        bridge, ide_convs, only_if_needed=(not pending_wakes)
+    )
     return {
         "room": room,
         "rooms": bridge.hub.list_rooms(),
         "roomStatuses": bridge.get_rooms_live_status(),
         "agSessions": bridge.hub.list_ag_sessions(limit=25),
-        "ideConversations": bridge.ide.list_conversations(limit=25),
-        "hostIdeConvId": bridge.ide.get_current_env_conv_id(),
+        "ideConversations": ide_convs,
+        "hostIdeConvId": env_ide_cid,
+        "activeIdeConvId": active_ide_cid,
         "ideMessages": ide_messages,
         "codexTurnModels": codex_turn_models,
-        "pendingIdeWakes": bridge.hub.list_pending_ide_wakes(),
+        "pendingIdeWakes": pending_wakes,
         "uiPrefs": bridge.hub.get_ui_prefs(),
         "claudeStandingBy": standing_by,
         "health": {
@@ -2806,6 +2873,7 @@ def _build_snapshot(
         "agSessions": collab.get("agSessions") or [],
         "ideConversations": collab.get("ideConversations") or [],
         "hostIdeConvId": collab.get("hostIdeConvId") or "",
+        "activeIdeConvId": collab.get("activeIdeConvId") or auto_matched_cid or "",
         "resolvedRoomId": active_room_id,
         "autoMatchedIdeConvId": auto_matched_cid,
         "uiPrefs": collab.get("uiPrefs") or bridge.hub.get_ui_prefs(),
@@ -3240,6 +3308,11 @@ def dispatch_tool(
     if name == "director_dispatch_task":
         room_id = str(args.get("roomId") or DEFAULT_ROOM_ID)
         room = bridge.hub.get_or_create_room(room_id)
+        # Antigravity is already awake & dispatching a new task -> supersede any stale pending wakes for this room.
+        try:
+            bridge.hub.cancel_queued_wakes(room_id)
+        except Exception:
+            pass
         raw_target = str(args.get("target") or "").strip().lower()
         if not raw_target:
             ag_exec = str(room.get("agExecutor") or "codex")
@@ -3579,7 +3652,7 @@ def dispatch_tool(
             return {
                 "ok": True,
                 "ack": ack_res,
-                "pendingIdeWakes": bridge.hub.list_pending_ide_wakes(),
+                "pendingIdeWakes": _get_fresh_pending_ide_wakes(bridge),
                 "roomStatuses": bridge.get_rooms_live_status(),
             }
 
@@ -3954,11 +4027,17 @@ def dispatch_tool(
                 "claudeEvents": bridge.claude_cli.get_live_state(rid) if str(rm.get("claudeEngine") or "desktop") == "cli" else {"running": False, "liveItems": []},
                 "agHealth": bridge.get_effective_ag_health(rid),
             }
+        ide_convs_split = bridge.ide.list_conversations(limit=25)
+        pending_wakes_split = _get_fresh_pending_ide_wakes(bridge)
+        active_ide_cid_split = _detect_active_ide_conv_id(
+            bridge, ide_convs_split, only_if_needed=(not pending_wakes_split)
+        )
         return {
             "ok": True,
             "rooms": bridge.hub.list_rooms(),
-            "ideConversations": bridge.ide.list_conversations(limit=25),
-            "pendingIdeWakes": bridge.hub.list_pending_ide_wakes(),
+            "ideConversations": ide_convs_split,
+            "activeIdeConvId": active_ide_cid_split,
+            "pendingIdeWakes": pending_wakes_split,
             "roomStatuses": bridge.get_rooms_live_status(),
             "codexEvents": codex_events,
             "panes": panes,

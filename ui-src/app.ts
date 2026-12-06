@@ -631,11 +631,34 @@ let agOrchestrateMode: "auto_orchestrate" | "confirm_before_dispatch" = "auto_or
 let agPermMode: "readonly_commander" | "full_access" = "readonly_commander";
 let ideConversations: IdeConversationSummary[] = [];
 let hostIdeConvId = "";
+let activeIdeConvId = "";
 let verifiedOwnerIdeConvId = "";
 let verifiedOwnerIdeTitle = "";
 let ideItems: FeedItem[] = [];
 let pendingIdeWakes: PendingIdeWake[] = [];
-let deliveredIdeWakeIds = new Set<string>();
+const DELIVERED_WAKES_STORE_KEY = "codex_hub_delivered_wakes_v1";
+let deliveredIdeWakeIds = new Set<string>(
+  (() => {
+    try {
+      const raw = sessionStorage.getItem(DELIVERED_WAKES_STORE_KEY);
+      const arr = raw ? JSON.parse(raw) : [];
+      return Array.isArray(arr) ? arr.filter((x): x is string => typeof x === "string") : [];
+    } catch {
+      return [];
+    }
+  })()
+);
+
+function rememberDeliveredWakeId(wid: string): void {
+  if (!wid) return;
+  deliveredIdeWakeIds.add(wid);
+  try {
+    const trimmed = Array.from(deliveredIdeWakeIds).slice(-80);
+    sessionStorage.setItem(DELIVERED_WAKES_STORE_KEY, JSON.stringify(trimmed));
+  } catch {
+    // ignore storage errors in sandboxed iframes
+  }
+}
 let hostCanSendMessage = false;
 let wakeMode: "auto" | "manual" = "auto";
 let autoMentionAgOnCodexDone = false;
@@ -3977,7 +4000,7 @@ function parseIdeMessages(raw: unknown): FeedItem[] {
 }
 
 function getVerifiedOwnerIdeConvId(): string {
-  return (verifiedOwnerIdeConvId || hostIdeConvId || "").trim();
+  return (verifiedOwnerIdeConvId || hostIdeConvId || activeIdeConvId || "").trim();
 }
 
 function getIdeConvTitle(cid: string): string {
@@ -4029,15 +4052,38 @@ async function verifyOwnerIdeConvAfterDelivery(
   }
 }
 
+function isWakeAlreadyHandledInTranscript(w: PendingIdeWake): boolean {
+  if (!w.id || w.roomId !== collabRoomId || !ideItems.length) return false;
+  const tid = (w.taskId || "").trim();
+  const createdMs = Number(w.createdAtMs || 0);
+  for (const it of ideItems) {
+    if (tid && it.kind === "user" && it.text.includes(tid) && it.text.includes("[Swarm 自动唤醒通知")) {
+      return true;
+    }
+    if (createdMs > 0 && it.kind === "assistant" && it.tsMs > createdMs + 15000) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function isSafeToAutoDeliverIdeWake(w: PendingIdeWake): boolean {
   if (!hostCanSendMessage) return false;
   const targetCid = (w.ideConversationId || "").trim();
   if (!targetCid) return false;
-  // STRICT FAIL-CLOSED: Only auto-deliver when THIS iframe's owning IDE conversation
-  // has been ground-truth verified (via host env or transcript delivery proof) to match targetCid.
-  const ownerCid = getVerifiedOwnerIdeConvId();
-  if (!ownerCid) return false;
-  return ownerCid === targetCid;
+  // Priority 1: Ground-truth locked owner for this iframe
+  if (verifiedOwnerIdeConvId) {
+    return verifiedOwnerIdeConvId === targetCid;
+  }
+  // Priority 2: Explicit host env conv id
+  if (hostIdeConvId) {
+    return hostIdeConvId === targetCid;
+  }
+  // Priority 3: Live foreground Antigravity IDE conversation matches this room's bound targetCid
+  if (activeIdeConvId) {
+    return activeIdeConvId === targetCid;
+  }
+  return false;
 }
 
 async function deliverIdeWakeViaHost(w: PendingIdeWake, manual = false): Promise<void> {
@@ -4046,19 +4092,20 @@ async function deliverIdeWakeViaHost(w: PendingIdeWake, manual = false): Promise
   const ownerCid = getVerifiedOwnerIdeConvId();
   if (ownerCid && targetCid && ownerCid !== targetCid) {
     showTransientHint(
-      `🔒 防串台拦截：本侧栏归属「${getIdeConvTitle(ownerCid)}」，不能发送「${getIdeConvTitle(targetCid)}」的唤醒`,
+      `🔒 防串台拦截：当前左侧对话是「${getIdeConvTitle(ownerCid)}」，切回「${getIdeConvTitle(targetCid)}」后将自动发送`,
       4800
     );
     renderApprovals();
     return;
   }
-  deliveredIdeWakeIds.add(w.id);
+  rememberDeliveredWakeId(w.id);
+  pendingIdeWakes = pendingIdeWakes.filter((item) => item.id !== w.id);
+  renderApprovals();
+  renderTabBar();
+
   const sentAtMs = Date.now();
   try {
-    await app.sendMessage({
-      role: "user",
-      content: [{ type: "text", text: w.prompt }],
-    });
+    // Atomic claim FIRST in SQLite so double-clicks, concurrent polls, or multiple tabs can NEVER double-send.
     const ackRes = await callTool("collab_set_pipeline", {
       action: "ack_ide_wake",
       roomId: w.roomId || collabRoomId,
@@ -4066,12 +4113,20 @@ async function deliverIdeWakeViaHost(w: PendingIdeWake, manual = false): Promise
     });
     if (Array.isArray(ackRes.pendingIdeWakes)) {
       pendingIdeWakes = ackRes.pendingIdeWakes as PendingIdeWake[];
-    } else {
-      pendingIdeWakes = pendingIdeWakes.filter((item) => item.id !== w.id);
     }
     if (ackRes.roomStatuses) {
       applyRoomStatuses(ackRes.roomStatuses);
     }
+    const ackObj = ackRes.ack as Record<string, unknown> | undefined;
+    if (ackObj && ackObj.claimed === false) {
+      renderApprovals();
+      renderTabBar();
+      return;
+    }
+    await app.sendMessage({
+      role: "user",
+      content: [{ type: "text", text: w.prompt }],
+    });
     renderApprovals();
     renderTabBar();
     showTransientHint(
@@ -4082,8 +4137,7 @@ async function deliverIdeWakeViaHost(w: PendingIdeWake, manual = false): Promise
       void verifyOwnerIdeConvAfterDelivery(w.prompt, sentAtMs, targetCid);
     }
   } catch (err) {
-    deliveredIdeWakeIds.delete(w.id);
-    showTransientHint(`IDE 唤醒注入失败: ${String(err)}`, 4000);
+    showTransientHint(`IDE 唤醒注入失败（已防重复发送，可手动复制）: ${String(err)}`, 4500);
     renderApprovals();
   }
 }
@@ -4092,6 +4146,16 @@ function processPendingIdeWakes(): void {
   if (!pendingIdeWakes.length) return;
   for (const w of pendingIdeWakes) {
     if (!w.id || deliveredIdeWakeIds.has(w.id)) continue;
+    if (isWakeAlreadyHandledInTranscript(w)) {
+      rememberDeliveredWakeId(w.id);
+      pendingIdeWakes = pendingIdeWakes.filter((item) => item.id !== w.id);
+      void callTool("collab_set_pipeline", {
+        action: "ack_ide_wake",
+        roomId: w.roomId || collabRoomId,
+        wakeId: w.id,
+      }).catch(() => {});
+      continue;
+    }
     if (isSafeToAutoDeliverIdeWake(w)) {
       void deliverIdeWakeViaHost(w, false);
     }
@@ -4115,6 +4179,11 @@ function applyCollabRoomState(
   if (typeof data.hostIdeConvId === "string" && data.hostIdeConvId) {
     hostIdeConvId = data.hostIdeConvId;
   }
+  if (typeof data.activeIdeConvId === "string" && data.activeIdeConvId) {
+    activeIdeConvId = data.activeIdeConvId;
+  } else if (typeof data.autoMatchedIdeConvId === "string" && data.autoMatchedIdeConvId) {
+    activeIdeConvId = data.autoMatchedIdeConvId;
+  }
   if (Array.isArray(data.ideMessages)) {
     ideItems = parseIdeMessages(data.ideMessages);
   } else if (reset) {
@@ -4125,10 +4194,6 @@ function applyCollabRoomState(
   }
   if (Array.isArray(data.pendingIdeWakes)) {
     pendingIdeWakes = data.pendingIdeWakes as PendingIdeWake[];
-    const activeIds = new Set(pendingIdeWakes.map((w) => w.id));
-    for (const id of Array.from(deliveredIdeWakeIds)) {
-      if (!activeIds.has(id)) deliveredIdeWakeIds.delete(id);
-    }
   }
   const prevMode = mode;
   const room = (data.room && typeof data.room === "object" ? data.room : {}) as Record<string, unknown>;
@@ -6267,6 +6332,9 @@ async function openThreadAsTab(threadId: string, placeInSlot?: number): Promise<
     });
     if (Array.isArray(res.rooms)) rooms = res.rooms as RoomSummary[];
     if (Array.isArray(res.ideConversations)) ideConversations = res.ideConversations as IdeConversationSummary[];
+    if (typeof res.activeIdeConvId === "string" && res.activeIdeConvId) {
+      activeIdeConvId = res.activeIdeConvId;
+    }
     if (Array.isArray(res.pendingIdeWakes)) {
       pendingIdeWakes = res.pendingIdeWakes as PendingIdeWake[];
       processPendingIdeWakes();
@@ -6303,6 +6371,9 @@ async function reopenRoomTab(roomId: string): Promise<void> {
     });
     if (Array.isArray(res.rooms)) rooms = res.rooms as RoomSummary[];
     if (Array.isArray(res.ideConversations)) ideConversations = res.ideConversations as IdeConversationSummary[];
+    if (typeof res.activeIdeConvId === "string" && res.activeIdeConvId) {
+      activeIdeConvId = res.activeIdeConvId;
+    }
     if (Array.isArray(res.pendingIdeWakes)) {
       pendingIdeWakes = res.pendingIdeWakes as PendingIdeWake[];
       processPendingIdeWakes();
@@ -6333,6 +6404,9 @@ async function hideRoomTab(roomId: string): Promise<void> {
     });
     if (Array.isArray(res.rooms)) rooms = res.rooms as RoomSummary[];
     if (Array.isArray(res.ideConversations)) ideConversations = res.ideConversations as IdeConversationSummary[];
+    if (typeof res.activeIdeConvId === "string" && res.activeIdeConvId) {
+      activeIdeConvId = res.activeIdeConvId;
+    }
     if (Array.isArray(res.pendingIdeWakes)) {
       pendingIdeWakes = res.pendingIdeWakes as PendingIdeWake[];
       processPendingIdeWakes();
@@ -6756,6 +6830,9 @@ async function pollSecondarySplitRooms(): Promise<void> {
     });
     if (Array.isArray(res.rooms)) rooms = res.rooms as RoomSummary[];
     if (Array.isArray(res.ideConversations)) ideConversations = res.ideConversations as IdeConversationSummary[];
+    if (typeof res.activeIdeConvId === "string" && res.activeIdeConvId) {
+      activeIdeConvId = res.activeIdeConvId;
+    }
     if (Array.isArray(res.pendingIdeWakes)) {
       pendingIdeWakes = res.pendingIdeWakes as PendingIdeWake[];
       processPendingIdeWakes();
@@ -7589,6 +7666,11 @@ function hydrateFromSnapshot(data: Record<string, unknown>): void {
   }
   if (typeof data.hostIdeConvId === "string" && data.hostIdeConvId) {
     hostIdeConvId = data.hostIdeConvId;
+  }
+  if (typeof data.activeIdeConvId === "string" && data.activeIdeConvId) {
+    activeIdeConvId = data.activeIdeConvId;
+  } else if (typeof data.autoMatchedIdeConvId === "string" && data.autoMatchedIdeConvId) {
+    activeIdeConvId = data.autoMatchedIdeConvId;
   }
   if (data.uiPrefs) {
     applyUiPrefs(data.uiPrefs);

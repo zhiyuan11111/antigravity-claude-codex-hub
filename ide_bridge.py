@@ -25,6 +25,8 @@ from typing import Any
 from urllib import error as urllib_error
 from urllib import request as urllib_request
 
+from hub_store import ide_wake_marker
+
 
 BRAIN_ROOT = Path.home() / ".gemini" / "antigravity" / "brain"
 _USER_REQ_RE = re.compile(r"<USER_REQUEST>\s*([\s\S]*?)\s*</USER_REQUEST>", re.IGNORECASE)
@@ -562,10 +564,14 @@ class IdeConversationBridge:
         text_snippet: str,
         since_ms: int = 0,
         wait_sec: float = 2.8,
+        *,
+        target_ide_cid: str = "",
+        wake_id: str = "",
     ) -> dict[str, Any]:
         """Ground-truth detection: find which IDE conversation actually received a recent `app.sendMessage` text."""
-        needle = " ".join((text_snippet or "").split())[:96].strip()
-        if not needle or not self._brain_root.is_dir():
+        needle = " ".join((text_snippet or "").split())
+        marker = ide_wake_marker(wake_id) if wake_id else ""
+        if (not needle and not marker) or (wake_id and not target_ide_cid) or not self._brain_root.is_dir():
             return {"matched": False, "conversationId": "", "title": ""}
         cutoff_ms = (int(since_ms) - 8000) if since_ms > 0 else (int(time.time() * 1000) - 20000)
         deadline = time.monotonic() + max(0.0, min(float(wait_sec), 5.0))
@@ -575,6 +581,8 @@ class IdeConversationBridge:
             try:
                 for entry in self._brain_root.iterdir():
                     if not entry.is_dir() or not _UUID_RE.match(entry.name):
+                        continue
+                    if target_ide_cid and entry.name != target_ide_cid:
                         continue
                     tp = entry / ".system_generated" / "logs" / "transcript.jsonl"
                     if not tp.is_file():
@@ -604,16 +612,19 @@ class IdeConversationBridge:
                             obj = json.loads(line)
                         except json.JSONDecodeError:
                             continue
-                        if obj.get("type") != "USER_INPUT":
+                        if not isinstance(obj, dict) or obj.get("type") != "USER_INPUT":
                             continue
                         ts_ms = _parse_iso_ms(obj.get("created_at"))
-                        if ts_ms > 0 and ts_ms < cutoff_ms:
+                        if not marker and (ts_ms <= 0 or ts_ms < cutoff_ms):
+                            continue
+                        if marker and ts_ms > 0 and ts_ms < cutoff_ms:
                             continue
                         clean = _extract_clean_user_text(str(obj.get("content") or ""))
-                        norm_clean = " ".join(clean.split())
-                        if not norm_clean:
-                            continue
-                        if needle in norm_clean or (len(needle) >= 24 and norm_clean.startswith(needle[:24])):
+                        matched = (
+                            clean.split("\n", 1)[0].strip() == marker
+                            if marker else " ".join(clean.split()) == needle
+                        )
+                        if matched:
                             convs = self.list_conversations(limit=30)
                             found = next((c for c in convs if c["conversationId"] == cid), None)
                             title = (found.get("title") if found else "") or self._guess_disk_title(cid, tp)

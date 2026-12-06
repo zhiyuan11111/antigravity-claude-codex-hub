@@ -163,16 +163,24 @@ def _run_local_command(command: str, cwd_str: str, timeout_sec: int = 120) -> di
         }
 
 
-def _require_claude_full_access(store: HubStore, room_id: str) -> tuple[bool, dict[str, Any]]:
-    room = store.get_or_create_room(room_id)
-    if str(room.get("claudePermMode") or "readonly_plan") != "full_access":
-        return False, {
-            "ok": False,
-            "error": (
-                "当前频道的 Claude 权限为「仅只读规划」(readonly_plan)，已禁止写文件与执行命令。"
-                "请告知用户在多端协同台「设置 → Claude 权限」切换为「全权限执行」后重试。"
-            ),
-        }
+def _claude_commands_antigravity(room: dict[str, Any]) -> bool:
+    return room.get("defaultTarget") == "claude" and room.get("pipelineMode") in ("plan_then_ag", "auto_relay_ag")
+
+
+def _require_claude_full_access(
+    store: HubStore, task_id: str, requested_room_id: str,
+) -> tuple[bool, dict[str, Any]]:
+    claim_token = str(_TASK_METRICS.get(task_id, {}).get("claim_token") or "")
+    task = store.get_claimed_claude_task(task_id, claim_token, "desktop") if task_id else None
+    if task is None or (requested_room_id and requested_room_id != task["roomId"]):
+        return False, {"ok": False, "error": "请传入当前 Desktop 会话已领取的活动 Claude 任务 ID。"}
+    room = store.get_room(task["roomId"])
+    if (
+        room is None or room.get("claudeEngine") != "desktop"
+        or room.get("claudePermMode") != "full_access" or task.get("kind") != "implement"
+        or _claude_commands_antigravity(room)
+    ):
+        return False, {"ok": False, "error": "写文件和执行命令仅开放给已获全权限的 Claude 实施任务。"}
     return True, room
 
 
@@ -194,36 +202,26 @@ def _hydrate_task_payload(store: HubStore, task: dict[str, Any]) -> dict[str, An
     for rm in recent_msgs:
         input_tokens += estimate_text_tokens(str(rm.get("text") or ""))
     _TASK_METRICS[task["id"]] = {
+        "claim_token": task["claimToken"],
         "started_ms": now_ms(),
         "input_tokens": input_tokens,
         "output_tokens": 0,
     }
     _LAST_ACTIVE_TASK_ID = task["id"]
-    is_full_exec = str(room.get("claudePermMode") or "readonly_plan") == "full_access"
-    pipeline_mode = str(room.get("pipelineMode") or "plan_then_exec")
-    is_claude_commands_ag = (
-        str(task.get("sender") or "") != "antigravity_director"
-        and pipeline_mode in ("plan_then_ag", "auto_relay_ag")
-    )
-    is_implement = str(task.get("kind") or "") == "implement" or str(room.get("agExecutor") or "") == "claude"
+    is_full_exec = room.get("claudePermMode") == "full_access" and task.get("kind") == "implement"
+    is_claude_commands_ag = _claude_commands_antigravity(room)
     if is_claude_commands_ag:
         instr = (
             "你当前处于「Claude 指挥 Antigravity 实施」流程：你担任架构师与总指挥，负责分析代码并制定精确实施计划与验收标准。"
-            "分析过程中可调用 claude_report_progress 汇报进展，完成后务必调用 claude_submit_plan(taskId=..., planMarkdown=完整方案, handoffPrompt=给 Antigravity 的明确实施指令)，"
+            "分析过程中可调用 claude_report_progress 汇报进展，完成后务必调用 claude_submit_plan(taskId=..., planMarkdown=完整方案, handoffPromptForCodex=给 Antigravity 的明确实施指令)，"
             "宿主将自动（或经作者确认后）唤醒 Antigravity 执行你的指令并在完成后向你汇报。"
-        )
-    elif is_full_exec and is_implement:
-        instr = (
-            "你已领取 Antigravity 派发的**全权限落地执行任务**。你拥有 claude_read_workspace_file / claude_list_workspace_dir / "
-            "claude_write_file / claude_edit_file / claude_run_command 全套读写与命令执行权限（不限目录）。"
-            "请直接修改代码、运行命令验证，在关键节点调用 claude_report_progress 汇报，全部完成后务必调用 "
-            "claude_submit_plan(taskId=..., planMarkdown=完整实施与验收汇报, requestCodexHandoff=false) 提交结果，宿主将自动 @Antigravity 验收。"
         )
     elif is_full_exec:
         instr = (
-            "你已领取新协同任务（当前已开启全权限执行模式）。你可以调用 claude_read_workspace_file / claude_list_workspace_dir / "
-            "claude_write_file / claude_edit_file / claude_run_command 完成分析或代码落地，过程调用 claude_report_progress 汇报，"
-            "完成后务必调用 claude_submit_plan 提交完整 Markdown 汇报（如已由你直接实施完成，请设 requestCodexHandoff=false）。"
+            "你已领取 Antigravity 派发的**全权限落地执行任务**。你拥有 claude_read_workspace_file / claude_list_workspace_dir / "
+            "claude_write_file / claude_edit_file / claude_run_command 全套读写与命令执行权限（传入当前 taskId）。"
+            "请直接修改代码、运行命令验证，在关键节点调用 claude_report_progress 汇报，全部完成后务必调用 "
+            "claude_submit_plan(taskId=..., planMarkdown=完整实施与验收汇报, requestCodexHandoff=false) 提交结果，宿主将自动 @Antigravity 验收。"
         )
     else:
         instr = (
@@ -233,7 +231,7 @@ def _hydrate_task_payload(store: HubStore, task: dict[str, Any]) -> dict[str, An
     return {
         "status": "task",
         "room": room,
-        "task": task,
+        "task": {key: value for key, value in task.items() if key != "claimToken"},
         "contextFiles": file_contexts,
         "recentMessages": recent_msgs,
         "instructions": instr,
@@ -297,10 +295,10 @@ TOOLS: list[dict[str, Any]] = [
             "properties": {
                 "path": {"type": "string", "description": "Absolute path to write."},
                 "content": {"type": "string", "description": "Full UTF-8 file content."},
-                "taskId": {"type": "string", "default": ""},
-                "roomId": {"type": "string", "default": DEFAULT_ROOM_ID},
+                "taskId": {"type": "string", "minLength": 1},
+                "roomId": {"type": "string"},
             },
-            "required": ["path", "content"],
+            "required": ["taskId", "path", "content"],
         },
     },
     {
@@ -313,10 +311,10 @@ TOOLS: list[dict[str, Any]] = [
                 "oldText": {"type": "string", "description": "Exact existing text to replace."},
                 "newText": {"type": "string", "description": "Replacement text."},
                 "replaceAll": {"type": "boolean", "default": False},
-                "taskId": {"type": "string", "default": ""},
-                "roomId": {"type": "string", "default": DEFAULT_ROOM_ID},
+                "taskId": {"type": "string", "minLength": 1},
+                "roomId": {"type": "string"},
             },
-            "required": ["path", "oldText", "newText"],
+            "required": ["taskId", "path", "oldText", "newText"],
         },
     },
     {
@@ -328,10 +326,10 @@ TOOLS: list[dict[str, Any]] = [
                 "command": {"type": "string", "description": "Command string to run."},
                 "cwd": {"type": "string", "default": "", "description": "Optional working directory (defaults to room cwd)."},
                 "timeoutSec": {"type": "integer", "minimum": 5, "maximum": 600, "default": 120},
-                "taskId": {"type": "string", "default": ""},
-                "roomId": {"type": "string", "default": DEFAULT_ROOM_ID},
+                "taskId": {"type": "string", "minLength": 1},
+                "roomId": {"type": "string"},
             },
-            "required": ["command"],
+            "required": ["taskId", "command"],
         },
     },
     {
@@ -450,12 +448,11 @@ def dispatch_tool(store: HubStore, name: str, args: dict[str, Any]) -> Any:
         return _list_workspace_dir(str(args["path"]))
 
     if name == "claude_write_file":
-        task_id = str(args.get("taskId") or _LAST_ACTIVE_TASK_ID or "")
-        task = store.get_task(task_id) if task_id else None
-        room_id = task["roomId"] if task else str(args.get("roomId") or DEFAULT_ROOM_ID)
-        allowed, room_or_err = _require_claude_full_access(store, room_id)
+        task_id = str(args.get("taskId") or "").strip()
+        allowed, room_or_err = _require_claude_full_access(store, task_id, str(args.get("roomId") or ""))
         if not allowed:
             return room_or_err
+        room_id = room_or_err["id"]
         path_val = str(args["path"])
         content_val = str(args["content"])
         res = _write_local_file(path_val, content_val)
@@ -474,12 +471,11 @@ def dispatch_tool(store: HubStore, name: str, args: dict[str, Any]) -> Any:
         return res
 
     if name == "claude_edit_file":
-        task_id = str(args.get("taskId") or _LAST_ACTIVE_TASK_ID or "")
-        task = store.get_task(task_id) if task_id else None
-        room_id = task["roomId"] if task else str(args.get("roomId") or DEFAULT_ROOM_ID)
-        allowed, room_or_err = _require_claude_full_access(store, room_id)
+        task_id = str(args.get("taskId") or "").strip()
+        allowed, room_or_err = _require_claude_full_access(store, task_id, str(args.get("roomId") or ""))
         if not allowed:
             return room_or_err
+        room_id = room_or_err["id"]
         path_val = str(args["path"])
         old_val = str(args["oldText"])
         new_val = str(args["newText"])
@@ -499,12 +495,11 @@ def dispatch_tool(store: HubStore, name: str, args: dict[str, Any]) -> Any:
         return res
 
     if name == "claude_run_command":
-        task_id = str(args.get("taskId") or _LAST_ACTIVE_TASK_ID or "")
-        task = store.get_task(task_id) if task_id else None
-        room_id = task["roomId"] if task else str(args.get("roomId") or DEFAULT_ROOM_ID)
-        allowed, room_or_err = _require_claude_full_access(store, room_id)
+        task_id = str(args.get("taskId") or "").strip()
+        allowed, room_or_err = _require_claude_full_access(store, task_id, str(args.get("roomId") or ""))
         if not allowed:
             return room_or_err
+        room_id = room_or_err["id"]
         cmd_val = str(args["command"]).strip()
         cwd_val = str(args.get("cwd") or room_or_err.get("cwd") or "")
         res = _run_local_command(cmd_val, cwd_val, timeout_sec=int(args.get("timeoutSec", 120)))
@@ -547,8 +542,11 @@ def dispatch_tool(store: HubStore, name: str, args: dict[str, Any]) -> Any:
         plan_md = str(args["planMarkdown"])
         handoff_prompt = str(args.get("handoffPromptForCodex") or "")
         req_handoff = bool(args.get("requestCodexHandoff", True))
-        existing_task = store.get_task(task_id)
-        existing_room = store.get_or_create_room(existing_task["roomId"]) if existing_task else None
+        claim_token = str(_TASK_METRICS.get(task_id, {}).get("claim_token") or "")
+        existing_task = store.get_claimed_claude_task(task_id, claim_token, "desktop")
+        if existing_task is None:
+            return {"ok": False, "error": "任务未被当前 Desktop 会话领取，或已结束。"}
+        existing_room = store.get_room(existing_task["roomId"])
         is_claude_exec = bool(
             existing_task
             and (
@@ -558,9 +556,8 @@ def dispatch_tool(store: HubStore, name: str, args: dict[str, Any]) -> Any:
             )
         )
         is_claude_commands_ag = bool(
-            existing_room
-            and str(existing_room.get("pipelineMode") or "") in ("plan_then_ag", "auto_relay_ag")
-            and (not existing_task or existing_task.get("sender") != "antigravity_director")
+            existing_room and _claude_commands_antigravity(existing_room)
+            and existing_task.get("sender") != "antigravity_director"
         )
         if is_claude_exec and not is_claude_commands_ag:
             # Director-dispatched or Claude-executed tasks always return to Antigravity for review.
@@ -570,8 +567,11 @@ def dispatch_tool(store: HubStore, name: str, args: dict[str, Any]) -> Any:
             plan_markdown=plan_md,
             handoff_prompt=handoff_prompt,
             request_codex_handoff=req_handoff,
+            claim_token=claim_token,
         )
         _TASK_METRICS.pop(task_id, None)
+        if not task["completionApplied"]:
+            return {"ok": False, "error": "任务已取消或不再由当前 Desktop 会话持有。", "task": task}
         room = store.get_or_create_room(task["roomId"])
         # Claude Desktop does not expose real API token counts over MCP; never pollute
         # the exact token_ledger with rough character estimates. Exact Claude tokens

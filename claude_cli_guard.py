@@ -9,6 +9,8 @@ files — and enforces fail-closed preflight verification before launching `clau
 from __future__ import annotations
 
 from datetime import datetime
+import http.client
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -389,6 +391,34 @@ def _parse_oauth_usage_payload(data: dict[str, Any], sub_type: str = "") -> dict
     return out
 
 
+class ClaudeOAuthIsolationError(RuntimeError):
+    """The isolated quota request could not use the verified gateway."""
+
+
+def _fetch_isolated_oauth_usage(proxy: str, headers: dict[str, str], timeout: float) -> tuple[int, bytes]:
+    try:
+        parsed = urlparse(proxy if "://" in proxy else f"http://{proxy}")
+        host = parsed.hostname or ""
+        if host == "localhost":
+            host = "127.0.0.1"
+        if (
+            parsed.scheme != "http" or not ipaddress.ip_address(host).is_loopback
+            or not parsed.port or parsed.username is not None or parsed.password is not None
+            or parsed.path not in ("", "/") or parsed.query or parsed.fragment
+        ):
+            raise ValueError("expected an unauthenticated loopback HTTP CONNECT gateway")
+        conn = http.client.HTTPSConnection(host, parsed.port, timeout=timeout)
+        try:
+            conn.set_tunnel("api.anthropic.com", 443)
+            conn.request("GET", "/api/oauth/usage", headers=headers)
+            with conn.getresponse() as reply:
+                return reply.status, reply.read() if 200 <= reply.status < 300 else b""
+        finally:
+            conn.close()
+    except (OSError, ValueError, http.client.HTTPException) as exc:
+        raise ClaudeOAuthIsolationError("Claude OAuth quota request could not use the isolated gateway") from exc
+
+
 def fetch_claude_oauth_quota(
     force_refresh: bool = False,
     min_interval_sec: float = 180.0,
@@ -399,7 +429,7 @@ def fetch_claude_oauth_quota(
     Safety guarantees:
     - Fail-Closed: if `~/.claude-network-guard` (or `CLAUDE_GUARD_PROXY`) is configured,
       refuses any network call unless `check_cli_network_guard()["ready"]` is True, and
-      pins urllib exclusively to `guard["proxy"]` (zero direct IP fallback).
+      connects through an explicit CONNECT tunnel with no system proxy exceptions.
     - Gentle cadence: 180s default cache TTL, 15s minimum cooldown on manual refresh,
       and automatic 600s backoff on HTTP 429/401/403.
     """
@@ -422,32 +452,35 @@ def fetch_claude_oauth_quota(
 
     try:
         guard = check_cli_network_guard(wait_sec=0.0)
-        if not guard.get("ready"):
-            return None
+        isolated = bool(guard.get("isolated"))
         proxy = str(guard.get("proxy") or "").strip()
-        if guard.get("isolated") and not proxy:
+        if isolated and (not guard.get("ready") or not proxy):
+            raise ClaudeOAuthIsolationError("The isolated Claude OAuth gateway is not ready")
+        if not guard.get("ready"):
             return None
 
         tok, sub_type = _read_claude_oauth_credentials()
         if not tok:
             return None
 
-        handlers: list[Any] = []
-        if proxy:
-            handlers.append(urllib_request.ProxyHandler({"http": proxy, "https": proxy}))
-        opener = urllib_request.build_opener(*handlers)
-        req = urllib_request.Request(
-            "https://api.anthropic.com/api/oauth/usage",
-            method="GET",
-            headers={
-                "Authorization": f"Bearer {tok}",
-                "anthropic-beta": "oauth-2025-04-20",
-                "Accept": "application/json",
-                "User-Agent": _detect_claude_code_ua(),
-            },
-        )
-        with opener.open(req, timeout=timeout) as resp:
-            raw = resp.read().decode("utf-8", errors="replace")
+        headers = {
+            "Authorization": f"Bearer {tok}",
+            "anthropic-beta": "oauth-2025-04-20",
+            "Accept": "application/json",
+            "User-Agent": _detect_claude_code_ua(),
+        }
+        if isolated:
+            status, body = _fetch_isolated_oauth_usage(proxy, headers, timeout)
+            if status in (401, 403, 429):
+                with _CLAUDE_OAUTH_LOCK:
+                    _CLAUDE_OAUTH_BACKOFF_UNTIL_MONO = time.monotonic() + 600.0
+            if not 200 <= status < 300:
+                return None
+            raw = body.decode("utf-8", errors="replace")
+        else:
+            req = urllib_request.Request("https://api.anthropic.com/api/oauth/usage", headers=headers, method="GET")
+            with urllib_request.build_opener().open(req, timeout=timeout) as resp:
+                raw = resp.read().decode("utf-8", errors="replace")
         parsed_json = json.loads(raw)
         quota = _parse_oauth_usage_payload(parsed_json, sub_type=sub_type)
         if quota:
@@ -456,6 +489,8 @@ def fetch_claude_oauth_quota(
                 _CLAUDE_OAUTH_LAST_OK_MONO = time.monotonic()
                 _CLAUDE_OAUTH_BACKOFF_UNTIL_MONO = 0.0
         return quota
+    except ClaudeOAuthIsolationError:
+        raise
     except urllib_error.HTTPError as exc:
         if exc.code in (401, 403, 429):
             with _CLAUDE_OAUTH_LOCK:

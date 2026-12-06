@@ -135,18 +135,31 @@ def _format_tool_step(name: str, inp: dict[str, Any]) -> tuple[str, str]:
     return (f"工具: {n}", json.dumps(inp, ensure_ascii=False)[:600])
 
 
+class _CliRun:
+    def __init__(self, task_id: str, claim_token: str, run_gen: int) -> None:
+        self.task_id = task_id
+        self.claim_token = claim_token
+        self.run_gen = run_gen
+        self.cancelled = threading.Event()
+        self.started_at_ms = now_ms()
+        self.proc: subprocess.Popen[str] | None = None
+        self.live_items: list[dict[str, Any]] = []
+        self.live_index: dict[str, int] = {}
+        self.live_usage: dict[str, Any] = {
+            "provider": "claude", "turnId": task_id, "totalTokens": 0,
+            "tokPerSec": 0.0, "startedAtMs": self.started_at_ms, "running": True,
+        }
+
+
 class _RoomCliState:
     def __init__(self, room_id: str) -> None:
         self.room_id = room_id
         self.lock = threading.RLock()
-        self.running = False
-        self.active_task_id: str | None = None
-        self.started_at_ms: int | None = None
-        self.proc: subprocess.Popen[str] | None = None
-        self.interrupted = False
-        self.live_items: list[dict[str, Any]] = []
-        self.live_index: dict[str, int] = {}
-        self.live_usage: dict[str, Any] | None = None
+        self.run_gen = 0
+        self.run: _CliRun | None = None
+
+    def owns(self, run: _CliRun) -> bool:
+        return self.run is run and self.run_gen == run.run_gen and not run.cancelled.is_set()
 
 
 class ClaudeCliBridgeManager:
@@ -171,10 +184,12 @@ class ClaudeCliBridgeManager:
         guard = check_cli_network_guard(wait_sec=0.0)
         st = self._state(room_id)
         with st.lock:
-            running = st.running
-            active_tid = st.active_task_id
-            started_ms = st.started_at_ms
-            pid = st.proc.pid if (st.proc is not None and st.proc.poll() is None) else 0
+            run = st.run
+            running = run is not None
+            active_tid = run.task_id if run else None
+            started_ms = run.started_at_ms if run else None
+            proc = run.proc if run else None
+            pid = proc.pid if proc is not None and proc.poll() is None else 0
         net_ok = bool(guard.get("ready"))
         ready = bool(binary) and net_ok
         if not binary:
@@ -208,55 +223,60 @@ class ClaudeCliBridgeManager:
     def get_live_state(self, room_id: str = DEFAULT_ROOM_ID) -> dict[str, Any]:
         st = self._state(room_id)
         with st.lock:
+            run = st.run
             return {
-                "running": st.running,
-                "activeTaskId": st.active_task_id,
-                "activeStartedAtMs": st.started_at_ms,
-                "liveItems": [dict(x) for x in st.live_items],
-                "liveTurnUsage": dict(st.live_usage) if st.live_usage else None,
+                "running": run is not None,
+                "activeTaskId": run.task_id if run else None,
+                "activeStartedAtMs": run.started_at_ms if run else None,
+                "liveItems": [dict(x) for x in run.live_items] if run else [],
+                "liveTurnUsage": dict(run.live_usage) if run else None,
             }
 
     def reset_room_session(self, room_id: str = DEFAULT_ROOM_ID) -> dict[str, Any]:
-        self.interrupt(room_id)
-        updated = self._hub.update_room(room_id, claudeCliSessionId="")
+        st = self._state(room_id)
+        with st.lock:
+            run = self._cancel_run(st)
+            updated = self._hub.update_room(room_id, claudeCliSessionId="")
+        self._terminate_run(run)
         return {"ok": True, "room": updated}
 
-    def interrupt(self, room_id: str = DEFAULT_ROOM_ID) -> dict[str, Any]:
-        st = self._state(room_id)
-        proc_to_kill: subprocess.Popen[str] | None = None
-        tid_cancelled: str | None = None
-        with st.lock:
-            st.interrupted = True
-            proc_to_kill = st.proc
-            tid_cancelled = st.active_task_id
-            st.running = False
-            st.active_task_id = None
-            st.started_at_ms = None
-            st.live_items = []
-            st.live_index = {}
-            st.live_usage = None
-        if proc_to_kill is not None and proc_to_kill.poll() is None:
+    def _cancel_run(self, st: _RoomCliState) -> _CliRun | None:
+        run = st.run
+        if run is None:
+            return None
+        self._hub.fail_claude_task(
+            st.room_id, run.task_id, "用户中断了 Claude Code CLI 执行。",
+            claim_token=run.claim_token, status="cancelled",
+        )
+        run.cancelled.set()
+        st.run = None
+        return run
+
+    @staticmethod
+    def _terminate_run(run: _CliRun | None) -> None:
+        proc = run.proc if run else None
+        if proc is not None and proc.poll() is None:
             try:
-                proc_to_kill.terminate()
-                proc_to_kill.wait(timeout=3)
+                proc.terminate()
+                proc.wait(timeout=3)
             except Exception:
                 try:
-                    proc_to_kill.kill()
+                    proc.kill()
                 except Exception:
                     pass
-        if tid_cancelled:
-            self._hub.fail_task(tid_cancelled, "用户中断了 Claude Code CLI 执行。", status="cancelled")
+
+    def interrupt(self, room_id: str = DEFAULT_ROOM_ID, *, cancel_pending: bool = False) -> dict[str, Any]:
+        st = self._state(room_id)
+        with st.lock:
+            count = self._hub.cancel_pending_claude_tasks(room_id, include_running=False) if cancel_pending else 0
+            run = self._cancel_run(st)
+        self._terminate_run(run)
+        if run is not None:
             self._hub.add_message(
-                room_id,
-                "claude",
-                "Claude",
-                "error",
-                "已中断 Claude CLI",
-                "用户请求中断当前 Claude Code CLI 任务。",
-                meta=tid_cancelled,
-                task_id=tid_cancelled,
+                room_id, "claude", "Claude", "error", "已中断 Claude CLI",
+                "用户请求中断当前 Claude Code CLI 任务。", meta=run.task_id, task_id=run.task_id,
             )
-        return {"ok": True, "interrupted": bool(proc_to_kill or tid_cancelled)}
+        return {"ok": True, "interrupted": run is not None, "cancelledPending": count}
 
     def close_all(self) -> None:
         with self._lock:
@@ -268,57 +288,52 @@ class ClaudeCliBridgeManager:
                 pass
 
     def send_prompt(
-        self,
-        *,
-        room_id: str,
-        prompt: str,
-        task_id: str,
-        kind: str = "implement",
+        self, *, room_id: str, prompt: str, task_id: str, kind: str = "implement",
     ) -> dict[str, Any]:
         binary = resolve_claude_cli_binary()
         if not binary:
-            msg = "未检测到 claude.exe，请先安装原生 Claude Code CLI 或在设置中切回「Claude Desktop (App)」。"
-            self._hub.fail_task(task_id, msg)
-            self._hub.add_message(room_id, "claude", "Claude", "error", "Claude CLI 未安装", msg, meta=task_id, task_id=task_id)
-            return {"ok": False, "error": msg}
-
+            msg = "未检测到 claude.exe，请先安装原生 Claude Code CLI 或切回 Claude Desktop。"
+            return self._reject_task(room_id, task_id, msg)
         guard = check_cli_network_guard(wait_sec=4.5)
-        if guard.get("isolated") and not guard.get("ready"):
-            msg = f"Fail-Closed 隔离拦截：{guard.get('reason') or '安全网关 127.0.0.1:27894 未放行'}（已拒绝直连启动 claude.exe）。"
-            self._hub.fail_task(task_id, msg)
-            self._hub.add_message(room_id, "claude", "Claude", "error", "Claude CLI 隔离拦截", msg, meta=task_id, task_id=task_id)
-            return {"ok": False, "error": msg, "guard": guard}
+        if not guard.get("ready"):
+            msg = f"Fail-Closed 隔离拦截：{guard.get('reason') or '安全网关未放行'}"
+            return {**self._reject_task(room_id, task_id, msg), "guard": guard}
 
         st = self._state(room_id)
         with st.lock:
-            if st.running:
-                return {"ok": False, "error": "当前频道的 Claude Code CLI 正在执行中，请等待完成或先点击中断。"}
-            st.running = True
-            st.interrupted = False
-            st.active_task_id = task_id
-            st.started_at_ms = now_ms()
-            st.live_items = []
-            st.live_index = {}
-            st.live_usage = {"provider": "claude", "turnId": task_id, "totalTokens": 0, "tokPerSec": 0.0, "startedAtMs": st.started_at_ms, "running": True}
-
-        self._hub.mark_task_in_progress(task_id)
-        threading.Thread(
-            target=self._run_worker,
-            args=(room_id, binary, prompt, task_id, kind),
-            daemon=True,
-            name=f"claude-cli-{room_id}",
-        ).start()
+            claimed = self._hub.claim_cli_task(room_id, task_id) if st.run is None else None
+            if claimed is None:
+                return self._reject_task(room_id, task_id, "Claude CLI 频道正忙，或该任务已被领取、取消或更换引擎。")
+            st.run_gen += 1
+            run = _CliRun(task_id, claimed["claimToken"], st.run_gen)
+            st.run = run
+            try:
+                threading.Thread(
+                    target=self._run_worker, args=(st, run, binary, prompt, str(claimed["kind"] or kind)),
+                    daemon=True, name=f"claude-cli-{room_id}",
+                ).start()
+            except Exception as exc:
+                st.run = None
+                self._hub.fail_claude_task(room_id, task_id, str(exc), claim_token=run.claim_token)
+                raise
         return {"ok": True, "started": True, "taskId": task_id, "guard": guard}
 
-    def _upsert_live(self, st: _RoomCliState, item: dict[str, Any], append_text: bool = False) -> None:
+    def _reject_task(self, room_id: str, task_id: str, reason: str) -> dict[str, Any]:
+        if self._hub.fail_claude_task(room_id, task_id, reason):
+            self._hub.add_message(room_id, "claude", "Claude", "error", "Claude CLI 未启动", reason, meta=task_id, task_id=task_id)
+        return {"ok": False, "error": reason}
+
+    def _upsert_live(self, st: _RoomCliState, run: _CliRun, item: dict[str, Any], append_text: bool = False) -> None:
         key = str(item["key"])
         with st.lock:
-            idx = st.live_index.get(key)
+            if not st.owns(run):
+                return
+            idx = run.live_index.get(key)
             if idx is None:
-                st.live_index[key] = len(st.live_items)
-                st.live_items.append(item)
+                run.live_index[key] = len(run.live_items)
+                run.live_items.append(item)
             else:
-                prev = st.live_items[idx]
+                prev = run.live_items[idx]
                 if append_text:
                     prev["text"] = str(prev.get("text") or "") + str(item.get("text") or "")
                 else:
@@ -327,49 +342,50 @@ class ClaudeCliBridgeManager:
                     if k in item:
                         prev[k] = item[k]
 
-    def _run_worker(self, room_id: str, binary: str, prompt: str, task_id: str, kind: str) -> None:
-        st = self._state(room_id)
-        room = self._hub.get_or_create_room(room_id)
-        session_id = str(room.get("claudeCliSessionId") or "").strip()
-        perm_mode = str(room.get("claudePermMode") or "readonly_plan")
-        is_claude_commander_ag = (
-            room.get("defaultTarget") == "claude"
-            and str(room.get("pipelineMode") or "") in ("plan_then_ag", "auto_relay_ag")
-        )
-        effective_perm_mode = "readonly_plan" if (is_claude_commander_ag or kind in ("plan", "review")) else perm_mode
-        effective_prompt = prompt
-        if is_claude_commander_ag:
-            effective_prompt = (
-                "【角色锁定：当前频道为「Claude 指挥 → Antigravity 实施」模式。"
-                "你是只读指挥/规划端，严禁直接修改代码或运行长耗时渲染施工；"
-                "请只做核查并输出清晰可执行的实施计划与验收口径，完成后系统会自动交由 Antigravity 动手实施。】\n\n"
-                + prompt
-            )
-        model_arg = _map_claude_cli_model(str(room.get("claudeModel") or ""))
-        effort_arg = _map_claude_cli_effort(str(room.get("claudeEffort") or ""))
-        cwd = str(room.get("cwd") or DEFAULT_CWD)
-        if not Path(cwd).is_dir():
-            cwd = DEFAULT_CWD
-
+    def _run_worker(
+        self, st: _RoomCliState, run: _CliRun, binary: str, prompt: str, kind: str,
+    ) -> None:
+        room_id, task_id = st.room_id, run.task_id
         try:
-            ok, final_text, err_text, new_sid, usage_info = self._exec_once(
-                st, room_id, binary, effective_prompt, task_id, session_id, effective_perm_mode, model_arg, effort_arg, cwd
+            room = self._hub.get_or_create_room(room_id)
+            session_id = str(room.get("claudeCliSessionId") or "").strip()
+            perm_mode = str(room.get("claudePermMode") or "readonly_plan")
+            is_claude_commander_ag = (
+                room.get("defaultTarget") == "claude"
+                and str(room.get("pipelineMode") or "") in ("plan_then_ag", "auto_relay_ag")
             )
-            # Auto-recover once if a stale --resume session ID failed
-            if not ok and session_id and not st.interrupted and any(
+            effective_perm_mode = perm_mode if not is_claude_commander_ag and kind == "implement" else "readonly_plan"
+            effective_prompt = prompt
+            if is_claude_commander_ag:
+                effective_prompt = (
+                    "【角色锁定：当前频道为「Claude 指挥 → Antigravity 实施」模式。"
+                    "你是只读指挥/规划端，严禁直接修改代码或运行长耗时渲染施工；"
+                    "请只做核查并输出清晰可执行的实施计划与验收口径，完成后系统会自动交由 Antigravity 动手实施。】\n\n"
+                    + prompt
+                )
+            model_arg = _map_claude_cli_model(str(room.get("claudeModel") or ""))
+            effort_arg = _map_claude_cli_effort(str(room.get("claudeEffort") or ""))
+            cwd = str(room.get("cwd") or DEFAULT_CWD)
+            if not Path(cwd).is_dir():
+                cwd = DEFAULT_CWD
+            ok, final_text, err_text, new_sid, usage_info = self._exec_once(
+                st, run, binary, effective_prompt, session_id, effective_perm_mode, model_arg, effort_arg, cwd,
+            )
+            if not ok and session_id and any(
                 k in (err_text or "").lower() for k in ("no conversation found", "session", "not found", "resume")
             ):
-                _log(f"Stale Claude CLI session {session_id[:8]} in {room_id}; retrying fresh session.")
-                self._hub.update_room(room_id, claudeCliSessionId="")
+                with st.lock:
+                    if not st.owns(run):
+                        return
+                    _log(f"Stale Claude CLI session {session_id[:8]} in {room_id}; retrying fresh session.")
+                    self._hub.update_room(room_id, claudeCliSessionId="")
                 ok, final_text, err_text, new_sid, usage_info = self._exec_once(
-                    st, room_id, binary, effective_prompt, task_id, "", effective_perm_mode, model_arg, effort_arg, cwd
+                    st, run, binary, effective_prompt, "", effective_perm_mode, model_arg, effort_arg, cwd,
                 )
-
-            if new_sid and new_sid != session_id:
-                self._hub.update_room(room_id, claudeCliSessionId=new_sid)
+                session_id = ""
 
             # Always record consumed tokens & refresh OAuth quota even when interrupted or rate-limited
-            dur_ms = int(usage_info.get("durationMs") or max(500, now_ms() - int(st.started_at_ms or now_ms())))
+            dur_ms = int(usage_info.get("durationMs") or max(500, now_ms() - run.started_at_ms))
             inp_tok = int(usage_info.get("inputTokens") or 0)
             cached_tok = int(usage_info.get("cachedInputTokens") or 0)
             out_tok = int(usage_info.get("outputTokens") or 0)
@@ -387,144 +403,145 @@ class ClaudeCliBridgeManager:
                 )
             refresh_claude_oauth_quota_async(self._hub, min_interval_sec=45.0)
 
-            if st.interrupted:
-                return
-
-            if ok:
-                reply_text = (final_text or "").strip() or "Claude Code CLI 已完成本轮执行。"
-                pipeline_mode = str(room.get("pipelineMode") or "")
-                want_ag_relay = (
-                    room.get("defaultTarget") == "claude"
-                    and pipeline_mode in ("plan_then_ag", "auto_relay_ag")
-                )
-                task_obj = self._hub.complete_claude_task(
-                    task_id,
-                    plan_markdown=reply_text,
-                    handoff_prompt=reply_text if want_ag_relay else "",
-                    request_codex_handoff=want_ag_relay,
-                )
-                msg = self._hub.add_message(
-                    room_id,
-                    "claude",
-                    "Claude",
-                    "assistant",
-                    "Claude (CLI) 指挥方案 → Antigravity"
-                    if want_ag_relay
-                    else "Claude (CLI) 执行汇报"
-                    if perm_mode == "full_access"
-                    else "Claude (CLI) 方案",
-                    reply_text,
-                    meta=task_id,
-                    task_id=task_id,
-                )
-                msg_seq = int(msg.get("seq") or 0)
-                if task_obj.get("handoffStatus") == "awaiting_approval_ag":
+            with st.lock:
+                if not st.owns(run):
+                    return
+                if new_sid and new_sid != session_id:
+                    self._hub.update_room(room_id, claudeCliSessionId=new_sid)
+                if ok:
+                    reply_text = (final_text or "").strip() or "Claude Code CLI 已完成本轮执行。"
+                    pipeline_mode = str(room.get("pipelineMode") or "")
+                    want_ag_relay = (
+                        room.get("defaultTarget") == "claude"
+                        and pipeline_mode in ("plan_then_ag", "auto_relay_ag")
+                    )
+                    task_obj = self._hub.complete_claude_task(
+                        task_id,
+                        plan_markdown=reply_text,
+                        handoff_prompt=reply_text if want_ag_relay else "",
+                        request_codex_handoff=want_ag_relay,
+                        claim_token=run.claim_token,
+                    )
+                    if not task_obj["completionApplied"]:
+                        return
+                    msg = self._hub.add_message(
+                        room_id,
+                        "claude",
+                        "Claude",
+                        "assistant",
+                        "Claude (CLI) 指挥方案 → Antigravity"
+                        if want_ag_relay
+                        else "Claude (CLI) 执行汇报"
+                        if effective_perm_mode == "full_access"
+                        else "Claude (CLI) 方案",
+                        reply_text,
+                        meta=task_id,
+                        task_id=task_id,
+                    )
+                    msg_seq = int(msg.get("seq") or 0)
+                    if task_obj.get("handoffStatus") == "awaiting_approval_ag":
+                        self._hub.add_message(
+                            room_id,
+                            "claude",
+                            "Claude",
+                            "approval_gate",
+                            "计划已就绪 · 等待确认交给 Antigravity 实施",
+                            "确认后将把 Claude Code CLI 的上述方案自动唤醒 Antigravity 实施。",
+                            meta=f"ag_handoff:{task_id}",
+                            task_id=task_id,
+                        )
+                    woken: set[str] = set()
+                    clip_reply = (
+                        reply_text
+                        if len(reply_text) <= 12000
+                        else f"{reply_text[:12000]}\n\n…（正文超过 12,000 字已截断，完整内容请调用 `collab_read_room` 查看消息 `#{msg_seq}`）"
+                    )
+                    summary = f"Claude Code CLI 已完成任务（`{task_id}`，消息 `#{msg_seq}`）：\n\n{clip_reply}"
+                    if task_obj.get("handoffStatus") == "dispatched_to_ag":
+                        ag_cmd = (
+                            f"【Claude (CLI) 指挥派单 → 请 Antigravity 按方案落地实施】（任务 `{task_id}`，消息 `#{msg_seq}`）：\n\n"
+                            f"{clip_reply}\n\n"
+                            "请在当前工作区完成实施与验证；完成后在回复中写 `@claude` 汇报结果供 Claude 复核。"
+                        )
+                        ev = self._hub.enqueue_wake_event(
+                            room_id,
+                            "claude",
+                            "antigravity",
+                            reason="claude_command_ag",
+                            summary_text=ag_cmd,
+                            task_id=task_id,
+                            msg_seq=msg_seq,
+                            dedup_key=f"clcli_cmd_ag:{task_id}",
+                        )
+                        if ev:
+                            woken.add("antigravity")
+                    elif task_obj.get("sender") == "antigravity_director" or (
+                        room.get("defaultTarget") == "antigravity" and (room.get("agExecutor") == "claude" or kind == "implement")
+                    ):
+                        ev = self._hub.enqueue_wake_event(
+                            room_id,
+                            "claude",
+                            "antigravity",
+                            reason="task_completed",
+                            summary_text=summary,
+                            task_id=task_id,
+                            msg_seq=msg_seq,
+                            dedup_key=f"clcli_done:{task_id}",
+                        )
+                        if ev:
+                            woken.add("antigravity")
+                    for tgt in extract_mentions(reply_text, exclude_sender="claude"):
+                        if tgt in woken:
+                            continue
+                        self._hub.enqueue_wake_event(
+                            room_id,
+                            "claude",
+                            tgt,
+                            reason="explicit_mention",
+                            summary_text=summary,
+                            task_id=task_id,
+                            msg_seq=msg_seq,
+                            dedup_key=f"clcli_mention:{task_id}:{tgt}",
+                        )
+                else:
+                    clean_err = (err_text or "Claude Code CLI 执行失败").strip()
+                    if "login" in clean_err.lower() or "auth" in clean_err.lower() or "api key" in clean_err.lower():
+                        clean_err += "\n\n提示：请先运行插件目录下的 `claude_cli_login.ps1` 在 127.0.0.1:27894 隔离环境中完成 Claude 订阅登录。"
+                    if not self._hub.fail_claude_task(room_id, task_id, clean_err, claim_token=run.claim_token):
+                        return
                     self._hub.add_message(
                         room_id,
                         "claude",
                         "Claude",
-                        "approval_gate",
-                        "计划已就绪 · 等待确认交给 Antigravity 实施",
-                        "确认后将把 Claude Code CLI 的上述方案自动唤醒 Antigravity 实施。",
-                        meta=f"ag_handoff:{task_id}",
+                        "error",
+                        "Claude (CLI) 执行失败",
+                        clean_err[:2000],
+                        meta=task_id,
                         task_id=task_id,
                     )
-                woken: set[str] = set()
-                clip_reply = (
-                    reply_text
-                    if len(reply_text) <= 12000
-                    else f"{reply_text[:12000]}\n\n…（正文超过 12,000 字已截断，完整内容请调用 `collab_read_room` 查看消息 `#{msg_seq}`）"
-                )
-                summary = f"Claude Code CLI 已完成任务（`{task_id}`，消息 `#{msg_seq}`）：\n\n{clip_reply}"
-                if task_obj.get("handoffStatus") == "dispatched_to_ag":
-                    ag_cmd = (
-                        f"【Claude (CLI) 指挥派单 → 请 Antigravity 按方案落地实施】（任务 `{task_id}`，消息 `#{msg_seq}`）：\n\n"
-                        f"{clip_reply}\n\n"
-                        "请在当前工作区完成实施与验证；完成后在回复中写 `@claude` 汇报结果供 Claude 复核。"
-                    )
-                    ev = self._hub.enqueue_wake_event(
-                        room_id,
-                        "claude",
-                        "antigravity",
-                        reason="claude_command_ag",
-                        summary_text=ag_cmd,
-                        task_id=task_id,
-                        msg_seq=msg_seq,
-                        dedup_key=f"clcli_cmd_ag:{task_id}",
-                    )
-                    if ev:
-                        woken.add("antigravity")
-                elif task_obj.get("sender") == "antigravity_director" or (
-                    room.get("defaultTarget") == "antigravity" and (room.get("agExecutor") == "claude" or kind == "implement")
-                ):
-                    ev = self._hub.enqueue_wake_event(
-                        room_id,
-                        "claude",
-                        "antigravity",
-                        reason="task_completed",
-                        summary_text=summary,
-                        task_id=task_id,
-                        msg_seq=msg_seq,
-                        dedup_key=f"clcli_done:{task_id}",
-                    )
-                    if ev:
-                        woken.add("antigravity")
-                for tgt in extract_mentions(reply_text, exclude_sender="claude"):
-                    if tgt in woken:
-                        continue
-                    self._hub.enqueue_wake_event(
-                        room_id,
-                        "claude",
-                        tgt,
-                        reason="explicit_mention",
-                        summary_text=summary,
-                        task_id=task_id,
-                        msg_seq=msg_seq,
-                        dedup_key=f"clcli_mention:{task_id}:{tgt}",
-                    )
-            else:
-                clean_err = (err_text or "Claude Code CLI 执行失败").strip()
-                if "login" in clean_err.lower() or "auth" in clean_err.lower() or "api key" in clean_err.lower():
-                    clean_err += "\n\n提示：请先运行插件目录下的 `claude_cli_login.ps1` 在 127.0.0.1:27894 隔离环境中完成 Claude 订阅登录。"
-                self._hub.fail_task(task_id, clean_err)
-                self._hub.add_message(
-                    room_id,
-                    "claude",
-                    "Claude",
-                    "error",
-                    "Claude (CLI) 执行失败",
-                    clean_err[:2000],
-                    meta=task_id,
-                    task_id=task_id,
-                )
         except Exception as exc:
             _log(f"Claude CLI worker crashed in {room_id}: {exc}")
-            if not st.interrupted:
-                self._hub.fail_task(task_id, str(exc))
-                self._hub.add_message(room_id, "claude", "Claude", "error", "Claude (CLI) 异常", str(exc), meta=task_id, task_id=task_id)
+            with st.lock:
+                if st.owns(run) and self._hub.fail_claude_task(room_id, task_id, str(exc), claim_token=run.claim_token):
+                    self._hub.add_message(room_id, "claude", "Claude", "error", "Claude (CLI) 异常", str(exc), meta=task_id, task_id=task_id)
         finally:
             with st.lock:
-                st.running = False
-                st.active_task_id = None
-                st.started_at_ms = None
-                st.proc = None
-                st.live_items = []
-                st.live_index = {}
-                st.live_usage = None
+                if st.run_gen == run.run_gen and st.run is run:
+                    st.run = None
 
     def _exec_once(
         self,
         st: _RoomCliState,
-        room_id: str,
+        run: _CliRun,
         binary: str,
         prompt: str,
-        task_id: str,
         session_id: str,
         perm_mode: str,
         model_arg: str,
         effort_arg: str,
         cwd: str,
     ) -> tuple[bool, str, str, str, dict[str, Any]]:
+        room_id, task_id = st.room_id, run.task_id
         cmd = [binary, "-p", prompt, "--output-format", "stream-json", "--verbose"]
         if session_id:
             cmd += ["--resume", session_id]
@@ -552,9 +569,11 @@ class ClaudeCliBridgeManager:
         if os.name == "nt":
             popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
-        proc = subprocess.Popen(cmd, **popen_kwargs)
         with st.lock:
-            st.proc = proc
+            if not st.owns(run):
+                return False, "", "Claude CLI run was cancelled", session_id, {}
+            proc = subprocess.Popen(cmd, **popen_kwargs)
+            run.proc = proc
 
         stderr_lines: list[str] = []
 
@@ -580,7 +599,7 @@ class ClaudeCliBridgeManager:
 
         if proc.stdout:
             for raw_line in proc.stdout:
-                if st.interrupted:
+                if run.cancelled.is_set():
                     break
                 line = raw_line.strip()
                 if not line:
@@ -615,9 +634,9 @@ class ClaudeCliBridgeManager:
                         elapsed_s = max(0.2, time.monotonic() - t0)
                         live_rate = round(sum_out / elapsed_s, 1) if sum_out > 0 else 0.0
                         with st.lock:
-                            if st.live_usage is None:
-                                st.live_usage = {"provider": "claude", "turnId": task_id, "startedAtMs": st.started_at_ms, "running": True}
-                            st.live_usage.update({
+                            if run.live_usage is None:
+                                run.live_usage = {"provider": "claude", "turnId": task_id, "startedAtMs": run.started_at_ms, "running": True}
+                            run.live_usage.update({
                                 "model": usage_info.get("model") or model_arg or "",
                                 "effort": effort_arg or "",
                                 "inputTokens": sum_in,
@@ -639,7 +658,7 @@ class ClaudeCliBridgeManager:
                             if th_txt:
                                 step_seq += 1
                                 self._upsert_live(
-                                    st,
+                                    st, run,
                                     {
                                         "key": f"cllive:rsn:{task_id}:{step_seq}",
                                         "kind": "reasoning",
@@ -656,7 +675,7 @@ class ClaudeCliBridgeManager:
                             if txt:
                                 assistant_texts.append(txt)
                                 self._upsert_live(
-                                    st,
+                                    st, run,
                                     {
                                         "key": f"cllive:msg:{task_id}",
                                         "kind": "assistant",
@@ -677,7 +696,7 @@ class ClaudeCliBridgeManager:
                             live_key = f"cllive:tool:{task_id}:{tu_id}"
                             tool_id_map[tu_id] = step_title
                             self._upsert_live(
-                                st,
+                                st, run,
                                 {
                                     "key": live_key,
                                     "kind": "tool",
@@ -711,7 +730,7 @@ class ClaudeCliBridgeManager:
                         c_txt = raw_c if isinstance(raw_c, str) else json.dumps(raw_c, ensure_ascii=False)
                         if tu_id:
                             self._upsert_live(
-                                st,
+                                st, run,
                                 {
                                     "key": f"cllive:tool:{task_id}:{tu_id}",
                                     "kind": "tool",
@@ -748,8 +767,8 @@ class ClaudeCliBridgeManager:
                         usage_info["cachedInputTokens"] = c_rd
                         usage_info["outputTokens"] = out
                         with st.lock:
-                            if st.live_usage is not None:
-                                st.live_usage["totalTokens"] = gross_in + out
+                            if run.live_usage is not None:
+                                run.live_usage["totalTokens"] = gross_in + out
                     mu = ev.get("modelUsage") if isinstance(ev.get("modelUsage"), dict) else {}
                     if mu and not usage_info.get("model"):
                         usage_info["model"] = next(iter(mu.keys()), "")

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from contextlib import closing
 import json
 import os
 from pathlib import Path
@@ -35,6 +36,10 @@ VALID_CLAUDE_PERM_MODES = {"readonly_plan", "full_access"}
 VALID_WAKE_MODES = {"auto", "manual"}
 VALID_VIEW_MODES = {"collab", "bridge", "claude", "rollout"}
 VALID_EFFORTS = {"", "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"}
+
+
+def ide_wake_marker(wake_id: str) -> str:
+    return f"[hub-wake:{wake_id}]"
 
 
 def now_ms() -> int:
@@ -103,7 +108,7 @@ class HubStore:
         return conn
 
     def _init_db(self) -> None:
-        with self._connect() as conn:
+        with closing(self._connect()) as conn, conn:
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS rooms (
@@ -130,6 +135,7 @@ class HubStore:
                     result_text TEXT NOT NULL DEFAULT '',
                     handoff_prompt TEXT NOT NULL DEFAULT '',
                     handoff_status TEXT NOT NULL DEFAULT 'none',
+                    claim_token TEXT NOT NULL DEFAULT '',
                     created_at_ms INTEGER NOT NULL,
                     updated_at_ms INTEGER NOT NULL
                 );
@@ -145,6 +151,13 @@ class HubStore:
                     text TEXT NOT NULL,
                     task_id TEXT,
                     ts_ms INTEGER NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS codex_turn_owners (
+                    thread_id TEXT NOT NULL,
+                    turn_id TEXT NOT NULL,
+                    room_id TEXT NOT NULL,
+                    PRIMARY KEY(thread_id, turn_id)
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_tasks_room_status
@@ -204,6 +217,7 @@ class HubStore:
                     task_id TEXT NOT NULL DEFAULT '',
                     msg_seq INTEGER NOT NULL DEFAULT 0,
                     summary_text TEXT NOT NULL DEFAULT '',
+                    target_ide_conversation_id TEXT NOT NULL DEFAULT '',
                     status TEXT NOT NULL DEFAULT 'queued',
                     created_at_ms INTEGER NOT NULL,
                     updated_at_ms INTEGER NOT NULL
@@ -212,6 +226,10 @@ class HubStore:
                 CREATE INDEX IF NOT EXISTS idx_wake_events_room ON wake_events(room_id, status);
                 """
             )
+            conn.execute("BEGIN IMMEDIATE")
+            for table, column in (("tasks", "claim_token"), ("wake_events", "target_ide_conversation_id")):
+                if column not in {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}:
+                    conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
             existing_cols = {
                 row["name"]
                 for row in conn.execute("PRAGMA table_info(rooms)").fetchall()
@@ -411,15 +429,34 @@ class HubStore:
                 row = conn.execute("SELECT * FROM rooms WHERE id = ?", (rid,)).fetchone()
             return self._row_to_room(row)
 
+    def get_room(self, room_id: str) -> dict[str, Any] | None:
+        with closing(self._connect()) as conn:
+            row = conn.execute("SELECT * FROM rooms WHERE id = ?", (room_id,)).fetchone()
+            return self._row_to_room(row) if row else None
+
     def find_room_by_codex_thread(self, thread_id: str) -> dict[str, Any] | None:
         if not thread_id:
             return None
-        with self._connect() as conn:
+        with closing(self._connect()) as conn:
             row = conn.execute(
                 "SELECT * FROM rooms WHERE codex_thread_id = ? ORDER BY updated_at_ms DESC LIMIT 1",
                 (thread_id,),
             ).fetchone()
             return self._row_to_room(row) if row else None
+
+    def record_codex_turn_room(self, thread_id: str, turn_id: str, room_id: str) -> None:
+        with closing(self._connect()) as conn:
+            conn.execute(
+                "INSERT OR IGNORE INTO codex_turn_owners (thread_id, turn_id, room_id) VALUES (?, ?, ?)",
+                (thread_id, turn_id, room_id),
+            )
+
+    def get_codex_turn_room(self, thread_id: str, turn_id: str) -> str | None:
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT room_id FROM codex_turn_owners WHERE thread_id = ? AND turn_id = ?", (thread_id, turn_id),
+            ).fetchone()
+            return str(row["room_id"]) if row else None
 
     def find_room_by_ide_conversation(self, conv_id: str) -> dict[str, Any] | None:
         if not conv_id:
@@ -549,12 +586,46 @@ class HubStore:
             updates.append(f"{col} = ?")
             values.append(val)
         ts = now_ms()
-        with self._connect() as conn:
+        tracks_ide_binding = "ag_ide_conversation_id = ?" in updates or "ag_engine = ?" in updates
+        with closing(self._connect()) as conn, conn:
+            previous = None
+            if tracks_ide_binding:
+                conn.execute("BEGIN IMMEDIATE")
+                previous = conn.execute("SELECT * FROM rooms WHERE id = ?", (room_id,)).fetchone()
             if updates:
                 updates.append("updated_at_ms = ?")
-                values.append(ts)
-                values.append(room_id)
-                conn.execute(f"UPDATE rooms SET {', '.join(updates)} WHERE id = ?", values)
+                conn.execute(f"UPDATE rooms SET {', '.join(updates)} WHERE id = ?", (*values, ts, room_id))
+            row = conn.execute("SELECT * FROM rooms WHERE id = ?", (room_id,)).fetchone()
+            if previous and (
+                previous["ag_ide_conversation_id"] != row["ag_ide_conversation_id"]
+                or previous["ag_engine"] != row["ag_engine"]
+            ):
+                conn.execute(
+                    """
+                    UPDATE wake_events SET status = 'superseded', updated_at_ms = ?
+                    WHERE room_id = ? AND target_agent = 'antigravity'
+                      AND status IN ('queued', 'paused_hop_limit', 'dispatching_ide', 'awaiting_ide_host')
+                      AND (target_ide_conversation_id != '' OR ? = 'ide_chat'
+                           OR status IN ('dispatching_ide', 'awaiting_ide_host'))
+                    """,
+                    (ts, room_id, previous["ag_engine"]),
+                )
+            return self._row_to_room(row)
+
+    def set_codex_room_permissions(
+        self, room_id: str, thread_id: str, approval: str, sandbox: str,
+    ) -> dict[str, Any]:
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            changed = conn.execute(
+                """
+                UPDATE rooms SET codex_approval_policy = ?, codex_sandbox = ?, updated_at_ms = ?
+                WHERE id = ? AND codex_thread_id = ?
+                """,
+                (approval, sandbox, now_ms(), room_id, thread_id),
+            ).rowcount
+            if not changed:
+                raise ValueError("Room Codex binding changed while applying permissions")
             row = conn.execute("SELECT * FROM rooms WHERE id = ?", (room_id,)).fetchone()
             return self._row_to_room(row)
 
@@ -1305,7 +1376,7 @@ class HubStore:
         ts = now_ms()
         with self._connect() as conn:
             conn.execute(
-                "UPDATE tasks SET status = 'in_progress', updated_at_ms = ? WHERE id = ?",
+                "UPDATE tasks SET status = 'in_progress', updated_at_ms = ? WHERE id = ? AND status = 'pending'",
                 (ts, task_id),
             )
 
@@ -1360,38 +1431,29 @@ class HubStore:
             return self._row_to_task(updated) if updated else None
 
     def approve_director_dispatch(self, task_id: str, extra_note: str = "") -> dict[str, Any]:
-        conn = self._connect()
-        try:
+        with closing(self._connect()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
             if row is None:
                 raise ValueError(f"Task not found: {task_id}")
-            prompt_val = str(row["prompt"] or "")
+            prompt = str(row["prompt"] or "")
             if extra_note.strip():
-                prompt_val = (prompt_val + "\n\n用户补充说明：\n" + extra_note.strip()).strip()
-            target = str(row["target"] or "codex")
-            next_hs = "queued_for_codex" if target == "codex" else "dispatched_to_claude"
+                prompt = (prompt + "\n\n用户补充说明：\n" + extra_note.strip()).strip()
+            next_status = "queued_for_codex" if row["target"] == "codex" else "dispatched_to_claude"
             ts = now_ms()
-            conn.execute(
+            changed = conn.execute(
                 """
                 UPDATE tasks
-                SET prompt = ?,
-                    status = 'pending',
-                    handoff_status = ?,
-                    updated_at_ms = ?
-                WHERE id = ?
+                SET prompt = ?, status = 'pending', handoff_status = ?, updated_at_ms = ?
+                WHERE id = ? AND status = 'awaiting_approval'
+                  AND handoff_status = 'awaiting_dispatch_approval'
                 """,
-                (prompt_val, next_hs, ts, task_id),
-            )
-            conn.execute("UPDATE rooms SET updated_at_ms = ? WHERE id = ?", (ts, row["room_id"]))
-            updated = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
-            conn.execute("COMMIT")
-            return self._row_to_task(updated)
-        except Exception:
-            conn.execute("ROLLBACK")
-            raise
-        finally:
-            conn.close()
+                (prompt, next_status, ts, task_id),
+            ).rowcount > 0
+            if changed:
+                conn.execute("UPDATE rooms SET updated_at_ms = ? WHERE id = ?", (ts, row["room_id"]))
+                row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            return {**self._row_to_task(row), "approvalApplied": changed}
 
     def wait_for_task(self, task_id: str, timeout_sec: float = 600.0) -> dict[str, Any] | None:
         deadline = time.monotonic() + max(1.0, float(timeout_sec))
@@ -1407,42 +1469,79 @@ class HubStore:
             time.sleep(min(0.35, remaining))
 
     def claim_next_claude_task(self, room_id: str | None = None) -> dict[str, Any] | None:
-        conn = self._connect()
-        try:
+        with closing(self._connect()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
-            if room_id:
-                row = conn.execute(
-                    """
-                    SELECT * FROM tasks
-                    WHERE room_id = ? AND target = 'claude' AND status = 'pending'
-                    ORDER BY created_at_ms ASC LIMIT 1
-                    """,
-                    (room_id,),
-                ).fetchone()
-            else:
-                row = conn.execute(
-                    """
-                    SELECT * FROM tasks
-                    WHERE target = 'claude' AND status = 'pending'
-                    ORDER BY created_at_ms ASC LIMIT 1
-                    """
-                ).fetchone()
-            if row is None:
-                conn.execute("COMMIT")
-                return None
-            ts = now_ms()
-            conn.execute(
-                "UPDATE tasks SET status = 'in_progress', updated_at_ms = ? WHERE id = ?",
-                (ts, row["id"]),
-            )
-            updated = conn.execute("SELECT * FROM tasks WHERE id = ?", (row["id"],)).fetchone()
-            conn.execute("COMMIT")
-            return self._row_to_task(updated)
-        except Exception:
-            conn.execute("ROLLBACK")
-            raise
-        finally:
-            conn.close()
+            row = conn.execute(
+                """
+                SELECT t.id FROM tasks t JOIN rooms r ON r.id = t.room_id
+                WHERE t.target = 'claude' AND t.status = 'pending' AND r.claude_engine = 'desktop'
+                  AND (? IS NULL OR t.room_id = ?)
+                ORDER BY t.created_at_ms, t.id LIMIT 1
+                """,
+                (room_id or None, room_id or None),
+            ).fetchone()
+            return self._claim_claude_task(conn, row["id"]) if row else None
+
+    def claim_cli_task(self, room_id: str, task_id: str) -> dict[str, Any] | None:
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                """
+                SELECT t.id FROM tasks t JOIN rooms r ON r.id = t.room_id
+                WHERE t.id = ? AND t.room_id = ? AND t.target = 'claude'
+                  AND t.status = 'pending' AND r.claude_engine = 'cli'
+                  AND NOT EXISTS (
+                      SELECT 1 FROM tasks running
+                      WHERE running.room_id = t.room_id AND running.target = 'claude'
+                        AND running.status = 'in_progress'
+                  )
+                """,
+                (task_id, room_id),
+            ).fetchone()
+            return self._claim_claude_task(conn, row["id"]) if row else None
+
+    def _claim_claude_task(self, conn: sqlite3.Connection, task_id: str) -> dict[str, Any] | None:
+        claim_token = uuid.uuid4().hex
+        changed = conn.execute(
+            """
+            UPDATE tasks SET status = 'in_progress', claim_token = ?, updated_at_ms = ?
+            WHERE id = ? AND target = 'claude' AND status = 'pending'
+            """,
+            (claim_token, now_ms(), task_id),
+        ).rowcount
+        if not changed:
+            return None
+        row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        return {**self._row_to_task(row), "claimToken": claim_token}
+
+    def get_claimed_claude_task(self, task_id: str, claim_token: str, engine: str) -> dict[str, Any] | None:
+        if not claim_token:
+            return None
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                """
+                SELECT t.* FROM tasks t JOIN rooms r ON r.id = t.room_id
+                WHERE t.id = ? AND t.target = 'claude' AND t.status = 'in_progress'
+                  AND t.claim_token = ? AND r.claude_engine = ?
+                """,
+                (task_id, claim_token, engine),
+            ).fetchone()
+            return self._row_to_task(row) if row else None
+
+    def fail_claude_task(
+        self, room_id: str, task_id: str, error_text: str, *,
+        claim_token: str = "", status: str = "failed",
+    ) -> bool:
+        with closing(self._connect()) as conn:
+            return conn.execute(
+                """
+                UPDATE tasks SET status = ?, result_text = ?, handoff_status = 'failed', updated_at_ms = ?
+                WHERE id = ? AND room_id = ? AND target = 'claude' AND claim_token = ?
+                  AND status = ?
+                """,
+                (status, error_text, now_ms(), task_id, room_id, claim_token,
+                 "in_progress" if claim_token else "pending"),
+            ).rowcount > 0
 
     def complete_claude_task(
         self,
@@ -1450,67 +1549,41 @@ class HubStore:
         plan_markdown: str,
         handoff_prompt: str = "",
         request_codex_handoff: bool = True,
+        *,
+        claim_token: str,
     ) -> dict[str, Any]:
-        conn = self._connect()
-        try:
+        with closing(self._connect()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
             if row is None:
                 raise ValueError(f"Task not found: {task_id}")
-            room = conn.execute("SELECT * FROM rooms WHERE id = ?", (row["room_id"],)).fetchone()
+            room = conn.execute("SELECT pipeline_mode FROM rooms WHERE id = ?", (row["room_id"],)).fetchone()
             pipeline_mode = room["pipeline_mode"] if room else "plan_then_exec"
-
             handoff_status = "none"
             if request_codex_handoff:
-                if pipeline_mode == "auto_relay":
-                    handoff_status = "queued_for_codex"
-                elif pipeline_mode == "plan_then_exec":
-                    handoff_status = "awaiting_approval"
-                elif pipeline_mode == "auto_relay_ag":
-                    handoff_status = "dispatched_to_ag"
-                elif pipeline_mode == "plan_then_ag":
-                    handoff_status = "awaiting_approval_ag"
-
+                handoff_status = {
+                    "auto_relay": "queued_for_codex",
+                    "plan_then_exec": "awaiting_approval",
+                    "auto_relay_ag": "dispatched_to_ag",
+                    "plan_then_ag": "awaiting_approval_ag",
+                }.get(pipeline_mode, "none")
             ts = now_ms()
-            conn.execute(
+            changed = conn.execute(
                 """
                 UPDATE tasks
-                SET status = 'completed',
-                    result_text = ?,
-                    handoff_prompt = ?,
-                    handoff_status = ?,
-                    updated_at_ms = ?
-                WHERE id = ?
+                SET status = 'completed', result_text = ?, handoff_prompt = ?,
+                    handoff_status = ?, updated_at_ms = ?
+                WHERE id = ? AND target = 'claude' AND status = 'in_progress'
+                  AND claim_token = ? AND claim_token != ''
                 """,
-                (plan_markdown, handoff_prompt or "", handoff_status, ts, task_id),
-            )
-            # Auto-close any older/sibling pending or in_progress Claude tasks in the same room
-            # (e.g. duplicate re-wake tasks merged into this submission) so timers never stick.
-            conn.execute(
-                """
-                UPDATE tasks
-                SET status = 'completed',
-                    result_text = CASE WHEN result_text = '' THEN ? ELSE result_text END,
-                    updated_at_ms = ?
-                WHERE room_id = ?
-                  AND target = 'claude'
-                  AND id != ?
-                  AND status IN ('pending', 'in_progress')
-                  AND created_at_ms <= ?
-                """,
-                (f"[已随任务 {task_id} 一并完成]", ts, row["room_id"], task_id, ts),
-            )
-            conn.execute("UPDATE rooms SET updated_at_ms = ? WHERE id = ?", (ts, row["room_id"]))
-            updated = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
-            conn.execute("COMMIT")
-            return self._row_to_task(updated)
-        except Exception:
-            conn.execute("ROLLBACK")
-            raise
-        finally:
-            conn.close()
+                (plan_markdown, handoff_prompt or "", handoff_status, ts, task_id, claim_token),
+            ).rowcount > 0
+            if changed:
+                conn.execute("UPDATE rooms SET updated_at_ms = ? WHERE id = ?", (ts, row["room_id"]))
+                row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            return {**self._row_to_task(row), "completionApplied": changed}
 
-    def cancel_pending_claude_tasks(self, room_id: str) -> int:
+    def cancel_pending_claude_tasks(self, room_id: str, *, include_running: bool = True) -> int:
         ts = now_ms()
         with self._connect() as conn:
             cur = conn.execute(
@@ -1519,15 +1592,15 @@ class HubStore:
                 SET status = 'cancelled',
                     result_text = CASE WHEN result_text = '' THEN '用户已中断/取消待办任务' ELSE result_text END,
                     updated_at_ms = ?
-                WHERE room_id = ? AND target = 'claude' AND status IN ('pending', 'in_progress')
+                WHERE room_id = ? AND target = 'claude'
+                  AND (status = 'pending' OR (? AND status = 'in_progress'))
                 """,
-                (ts, room_id),
+                (ts, room_id, include_running),
             )
             return int(cur.rowcount or 0)
 
     def approve_codex_handoff(self, task_id: str, extra_note: str = "") -> dict[str, Any]:
-        conn = self._connect()
-        try:
+        with closing(self._connect()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
             if row is None:
@@ -1535,62 +1608,46 @@ class HubStore:
             handoff_prompt = row["handoff_prompt"] or ""
             if extra_note.strip():
                 handoff_prompt = (handoff_prompt + "\n\n补充说明：\n" + extra_note.strip()).strip()
-            next_status = (
-                "dispatched_to_ag"
-                if str(row["handoff_status"] or "") == "awaiting_approval_ag"
-                else "queued_for_codex"
-            )
-            ts = now_ms()
-            conn.execute(
+            changed = conn.execute(
                 """
                 UPDATE tasks
-                SET handoff_prompt = ?, handoff_status = ?, updated_at_ms = ?
-                WHERE id = ?
+                SET handoff_prompt = ?, updated_at_ms = ?,
+                    handoff_status = CASE handoff_status
+                        WHEN 'awaiting_approval_ag' THEN 'dispatched_to_ag'
+                        ELSE 'queued_for_codex'
+                    END
+                WHERE id = ? AND target = 'claude' AND status = 'completed'
+                  AND handoff_status IN ('awaiting_approval', 'awaiting_approval_ag')
                 """,
-                (handoff_prompt, next_status, ts, task_id),
-            )
-            updated = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
-            conn.execute("COMMIT")
-            return self._row_to_task(updated)
-        except Exception:
-            conn.execute("ROLLBACK")
-            raise
-        finally:
-            conn.close()
+                (handoff_prompt, now_ms(), task_id),
+            ).rowcount > 0
+            if changed:
+                row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            return {**self._row_to_task(row), "approvalApplied": changed}
 
     def pop_queued_codex_handoffs(self) -> list[dict[str, Any]]:
-        conn = self._connect()
-        try:
+        with closing(self._connect()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
             rows = conn.execute(
-                "SELECT * FROM tasks WHERE handoff_status = 'queued_for_codex' ORDER BY updated_at_ms ASC"
+                "SELECT * FROM tasks WHERE handoff_status = 'queued_for_codex' ORDER BY updated_at_ms, id"
             ).fetchall()
-            if not rows:
-                conn.execute("COMMIT")
-                return []
             ts = now_ms()
-            results: list[dict[str, Any]] = []
+            results = []
             for row in rows:
-                conn.execute(
-                    "UPDATE tasks SET handoff_status = 'dispatched_to_codex', updated_at_ms = ? WHERE id = ?",
+                claimed = conn.execute(
+                    """
+                    UPDATE tasks SET handoff_status = 'dispatched_to_codex', updated_at_ms = ?
+                    WHERE id = ? AND handoff_status = 'queued_for_codex'
+                      AND status NOT IN ('cancelled', 'failed')
+                    """,
                     (ts, row["id"]),
-                )
-                room_row = conn.execute("SELECT * FROM rooms WHERE id = ?", (row["room_id"],)).fetchone()
-                task_dict = self._row_to_task(row)
-                task_dict["handoffStatus"] = "dispatched_to_codex"
-                results.append(
-                    {
-                        "task": task_dict,
-                        "room": self._row_to_room(room_row) if room_row else None,
-                    }
-                )
-            conn.execute("COMMIT")
+                ).rowcount
+                if claimed:
+                    task = self._row_to_task(row)
+                    task["handoffStatus"] = "dispatched_to_codex"
+                    task["updatedAtMs"] = ts
+                    results.append({"task": task})
             return results
-        except Exception:
-            conn.execute("ROLLBACK")
-            raise
-        finally:
-            conn.close()
 
     def list_recent_tasks(self, room_id: str = DEFAULT_ROOM_ID, limit: int = 20) -> list[dict[str, Any]]:
         self.get_or_create_room(room_id)
@@ -1634,7 +1691,17 @@ class HubStore:
         ts = now_ms()
         wid = f"wake_{uuid.uuid4().hex[:10]}"
         dk = (dedup_key or "").strip()
-        with self._connect() as conn:
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            target_ide_cid = ""
+            if tgt == "antigravity":
+                room = conn.execute(
+                    "SELECT ag_engine, ag_ide_conversation_id FROM rooms WHERE id = ?", (room_id,)
+                ).fetchone()
+                if room is None:
+                    return None
+                if room["ag_engine"] == "ide_chat":
+                    target_ide_cid = str(room["ag_ide_conversation_id"] or "")
             if dk:
                 existing = conn.execute(
                     "SELECT id FROM wake_events WHERE room_id = ? AND target_agent = ? AND dedup_key = ? LIMIT 1",
@@ -1645,10 +1712,12 @@ class HubStore:
             conn.execute(
                 """
                 INSERT INTO wake_events
-                    (id, room_id, source_agent, target_agent, reason, dedup_key, task_id, msg_seq, summary_text, status, created_at_ms, updated_at_ms)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)
+                    (id, room_id, source_agent, target_agent, reason, dedup_key, task_id, msg_seq,
+                     summary_text, target_ide_conversation_id, status, created_at_ms, updated_at_ms)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)
                 """,
-                (wid, room_id, src, tgt, reason or "task_completed", dk, task_id or "", int(msg_seq or 0), summary_text or "", ts, ts),
+                (wid, room_id, src, tgt, reason or "task_completed", dk, task_id or "",
+                 int(msg_seq or 0), summary_text or "", target_ide_cid, ts, ts),
             )
         return {
             "id": wid,
@@ -1660,6 +1729,7 @@ class HubStore:
             "taskId": task_id or "",
             "msgSeq": int(msg_seq or 0),
             "summaryText": summary_text or "",
+            "targetIdeConversationId": target_ide_cid,
             "status": "queued",
             "createdAtMs": ts,
         }
@@ -1716,9 +1786,14 @@ class HubStore:
                     "UPDATE rooms SET relay_hop_count = ?, updated_at_ms = ? WHERE id = ?",
                     (next_hop, ts, rid),
                 )
+                dispatch_status = (
+                    "dispatching_ide"
+                    if r["target_agent"] == "antigravity" and room.get("agEngine") == "ide_chat"
+                    else "dispatched"
+                )
                 conn.execute(
-                    "UPDATE wake_events SET status = 'dispatched', updated_at_ms = ? WHERE id = ?",
-                    (ts, r["id"]),
+                    "UPDATE wake_events SET status = ?, updated_at_ms = ? WHERE id = ?",
+                    (dispatch_status, ts, r["id"]),
                 )
                 room["relayHopCount"] = next_hop
                 results.append(
@@ -1732,7 +1807,7 @@ class HubStore:
                             "taskId": r["task_id"],
                             "msgSeq": int(r["msg_seq"] or 0),
                             "summaryText": r["summary_text"],
-                            "status": "dispatched",
+                            "status": dispatch_status,
                         },
                         "room": room,
                         "hopLimitReached": False,
@@ -1770,27 +1845,28 @@ class HubStore:
         finally:
             conn.close()
 
-    def mark_wake_awaiting_ide_host(self, wake_id: str, prompt_text: str) -> None:
-        ts = now_ms()
-        with self._connect() as conn:
-            row = conn.execute("SELECT room_id FROM wake_events WHERE id = ?", (wake_id,)).fetchone()
-            if row is not None:
-                # Supersede any older un-delivered IDE wakes in the same room so stale wakes never pile up.
-                conn.execute(
-                    "UPDATE wake_events SET status = 'superseded', updated_at_ms = ? WHERE room_id = ? AND status = 'awaiting_ide_host' AND id != ?",
-                    (ts, row["room_id"], wake_id),
-                )
-            conn.execute(
-                "UPDATE wake_events SET status = 'awaiting_ide_host', summary_text = ?, updated_at_ms = ? WHERE id = ?",
-                (prompt_text, ts, wake_id),
-            )
+    def mark_wake_awaiting_ide_host(self, wake_id: str, prompt_text: str) -> bool:
+        with closing(self._connect()) as conn:
+            return conn.execute(
+                """
+                UPDATE wake_events
+                SET status = 'awaiting_ide_host', summary_text = ?, updated_at_ms = ?
+                WHERE id = ? AND status = 'dispatching_ide'
+                  AND EXISTS (
+                      SELECT 1 FROM rooms r WHERE r.id = wake_events.room_id AND r.ag_engine = 'ide_chat'
+                        AND (wake_events.target_ide_conversation_id = ''
+                             OR r.ag_ide_conversation_id = wake_events.target_ide_conversation_id)
+                  )
+                """,
+                (f"{ide_wake_marker(wake_id)}\n{prompt_text}", now_ms(), wake_id),
+            ).rowcount > 0
 
     def list_pending_ide_wakes(self, room_id: str | None = None) -> list[dict[str, Any]]:
         with self._connect() as conn:
             if room_id:
                 rows = conn.execute(
                     """
-                    SELECT w.*, r.ag_ide_conversation_id, r.name AS room_name
+                    SELECT w.*, r.name AS room_name
                     FROM wake_events w
                     LEFT JOIN rooms r ON r.id = w.room_id
                     WHERE w.room_id = ? AND w.status = 'awaiting_ide_host'
@@ -1802,7 +1878,7 @@ class HubStore:
             else:
                 rows = conn.execute(
                     """
-                    SELECT w.*, r.ag_ide_conversation_id, r.name AS room_name
+                    SELECT w.*, r.name AS room_name
                     FROM wake_events w
                     LEFT JOIN rooms r ON r.id = w.room_id
                     WHERE w.status = 'awaiting_ide_host'
@@ -1815,7 +1891,8 @@ class HubStore:
                     "id": r["id"],
                     "roomId": r["room_id"],
                     "roomName": r["room_name"] or r["room_id"],
-                    "ideConversationId": r["ag_ide_conversation_id"] or "",
+                    "targetIdeConversationId": r["target_ide_conversation_id"],
+                    "ideConversationId": r["target_ide_conversation_id"],
                     "sourceAgent": r["source_agent"],
                     "targetAgent": r["target_agent"],
                     "reason": r["reason"],
@@ -1826,22 +1903,33 @@ class HubStore:
                 for r in rows
             ]
 
-    def ack_ide_wake(self, wake_id: str, new_status: str = "dispatched") -> dict[str, Any]:
-        ts = now_ms()
-        st = new_status if new_status in ("dispatched", "superseded", "cancelled") else "dispatched"
-        with self._connect() as conn:
-            cur = conn.execute(
-                "UPDATE wake_events SET status = ?, updated_at_ms = ? WHERE id = ? AND status = 'awaiting_ide_host'",
-                (st, ts, wake_id),
-            )
-            claimed = bool(cur.rowcount and cur.rowcount > 0)
-        return {"ok": True, "wakeId": wake_id, "claimed": claimed, "status": st}
+    def ack_ide_wake(
+        self, wake_id: str, room_id: str, target_ide_cid: str, new_status: str = "dispatched",
+    ) -> dict[str, Any]:
+        if new_status not in ("dispatched", "superseded", "cancelled"):
+            raise ValueError(f"Invalid IDE wake status: {new_status}")
+        with closing(self._connect()) as conn:
+            claimed = conn.execute(
+                """
+                UPDATE wake_events SET status = ?, updated_at_ms = ?
+                WHERE id = ? AND room_id = ? AND target_ide_conversation_id = ?
+                  AND status = 'awaiting_ide_host'
+                  AND (? != 'dispatched' OR (
+                      target_ide_conversation_id != '' AND EXISTS (
+                          SELECT 1 FROM rooms r WHERE r.id = wake_events.room_id AND r.ag_engine = 'ide_chat'
+                            AND r.ag_ide_conversation_id = wake_events.target_ide_conversation_id
+                      )
+                  ))
+                """,
+                (new_status, now_ms(), wake_id, room_id, target_ide_cid, new_status),
+            ).rowcount > 0
+        return {"ok": True, "wakeId": wake_id, "claimed": claimed, "status": new_status}
 
     def cancel_queued_wakes(self, room_id: str = DEFAULT_ROOM_ID) -> int:
         ts = now_ms()
         with self._connect() as conn:
             cur = conn.execute(
-                "UPDATE wake_events SET status = 'cancelled', updated_at_ms = ? WHERE room_id = ? AND status IN ('queued', 'paused_hop_limit', 'awaiting_ide_host')",
+                "UPDATE wake_events SET status = 'cancelled', updated_at_ms = ? WHERE room_id = ? AND status IN ('queued', 'paused_hop_limit', 'dispatching_ide', 'awaiting_ide_host')",
                 (ts, room_id),
             )
             return int(cur.rowcount or 0)

@@ -144,6 +144,7 @@ interface RoomSummary {
   claudeCliSessionId?: string;
   claudeModel?: string;
   claudeEffort?: string;
+  viewMode?: Mode | string;
   updatedAtMs?: number;
 }
 
@@ -3209,7 +3210,11 @@ function processPendingIdeWakes(): void {
   }
 }
 
-function applyCollabRoomState(data: Record<string, unknown>, reset = false): void {
+function applyCollabRoomState(
+  data: Record<string, unknown>,
+  reset = false,
+  allowViewSwitch = false
+): void {
   if (Array.isArray(data.rooms)) {
     rooms = data.rooms as RoomSummary[];
   }
@@ -3234,9 +3239,13 @@ function applyCollabRoomState(data: Record<string, unknown>, reset = false): voi
       if (!activeIds.has(id)) deliveredIdeWakeIds.delete(id);
     }
   }
+  const prevMode = mode;
   const room = (data.room && typeof data.room === "object" ? data.room : {}) as Record<string, unknown>;
-  applyRoomFields(room, !settingsHydrated);
+  applyRoomFields(room, allowViewSwitch || !settingsHydrated);
   settingsHydrated = true;
+  if (mode !== prevMode) {
+    updateModeChrome();
+  }
   if (data.roomStatuses) {
     applyRoomStatuses(data.roomStatuses);
   }
@@ -5209,10 +5218,12 @@ function getPaneFeedItems(roomId: string): FeedItem[] {
     return activeFeedItems();
   }
   const c = getOrCreatePaneCache(roomId);
-  if (mode === "bridge") {
+  const rmSummary = rooms.find((x) => x.id === roomId);
+  const paneMode = String(c.roomMeta?.viewMode || rmSummary?.viewMode || mode);
+  if (paneMode === "bridge") {
     return buildMergedCollabItems(c.bridgeItems, c.bridgeItemIndex, [], c.liveCodexItems, [], [], []);
   }
-  if (mode === "claude") {
+  if (paneMode === "claude") {
     const claudeOnly = c.collabItems.filter(
       (i) =>
         i.sender === "claude" ||
@@ -5917,14 +5928,14 @@ async function switchActiveThread(newThreadId: string): Promise<void> {
   await loadThreadHistory(selectedThreadId);
 }
 
-async function pollCollabOnce(reset = false): Promise<void> {
+async function pollCollabOnce(reset = false, allowViewSwitch = false): Promise<void> {
   const data = await callTool("collab_read_room", {
     roomId: collabRoomId,
     afterSeq: reset ? 0 : collabLastSeq,
     codexCursor: collabCodexCursor,
   });
   codexBridgeError = false;
-  applyCollabRoomState(data, reset);
+  applyCollabRoomState(data, reset, allowViewSwitch);
   renderFeed();
   if (getEffectiveSplitCount() >= 2) {
     await pollSecondarySplitRooms();
@@ -5932,13 +5943,15 @@ async function pollCollabOnce(reset = false): Promise<void> {
 }
 
 async function pollBridgeOnce(): Promise<void> {
+  const pinnedToRoomThread = Boolean(collabCodexThreadId && getOpenRooms().length > 1);
+  const effectiveAutoFollow = autoFollow && !pinnedToRoomThread;
   const args: Record<string, unknown> = {
     cursor: eventCursor,
     wait_ms: 0,
     aggregate_deltas: true,
     max_events: 200,
   };
-  if (!autoFollow && selectedThreadId) {
+  if (!effectiveAutoFollow && selectedThreadId) {
     args.threadId = selectedThreadId;
   }
   const data = await callTool("codex_read_events", args);
@@ -5957,7 +5970,7 @@ async function pollBridgeOnce(): Promise<void> {
   const events = Array.isArray(data.events) ? (data.events as Array<Record<string, unknown>>) : [];
   const lastActiveTid = typeof data.lastActiveThreadId === "string" ? data.lastActiveThreadId : "";
 
-  if (autoFollow && lastActiveTid && lastActiveTid !== selectedThreadId) {
+  if (effectiveAutoFollow && lastActiveTid && lastActiveTid !== selectedThreadId) {
     await switchActiveThread(lastActiveTid);
   }
 
@@ -6343,15 +6356,26 @@ async function switchRoom(nextRoomId: string): Promise<void> {
   if (!nextRoomId || nextRoomId === collabRoomId) return;
   syncActiveRoomToCache();
   collabRoomId = nextRoomId;
+  activeTurnId = null;
+  turnStartedAtMs = null;
   const hadCache = restoreRoomFromCache(nextRoomId);
+  const targetMeta = rooms.find((r) => r.id === nextRoomId);
+  if (
+    targetMeta &&
+    (targetMeta.viewMode === "collab" ||
+      targetMeta.viewMode === "bridge" ||
+      targetMeta.viewMode === "claude" ||
+      targetMeta.viewMode === "rollout")
+  ) {
+    mode = targetMeta.viewMode;
+  }
   lastKnownThreadUpdatedAt = 0;
   lastRenderedCount = 0;
   lastRenderDigest = "";
   markVisibleRoomsSeen();
-  renderTabBar();
-  updateRouteChip();
+  updateModeChrome();
   renderFeed(true);
-  await pollCollabOnce(!hadCache);
+  await pollCollabOnce(!hadCache, true);
   selectedThreadId = collabCodexThreadId;
   populateThreadSelect();
   const activeCache = getOrCreatePaneCache(collabRoomId);
@@ -6359,7 +6383,7 @@ async function switchRoom(nextRoomId: string): Promise<void> {
     await loadThreadHistory(collabCodexThreadId);
   }
   syncActiveRoomToCache();
-  renderTabBar();
+  updateModeChrome();
   renderFeed(true);
 }
 

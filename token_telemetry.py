@@ -183,6 +183,8 @@ class TokenTelemetryCollector:
         self._last_thread_rate: dict[str, float] = {}
         self._threads_cache: tuple[float, list[dict[str, Any]]] = (0.0, [])
         self._claude_jsonl_cache: dict[str, tuple[int, int, list[dict[str, Any]]]] = {}
+        self._ag_jsonl_cache: dict[str, tuple[int, int, list[dict[str, Any]]]] = {}
+        self._ag_brain_scan_cache: tuple[float, int, int, tuple[int, int, list[dict[str, Any]]]] | None = None
         self._ctx_breakdown_cache: dict[str, tuple[int, int, dict[str, Any]]] = {}
         self._session_stats_cache: dict[str, tuple[int, int, dict[str, Any]]] = {}
 
@@ -376,10 +378,18 @@ class TokenTelemetryCollector:
                     msg = obj.get("message") if isinstance(obj.get("message"), dict) else None
                     if not msg:
                         continue
-                    if msg.get("model"):
-                        last_model = str(msg["model"])
-                    if isinstance(msg.get("usage"), dict):
-                        last_usage = msg["usage"]
+                    m_name = str(msg.get("model") or "").strip()
+                    if m_name and m_name != "<synthetic>":
+                        last_model = m_name
+                    u_raw = msg.get("usage")
+                    if isinstance(u_raw, dict):
+                        u_ctx = (
+                            int(u_raw.get("input_tokens") or 0)
+                            + int(u_raw.get("cache_read_input_tokens") or 0)
+                            + int(u_raw.get("cache_creation_input_tokens") or 0)
+                        )
+                        if u_ctx > 0:
+                            last_usage = u_raw
                     role = str(msg.get("role") or "")
                     content = msg.get("content")
                     if isinstance(content, str):
@@ -2119,6 +2129,118 @@ class TokenTelemetryCollector:
                 th_conn.close()
         return 0.0
 
+    def _read_ag_transcript_usage_records(self, tp: Path) -> list[dict[str, Any]]:
+        """Read per-step token records from an Antigravity IDE transcript.jsonl (mtime+size cached)."""
+        if not tp.is_file():
+            return []
+        try:
+            st = tp.stat()
+            mtime_ns, size = st.st_mtime_ns, st.st_size
+        except OSError:
+            return []
+        ckey = str(tp)
+        with self._lock:
+            cached = self._ag_jsonl_cache.get(ckey)
+        if cached and cached[0] == mtime_ns and cached[1] == size:
+            return cached[2]
+
+        records: list[dict[str, Any]] = []
+        try:
+            with tp.open("r", encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    if '"PLANNER_RESPONSE"' not in line:
+                        continue
+                    try:
+                        obj = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(obj, dict) or obj.get("type") != "PLANNER_RESPONSE":
+                        continue
+                    uncached = int(obj.get("input_tokens") or 0)
+                    cache_rd = int(obj.get("cache_read_tokens") or 0)
+                    out_tok = int(obj.get("output_tokens") or 0)
+                    gross_inp = uncached + cache_rd
+                    tot = gross_inp + out_tok
+                    if tot <= 0:
+                        continue
+                    model = str(obj.get("model") or "").strip() or "antigravity"
+                    ts_epoch = _parse_iso_ts_s(obj.get("created_at")) or 0.0
+                    records.append(
+                        {
+                            "model": model,
+                            "input_tokens": gross_inp,
+                            "cached_input_tokens": cache_rd,
+                            "output_tokens": out_tok,
+                            "total_tokens": tot,
+                            "ts": ts_epoch,
+                        }
+                    )
+        except OSError:
+            return []
+
+        with self._lock:
+            self._ag_jsonl_cache[ckey] = (mtime_ns, size, records)
+        return records
+
+    def _scan_ag_ide_brain_jsonl(
+        self,
+        month_epoch: int,
+        today_epoch: int,
+    ) -> tuple[int, int, list[dict[str, Any]]]:
+        """Scan ~/.gemini/antigravity/brain/* transcripts modified this month (mtime+size + 5s TTL cached)."""
+        now_m = time.monotonic()
+        with self._lock:
+            bc = self._ag_brain_scan_cache
+            if bc is not None and (now_m - bc[0]) < 5.0 and bc[1] == month_epoch and bc[2] == today_epoch:
+                return bc[3]
+        brain_root = Path.home() / ".gemini" / "antigravity" / "brain"
+        if not brain_root.is_dir():
+            return 0, 0, []
+        today_add = 0
+        month_add = 0
+        by_model: dict[str, dict[str, Any]] = {}
+        try:
+            for entry in brain_root.iterdir():
+                if not entry.is_dir():
+                    continue
+                tp = entry / ".system_generated" / "logs" / "transcript.jsonl"
+                if not tp.is_file():
+                    continue
+                try:
+                    if int(tp.stat().st_mtime) < month_epoch:
+                        continue
+                except OSError:
+                    continue
+                recs = self._read_ag_transcript_usage_records(tp)
+                for r in recs:
+                    ts = float(r.get("ts") or 0.0)
+                    tot = int(r["total_tokens"])
+                    if ts >= month_epoch:
+                        month_add += tot
+                        if ts >= today_epoch:
+                            today_add += tot
+                        m = r["model"]
+                        b = by_model.get(m)
+                        if b is None:
+                            b = {
+                                "model": m,
+                                "input_tokens": 0,
+                                "cached_input_tokens": 0,
+                                "output_tokens": 0,
+                                "total_tokens": 0,
+                            }
+                            by_model[m] = b
+                        b["input_tokens"] += int(r["input_tokens"])
+                        b["cached_input_tokens"] += int(r["cached_input_tokens"])
+                        b["output_tokens"] += int(r["output_tokens"])
+                        b["total_tokens"] += tot
+        except OSError:
+            pass
+        result = (today_add, month_add, list(by_model.values()))
+        with self._lock:
+            self._ag_brain_scan_cache = (time.monotonic(), month_epoch, today_epoch, result)
+        return result
+
     def get_summary(
         self,
         active_thread_id: str,
@@ -2188,6 +2310,11 @@ class TokenTelemetryCollector:
             if rate > 0:
                 b["_rates"].append(rate)
 
+        view_mode = str(room.get("viewMode") or "collab") if room else "collab"
+        include_codex_session = view_mode != "claude"
+        include_claude_session = view_mode not in ("bridge", "rollout")
+        include_ag_session = view_mode != "rollout"
+
         today_total = 0
         month_total = 0
         quota_info: dict[str, Any] | None = None
@@ -2222,7 +2349,6 @@ class TokenTelemetryCollector:
             rate = float(tail.get("recentTokPerSec") or 0.0)
 
             if is_active:
-                session_usage = dict(tot)
                 last_u = tail.get("last") or _zero_usage()
                 codex_rpath = rpath
                 codex_last_u = dict(last_u)
@@ -2240,7 +2366,9 @@ class TokenTelemetryCollector:
                     if fb_rate > 0:
                         current_rate = fb_rate
                         rate = fb_rate
-                _add_model_bucket(session_models, eff_model, "codex", tot, rate)
+                if include_codex_session:
+                    session_usage = dict(tot)
+                    _add_model_bucket(session_models, eff_model, "codex", tot, rate)
 
             if updated_at >= month_epoch:
                 if created_at >= month_epoch:
@@ -2271,6 +2399,13 @@ class TokenTelemetryCollector:
                     recorded_cli_sessions.add(sid)
             room_ledger = hub_store.list_token_ledger(since_ms=0, room_id=room_id)
             for row in room_ledger:
+                prov = str(row.get("provider") or "").lower()
+                if prov == "claude" and not include_claude_session:
+                    continue
+                if prov == "antigravity" and not include_ag_session:
+                    continue
+                if prov == "codex" and not include_codex_session:
+                    continue
                 u = {
                     "input_tokens": row["inputTokens"],
                     "cached_input_tokens": row["cachedInputTokens"],
@@ -2285,6 +2420,33 @@ class TokenTelemetryCollector:
                 _add_model_bucket(session_models, row["model"], row["provider"], u, row["tokPerSec"])
                 if float(row.get("tokPerSec") or 0) > 0:
                     latest_ledger_rate = float(row["tokPerSec"])
+
+            # Also include active room's Antigravity IDE conversation (transcript.jsonl) in current session!
+            if include_ag_session and room and str(room.get("agEngine") or "ide_chat") != "agy_cli":
+                ag_ide_cid_s = str(room.get("agIdeConversationId") or "").strip()
+                if ag_ide_cid_s:
+                    ag_tp = Path.home() / ".gemini" / "antigravity" / "brain" / ag_ide_cid_s / ".system_generated" / "logs" / "transcript.jsonl"
+                    ag_recs = self._read_ag_transcript_usage_records(ag_tp)
+                    if ag_recs:
+                        ag_stats_tmp = self._sample_ag_session_stats(ag_ide_cid_s) or {}
+                        ag_tps_val = float(ag_stats_tmp.get("sessionTps") or ag_stats_tmp.get("latestTps") or 0.0)
+                        ag_by_m: dict[str, dict[str, int]] = {}
+                        for r in ag_recs:
+                            m = r["model"]
+                            bm = ag_by_m.get(m)
+                            if bm is None:
+                                bm = _zero_usage()
+                                ag_by_m[m] = bm
+                            bm["input_tokens"] += int(r["input_tokens"])
+                            bm["cached_input_tokens"] += int(r["cached_input_tokens"])
+                            bm["output_tokens"] += int(r["output_tokens"])
+                            bm["total_tokens"] += int(r["total_tokens"])
+                        for m, u in ag_by_m.items():
+                            session_usage["input_tokens"] += u["input_tokens"]
+                            session_usage["cached_input_tokens"] += u["cached_input_tokens"]
+                            session_usage["output_tokens"] += u["output_tokens"]
+                            session_usage["total_tokens"] += u["total_tokens"]
+                            _add_model_bucket(session_models, m, "antigravity", u, ag_tps_val)
 
             month_ledger = hub_store.list_token_ledger(since_ms=month_epoch * 1000, room_id=None)
             for row in month_ledger:
@@ -2309,6 +2471,25 @@ class TokenTelemetryCollector:
                     month_models,
                     rec["model"],
                     "claude",
+                    {
+                        "input_tokens": rec["input_tokens"],
+                        "cached_input_tokens": rec["cached_input_tokens"],
+                        "output_tokens": rec["output_tokens"],
+                        "reasoning_output_tokens": 0,
+                        "total_tokens": rec["total_tokens"],
+                    },
+                    0.0,
+                )
+
+            # Also include Antigravity IDE conversations across ~/.gemini/antigravity/brain/* in today/month totals
+            ag_t_add, ag_m_add, ag_extra = self._scan_ag_ide_brain_jsonl(month_epoch, today_epoch)
+            today_total += ag_t_add
+            month_total += ag_m_add
+            for rec in ag_extra:
+                _add_model_bucket(
+                    month_models,
+                    rec["model"],
+                    "antigravity",
                     {
                         "input_tokens": rec["input_tokens"],
                         "cached_input_tokens": rec["cached_input_tokens"],
@@ -2376,13 +2557,12 @@ class TokenTelemetryCollector:
                 pass
 
         # Choose active context provider matching room viewMode & defaultTarget!
-        view_mode = str(room.get("viewMode") or "collab") if room else "collab"
         def_target = str(room.get("defaultTarget") or "antigravity") if room else "antigravity"
         ag_exec = str(room.get("agExecutor") or "codex") if room else "codex"
         if view_mode == "claude":
-            preferred_order = ["claude"]
+            preferred_order = ["claude", "antigravity"]
         elif view_mode in ("bridge", "rollout"):
-            preferred_order = ["codex"]
+            preferred_order = ["codex", "antigravity"]
         elif def_target == "claude":
             preferred_order = ["claude", "antigravity", "codex"]
         elif def_target == "codex":

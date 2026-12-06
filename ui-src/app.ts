@@ -5534,12 +5534,6 @@ function renderFeedItemsToEl(
       metaRow.appendChild(contBtn);
     }
 
-    const timeSpan = document.createElement("span");
-    timeSpan.className = "wx-time";
-    timeSpan.textContent = formatTimeClock(grp.firstTs);
-    timeSpan.title = formatFullDateTime(grp.firstTs);
-    metaRow.appendChild(timeSpan);
-
     if (grpUsage) {
       const { usage, isLive } = grpUsage;
       const prefix = usage.estimated ? "~" : "";
@@ -5591,6 +5585,12 @@ function renderFeedItemsToEl(
         metaRow.appendChild(segBadge);
       }
     }
+
+    const timeSpan = document.createElement("span");
+    timeSpan.className = "wx-time";
+    timeSpan.textContent = formatTimeClock(grp.firstTs);
+    timeSpan.title = formatFullDateTime(grp.firstTs);
+    metaRow.appendChild(timeSpan);
 
     col.appendChild(metaRow);
 

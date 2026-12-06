@@ -12,7 +12,7 @@
     powershell -ExecutionPolicy Bypass -File .\claude_cli_wfp_lock.ps1 -Action remove
 #>
 param(
-    [ValidateSet("plan", "install", "list", "remove")]
+    [ValidateSet("plan", "install", "list", "verify", "remove")]
     [string]$Action = "plan",
     [string]$ClaudeExe = "",
     [int]$GatewayPort = 27894
@@ -50,9 +50,9 @@ using System.Text;
 using System.Web.Script.Serialization;
 
 internal static class ClaudeCliWfpLock {
-    const uint Persistent = 1, Block = 0x1001, MatchEqual = 0, MatchNotEqual = 10;
+    const uint Persistent = 1, Disabled = 0x20, Block = 0x1001, MatchEqual = 0, MatchNotEqual = 10, ReadOnly = 1;
     const uint TypeUint8 = 1, TypeUint16 = 2, TypeUint32 = 3, TypeByteBlob = 12;
-    const uint ProviderNotFound = 0x80320005, SubLayerNotFound = 0x80320007;
+    const uint FilterNotFound = 0x80320003, ProviderNotFound = 0x80320005, SubLayerNotFound = 0x80320007;
 
     // Dedicated GUIDs strictly separate from ~/.claude-network-guard's production WFP provider
     static readonly Guid ProviderKey = new Guid("9b41e3c0-7a2e-4f19-a8d4-22c71f9d5a01");
@@ -118,6 +118,7 @@ internal static class ClaudeCliWfpLock {
         [DllImport("fwpuclnt.dll", ExactSpelling=true, CharSet=CharSet.Unicode)] internal static extern uint FwpmSubLayerGetByKey0(IntPtr engine, ref Guid key, out IntPtr subLayer);
         [DllImport("fwpuclnt.dll", ExactSpelling=true, CharSet=CharSet.Unicode)] internal static extern uint FwpmSubLayerDeleteByKey0(IntPtr engine, ref Guid key);
         [DllImport("fwpuclnt.dll", ExactSpelling=true, CharSet=CharSet.Unicode)] internal static extern uint FwpmFilterAdd0(IntPtr engine, ref Filter filter, IntPtr sd, out ulong id);
+        [DllImport("fwpuclnt.dll", ExactSpelling=true)] internal static extern uint FwpmFilterGetByKey0(IntPtr engine, ref Guid key, out IntPtr filter);
         [DllImport("fwpuclnt.dll", ExactSpelling=true, CharSet=CharSet.Unicode)] internal static extern uint FwpmFilterDeleteByKey0(IntPtr engine, ref Guid key);
         [DllImport("fwpuclnt.dll", ExactSpelling=true, CharSet=CharSet.Unicode)] internal static extern uint FwpmFilterCreateEnumHandle0(IntPtr engine, IntPtr template, out IntPtr enumHandle);
         [DllImport("fwpuclnt.dll", ExactSpelling=true, CharSet=CharSet.Unicode)] internal static extern uint FwpmFilterEnum0(IntPtr engine, IntPtr enumHandle, uint requested, out IntPtr entries, out uint returned);
@@ -141,7 +142,7 @@ internal static class ClaudeCliWfpLock {
     sealed class Engine : IDisposable {
         public IntPtr Handle; public bool Tx;
         public Engine() { Check(Native.FwpmEngineOpen0(null, 10, IntPtr.Zero, IntPtr.Zero, out Handle), "FwpmEngineOpen0"); }
-        public void Begin() { Check(Native.FwpmTransactionBegin0(Handle, 0), "FwpmTransactionBegin0"); Tx = true; }
+        public void Begin(uint flags = 0) { Check(Native.FwpmTransactionBegin0(Handle, flags), "FwpmTransactionBegin0"); Tx = true; }
         public void Commit() { Check(Native.FwpmTransactionCommit0(Handle), "FwpmTransactionCommit0"); Tx = false; }
         public void Dispose() {
             if (Handle != IntPtr.Zero) {
@@ -188,6 +189,93 @@ internal static class ClaudeCliWfpLock {
         return new { providerKey = ProviderKey, sublayerKey = SubLayerKey, providerPresent = present, gateway = "127.0.0.1:" + port + "/TCP", filterCount = owned.Count };
     }
 
+    static bool ProviderMatches(IntPtr key) {
+        return key != IntPtr.Zero && (Guid)Marshal.PtrToStructure(key, typeof(Guid)) == ProviderKey;
+    }
+
+    static bool ConditionsMatch(Condition actual, Condition expected) {
+        if (actual.fieldKey != expected.fieldKey || actual.matchType != expected.matchType ||
+            actual.conditionValue.type != expected.conditionValue.type) return false;
+
+        var lhs = actual.conditionValue.value;
+        var rhs = expected.conditionValue.value;
+        switch (expected.conditionValue.type) {
+            case TypeUint8: return lhs.u8 == rhs.u8;
+            case TypeUint16: return lhs.u16 == rhs.u16;
+            case TypeUint32: return lhs.u32 == rhs.u32;
+            case TypeByteBlob:
+                if (lhs.ptr == IntPtr.Zero || rhs.ptr == IntPtr.Zero) return false;
+                var a = (ByteBlob)Marshal.PtrToStructure(lhs.ptr, typeof(ByteBlob));
+                var b = (ByteBlob)Marshal.PtrToStructure(rhs.ptr, typeof(ByteBlob));
+                if (a.size != b.size || a.data == IntPtr.Zero || b.data == IntPtr.Zero) return false;
+                for (int i = 0; i < a.size; i++) {
+                    if (Marshal.ReadByte(a.data, i) != Marshal.ReadByte(b.data, i)) return false;
+                }
+                return a.size > 0;
+            default: return false;
+        }
+    }
+
+    static bool VerifyFilter(Engine eng, string scope, string suffix, Guid layer, Condition[] expected) {
+        Guid key = StableKey(scope, suffix);
+        IntPtr ptr;
+        uint rc = Native.FwpmFilterGetByKey0(eng.Handle, ref key, out ptr);
+        if (rc == FilterNotFound) return false;
+        Check(rc, "FwpmFilterGetByKey0(" + suffix + ")");
+        try {
+            Filter f = (Filter)Marshal.PtrToStructure(ptr, typeof(Filter));
+            if (f.action.type != Block || f.layerKey != layer || f.subLayerKey != SubLayerKey ||
+                !ProviderMatches(f.providerKey) || (f.flags & (Persistent | Disabled)) != Persistent ||
+                f.numFilterConditions != expected.Length || f.filterCondition == IntPtr.Zero)
+                return false;
+            var remaining = new List<Condition>(expected);
+            int size = Marshal.SizeOf(typeof(Condition));
+            for (int i = 0; i < expected.Length; i++) {
+                var condition = (Condition)Marshal.PtrToStructure(IntPtr.Add(f.filterCondition, size * i), typeof(Condition));
+                int match = remaining.FindIndex(candidate => ConditionsMatch(condition, candidate));
+                if (match < 0) return false;
+                remaining.RemoveAt(match);
+            }
+            return true;
+        } finally { Native.FwpmFreeMemory0(ref ptr); }
+    }
+
+    static object Verify(string full, ushort port) {
+        IntPtr appBlob;
+        Check(Native.FwpmGetAppIdFromFileName0(full, out appBlob), "FwpmGetAppIdFromFileName0");
+        try {
+            using (var eng = new Engine()) {
+                eng.Begin(ReadOnly);
+                IntPtr sublayer;
+                Guid key = SubLayerKey;
+                uint rc = Native.FwpmSubLayerGetByKey0(eng.Handle, ref key, out sublayer);
+                bool hasSublayer = false;
+                if (rc == 0) {
+                    try {
+                        var layer = (SubLayer)Marshal.PtrToStructure(sublayer, typeof(SubLayer));
+                        hasSublayer = ProviderMatches(layer.providerKey) && (layer.flags & Persistent) != 0 && layer.weight == 0xEFF0;
+                    } finally { Native.FwpmFreeMemory0(ref sublayer); }
+                } else if (rc != SubLayerNotFound) Check(rc, "FwpmSubLayerGetByKey0");
+
+                string scope = "app:" + full.ToLowerInvariant();
+                Condition id = PtrCond(AppId, MatchEqual, TypeByteBlob, appBlob);
+                var checks = new Dictionary<string, bool> {
+                    { "v4Address", VerifyFilter(eng, scope, "v4-address-not-gateway", ConnectV4,
+                        new[] { id, NumCond(RemoteAddress, MatchNotEqual, TypeUint32, 0x7F000001) }) },
+                    { "v4Port", VerifyFilter(eng, scope, "v4-port-not-gateway", ConnectV4,
+                        new[] { id, NumCond(RemotePort, MatchNotEqual, TypeUint16, port) }) },
+                    { "v4Tcp", VerifyFilter(eng, scope, "v4-protocol-not-tcp", ConnectV4,
+                        new[] { id, NumCond(Protocol, MatchNotEqual, TypeUint8, 6) }) },
+                    { "v6Block", VerifyFilter(eng, scope, "v6-block-all", ConnectV6, new[] { id }) }
+                };
+                bool verified = hasSublayer;
+                foreach (bool match in checks.Values) verified &= match;
+                eng.Commit();
+                return new { verified = verified, app = full, gateway = "127.0.0.1:" + port + "/TCP", checks = checks };
+            }
+        } finally { Native.FwpmFreeMemory0(ref appBlob); }
+    }
+
     static void RequireAdmin() {
         WindowsPrincipal p = new WindowsPrincipal(WindowsIdentity.GetCurrent());
         if (!p.IsInRole(WindowsBuiltInRole.Administrator)) throw new UnauthorizedAccessException("Administrator privileges required for install/remove.");
@@ -196,7 +284,7 @@ internal static class ClaudeCliWfpLock {
     static int Main(string[] args) {
         try {
             if (IntPtr.Size != 8) throw new PlatformNotSupportedException("x64 required.");
-            if (args.Length == 0) { Console.WriteLine("Usage: ClaudeCliWfpLock plan|install|list|remove [--app <claude.exe>] [--port 27894]"); return 2; }
+            if (args.Length == 0) { Console.WriteLine("Usage: ClaudeCliWfpLock plan|install|list|verify|remove [--app <claude.exe>] [--port 27894]"); return 2; }
             string cmd = args[0].ToLowerInvariant(), appPath = null; ushort port = 27894;
             for (int i = 1; i < args.Length; i++) {
                 if (args[i] == "--app" && i + 1 < args.Length) appPath = args[++i];
@@ -220,10 +308,16 @@ internal static class ClaudeCliWfpLock {
                 }
                 return 0;
             }
-            if (cmd == "plan" || cmd == "install") {
+            if (cmd == "plan" || cmd == "install" || cmd == "verify") {
                 if (string.IsNullOrEmpty(appPath)) throw new ArgumentException("--app <claude.exe> is required.");
                 string full = Path.GetFullPath(appPath);
                 if (!File.Exists(full) || !full.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) throw new FileNotFoundException("claude.exe not found", full);
+                if (cmd == "verify") {
+                    if (!string.Equals(Path.GetFileName(full), "claude.exe", StringComparison.OrdinalIgnoreCase))
+                        throw new ArgumentException("Expected the resolved claude.exe path.");
+                    Console.WriteLine(js.Serialize(Verify(full, port)));
+                    return 0;
+                }
                 if (cmd == "plan") {
                     Console.WriteLine(js.Serialize(new { command = "plan", mutated = false, app = full, gateway = "127.0.0.1:" + port + "/TCP", expectedFilterCount = 4, providerKey = ProviderKey }));
                     return 0;
@@ -276,17 +370,28 @@ internal static class ClaudeCliWfpLock {
 }
 '@
 
-# Compile ClaudeCliWfpLock.exe on demand using built-in Windows .NET Framework x64 csc.exe
-if (-not (Test-Path $ExePath) -or -not (Test-Path $CsPath)) {
-    [System.IO.File]::WriteAllText($CsPath, $CSharpSource, (New-Object System.Text.UTF8Encoding($false)))
-    $csc = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
-    if (-not (Test-Path $csc)) { throw "x64 csc.exe not found at $csc" }
-    & $csc /nologo /platform:x64 /optimize+ /reference:System.Web.Extensions.dll /out:$ExePath $CsPath
-    if ($LASTEXITCODE -ne 0) { throw "Failed to compile ClaudeCliWfpLock.exe" }
-}
+# Refresh the compiled helper when the embedded verifier changes. Only install/remove mutate WFP.
+$buildMutex = New-Object System.Threading.Mutex($false, "Local\CodexAppBridgeClaudeWfpHelperBuild")
+try {
+    try { $acquired = $buildMutex.WaitOne(10000) }
+    catch [System.Threading.AbandonedMutexException] { $acquired = $true }
+    if (-not $acquired) { throw "Timed out waiting for the WFP helper build." }
+    try {
+        $sourceChanged = -not (Test-Path -LiteralPath $CsPath) -or [IO.File]::ReadAllText($CsPath) -cne $CSharpSource
+        $exeOlder = (Test-Path -LiteralPath $ExePath) -and (Test-Path -LiteralPath $CsPath) -and
+            (Get-Item -LiteralPath $ExePath).LastWriteTimeUtc -lt (Get-Item -LiteralPath $CsPath).LastWriteTimeUtc
+        if ($sourceChanged -or $exeOlder -or -not (Test-Path -LiteralPath $ExePath)) {
+            $csc = Join-Path $env:WINDIR "Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+            if (-not (Test-Path -LiteralPath $csc)) { throw "x64 csc.exe not found at $csc" }
+            [IO.File]::WriteAllText($CsPath, $CSharpSource, [Text.UTF8Encoding]::new($false))
+            & $csc /nologo /platform:x64 /optimize+ /reference:System.Web.Extensions.dll /out:$ExePath $CsPath
+            if ($LASTEXITCODE -ne 0) { throw "Failed to compile ClaudeCliWfpLock.exe" }
+        }
+    } finally { $buildMutex.ReleaseMutex() }
+} finally { $buildMutex.Dispose() }
 
 $exeArgs = @($Action, "--port", "$GatewayPort")
-if ($Action -in @("plan", "install")) {
+if ($Action -in @("plan", "install", "verify")) {
     if (-not $ClaudeExe -or -not (Test-Path $ClaudeExe)) {
         throw "未找到 claude.exe，请先安装原生 Claude Code CLI 或通过 -ClaudeExe 指定完整路径。"
     }

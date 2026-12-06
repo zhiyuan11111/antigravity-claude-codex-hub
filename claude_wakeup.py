@@ -18,6 +18,15 @@ from typing import Any
 if os.name == "nt":
     user32 = ctypes.WinDLL("user32", use_last_error=True)
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    ole32 = ctypes.WinDLL("ole32", use_last_error=True)
+    gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
+
+    kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
+    kernel32.CreateMutexW.restype = wintypes.HANDLE
+    kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    kernel32.WaitForSingleObject.restype = wintypes.DWORD
+    kernel32.ReleaseMutex.argtypes = [wintypes.HANDLE]
+    kernel32.ReleaseMutex.restype = wintypes.BOOL
 
     SW_SHOW = 5
     SW_RESTORE = 9
@@ -114,6 +123,17 @@ if os.name == "nt":
     kernel32.GlobalUnlock.restype = wintypes.BOOL
     kernel32.GlobalFree.argtypes = [wintypes.HGLOBAL]
     kernel32.GlobalFree.restype = wintypes.HGLOBAL
+    kernel32.GlobalSize.argtypes = [wintypes.HGLOBAL]
+    kernel32.GlobalSize.restype = ctypes.c_size_t
+
+    ole32.OleDuplicateData.argtypes = [wintypes.HANDLE, wintypes.WORD, wintypes.UINT]
+    ole32.OleDuplicateData.restype = wintypes.HANDLE
+    gdi32.DeleteObject.argtypes = [wintypes.HANDLE]
+    gdi32.DeleteObject.restype = wintypes.BOOL
+    gdi32.CopyEnhMetaFileW.argtypes = [wintypes.HANDLE, wintypes.LPCWSTR]
+    gdi32.CopyEnhMetaFileW.restype = wintypes.HANDLE
+    gdi32.DeleteEnhMetaFile.argtypes = [wintypes.HANDLE]
+    gdi32.DeleteEnhMetaFile.restype = wintypes.BOOL
 
     user32.EnumWindows.argtypes = [WNDENUMPROC, wintypes.LPARAM]
     user32.EnumWindows.restype = wintypes.BOOL
@@ -152,8 +172,18 @@ if os.name == "nt":
     user32.GetClipboardData.restype = wintypes.HANDLE
     user32.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HANDLE]
     user32.SetClipboardData.restype = wintypes.HANDLE
-    user32.IsClipboardFormatAvailable.argtypes = [wintypes.UINT]
-    user32.IsClipboardFormatAvailable.restype = wintypes.BOOL
+    user32.EnumClipboardFormats.argtypes = [wintypes.UINT]
+    user32.EnumClipboardFormats.restype = wintypes.UINT
+    user32.GetClipboardSequenceNumber.argtypes = []
+    user32.GetClipboardSequenceNumber.restype = wintypes.DWORD
+    user32.CreateWindowExW.argtypes = [
+        wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        wintypes.HWND, wintypes.HMENU, wintypes.HINSTANCE, ctypes.c_void_p,
+    ]
+    user32.CreateWindowExW.restype = wintypes.HWND
+    user32.DestroyWindow.argtypes = [wintypes.HWND]
+    user32.DestroyWindow.restype = wintypes.BOOL
     user32.SendInput.argtypes = [wintypes.UINT, ctypes.POINTER(INPUT), ctypes.c_int]
     user32.SendInput.restype = wintypes.UINT
 
@@ -273,65 +303,123 @@ def _restore_and_foreground(hwnd: int) -> bool:
     return int(user32.GetForegroundWindow() or 0) == int(hwnd)
 
 
-def _get_clipboard_text() -> str | None:
-    if os.name != "nt":
-        return None
-    if not user32.OpenClipboard(None):
-        return None
-    try:
-        if not user32.IsClipboardFormatAvailable(CF_UNICODETEXT):
-            return None
-        handle = user32.GetClipboardData(CF_UNICODETEXT)
-        if not handle:
-            return None
-        ptr = kernel32.GlobalLock(handle)
-        if not ptr:
-            return None
-        try:
-            return ctypes.wstring_at(ptr)
-        finally:
-            kernel32.GlobalUnlock(handle)
-    finally:
-        user32.CloseClipboard()
-
-
-def _set_clipboard_text(text: str) -> bool:
-    if os.name != "nt":
-        return False
+def _open_clipboard(hwnd: int) -> bool:
     for _ in range(5):
-        if user32.OpenClipboard(None):
-            break
+        if user32.OpenClipboard(hwnd):
+            return True
         time.sleep(0.03)
+    return False
+
+
+def _duplicate_clipboard_format(fmt: int, handle: int) -> int | None:
+    if not handle:
+        return None
+    if fmt == 14:  # CF_ENHMETAFILE
+        return gdi32.CopyEnhMetaFileW(handle, None)
+    if fmt in (3, 0x80, 0x83, 0x8E) or 0x0200 <= fmt <= 0x03FF:
+        # Owner-managed formats may contain pointers or non-copyable handles.
+        return None
+    if fmt not in (2, 9, 0x82) and not kernel32.GlobalSize(handle):
+        return None
+    return ole32.OleDuplicateData(handle, 2 if fmt == 0x82 else fmt, GMEM_MOVEABLE)
+
+
+def _free_clipboard_format(fmt: int, handle: int) -> None:
+    if fmt in (2, 9, 0x82):  # CF_BITMAP, CF_PALETTE, CF_DSPBITMAP
+        gdi32.DeleteObject(handle)
+    elif fmt == 14:
+        gdi32.DeleteEnhMetaFile(handle)
     else:
-        return False
-    try:
-        user32.EmptyClipboard()
-        encoded = (text + "\x00").encode("utf-16-le")
-        hmem = kernel32.GlobalAlloc(GMEM_MOVEABLE, len(encoded))
-        if not hmem:
-            return False
-        ptr = kernel32.GlobalLock(hmem)
-        if not ptr:
-            kernel32.GlobalFree(hmem)
+        kernel32.GlobalFree(handle)
+
+
+class _ClipboardPaste:
+    """Snapshot clipboard formats and restore only while we still own that revision."""
+
+    def __init__(self) -> None:
+        self.hwnd = 0
+        self.sequence = 0
+        self.formats: dict[int, int] = {}
+
+    def install(self, text: str) -> bool:
+        # A message-only owner avoids NULL clipboard ownership and does not change focus.
+        self.hwnd = user32.CreateWindowExW(0, "STATIC", "", 0, 0, 0, 0, 0, wintypes.HWND(-3), None, None, None)
+        if not self.hwnd or not _open_clipboard(self.hwnd):
             return False
         try:
-            ctypes.memmove(ptr, encoded, len(encoded))
+            fmt = 0
+            while True:
+                ctypes.set_last_error(0)
+                fmt = user32.EnumClipboardFormats(fmt)
+                if not fmt:
+                    if ctypes.get_last_error():
+                        return False
+                    break
+                backup = _duplicate_clipboard_format(fmt, user32.GetClipboardData(fmt))
+                if not backup:
+                    return False
+                self.formats[fmt] = backup
+
+            encoded = (text + "\x00").encode("utf-16-le")
+            handle = kernel32.GlobalAlloc(GMEM_MOVEABLE, len(encoded))
+            if not handle:
+                return False
+            try:
+                ptr = kernel32.GlobalLock(handle)
+                if not ptr:
+                    return False
+                try:
+                    ctypes.memmove(ptr, encoded, len(encoded))
+                finally:
+                    kernel32.GlobalUnlock(handle)
+                if not user32.EmptyClipboard():
+                    return False
+                if not user32.SetClipboardData(CF_UNICODETEXT, handle):
+                    self._restore_open_clipboard()
+                    return False
+                handle = None  # Ownership transferred to Windows.
+                self.sequence = user32.GetClipboardSequenceNumber()
+                return True
+            finally:
+                if handle:
+                    kernel32.GlobalFree(handle)
         finally:
-            kernel32.GlobalUnlock(hmem)
-        if not user32.SetClipboardData(CF_UNICODETEXT, hmem):
-            kernel32.GlobalFree(hmem)
+            user32.CloseClipboard()
+
+    def _restore_open_clipboard(self) -> bool:
+        if not user32.EmptyClipboard():
             return False
-        return True
-    finally:
-        user32.CloseClipboard()
+        for fmt, handle in list(self.formats.items()):
+            if user32.SetClipboardData(fmt, handle):
+                del self.formats[fmt]
+        return not self.formats
+
+    def dispose(self) -> bool:
+        restored = True
+        try:
+            if self.sequence and user32.GetClipboardSequenceNumber() == self.sequence:
+                if not _open_clipboard(self.hwnd):
+                    return False
+                try:
+                    if user32.GetClipboardSequenceNumber() == self.sequence:
+                        restored = self._restore_open_clipboard()
+                finally:
+                    user32.CloseClipboard()
+            return restored
+        finally:
+            for fmt, handle in self.formats.items():
+                _free_clipboard_format(fmt, handle)
+            self.formats.clear()
+            if self.hwnd:
+                user32.DestroyWindow(self.hwnd)
 
 
-def _send_key_inputs(events: list[tuple[int, int]]) -> None:
+def _send_key_inputs(events: list[tuple[int, int]]) -> bool:
     arr = (INPUT * len(events))()
     for idx, (vk, flags) in enumerate(events):
         arr[idx].type = INPUT_KEYBOARD
         arr[idx].union.ki = KEYBDINPUT(vk, 0, flags, 0, 0)
-    user32.SendInput(len(events), arr, ctypes.sizeof(INPUT))
+    return user32.SendInput(len(events), arr, ctypes.sizeof(INPUT)) == len(events)
 
 
 def _try_uia_focus_editor(hwnd: int) -> bool:
@@ -622,6 +710,22 @@ def wake_claude_desktop(trigger_text: str) -> dict[str, Any]:
     if os.name != "nt":
         return {"woke": False, "reason": "unsupported_os"}
 
+    mutex = kernel32.CreateMutexW(None, False, r"Local\CodexAppBridge.ClaudeDesktopWake")
+    if not mutex:
+        return {"woke": False, "reason": "wake_mutex_unavailable"}
+    try:
+        # Both WAIT_OBJECT_0 and WAIT_ABANDONED grant ownership.
+        if kernel32.WaitForSingleObject(mutex, 8000) not in (0, 0x80):
+            return {"woke": False, "reason": "wake_busy"}
+        try:
+            return _wake_with_foreground_and_clipboard(trigger_text)
+        finally:
+            kernel32.ReleaseMutex(mutex)
+    finally:
+        kernel32.CloseHandle(mutex)
+
+
+def _wake_with_foreground_and_clipboard(trigger_text: str) -> dict[str, Any]:
     info = inspect_claude_window()
     if not info.get("online"):
         return {
@@ -639,7 +743,7 @@ def wake_claude_desktop(trigger_text: str) -> dict[str, Any]:
         }
 
     prev_hwnd = user32.GetForegroundWindow()
-    prev_clip = _get_clipboard_text()
+    clipboard = _ClipboardPaste()
     prev_cursor = POINT()
     has_cursor = bool(user32.GetCursorPos(ctypes.byref(prev_cursor)))
 
@@ -651,9 +755,6 @@ def wake_claude_desktop(trigger_text: str) -> dict[str, Any]:
                 "hwnd": claude_hwnd,
                 "hint": "任务已入队，但 Windows 阻止了后台切窗；为防止误粘贴到当前窗口（如 IDE）已安全中止自动输入，请切到 Claude 窗口或改用「Claude Code CLI (隔离)」模式。",
             }
-
-        if not _set_clipboard_text(trigger_text):
-            return {"woke": False, "reason": "clipboard_locked", "hwnd": claude_hwnd}
 
         focused = _try_uia_focus_editor(claude_hwnd)
         # Re-verify foreground window right before any mouse click or keystroke!
@@ -686,8 +787,15 @@ def wake_claude_desktop(trigger_text: str) -> dict[str, Any]:
                 "hint": "发送前检测到焦点已离开 Claude 窗口，已中止粘贴防止串台。",
             }
 
-        # Ctrl+V
-        _send_key_inputs(
+        if not clipboard.install(trigger_text):
+            return {
+                "woke": False, "reason": "clipboard_snapshot_unavailable", "hwnd": claude_hwnd,
+                "hint": "任务已入队。剪贴板当前无法安全备份，请在 Claude 中领取任务。",
+            }
+        if (user32.GetForegroundWindow() != claude_hwnd
+                or user32.GetClipboardSequenceNumber() != clipboard.sequence):
+            return {"woke": False, "reason": "input_context_changed", "hwnd": claude_hwnd}
+        pasted = _send_key_inputs(
             [
                 (VK_CONTROL, 0),
                 (VK_V, 0),
@@ -696,8 +804,11 @@ def wake_claude_desktop(trigger_text: str) -> dict[str, Any]:
             ]
         )
         time.sleep(0.08)
-        # Enter
-        _send_key_inputs([(VK_RETURN, 0), (VK_RETURN, KEYEVENTF_KEYUP)])
+        if (not pasted or user32.GetForegroundWindow() != claude_hwnd
+                or user32.GetClipboardSequenceNumber() != clipboard.sequence):
+            return {"woke": False, "reason": "input_context_changed", "hwnd": claude_hwnd}
+        if not _send_key_inputs([(VK_RETURN, 0), (VK_RETURN, KEYEVENTF_KEYUP)]):
+            return {"woke": False, "reason": "send_input_failed", "hwnd": claude_hwnd}
         time.sleep(0.15)
         return {
             "woke": True,
@@ -706,9 +817,8 @@ def wake_claude_desktop(trigger_text: str) -> dict[str, Any]:
             "uiaFocused": focused,
         }
     finally:
-        if prev_clip is not None:
-            _set_clipboard_text(prev_clip)
+        clipboard.dispose()
         if has_cursor:
             user32.SetCursorPos(prev_cursor.x, prev_cursor.y)
-        if prev_hwnd and prev_hwnd != claude_hwnd:
+        if prev_hwnd and prev_hwnd != claude_hwnd and user32.GetForegroundWindow() == claude_hwnd:
             user32.SetForegroundWindow(prev_hwnd)

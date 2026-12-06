@@ -19,12 +19,13 @@ import time
 from typing import Any
 
 from claude_cli_guard import (
+    CliIsolationContext,
     build_isolated_cli_env,
     check_cli_network_guard,
     refresh_claude_oauth_quota_async,
     resolve_claude_cli_binary,
 )
-from hub_store import DEFAULT_CWD, DEFAULT_ROOM_ID, HubStore, estimate_text_tokens, extract_mentions, now_ms
+from hub_store import DEFAULT_CWD, DEFAULT_ROOM_ID, HubStore, estimate_text_tokens, extract_mentions, now_ms, room_roles
 
 
 def _log(msg: str) -> None:
@@ -86,6 +87,8 @@ def _parse_claude_rate_limit(rl: dict[str, Any]) -> dict[str, Any] | None:
     if used_pct is None and not status and not resets_at:
         return None
     out: dict[str, Any] = {
+        "source": "cli_rate_limit",
+        "sampledAtMs": now_ms(),
         "status": status or "allowed",
         "rateLimitType": rl_type or "five_hour",
         "resetsAt": resets_at,
@@ -294,11 +297,12 @@ class ClaudeCliBridgeManager:
         if not binary:
             msg = "未检测到 claude.exe，请先安装原生 Claude Code CLI 或切回 Claude Desktop。"
             return self._reject_task(room_id, task_id, msg)
-        guard = check_cli_network_guard(wait_sec=4.5)
+        guard = check_cli_network_guard(wait_sec=4.5, claude_exe=binary)
         if not guard.get("ready"):
             msg = f"Fail-Closed 隔离拦截：{guard.get('reason') or '安全网关未放行'}"
             return {**self._reject_task(room_id, task_id, msg), "guard": guard}
 
+        isolation = CliIsolationContext.from_guard(guard)
         st = self._state(room_id)
         with st.lock:
             claimed = self._hub.claim_cli_task(room_id, task_id) if st.run is None else None
@@ -309,7 +313,7 @@ class ClaudeCliBridgeManager:
             st.run = run
             try:
                 threading.Thread(
-                    target=self._run_worker, args=(st, run, binary, prompt, str(claimed["kind"] or kind)),
+                    target=self._run_worker, args=(st, run, binary, prompt, str(claimed["kind"] or kind), isolation),
                     daemon=True, name=f"claude-cli-{room_id}",
                 ).start()
             except Exception as exc:
@@ -344,19 +348,17 @@ class ClaudeCliBridgeManager:
 
     def _run_worker(
         self, st: _RoomCliState, run: _CliRun, binary: str, prompt: str, kind: str,
+        isolation: CliIsolationContext,
     ) -> None:
         room_id, task_id = st.room_id, run.task_id
         try:
             room = self._hub.get_or_create_room(room_id)
             session_id = str(room.get("claudeCliSessionId") or "").strip()
             perm_mode = str(room.get("claudePermMode") or "readonly_plan")
-            is_claude_commander_ag = (
-                room.get("defaultTarget") == "claude"
-                and str(room.get("pipelineMode") or "") in ("plan_then_ag", "auto_relay_ag")
-            )
+            is_claude_commander_ag = room_roles(room) == ("claude", "antigravity")
             effective_perm_mode = perm_mode if not is_claude_commander_ag and kind == "implement" else "readonly_plan"
             effective_prompt = prompt
-            if is_claude_commander_ag:
+            if is_claude_commander_ag and kind == "plan":
                 effective_prompt = (
                     "【角色锁定：当前频道为「Claude 指挥 → Antigravity 实施」模式。"
                     "你是只读指挥/规划端，严禁直接修改代码或运行长耗时渲染施工；"
@@ -369,7 +371,7 @@ class ClaudeCliBridgeManager:
             if not Path(cwd).is_dir():
                 cwd = DEFAULT_CWD
             ok, final_text, err_text, new_sid, usage_info = self._exec_once(
-                st, run, binary, effective_prompt, session_id, effective_perm_mode, model_arg, effort_arg, cwd,
+                st, run, binary, effective_prompt, session_id, effective_perm_mode, model_arg, effort_arg, cwd, isolation,
             )
             if not ok and session_id and any(
                 k in (err_text or "").lower() for k in ("no conversation found", "session", "not found", "resume")
@@ -380,7 +382,7 @@ class ClaudeCliBridgeManager:
                     _log(f"Stale Claude CLI session {session_id[:8]} in {room_id}; retrying fresh session.")
                     self._hub.update_room(room_id, claudeCliSessionId="")
                 ok, final_text, err_text, new_sid, usage_info = self._exec_once(
-                    st, run, binary, effective_prompt, "", effective_perm_mode, model_arg, effort_arg, cwd,
+                    st, run, binary, effective_prompt, "", effective_perm_mode, model_arg, effort_arg, cwd, isolation,
                 )
                 session_id = ""
 
@@ -400,6 +402,7 @@ class ClaudeCliBridgeManager:
                     cached_input_tokens=cached_tok,
                     output_tokens=out_tok,
                     duration_ms=dur_ms,
+                    session_id=new_sid or session_id,
                 )
             refresh_claude_oauth_quota_async(self._hub, min_interval_sec=45.0)
 
@@ -410,11 +413,7 @@ class ClaudeCliBridgeManager:
                     self._hub.update_room(room_id, claudeCliSessionId=new_sid)
                 if ok:
                     reply_text = (final_text or "").strip() or "Claude Code CLI 已完成本轮执行。"
-                    pipeline_mode = str(room.get("pipelineMode") or "")
-                    want_ag_relay = (
-                        room.get("defaultTarget") == "claude"
-                        and pipeline_mode in ("plan_then_ag", "auto_relay_ag")
-                    )
+                    want_ag_relay = is_claude_commander_ag and kind == "plan"
                     task_obj = self._hub.complete_claude_task(
                         task_id,
                         plan_markdown=reply_text,
@@ -540,6 +539,7 @@ class ClaudeCliBridgeManager:
         model_arg: str,
         effort_arg: str,
         cwd: str,
+        isolation: CliIsolationContext,
     ) -> tuple[bool, str, str, str, dict[str, Any]]:
         room_id, task_id = st.room_id, run.task_id
         cmd = [binary, "-p", prompt, "--output-format", "stream-json", "--verbose"]
@@ -554,7 +554,7 @@ class ClaudeCliBridgeManager:
         else:
             cmd += ["--permission-mode", "plan"]
 
-        env = build_isolated_cli_env(disable_browser_auto_open=True)
+        env = build_isolated_cli_env(isolation=isolation, disable_browser_auto_open=True)
         popen_kwargs: dict[str, Any] = {
             "cwd": cwd,
             "env": env,
@@ -572,6 +572,7 @@ class ClaudeCliBridgeManager:
         with st.lock:
             if not st.owns(run):
                 return False, "", "Claude CLI run was cancelled", session_id, {}
+            isolation.revalidate(binary)
             proc = subprocess.Popen(cmd, **popen_kwargs)
             run.proc = proc
 

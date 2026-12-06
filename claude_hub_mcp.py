@@ -22,7 +22,7 @@ if str(_HERE) not in sys.path:
     sys.path.insert(0, str(_HERE))
 
 from claude_wakeup import inspect_claude_window, read_claude_model_state  # noqa: E402
-from hub_store import DEFAULT_ROOM_ID, HubStore, estimate_text_tokens, extract_mentions, now_ms  # noqa: E402
+from hub_store import DEFAULT_ROOM_ID, HubStore, estimate_text_tokens, extract_mentions, now_ms, room_roles  # noqa: E402
 
 
 DEFAULT_PROTOCOL_VERSION = "2024-11-05"
@@ -164,7 +164,7 @@ def _run_local_command(command: str, cwd_str: str, timeout_sec: int = 120) -> di
 
 
 def _claude_commands_antigravity(room: dict[str, Any]) -> bool:
-    return room.get("defaultTarget") == "claude" and room.get("pipelineMode") in ("plan_then_ag", "auto_relay_ag")
+    return room_roles(room) == ("claude", "antigravity")
 
 
 def _require_claude_full_access(
@@ -209,7 +209,7 @@ def _hydrate_task_payload(store: HubStore, task: dict[str, Any]) -> dict[str, An
     }
     _LAST_ACTIVE_TASK_ID = task["id"]
     is_full_exec = room.get("claudePermMode") == "full_access" and task.get("kind") == "implement"
-    is_claude_commands_ag = _claude_commands_antigravity(room)
+    is_claude_commands_ag = _claude_commands_antigravity(room) and task.get("kind") == "plan"
     if is_claude_commands_ag:
         instr = (
             "你当前处于「Claude 指挥 Antigravity 实施」流程：你担任架构师与总指挥，负责分析代码并制定精确实施计划与验收标准。"
@@ -409,7 +409,7 @@ def dispatch_tool(store: HubStore, name: str, args: dict[str, Any]) -> Any:
                 return {
                     "status": "idle_heartbeat",
                     "roomId": room_id,
-                    "message": "暂无新任务，请继续调用 claude_wait_for_task 保持待命。",
+                    "message": f"暂无新任务，请继续调用 claude_wait_for_task(roomId={json.dumps(room_id, ensure_ascii=False)}) 保持待命。",
                 }
             time.sleep(min(0.4, remaining))
 
@@ -557,9 +557,9 @@ def dispatch_tool(store: HubStore, name: str, args: dict[str, Any]) -> Any:
         )
         is_claude_commands_ag = bool(
             existing_room and _claude_commands_antigravity(existing_room)
-            and existing_task.get("sender") != "antigravity_director"
+            and existing_task.get("kind") == "plan"
         )
-        if is_claude_exec and not is_claude_commands_ag:
+        if (is_claude_exec and not is_claude_commands_ag) or existing_task.get("kind") == "review":
             # Director-dispatched or Claude-executed tasks always return to Antigravity for review.
             req_handoff = False
         task = store.complete_claude_task(

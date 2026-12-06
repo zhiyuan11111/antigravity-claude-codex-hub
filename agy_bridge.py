@@ -19,7 +19,7 @@ import threading
 import time
 from typing import Any
 
-from hub_store import DEFAULT_AG_MODEL, DEFAULT_CWD, HubStore, extract_mentions, now_ms
+from hub_store import DEFAULT_AG_MODEL, DEFAULT_CWD, HubStore, dispatch_role_error, extract_mentions, now_ms, room_roles
 
 
 FALLBACK_AG_MODELS: list[dict[str, Any]] = [
@@ -402,14 +402,15 @@ def _format_quota_or_model_error(model: str, raw_err: str, stderr_lines: list[st
 
 
 class AgyRoomRunner:
-    """Manages one persistent `agy.exe` stream-json subprocess for a single collab room."""
+    """Manages a room conversation across generation-scoped agy stream-json runs."""
 
     def __init__(self, hub: HubStore, room_id: str) -> None:
         self._hub = hub
         self._room_id = room_id
         self._lock = threading.RLock()
         self._proc: subprocess.Popen[str] | None = None
-        self._proc_cfg: tuple[str, str, str, str, str] | None = None
+        self._run_gen = 0
+        self._resume_id = ""
         self._stderr_tail: deque[str] = deque(maxlen=30)
 
         # Cumulative usage counters for the current agy process
@@ -443,7 +444,7 @@ class AgyRoomRunner:
     def _close_proc_unlocked(self, terminate: bool = False) -> None:
         proc = self._proc
         self._proc = None
-        self._proc_cfg = None
+        self._resume_id = ""
         self._cum_usage = {"input_tokens": 0, "cache_read_tokens": 0, "output_tokens": 0}
         self._last_step_cum_gross = 0
         if proc is None or proc.poll() is not None:
@@ -463,25 +464,15 @@ class AgyRoomRunner:
                 except Exception:
                     pass
 
-    def _ensure_proc_unlocked(self, room: dict[str, Any]) -> subprocess.Popen[str]:
+    def _start_proc_unlocked(self, room: dict[str, Any], perm_mode: str, run_gen: int) -> subprocess.Popen[str]:
         model = str(room.get("agModel") or DEFAULT_AG_MODEL).strip() or DEFAULT_AG_MODEL
         effort = str(room.get("agEffort") or "").strip().lower()
-        perm_mode = str(room.get("agPermMode") or "readonly_commander").strip()
         cwd = str(room.get("cwd") or DEFAULT_CWD).strip() or DEFAULT_CWD
         conv_id = str(room.get("agConversationId") or "").strip()
 
-        desired_cfg = (model, effort, perm_mode, cwd, conv_id)
-        if (
-            self._proc is not None
-            and self._proc.poll() is None
-            and self._proc_cfg is not None
-            and self._proc_cfg[:4] == desired_cfg[:4]
-            and self._proc_cfg[4] == conv_id
-        ):
-            return self._proc
-
-        # Config changed or process exited -> recycle gracefully and resume conv_id if present.
-        self._close_proc_unlocked(terminate=False)
+        # The event stream carries no request identifier. One child per run keeps
+        # trailing events tied to their original task; the conversation ID preserves context.
+        self._close_proc_unlocked()
         self._stderr_tail.clear()
 
         binary = resolve_agy_binary()
@@ -520,19 +511,19 @@ class AgyRoomRunner:
 
         proc = subprocess.Popen(cmd, **popen_kwargs)
         self._proc = proc
-        self._proc_cfg = desired_cfg
+        self._resume_id = conv_id
         self._cum_usage = {"input_tokens": 0, "cache_read_tokens": 0, "output_tokens": 0}
         self._last_step_cum_gross = 0
 
         threading.Thread(
             target=self._read_stdout_loop,
-            args=(proc,),
+            args=(proc, run_gen),
             daemon=True,
             name=f"agy-stdout-{self._room_id}",
         ).start()
         threading.Thread(
             target=self._read_stderr_loop,
-            args=(proc,),
+            args=(proc, run_gen),
             daemon=True,
             name=f"agy-stderr-{self._room_id}",
         ).start()
@@ -559,15 +550,26 @@ class AgyRoomRunner:
             + orig_prompt
         )
 
-    def _recover_stale_conversation_async(self, task_id: str, orig_prompt: str, claude_online: bool) -> None:
+    def _recover_stale_conversation_async(
+        self, task_id: str, orig_prompt: str, claude_online: bool, run_gen: int,
+    ) -> None:
+        self._active_task_id = task_id
+        self._running = True
+
         def _worker() -> None:
-            try:
-                self._hub.update_room(self._room_id, agConversationId="", agContextTokens=0)
-                rec_prompt = self._build_recovery_prompt(orig_prompt)
-                self.send_prompt(rec_prompt, task_id=task_id, claude_online=claude_online, _is_stale_retry=True)
-            except Exception as exc:
-                _log(f"Stale conversation auto-recovery failed for {self._room_id}: {exc}")
-                self._hub.fail_task(task_id, f"会话重建失败: {exc}")
+            with self._lock:
+                if self._run_gen != run_gen or self._active_task_id != task_id:
+                    return
+                try:
+                    self._hub.update_room(self._room_id, agConversationId="", agContextTokens=0)
+                    rec_prompt = self._build_recovery_prompt(orig_prompt)
+                    self._running = False
+                    self.send_prompt(rec_prompt, task_id=task_id, claude_online=claude_online, _is_stale_retry=True)
+                except Exception as exc:
+                    self._running = False
+                    self._active_task_id = ""
+                    _log(f"Stale conversation auto-recovery failed for {self._room_id}: {exc}")
+                    self._hub.fail_task(task_id, f"会话重建失败: {exc}")
 
         threading.Thread(target=_worker, daemon=True, name=f"agy-recover-{self._room_id}").start()
 
@@ -583,9 +585,34 @@ class AgyRoomRunner:
             if self._running:
                 raise RuntimeError("Antigravity 总指挥当前正在执行任务，请等待完成或先点击「中断」。")
             room = self._hub.get_or_create_room(self._room_id)
+            task = self._hub.get_task(task_id)
+            if (task is None or task["roomId"] != self._room_id or task["target"] != "antigravity"
+                    or task["status"] not in ("pending", "in_progress")):
+                raise ValueError("Antigravity task is no longer available in this room")
+            kind = str(task["kind"])
+            error = dispatch_role_error(room, "antigravity", kind)
+            if error:
+                self._hub.fail_task(task_id, error)
+                raise ValueError(error)
+            commander, _ = room_roles(room)
+            if kind == "implement":
+                perm_mode = "full_access"
+                wrapped = (
+                    f"[Antigravity 实施任务 · 频道 {self._room_id}]\n"
+                    "请直接在当前工作区按方案实施并验证；需要指挥端协助时仅请求方案或复核。\n\n" + prompt
+                )
+            elif commander == "antigravity" and kind not in ("plan", "review"):
+                perm_mode = str(room.get("agPermMode") or "readonly_commander")
+                wrapped = _build_commander_prompt(prompt, room, claude_online=claude_online)
+            else:
+                perm_mode = "readonly_commander"
+                wrapped = "请以只读权限完成本次方案或复核，保持工作区原样。\n\n" + prompt
+                if commander == "antigravity" and kind == "review":
+                    wrapped = _build_commander_prompt(prompt, {**room, "agPermMode": perm_mode}, claude_online=claude_online)
             model = str(room.get("agModel") or DEFAULT_AG_MODEL).strip() or DEFAULT_AG_MODEL
             cwd = str(room.get("cwd") or DEFAULT_CWD).strip() or DEFAULT_CWD
-            proc = self._ensure_proc_unlocked(room)
+            self._run_gen += 1
+            proc = self._start_proc_unlocked(room, perm_mode, self._run_gen)
             if proc.stdin is None:
                 raise RuntimeError("agy subprocess stdin is unavailable")
 
@@ -612,7 +639,6 @@ class AgyRoomRunner:
             self._flushed_steps = set()
             self._live_items = {}
 
-            wrapped = _build_commander_prompt(prompt, room, claude_online=claude_online)
             line = json.dumps({"event": "user", "message": {"content": wrapped}}, ensure_ascii=False) + "\n"
             try:
                 proc.stdin.write(line)
@@ -653,17 +679,18 @@ class AgyRoomRunner:
                     task_id=f"agmsg:{task_id}:{idx}",
                 )
 
-    def _read_stderr_loop(self, proc: subprocess.Popen[str]) -> None:
+    def _read_stderr_loop(self, proc: subprocess.Popen[str], run_gen: int) -> None:
         if not proc.stderr:
             return
         for raw in proc.stderr:
             line = raw.rstrip()
             if line:
                 with self._lock:
-                    self._stderr_tail.append(line)
+                    if self._proc is proc and self._run_gen == run_gen:
+                        self._stderr_tail.append(line)
                 _log(f"[{self._room_id}] {line}")
 
-    def _read_stdout_loop(self, proc: subprocess.Popen[str]) -> None:
+    def _read_stdout_loop(self, proc: subprocess.Popen[str], run_gen: int) -> None:
         if not proc.stdout:
             return
         try:
@@ -676,14 +703,17 @@ class AgyRoomRunner:
                 except json.JSONDecodeError:
                     continue
                 if isinstance(ev, dict):
-                    self._handle_event(proc, ev)
+                    try:
+                        self._handle_event(proc, run_gen, ev)
+                    except Exception as exc:
+                        _log(f"Could not apply agy event for {self._room_id}: {exc}")
         finally:
             with self._lock:
-                is_current = self._proc is proc
-                prev_cfg = self._proc_cfg
+                is_current = self._proc is proc and self._run_gen == run_gen
+                had_conv_id = bool(self._resume_id)
                 if is_current:
                     self._proc = None
-                    self._proc_cfg = None
+                    self._resume_id = ""
                 if is_current and self._running:
                     was_interrupted = self._interrupted
                     task_id = self._active_task_id
@@ -691,7 +721,6 @@ class AgyRoomRunner:
                     orig_prompt = self._active_prompt
                     orig_cl_online = self._active_claude_online
                     already_retried = self._retried_stale_conv
-                    had_conv_id = bool(prev_cfg and prev_cfg[4])
                     stderr_copy = list(self._stderr_tail)
                     self._running = False
                     self._active_task_id = ""
@@ -699,7 +728,7 @@ class AgyRoomRunner:
                     if not was_interrupted and task_id:
                         if had_conv_id and not already_retried and self._is_stale_conversation_error("", stderr_copy):
                             _log(f"[{self._room_id}] Detected stale AG conversation trajectory; rebuilding same-model session...")
-                            self._recover_stale_conversation_async(task_id, orig_prompt, orig_cl_online)
+                            self._recover_stale_conversation_async(task_id, orig_prompt, orig_cl_online, run_gen)
                             return
                         rc = proc.poll()
                         err_text = _format_quota_or_model_error(
@@ -719,17 +748,20 @@ class AgyRoomRunner:
                         )
                         self._hub.fail_task(task_id, err_text)
 
-    def _handle_event(self, proc: subprocess.Popen[str], ev: dict[str, Any]) -> None:
+    def _handle_event(self, proc: subprocess.Popen[str], run_gen: int, ev: dict[str, Any]) -> None:
+        with self._lock:
+            if self._run_gen != run_gen or self._proc is not proc or not self._running:
+                return
+            self._apply_event_unlocked(ev, run_gen)
+
+    def _apply_event_unlocked(self, ev: dict[str, Any], run_gen: int) -> None:
         etype = str(ev.get("event") or "")
         if etype == "init":
             conv_id = str(ev.get("conversation_id") or "").strip()
             if conv_id:
-                with self._lock:
-                    if self._proc is proc and self._proc_cfg is not None:
-                        self._proc_cfg = (*self._proc_cfg[:4], conv_id)
-                    title = self._active_prompt_title
-                    model = self._active_model
-                    cwd = self._active_cwd
+                title = self._active_prompt_title
+                model = self._active_model
+                cwd = self._active_cwd
                 try:
                     self._hub.update_room(self._room_id, agConversationId=conv_id)
                     self._hub.upsert_ag_session(
@@ -752,139 +784,138 @@ class AgyRoomRunner:
             s_idx = int(su.get("step_index") or 0)
             ts_now = now_ms()
 
-            with self._lock:
-                if not self._running or not self._active_task_id:
-                    return
-                task_id = self._active_task_id
+            if not self._running or not self._active_task_id:
+                return
+            task_id = self._active_task_id
 
-                if st_type == "agent_response":
-                    delta = su.get("text_delta")
-                    if isinstance(delta, str) and delta:
-                        now_mono = time.monotonic()
-                        if not self._first_delta_mono:
-                            self._first_delta_mono = now_mono
-                        if not self._burst_start_mono or (self._last_delta_mono > 0 and now_mono - self._last_delta_mono > 2.5):
-                            self._burst_start_mono = now_mono
-                            self._burst_cjk = 0
-                            self._burst_other = 0
-                        self._last_delta_mono = now_mono
-                        cjk_n = sum(1 for ch in delta if "\u4e00" <= ch <= "\u9fff")
-                        other_n = len(delta) - cjk_n
-                        self._cjk_chars += cjk_n
-                        self._other_chars += other_n
-                        self._burst_cjk += cjk_n
-                        self._burst_other += other_n
-                        self._step_texts[s_idx] = self._step_texts.get(s_idx, "") + delta
+            if st_type == "agent_response":
+                delta = su.get("text_delta")
+                if isinstance(delta, str) and delta:
+                    now_mono = time.monotonic()
+                    if not self._first_delta_mono:
+                        self._first_delta_mono = now_mono
+                    if not self._burst_start_mono or (self._last_delta_mono > 0 and now_mono - self._last_delta_mono > 2.5):
+                        self._burst_start_mono = now_mono
+                        self._burst_cjk = 0
+                        self._burst_other = 0
+                    self._last_delta_mono = now_mono
+                    cjk_n = sum(1 for ch in delta if "\u4e00" <= ch <= "\u9fff")
+                    other_n = len(delta) - cjk_n
+                    self._cjk_chars += cjk_n
+                    self._other_chars += other_n
+                    self._burst_cjk += cjk_n
+                    self._burst_other += other_n
+                    self._step_texts[s_idx] = self._step_texts.get(s_idx, "") + delta
 
-                    cur_txt = self._step_texts.get(s_idx, "")
-                    if cur_txt.strip():
-                        live_msg_key = f"aglive:msg:{task_id}:{s_idx}"
-                        prev_live = self._live_items.get(live_msg_key)
-                        self._live_items[live_msg_key] = {
-                            "key": live_msg_key,
-                            "kind": "assistant",
-                            "sender": "antigravity",
-                            "senderName": "Antigravity",
-                            "title": "Antigravity",
-                            "meta": "streaming" if state != "DONE" else task_id,
-                            "taskId": task_id,
-                            "tsMs": prev_live["tsMs"] if prev_live else ts_now,
-                            "text": cur_txt,
-                            "running": state != "DONE",
-                        }
+                cur_txt = self._step_texts.get(s_idx, "")
+                if cur_txt.strip():
+                    live_msg_key = f"aglive:msg:{task_id}:{s_idx}"
+                    prev_live = self._live_items.get(live_msg_key)
+                    self._live_items[live_msg_key] = {
+                        "key": live_msg_key,
+                        "kind": "assistant",
+                        "sender": "antigravity",
+                        "senderName": "Antigravity",
+                        "title": "Antigravity",
+                        "meta": "streaming" if state != "DONE" else task_id,
+                        "taskId": task_id,
+                        "tsMs": prev_live["tsMs"] if prev_live else ts_now,
+                        "text": cur_txt,
+                        "running": state != "DONE",
+                    }
 
-                    if state == "DONE":
-                        dur_s = float(su.get("duration_seconds") or 0.0)
-                        if dur_s > 0:
-                            self._gen_duration_sec += dur_s
-                        step_u = su.get("usage")
-                        if isinstance(step_u, dict):
-                            gross = int(step_u.get("input_tokens") or 0) + int(step_u.get("cache_read_tokens") or 0)
-                            if gross > 0:
-                                self._last_context_tokens = gross
+                if state == "DONE":
+                    dur_s = float(su.get("duration_seconds") or 0.0)
+                    if dur_s > 0:
+                        self._gen_duration_sec += dur_s
+                    step_u = su.get("usage")
+                    if isinstance(step_u, dict):
+                        gross = int(step_u.get("input_tokens") or 0) + int(step_u.get("cache_read_tokens") or 0)
+                        if gross > 0:
+                            self._last_context_tokens = gross
 
-                elif st_type == "tool":
-                    # Flush completed earlier assistant explanation before tool execution so timeline stays chronological.
-                    self._flush_earlier_agent_steps_unlocked(s_idx)
-                    tool_name = str(su.get("tool_name") or "")
-                    tool_info = su.get("tool_info") if isinstance(su.get("tool_info"), dict) else {}
-                    title, body = _format_tool_step(tool_name, tool_info)
-                    live_key = f"aglive:tool:{task_id}:{s_idx}"
+            elif st_type == "tool":
+                # Flush completed earlier assistant explanation before tool execution so timeline stays chronological.
+                self._flush_earlier_agent_steps_unlocked(s_idx)
+                tool_name = str(su.get("tool_name") or "")
+                tool_info = su.get("tool_info") if isinstance(su.get("tool_info"), dict) else {}
+                title, body = _format_tool_step(tool_name, tool_info)
+                live_key = f"aglive:tool:{task_id}:{s_idx}"
 
-                    if state != "DONE":
-                        self._live_items[live_key] = {
-                            "key": live_key,
-                            "kind": "tool",
-                            "sender": "antigravity",
-                            "senderName": "Antigravity",
-                            "title": title,
-                            "meta": "running",
-                            "taskId": f"agstep:{task_id}:{s_idx}",
-                            "tsMs": ts_now,
-                            "text": body,
-                            "running": True,
-                        }
-                    else:
-                        self._live_items.pop(live_key, None)
-                        has_err = bool(isinstance(tool_info.get("error"), dict) and tool_info.get("error"))
-                        self._hub.add_message(
-                            self._room_id,
-                            "antigravity",
-                            "Antigravity",
-                            "tool",
-                            title,
-                            body,
-                            meta="error" if has_err else "done",
-                            task_id=f"agstep:{task_id}:{s_idx}",
-                        )
+                if state != "DONE":
+                    self._live_items[live_key] = {
+                        "key": live_key,
+                        "kind": "tool",
+                        "sender": "antigravity",
+                        "senderName": "Antigravity",
+                        "title": title,
+                        "meta": "running",
+                        "taskId": f"agstep:{task_id}:{s_idx}",
+                        "tsMs": ts_now,
+                        "text": body,
+                        "running": True,
+                    }
+                else:
+                    self._live_items.pop(live_key, None)
+                    has_err = bool(isinstance(tool_info.get("error"), dict) and tool_info.get("error"))
+                    self._hub.add_message(
+                        self._room_id,
+                        "antigravity",
+                        "Antigravity",
+                        "tool",
+                        title,
+                        body,
+                        meta="error" if has_err else "done",
+                        task_id=f"agstep:{task_id}:{s_idx}",
+                    )
             return
 
         if etype == "result":
             res = ev.get("result")
             if not isinstance(res, dict):
                 return
-            with self._lock:
-                task_id = self._active_task_id
-                model = self._active_model
-                was_interrupted = self._interrupted
-                gen_sec = self._gen_duration_sec
-                ctx_toks = self._last_context_tokens
-                stderr_copy = list(self._stderr_tail)
+            task_id = self._active_task_id
+            model = self._active_model
+            was_interrupted = self._interrupted
+            gen_sec = self._gen_duration_sec
+            ctx_toks = self._last_context_tokens
+            stderr_copy = list(self._stderr_tail)
+            started_wall_ms = self._started_wall_ms
 
-                # Compute per-turn usage delta from session-cumulative result.usage
-                u = res.get("usage") if isinstance(res.get("usage"), dict) else {}
-                cum_in = int(u.get("input_tokens") or 0)
-                cum_cache = int(u.get("cache_read_tokens") or 0)
-                cum_out = int(u.get("output_tokens") or 0)
+            # Compute per-turn usage delta from session-cumulative result.usage
+            u = res.get("usage") if isinstance(res.get("usage"), dict) else {}
+            cum_in = int(u.get("input_tokens") or 0)
+            cum_cache = int(u.get("cache_read_tokens") or 0)
+            cum_out = int(u.get("output_tokens") or 0)
 
-                d_in = max(0, cum_in - self._cum_usage["input_tokens"])
-                d_cache = max(0, cum_cache - self._cum_usage["cache_read_tokens"])
-                d_out = max(0, cum_out - self._cum_usage["output_tokens"])
+            d_in = max(0, cum_in - self._cum_usage["input_tokens"])
+            d_cache = max(0, cum_cache - self._cum_usage["cache_read_tokens"])
+            d_out = max(0, cum_out - self._cum_usage["output_tokens"])
 
-                self._cum_usage = {
-                    "input_tokens": max(self._cum_usage["input_tokens"], cum_in),
-                    "cache_read_tokens": max(self._cum_usage["cache_read_tokens"], cum_cache),
-                    "output_tokens": max(self._cum_usage["output_tokens"], cum_out),
-                }
-                gross_in = d_in + d_cache
-                self._last_step_cum_gross = max(self._last_step_cum_gross, cum_in + cum_cache)
+            self._cum_usage = {
+                "input_tokens": max(self._cum_usage["input_tokens"], cum_in),
+                "cache_read_tokens": max(self._cum_usage["cache_read_tokens"], cum_cache),
+                "output_tokens": max(self._cum_usage["output_tokens"], cum_out),
+            }
+            gross_in = d_in + d_cache
+            self._last_step_cum_gross = max(self._last_step_cum_gross, cum_in + cum_cache)
 
-                remaining_parts: list[str] = []
-                for idx in sorted(self._step_texts.keys()):
-                    if idx not in self._flushed_steps:
-                        part = (self._step_texts.get(idx) or "").strip()
-                        if part:
-                            remaining_parts.append(part)
-                        self._flushed_steps.add(idx)
+            remaining_parts: list[str] = []
+            for idx in sorted(self._step_texts.keys()):
+                if idx not in self._flushed_steps:
+                    part = (self._step_texts.get(idx) or "").strip()
+                    if part:
+                        remaining_parts.append(part)
+                    self._flushed_steps.add(idx)
 
-                flushed_any = len(self._flushed_steps) > 0 and any(
-                    bool((self._step_texts.get(idx) or "").strip()) for idx in self._flushed_steps
-                )
+            flushed_any = len(self._flushed_steps) > 0 and any(
+                bool((self._step_texts.get(idx) or "").strip()) for idx in self._flushed_steps
+            )
 
-                self._live_items.clear()
-                self._running = False
-                self._active_task_id = ""
-                self._started_wall_ms = 0
+            self._live_items.clear()
+            self._running = False
+            self._active_task_id = ""
+            self._started_wall_ms = 0
 
             if not task_id:
                 return
@@ -957,40 +988,36 @@ class AgyRoomRunner:
                 reply_for_mentions = final_bubble or resp_text
                 mentions = extract_mentions(reply_for_mentions, exclude_sender="antigravity")
                 if mentions:
-                    room_now = self._hub.get_or_create_room(self._room_id)
-                    if room_now.get("agOrchestrateMode") != "confirm_before_dispatch":
-                        recent_tasks = self._hub.list_recent_tasks(self._room_id, limit=6)
-                        already_dispatched = {
-                            str(t.get("target") or "")
-                            for t in recent_tasks
-                            if t.get("sender") == "antigravity_director"
-                            and int(t.get("createdAtMs") or 0) >= started_wall_ms
-                        }
-                        for tgt in mentions:
-                            if tgt in already_dispatched:
-                                continue
-                            self._hub.enqueue_wake_event(
-                                self._room_id,
-                                "antigravity",
-                                tgt,
-                                reason="explicit_mention",
-                                summary_text=reply_for_mentions[:12000],
-                                task_id=task_id,
-                                msg_seq=posted_seq,
-                                dedup_key=f"ag_mention:{task_id}:{tgt}",
-                            )
+                    recent_tasks = self._hub.list_recent_tasks(self._room_id, limit=6)
+                    already_dispatched = {
+                        str(t.get("target") or "")
+                        for t in recent_tasks
+                        if t.get("sender") == "antigravity_director"
+                        and int(t.get("createdAtMs") or 0) >= started_wall_ms
+                    }
+                    for tgt in mentions:
+                        if tgt in already_dispatched:
+                            continue
+                        self._hub.enqueue_wake_event(
+                            self._room_id,
+                            "antigravity",
+                            tgt,
+                            reason="explicit_mention",
+                            summary_text=reply_for_mentions[:12000],
+                            task_id=task_id,
+                            msg_seq=posted_seq,
+                            dedup_key=f"ag_mention:{task_id}:{tgt}",
+                        )
             elif not was_interrupted:
                 raw_err = str(res.get("error") or f"status={status}")
-                with self._lock:
-                    orig_prompt = self._active_prompt
-                    orig_cl_online = self._active_claude_online
-                    already_retried = self._retried_stale_conv
-                    had_conv_id = bool(self._proc_cfg and self._proc_cfg[4])
+                orig_prompt = self._active_prompt
+                orig_cl_online = self._active_claude_online
+                already_retried = self._retried_stale_conv
+                had_conv_id = bool(self._resume_id)
                 if had_conv_id and not already_retried and self._is_stale_conversation_error(raw_err, stderr_copy):
                     _log(f"[{self._room_id}] Result reported stale AG trajectory; auto-rebuilding same-model session...")
-                    with self._lock:
-                        self._close_proc_unlocked(terminate=True)
-                    self._recover_stale_conversation_async(task_id, orig_prompt, orig_cl_online)
+                    self._close_proc_unlocked(terminate=True)
+                    self._recover_stale_conversation_async(task_id, orig_prompt, orig_cl_online, run_gen)
                     return
                 err_body = _format_quota_or_model_error(
                     model,
@@ -1013,6 +1040,7 @@ class AgyRoomRunner:
         with self._lock:
             was_running = self._running
             task_id = self._active_task_id
+            self._run_gen += 1
             self._interrupted = True
             self._running = False
             self._active_task_id = ""
@@ -1035,13 +1063,17 @@ class AgyRoomRunner:
 
     def reset_session(self) -> dict[str, Any]:
         with self._lock:
+            task_id = self._active_task_id
+            self._run_gen += 1
             self._interrupted = True
             self._running = False
             self._active_task_id = ""
             self._started_wall_ms = 0
             self._live_items.clear()
+            if task_id:
+                self._hub.fail_task(task_id, "Antigravity 会话已重置。", status="cancelled")
             self._close_proc_unlocked(terminate=True)
-        updated = self._hub.update_room(self._room_id, agConversationId="", agContextTokens=0)
+            updated = self._hub.update_room(self._room_id, agConversationId="", agContextTokens=0)
         return {"ok": True, "room": updated}
 
     def get_health(self) -> dict[str, Any]:

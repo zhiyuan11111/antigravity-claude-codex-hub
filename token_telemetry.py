@@ -8,8 +8,11 @@ so warm queries across gigabytes of rollouts stay under ~5ms.
 
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
 from datetime import datetime, timedelta, timezone
+import hashlib
 import json
+import os
 from pathlib import Path
 import sqlite3
 import threading
@@ -140,34 +143,32 @@ def _sub_usage(curr: dict[str, int], base: dict[str, int]) -> dict[str, int]:
     }
 
 
-def _read_line_ts_at(fh: Any, offset: int, size: int) -> tuple[int, str | None]:
-    """Read the first complete JSONL line starting at or after `offset` and return (line_start, iso_ts)."""
-    if offset >= size:
-        return size, None
-    fh.seek(offset)
-    if offset > 0:
+def _probe_rollout_timestamp(fh: Any, offset: int, size: int) -> tuple[int, float] | None:
+    fh.seek(max(0, offset - 1))
+    if offset and fh.read(1) != b"\n":
         fh.readline()
-    pos = fh.tell()
-    if pos >= size:
-        return size, None
     for _ in range(12):
-        line_start = fh.tell()
-        raw = fh.readline(8192)
-        if not raw:
+        pos = fh.tell()
+        if pos >= size:
             break
         try:
-            text = raw.decode("utf-8", errors="replace")
-            idx = text.find('"timestamp"')
-            if idx != -1:
-                q1 = text.find('"', idx + 11)
-                q2 = text.find('"', q1 + 1) if q1 != -1 else -1
-                if q1 != -1 and q2 != -1:
-                    ts_val = text[q1 + 1 : q2]
-                    if len(ts_val) >= 19 and ts_val[4] == "-":
-                        return line_start, ts_val
-        except Exception:
-            pass
-    return pos, None
+            obj = json.loads(fh.readline(size - pos))
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(obj, dict):
+            ts = _parse_iso_ts_s(obj.get("timestamp"))
+            if ts is not None:
+                return pos, ts
+    return None
+
+
+def _local_usage_boundaries(tz_mode: str) -> tuple[datetime, datetime]:
+    tz = timezone(timedelta(hours=8)) if (tz_mode or "utc8").lower() == "utc8" else None
+    now = datetime.now(tz)
+    today = now.replace(hour=0, minute=0, second=0, microsecond=0, fold=0)
+    month = today.replace(day=1)
+    # For local time these are naive wall times. Resolve each date's offset independently.
+    return today.astimezone(timezone.utc), month.astimezone(timezone.utc)
 
 
 class TokenTelemetryCollector:
@@ -177,7 +178,7 @@ class TokenTelemetryCollector:
         self._codex_home = codex_home
         self._lock = threading.RLock()
         self._tail_cache: dict[str, tuple[int, int, dict[str, Any]]] = {}
-        self._boundary_cache: dict[tuple[str, str], dict[str, int]] = {}
+        self._boundary_cache: dict[tuple[str, str], tuple[tuple[int, int], dict[str, int]]] = {}
         self._turn_cache: dict[str, dict[str, Any]] = {}
         self._turn_ctx_cache: dict[str, tuple[str, str]] = {}
         self._last_thread_rate: dict[str, float] = {}
@@ -747,9 +748,7 @@ class TokenTelemetryCollector:
         if cached and cached[0] == mtime_ns and cached[1] == size:
             return cached[2]
 
-        by_mid: dict[str, dict[str, Any]] = {}
-        order: list[str] = []
-        anon_idx = 0
+        by_id: dict[tuple[str, str], dict[str, Any]] = {}
         try:
             with path.open("r", encoding="utf-8", errors="replace") as fh:
                 for line in fh:
@@ -757,7 +756,7 @@ class TokenTelemetryCollector:
                         continue
                     try:
                         obj = json.loads(line)
-                    except json.JSONDecodeError:
+                    except (ValueError, RecursionError):
                         continue
                     if not isinstance(obj, dict) or obj.get("type") != "assistant":
                         continue
@@ -768,23 +767,31 @@ class TokenTelemetryCollector:
                     u = msg.get("usage") if isinstance(msg.get("usage"), dict) else None
                     if not u:
                         continue
-                    inp = int(u.get("input_tokens") or 0)
-                    c_rd = int(u.get("cache_read_input_tokens") or 0)
-                    c_wr = int(u.get("cache_creation_input_tokens") or 0)
-                    out = int(u.get("output_tokens") or 0)
+                    try:
+                        inp, c_rd, c_wr, out = (
+                            max(0, int(u.get(key) or 0)) for key in (
+                                "input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens", "output_tokens"
+                            )
+                        )
+                    except (ValueError, TypeError, OverflowError):
+                        continue
                     gross_in = inp + c_rd + c_wr
                     tot = gross_in + out
                     if tot <= 0:
                         continue
-                    mid = str(msg.get("id") or "").strip()
-                    if not mid:
-                        anon_idx += 1
-                        mid = f"anon:{anon_idx}"
-                    ts_s = _parse_iso_ts_s(obj.get("timestamp")) or st.st_mtime
-                    if mid not in by_mid:
-                        order.append(mid)
-                    by_mid[mid] = {
-                        "ts": int(ts_s),
+                    session_id = str(obj.get("sessionId") or obj.get("session_id") or path.stem).strip()
+                    # The same assistant API message can occur in multiple transcript copies.
+                    ident = str(msg.get("id") or obj.get("requestId") or obj.get("uuid") or "").strip()
+                    if not ident:
+                        contents = (obj.get("timestamp"), model_name, u, msg.get("content"))
+                        digest = hashlib.sha256(json.dumps(contents, sort_keys=True).encode("utf-8")).hexdigest()
+                        ident = f"content:{digest}"
+                    ts_s = _parse_iso_ts_s(obj.get("timestamp"))
+                    by_id[(session_id, ident)] = {
+                        "sessionId": session_id,
+                        "usageId": ident,
+                        "ts": int(ts_s if ts_s is not None else st.st_mtime),
+                        "tsMs": int((ts_s if ts_s is not None else st.st_mtime) * 1000),
                         "model": model_name,
                         "input_tokens": gross_in,
                         "cached_input_tokens": c_rd,
@@ -795,7 +802,7 @@ class TokenTelemetryCollector:
         except OSError:
             return []
 
-        recs = [by_mid[m] for m in order]
+        recs = list(by_id.values())
         with self._lock:
             self._claude_jsonl_cache[key] = (mtime_ns, size, recs)
         return recs
@@ -815,37 +822,78 @@ class TokenTelemetryCollector:
             pass
         return None
 
-    def _scan_claude_cli_jsonl(self, month_epoch: int, today_epoch: int, recorded_session_ids: set[str]) -> tuple[int, int, list[dict[str, Any]], set[str]]:
-        """Incrementally read local ~/.claude/projects/**/*.jsonl for CLI sessions (exact ground truth)."""
+    def _scan_claude_cli_jsonl(
+        self, month_epoch: int, today_epoch: int,
+    ) -> tuple[int, int, list[dict[str, Any]], set[str]]:
+        """Merge usage from the most recently modified Claude CLI transcripts."""
         projects_dir = Path.home() / ".claude" / "projects"
-        if not projects_dir.is_dir():
-            return 0, 0, [], set()
-        month_add = 0
-        today_add = 0
-        extra_entries: list[dict[str, Any]] = []
-        found_session_ids: set[str] = set()
+        files: list[tuple[int, Path]] = []
         try:
-            files = list(projects_dir.glob("*/*.jsonl"))
-        except OSError:
-            return 0, 0, [], set()
-        for path in files[:200]:
-            found_session_ids.add(path.stem)
-            if path.stem in recorded_session_ids:
-                continue
-            try:
-                st = path.stat()
-                if st.st_mtime < month_epoch:
+            for path in projects_dir.glob("*/*.jsonl"):
+                try:
+                    files.append((path.stat().st_mtime_ns, path))
+                except OSError:
                     continue
-            except OSError:
-                continue
-            recs = self._read_claude_jsonl_records(path)
-            for rec in recs:
-                if rec["ts"] >= month_epoch:
-                    month_add += rec["total_tokens"]
-                    if rec["ts"] >= today_epoch:
-                        today_add += rec["total_tokens"]
-                    extra_entries.append(rec)
-        return today_add, month_add, extra_entries, found_session_ids
+        except OSError:
+            pass
+        files.sort(key=lambda row: (row[0], str(row[1])), reverse=True)
+        by_id: dict[tuple[str, str], dict[str, Any]] = {}
+        covered: set[str] = set()
+        for _, path in files[:200]:
+            for rec in self._read_claude_jsonl_records(path):
+                key = (rec["sessionId"], rec["usageId"])
+                covered.add(key[0])
+                saved = by_id.get(key)
+                if saved is None or (rec["tsMs"], rec["total_tokens"]) > (saved["tsMs"], saved["total_tokens"]):
+                    by_id[key] = rec
+        entries = list(by_id.values())
+        month = sum(rec["total_tokens"] for rec in entries if rec["ts"] >= month_epoch)
+        today = sum(rec["total_tokens"] for rec in entries if rec["ts"] >= today_epoch)
+        return today, month, entries, covered
+
+    @staticmethod
+    def _covered_legacy_claude_rows(
+        ledger: list[dict[str, Any]], entries: list[dict[str, Any]],
+    ) -> set[int]:
+        """Match old per-turn ledger totals to contiguous, unclaimed calls from a single session."""
+        legacy = [row for row in ledger if row["provider"].lower() == "claude" and not row.get("sessionId")]
+        if not legacy:
+            return set()
+        earliest = min(row["tsMs"] - max(120_000, int(row.get("durationMs") or 0) + 30_000) for row in legacy)
+        sessions: dict[str, list[dict[str, Any]]] = {}
+        for rec in entries:
+            if rec["tsMs"] >= earliest:
+                sessions.setdefault(rec["sessionId"], []).append(rec)
+        ends: list[tuple[int, str, int]] = []
+        for sid, records in sessions.items():
+            records.sort(key=lambda rec: rec["tsMs"])
+            ends.extend((rec["tsMs"], sid, idx) for idx, rec in enumerate(records))
+        ends.sort()
+        times = [end[0] for end in ends]
+        claimed: set[tuple[str, int]] = set()
+        covered: set[int] = set()
+        for row in legacy:
+            span = max(120_000, int(row.get("durationMs") or 0) + 30_000)
+            wanted = (row["inputTokens"], row["cachedInputTokens"], row["outputTokens"])
+            ts = row["tsMs"]
+            near = ends[bisect_left(times, ts - span):bisect_right(times, ts + 15_000)]
+            for _, sid, end in sorted(near, key=lambda entry: abs(entry[0] - ts)):
+                total = [0, 0, 0]
+                for index in range(end, -1, -1):
+                    rec = sessions[sid][index]
+                    if (sid, index) in claimed or rec["tsMs"] < ts - span:
+                        break
+                    for n, key in enumerate(("input_tokens", "cached_input_tokens", "output_tokens")):
+                        total[n] += rec[key]
+                    if tuple(total) == wanted:
+                        covered.add(row["id"])
+                        claimed.update((sid, i) for i in range(index, end + 1))
+                        break
+                    if any(actual > expected for actual, expected in zip(total, wanted)):
+                        break
+                if row["id"] in covered:
+                    break
+        return covered
 
     @staticmethod
     def _parse_iso_float(raw: Any) -> float:
@@ -1557,76 +1605,70 @@ class TokenTelemetryCollector:
 
     def _usage_before_utc_iso(self, raw_path: str, cutoff_iso: str) -> dict[str, int]:
         path = _clean_win_path(raw_path)
-        if path is None or not path.is_file():
+        cutoff = _parse_iso_ts_s(cutoff_iso)
+        if path is None or cutoff is None:
             return _zero_usage()
         cache_key = (str(path), cutoff_iso)
-        with self._lock:
-            cached = self._boundary_cache.get(cache_key)
-            if cached is not None:
-                return cached
-
-        try:
-            size = path.stat().st_size
-            if size == 0:
-                return _zero_usage()
-            with path.open("rb") as fh:
-                _, first_ts = _read_line_ts_at(fh, 0, size)
-                if first_ts and first_ts >= cutoff_iso:
-                    baseline = _zero_usage()
-                    with self._lock:
-                        self._boundary_cache[cache_key] = baseline
-                    return baseline
-
-                lo, hi = 0, size
-                best_offset = 0
-                for _ in range(28):
-                    if hi - lo <= 4096:
-                        break
-                    mid = (lo + hi) // 2
-                    pos, ts_val = _read_line_ts_at(fh, mid, size)
-                    if ts_val is None:
-                        hi = mid
-                    elif ts_val < cutoff_iso:
-                        best_offset = pos
-                        lo = mid
-                    else:
-                        hi = mid
-
-                # Read a 96 KB window ending right after `best_offset` to find the last cumulative total < cutoff_iso
-                scan_start = max(0, best_offset - 98304)
-                scan_len = min(size - scan_start, (best_offset - scan_start) + 16384)
-                fh.seek(scan_start)
-                chunk = fh.read(scan_len).decode("utf-8", errors="replace").splitlines()
-                if scan_start > 0 and chunk:
-                    chunk = chunk[1:]
-        except OSError:
-            return _zero_usage()
-
         baseline = _zero_usage()
-        for line in chunk:
-            if '"token_count"' not in line and '"token_usage_record"' not in line:
-                continue
-            try:
-                obj = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            ts_str = str(obj.get("timestamp") or "")
-            if ts_str and ts_str >= cutoff_iso:
-                break
-            otype = obj.get("type")
-            payload = obj.get("payload") if isinstance(obj.get("payload"), dict) else {}
-            if otype == "event_msg" and payload.get("type") == "token_count":
-                info = payload.get("info") if isinstance(payload.get("info"), dict) else {}
-                tu = _extract_usage_dict(info.get("total_token_usage"))
-                if tu:
-                    baseline = tu
-            elif otype == "token_usage_record":
-                tu = _extract_usage_dict(payload.get("thread_token_usage"))
-                if tu:
-                    baseline = tu
+        try:
+            with path.open("rb") as fh:
+                stat = os.fstat(fh.fileno())
+                identity = (stat.st_mtime_ns, stat.st_size)
+                with self._lock:
+                    cached = self._boundary_cache.get(cache_key)
+                    if cached is not None and cached[0] == identity:
+                        return cached[1]
+                # Use only a confirmed at/after-cutoff timestamp as the upper bound.
+                lo, hi = 0, stat.st_size
+                end = hi
+                while hi - lo > 4096:
+                    mid = (lo + hi) // 2
+                    probe = _probe_rollout_timestamp(fh, mid, stat.st_size)
+                    if probe is None or probe[0] >= hi:
+                        hi = mid
+                        continue
+                    pos, ts = probe
+                    if ts < cutoff:
+                        lo = pos + 1
+                    else:
+                        end = hi = pos
+
+                fragment = b""
+                while end > 0:
+                    start = max(0, end - 98304)
+                    fh.seek(start)
+                    lines = (fh.read(end - start) + fragment).split(b"\n")
+                    fragment = lines.pop(0) if start else b""
+                    end = start
+                    for line in reversed(lines):
+                        if b'"token_count"' not in line and b'"token_usage_record"' not in line:
+                            continue
+                        try:
+                            obj = json.loads(line)
+                            if not isinstance(obj, dict):
+                                continue
+                            ts = _parse_iso_ts_s(obj.get("timestamp"))
+                            payload = obj.get("payload")
+                            if ts is None or ts >= cutoff or not isinstance(payload, dict):
+                                continue
+                            raw = None
+                            if obj.get("type") == "event_msg" and payload.get("type") == "token_count":
+                                info = payload.get("info")
+                                raw = info.get("total_token_usage") if isinstance(info, dict) else None
+                            elif obj.get("type") == "token_usage_record":
+                                raw = payload.get("thread_token_usage")
+                            usage = _extract_usage_dict(raw)
+                        except (ValueError, TypeError, OverflowError, RecursionError):
+                            continue
+                        if usage:
+                            baseline = usage
+                            end = 0
+                            break
+        except OSError:
+            return baseline
 
         with self._lock:
-            self._boundary_cache[cache_key] = baseline
+            self._boundary_cache[cache_key] = (identity, baseline)
         return baseline
 
     def _read_turn_context_at(self, fh: Any, start_off: int, turn_id: str) -> tuple[str, str]:
@@ -2291,17 +2333,11 @@ class TokenTelemetryCollector:
                 room = hub_store.get_or_create_room(room_id)
             except Exception:
                 room = None
-        if (tz_mode or "utc8").lower() == "utc8":
-            now_local = datetime.now(timezone(timedelta(hours=8)))
-        else:
-            now_local = datetime.now().astimezone()
-        today_local = now_local.replace(hour=0, minute=0, second=0, microsecond=0)
-        month_local = today_local.replace(day=1)
-
-        today_epoch = int(today_local.timestamp())
-        month_epoch = int(month_local.timestamp())
-        today_iso = today_local.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
-        month_iso = month_local.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+        today_utc, month_utc = _local_usage_boundaries(tz_mode)
+        today_epoch = int(today_utc.timestamp())
+        month_epoch = int(month_utc.timestamp())
+        today_iso = today_utc.strftime("%Y-%m-%dT%H:%M:%S.000Z")
+        month_iso = month_utc.strftime("%Y-%m-%dT%H:%M:%S.000Z")
 
         threads = self._list_codex_threads()
 
@@ -2433,25 +2469,18 @@ class TokenTelemetryCollector:
                 refresh_claude_oauth_quota_async(hub_store, min_interval_sec=180.0)
             except Exception:
                 pass
-            all_rooms = hub_store.list_rooms()
-            # Scan all Claude CLI JSONL files directly as exact ground truth (includes interrupted & rate-limited turns!)
-            cli_t_add, cli_m_add, cli_extra, claude_jsonl_sids = self._scan_claude_cli_jsonl(month_epoch, today_epoch, set())
-            rooms_with_claude_jsonl: set[str] = set()
-            for rm in all_rooms:
-                sid = str(rm.get("claudeCliSessionId") or "").strip()
-                if sid and sid in claude_jsonl_sids:
-                    rooms_with_claude_jsonl.add(str(rm.get("id") or ""))
-
+            cli_t_add, cli_m_add, cli_extra, claude_jsonl_sids = self._scan_claude_cli_jsonl(month_epoch, today_epoch)
             active_cl_sid = str((room or {}).get("claudeCliSessionId") or "").strip()
             active_cl_path = self._find_claude_cli_jsonl_path(active_cl_sid) if (include_claude_session and active_cl_sid) else None
-            use_active_cl_jsonl = active_cl_path is not None
+            cl_recs = self._read_claude_jsonl_records(active_cl_path) if active_cl_path is not None else []
+            cl_recs = [rec for rec in cl_recs if rec["sessionId"] == active_cl_sid]
 
             room_ledger = hub_store.list_token_ledger(since_ms=0, room_id=room_id)
             for row in room_ledger:
                 prov = str(row.get("provider") or "").lower()
                 if prov == "claude" and not include_claude_session:
                     continue
-                if prov == "claude" and use_active_cl_jsonl:
+                if prov == "claude" and cl_recs:
                     if float(row.get("tokPerSec") or 0) > 0:
                         latest_ledger_rate = float(row["tokPerSec"])
                     continue
@@ -2474,28 +2503,26 @@ class TokenTelemetryCollector:
                 if float(row.get("tokPerSec") or 0) > 0:
                     latest_ledger_rate = float(row["tokPerSec"])
 
-            if use_active_cl_jsonl and active_cl_path is not None:
-                cl_recs = self._read_claude_jsonl_records(active_cl_path)
-                if cl_recs:
-                    cl_stats_tmp = self._sample_claude_session_stats(active_cl_sid) or {}
-                    cl_tps_val = float(cl_stats_tmp.get("sessionTps") or cl_stats_tmp.get("latestTps") or latest_ledger_rate or 0.0)
-                    cl_by_m: dict[str, dict[str, int]] = {}
-                    for r in cl_recs:
-                        m = r["model"]
-                        bm = cl_by_m.get(m)
-                        if bm is None:
-                            bm = _zero_usage()
-                            cl_by_m[m] = bm
-                        bm["input_tokens"] += int(r["input_tokens"])
-                        bm["cached_input_tokens"] += int(r["cached_input_tokens"])
-                        bm["output_tokens"] += int(r["output_tokens"])
-                        bm["total_tokens"] += int(r["total_tokens"])
-                    for m, u in cl_by_m.items():
-                        session_usage["input_tokens"] += u["input_tokens"]
-                        session_usage["cached_input_tokens"] += u["cached_input_tokens"]
-                        session_usage["output_tokens"] += u["output_tokens"]
-                        session_usage["total_tokens"] += u["total_tokens"]
-                        _add_model_bucket(session_models, m, "claude", u, cl_tps_val)
+            if cl_recs:
+                cl_stats_tmp = self._sample_claude_session_stats(active_cl_sid) or {}
+                cl_tps_val = float(cl_stats_tmp.get("sessionTps") or cl_stats_tmp.get("latestTps") or latest_ledger_rate or 0.0)
+                cl_by_m: dict[str, dict[str, int]] = {}
+                for r in cl_recs:
+                    m = r["model"]
+                    bm = cl_by_m.get(m)
+                    if bm is None:
+                        bm = _zero_usage()
+                        cl_by_m[m] = bm
+                    bm["input_tokens"] += int(r["input_tokens"])
+                    bm["cached_input_tokens"] += int(r["cached_input_tokens"])
+                    bm["output_tokens"] += int(r["output_tokens"])
+                    bm["total_tokens"] += int(r["total_tokens"])
+                for m, u in cl_by_m.items():
+                    session_usage["input_tokens"] += u["input_tokens"]
+                    session_usage["cached_input_tokens"] += u["cached_input_tokens"]
+                    session_usage["output_tokens"] += u["output_tokens"]
+                    session_usage["total_tokens"] += u["total_tokens"]
+                    _add_model_bucket(session_models, m, "claude", u, cl_tps_val)
 
             # Also include active room's Antigravity IDE conversation (transcript.jsonl) in current session!
             if include_ag_session and room and str(room.get("agEngine") or "ide_chat") != "agy_cli":
@@ -2525,9 +2552,11 @@ class TokenTelemetryCollector:
                             _add_model_bucket(session_models, m, "antigravity", u, ag_tps_val)
 
             month_ledger = hub_store.list_token_ledger(since_ms=month_epoch * 1000, room_id=None)
+            covered_legacy = self._covered_legacy_claude_rows(month_ledger, cli_extra)
             for row in month_ledger:
-                if str(row.get("provider") or "").lower() == "claude" and str(row.get("roomId") or "") in rooms_with_claude_jsonl:
-                    # Ground-truth Claude CLI JSONL already accounts for this room without missing interrupted turns.
+                if row["provider"].lower() == "claude" and (
+                    row.get("sessionId") in claude_jsonl_sids or row["id"] in covered_legacy
+                ):
                     continue
                 u = {
                     "input_tokens": row["inputTokens"],
@@ -2544,6 +2573,8 @@ class TokenTelemetryCollector:
             today_total += cli_t_add
             month_total += cli_m_add
             for rec in cli_extra:
+                if rec["ts"] < month_epoch:
+                    continue
                 _add_model_bucket(
                     month_models,
                     rec["model"],

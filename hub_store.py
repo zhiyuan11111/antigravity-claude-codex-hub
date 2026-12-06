@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+from threading import Event
 import time
 from typing import Any
 import uuid
@@ -23,6 +24,9 @@ DEFAULT_DB_PATH = (
     / "hub.sqlite3"
 )
 DEFAULT_ROOM_ID = "default"
+IDE_WAKE_CLAIM_MS = 45_000
+IDE_WAKE_RETRY_MS = 5_000
+PENDING_WAKE_STATUSES = ("queued", "paused_hop_limit", "dispatching_ide", "awaiting_ide_host", "claimed", "failed")
 DEFAULT_CWD = os.environ.get("CODEX_HUB_DEFAULT_CWD", "").strip() or os.getcwd()
 DEFAULT_AG_MODEL = "gemini-4-neon-high"
 VALID_PIPELINE_MODES = {"free", "plan_then_exec", "auto_relay", "plan_then_ag", "auto_relay_ag"}
@@ -90,6 +94,42 @@ def extract_mentions(text: str, *, exclude_sender: str = "") -> list[str]:
     return out
 
 
+def room_roles(room: dict[str, Any]) -> tuple[str, str]:
+    """Return the commander and implementer for the configured pipeline."""
+    target = room.get("defaultTarget")
+    pipeline = room.get("pipelineMode")
+    if target in ("claude", "codex") and pipeline in ("plan_then_ag", "auto_relay_ag"):
+        return str(target), "antigravity"
+    if target == "claude" and pipeline in ("plan_then_exec", "auto_relay"):
+        return "claude", "codex"
+    return "antigravity", "claude" if room.get("viewMode") == "claude" or room.get("agExecutor") == "claude" else "codex"
+
+
+def default_task_kind(room: dict[str, Any], target: str) -> str:
+    commander, executor = room_roles(room)
+    if target == "antigravity":
+        return "implement" if executor == "antigravity" else "orchestrate"
+    if target == commander or (target == "claude" and room.get("claudePermMode") != "full_access"):
+        return "plan"
+    return "implement"
+
+
+def dispatch_role_error(room: dict[str, Any], target: str, kind: str) -> str:
+    commander, executor = room_roles(room)
+    if executor == "antigravity" and target != "antigravity" and kind not in ("plan", "review"):
+        return (
+            f"角色串台拦截：当前频道由 {commander.capitalize()} 指挥、Antigravity 实施。"
+            "请求其他端协助时请指定 plan 或 review。"
+        )
+    if kind == "implement" and target == commander and target != "antigravity":
+        return f"{target.capitalize()} 在当前流水线中负责规划，请将实施交给 {executor.capitalize()}。"
+    if target == "antigravity" and kind == "implement" and executor != "antigravity" and room.get("agPermMode") != "full_access":
+        return "当前 Antigravity 权限为只读；实施任务须使用频道配置的实施端。"
+    if target == "claude" and kind == "implement" and room.get("claudePermMode") != "full_access":
+        return "当前 Claude 权限为只读规划；请指定 plan 或 review。"
+    return ""
+
+
 class HubStore:
     """Process-safe SQLite WAL backend shared by Antigravity and Claude Desktop MCPs."""
 
@@ -111,6 +151,8 @@ class HubStore:
         with closing(self._connect()) as conn, conn:
             conn.executescript(
                 """
+                BEGIN IMMEDIATE;
+                CREATE TABLE IF NOT EXISTS deleted_rooms (id TEXT PRIMARY KEY);
                 CREATE TABLE IF NOT EXISTS rooms (
                     id TEXT PRIMARY KEY,
                     name TEXT NOT NULL,
@@ -226,10 +268,22 @@ class HubStore:
                 CREATE INDEX IF NOT EXISTS idx_wake_events_room ON wake_events(room_id, status);
                 """
             )
-            conn.execute("BEGIN IMMEDIATE")
-            for table, column in (("tasks", "claim_token"), ("wake_events", "target_ide_conversation_id")):
+            for table, column, definition in (
+                ("tasks", "claim_token", "TEXT NOT NULL DEFAULT ''"),
+                ("tasks", "relay_round", "INTEGER NOT NULL DEFAULT 0"),
+                ("wake_events", "target_ide_conversation_id", "TEXT NOT NULL DEFAULT ''"),
+                ("wake_events", "ide_claim_token", "TEXT NOT NULL DEFAULT ''"),
+                ("wake_events", "relay_round", "INTEGER NOT NULL DEFAULT 0"),
+                ("token_ledger", "session_id", "TEXT NOT NULL DEFAULT ''"),
+                ("codex_turn_owners", "relay_round", "INTEGER"),
+                ("codex_turn_owners", "task_id", "TEXT NOT NULL DEFAULT ''"),
+            ):
                 if column not in {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}:
-                    conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
+                    conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_wake_dedup ON wake_events(room_id, target_agent, dedup_key)"
+                " WHERE dedup_key <> ''"
+            )
             existing_cols = {
                 row["name"]
                 for row in conn.execute("PRAGMA table_info(rooms)").fetchall()
@@ -261,6 +315,7 @@ class HubStore:
                 ("auto_mention_ag_on_codex_done", "INTEGER NOT NULL DEFAULT 0"),
                 ("max_relay_hops", "INTEGER NOT NULL DEFAULT 8"),
                 ("relay_hop_count", "INTEGER NOT NULL DEFAULT 0"),
+                ("relay_round", "INTEGER NOT NULL DEFAULT 0"),
             ]
             for col_name, col_def in migrations:
                 if col_name not in existing_cols:
@@ -360,6 +415,7 @@ class HubStore:
             "tabOpen": bool(row["tab_open"]) if "tab_open" in keys else True,
             "autoMentionAgOnCodexDone": bool(row["auto_mention_ag_on_codex_done"]) if "auto_mention_ag_on_codex_done" in keys else False,
             "maxRelayHops": int(row["max_relay_hops"]) if "max_relay_hops" in keys else 8,
+            "relayRound": int(row["relay_round"]),
             "relayHopCount": int(row["relay_hop_count"]) if "relay_hop_count" in keys else 0,
             "viewMode": row["view_mode"] if "view_mode" in keys else "collab",
             "timeZoneMode": row["time_zone_mode"] if "time_zone_mode" in keys and row["time_zone_mode"] else "utc8",
@@ -378,6 +434,7 @@ class HubStore:
             ctx_files = []
         return {
             "id": row["id"],
+            "relayRound": int(row["relay_round"]),
             "roomId": row["room_id"],
             "target": row["target"],
             "kind": row["kind"],
@@ -407,26 +464,51 @@ class HubStore:
             "tsMs": row["ts_ms"],
         }
 
+    def _get_or_create_room_row(
+        self, conn: sqlite3.Connection, room_id: str, cwd: str | None = None,
+    ) -> sqlite3.Row:
+        row = conn.execute("SELECT * FROM rooms WHERE id = ?", (room_id,)).fetchone()
+        if row is None:
+            if conn.execute("SELECT 1 FROM deleted_rooms WHERE id = ?", (room_id,)).fetchone():
+                raise ValueError(f"Room has been deleted: {room_id}")
+            ts = now_ms()
+            conn.execute(
+                """
+                INSERT INTO rooms
+                    (id, name, cwd, codex_thread_id, pipeline_mode, wake_mode,
+                     default_target, ag_model, ag_orchestrate_mode, ag_perm_mode, ag_v2_migrated,
+                     claude_standby_until_ms, created_at_ms, updated_at_ms)
+                VALUES (?, ?, ?, '', 'plan_then_exec', 'auto', 'antigravity', ?, 'auto_orchestrate', 'readonly_commander', 1, 0, ?, ?)
+                """,
+                (room_id, f"频道 {room_id}", cwd or DEFAULT_CWD, DEFAULT_AG_MODEL, ts, ts),
+            )
+            row = conn.execute("SELECT * FROM rooms WHERE id = ?", (room_id,)).fetchone()
+        elif cwd and not row["cwd"]:
+            conn.execute("UPDATE rooms SET cwd = ?, updated_at_ms = ? WHERE id = ?", (cwd, now_ms(), room_id))
+            row = conn.execute("SELECT * FROM rooms WHERE id = ?", (room_id,)).fetchone()
+        return row
+
     def get_or_create_room(self, room_id: str = DEFAULT_ROOM_ID, cwd: str | None = None) -> dict[str, Any]:
         rid = (room_id or DEFAULT_ROOM_ID).strip() or DEFAULT_ROOM_ID
-        ts = now_ms()
-        with self._connect() as conn:
-            row = conn.execute("SELECT * FROM rooms WHERE id = ?", (rid,)).fetchone()
+        room = self.get_room(rid)
+        if room is not None and (not cwd or room["cwd"]):
+            return room
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            return self._row_to_room(self._get_or_create_room_row(conn, rid, cwd))
+
+    def bind_started_codex_thread(
+        self, room_id: str, previous_thread_id: str, new_thread_id: str, cwd: str,
+    ) -> dict[str, Any]:
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                "UPDATE rooms SET codex_thread_id = ?, cwd = ?, updated_at_ms = ? WHERE id = ? AND codex_thread_id = ?",
+                (new_thread_id, cwd, now_ms(), room_id, previous_thread_id),
+            )
+            row = conn.execute("SELECT * FROM rooms WHERE id = ?", (room_id,)).fetchone()
             if row is None:
-                conn.execute(
-                    """
-                    INSERT INTO rooms
-                        (id, name, cwd, codex_thread_id, pipeline_mode, wake_mode,
-                         default_target, ag_model, ag_orchestrate_mode, ag_perm_mode, ag_v2_migrated,
-                         claude_standby_until_ms, created_at_ms, updated_at_ms)
-                    VALUES (?, ?, ?, '', 'plan_then_exec', 'auto', 'antigravity', ?, 'auto_orchestrate', 'readonly_commander', 1, 0, ?, ?)
-                    """,
-                    (rid, f"频道 {rid}", cwd or DEFAULT_CWD, DEFAULT_AG_MODEL, ts, ts),
-                )
-                row = conn.execute("SELECT * FROM rooms WHERE id = ?", (rid,)).fetchone()
-            elif cwd and not row["cwd"]:
-                conn.execute("UPDATE rooms SET cwd = ?, updated_at_ms = ? WHERE id = ?", (cwd, ts, rid))
-                row = conn.execute("SELECT * FROM rooms WHERE id = ?", (rid,)).fetchone()
+                raise ValueError(f"Room has been deleted: {room_id}")
             return self._row_to_room(row)
 
     def get_room(self, room_id: str) -> dict[str, Any] | None:
@@ -444,24 +526,33 @@ class HubStore:
             ).fetchone()
             return self._row_to_room(row) if row else None
 
-    def record_codex_turn_room(self, thread_id: str, turn_id: str, room_id: str) -> None:
+    def record_codex_turn_room(
+        self, thread_id: str, turn_id: str, room_id: str, relay_round: int | None = None, task_id: str = "",
+    ) -> None:
         with closing(self._connect()) as conn:
             conn.execute(
-                "INSERT OR IGNORE INTO codex_turn_owners (thread_id, turn_id, room_id) VALUES (?, ?, ?)",
-                (thread_id, turn_id, room_id),
+                """
+                INSERT OR IGNORE INTO codex_turn_owners (thread_id, turn_id, room_id, relay_round, task_id)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (thread_id, turn_id, room_id, relay_round, task_id),
             )
 
-    def get_codex_turn_room(self, thread_id: str, turn_id: str) -> str | None:
+    def get_codex_turn_ownership(self, thread_id: str, turn_id: str) -> sqlite3.Row | None:
         with closing(self._connect()) as conn:
-            row = conn.execute(
-                "SELECT room_id FROM codex_turn_owners WHERE thread_id = ? AND turn_id = ?", (thread_id, turn_id),
+            return conn.execute(
+                "SELECT room_id, relay_round, task_id FROM codex_turn_owners WHERE thread_id = ? AND turn_id = ?",
+                (thread_id, turn_id),
             ).fetchone()
-            return str(row["room_id"]) if row else None
+
+    def get_codex_turn_room(self, thread_id: str, turn_id: str) -> str | None:
+        row = self.get_codex_turn_ownership(thread_id, turn_id)
+        return str(row["room_id"]) if row is not None else None
 
     def find_room_by_ide_conversation(self, conv_id: str) -> dict[str, Any] | None:
         if not conv_id:
             return None
-        with self._connect() as conn:
+        with closing(self._connect()) as conn, conn:
             row = conn.execute(
                 "SELECT * FROM rooms WHERE ag_ide_conversation_id = ? ORDER BY updated_at_ms DESC LIMIT 1",
                 (conv_id,),
@@ -604,12 +695,14 @@ class HubStore:
                     """
                     UPDATE wake_events SET status = 'superseded', updated_at_ms = ?
                     WHERE room_id = ? AND target_agent = 'antigravity'
-                      AND status IN ('queued', 'paused_hop_limit', 'dispatching_ide', 'awaiting_ide_host')
+                      AND status IN ('queued', 'paused_hop_limit', 'dispatching_ide', 'awaiting_ide_host', 'claimed', 'failed')
                       AND (target_ide_conversation_id != '' OR ? = 'ide_chat'
-                           OR status IN ('dispatching_ide', 'awaiting_ide_host'))
+                           OR status IN ('dispatching_ide', 'awaiting_ide_host', 'claimed', 'failed'))
                     """,
                     (ts, room_id, previous["ag_engine"]),
                 )
+            if row is None:
+                raise ValueError(f"Room has been deleted: {room_id}")
             return self._row_to_room(row)
 
     def set_codex_room_permissions(
@@ -630,14 +723,14 @@ class HubStore:
             return self._row_to_room(row)
 
     def list_rooms(self) -> list[dict[str, Any]]:
-        with self._connect() as conn:
+        with closing(self._connect()) as conn, conn:
             rows = conn.execute("SELECT * FROM rooms ORDER BY created_at_ms ASC, id ASC").fetchall()
             return [self._row_to_room(r) for r in rows]
 
     def set_room_tab_open(self, room_id: str, tab_open: bool) -> list[dict[str, Any]]:
         self.get_or_create_room(room_id)
         ts = now_ms()
-        with self._connect() as conn:
+        with closing(self._connect()) as conn, conn:
             if not tab_open:
                 open_cnt = int(
                     conn.execute("SELECT COUNT(*) FROM rooms WHERE tab_open = 1 AND id != ?", (room_id,)).fetchone()[0]
@@ -654,7 +747,7 @@ class HubStore:
     def get_rooms_summary_meta(self) -> dict[str, dict[str, Any]]:
         """Fast single-connection aggregate of latest msg seq & active/approval task flags per room."""
         out: dict[str, dict[str, Any]] = {}
-        with self._connect() as conn:
+        with closing(self._connect()) as conn, conn:
             for r in conn.execute("SELECT id FROM rooms").fetchall():
                 out[r["id"]] = {
                     "latestSeq": 0,
@@ -699,14 +792,17 @@ class HubStore:
         ag_conversation_id: str = "",
         ag_engine: str | None = None,
         ag_ide_conversation_id: str = "",
+        view_mode: str | None = None,
     ) -> dict[str, Any]:
         base = self.get_or_create_room(base_room_id)
+        if view_mode is not None and view_mode not in VALID_VIEW_MODES:
+            raise ValueError(f"Invalid viewMode: {view_mode!r}")
         new_id = f"room_{uuid.uuid4().hex[:8]}"
         room_name = name.strip() or f"协同频道 {time.strftime('%m-%d %H:%M')}"
         room_cwd = (cwd or "").strip() or base.get("cwd") or DEFAULT_CWD
         eff_engine = ag_engine if ag_engine in VALID_AG_ENGINES else (base.get("agEngine") or "ide_chat")
         ts = now_ms()
-        with self._connect() as conn:
+        with closing(self._connect()) as conn, conn:
             conn.execute(
                 """
                 INSERT INTO rooms
@@ -717,7 +813,7 @@ class HubStore:
                      ag_executor, claude_engine, claude_perm_mode, claude_cli_session_id,
                      view_mode, time_zone_mode, codex_approval_policy, codex_sandbox,
                      claude_standby_until_ms, created_at_ms, updated_at_ms)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 1, ?, ?, ?, ?, ?, '', 'collab', ?, ?, ?, 0, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 1, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, 0, ?, ?)
                 """,
                 (
                     new_id,
@@ -741,6 +837,7 @@ class HubStore:
                     base.get("agExecutor") or "codex",
                     base.get("claudeEngine") or "desktop",
                     base.get("claudePermMode") or "readonly_plan",
+                    view_mode or "collab",
                     base.get("timeZoneMode") or "utc8",
                     base.get("codexApprovalPolicy") or "",
                     base.get("codexSandbox") or "",
@@ -757,7 +854,7 @@ class HubStore:
             raise ValueError("Room name cannot be empty")
         self.get_or_create_room(room_id)
         ts = now_ms()
-        with self._connect() as conn:
+        with closing(self._connect()) as conn, conn:
             conn.execute(
                 "UPDATE rooms SET name = ?, updated_at_ms = ? WHERE id = ?",
                 (clean[:80], ts, room_id),
@@ -767,37 +864,36 @@ class HubStore:
 
     def clear_room_messages(self, room_id: str) -> int:
         self.get_or_create_room(room_id)
-        with self._connect() as conn:
+        with closing(self._connect()) as conn, conn:
             cur = conn.execute("DELETE FROM messages WHERE room_id = ?", (room_id,))
             conn.execute("UPDATE rooms SET updated_at_ms = ? WHERE id = ?", (now_ms(), room_id))
             return int(cur.rowcount or 0)
 
     def delete_room(self, room_id: str) -> str:
-        rid = (room_id or "").strip()
-        if not rid or rid == DEFAULT_ROOM_ID:
-            with self._connect() as conn:
-                conn.execute("DELETE FROM messages WHERE room_id = ?", (DEFAULT_ROOM_ID,))
-                conn.execute("DELETE FROM tasks WHERE room_id = ?", (DEFAULT_ROOM_ID,))
-                conn.execute(
-                    "UPDATE rooms SET name = ?, updated_at_ms = ? WHERE id = ?",
-                    ("默认协同频道", now_ms(), DEFAULT_ROOM_ID),
-                )
-            return DEFAULT_ROOM_ID
-        with self._connect() as conn:
+        rid = (room_id or DEFAULT_ROOM_ID).strip() or DEFAULT_ROOM_ID
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            self._cancel_queued_wakes(conn, rid, now_ms())
             conn.execute("DELETE FROM messages WHERE room_id = ?", (rid,))
             conn.execute("DELETE FROM tasks WHERE room_id = ?", (rid,))
-            conn.execute("DELETE FROM rooms WHERE id = ?", (rid,))
+            if rid == DEFAULT_ROOM_ID:
+                conn.execute(
+                    "UPDATE rooms SET name = ?, updated_at_ms = ? WHERE id = ?",
+                    ("默认协同频道", now_ms(), rid),
+                )
+            else:
+                conn.execute("INSERT OR IGNORE INTO deleted_rooms(id) VALUES (?)", (rid,))
+                conn.execute("DELETE FROM rooms WHERE id = ?", (rid,))
         return DEFAULT_ROOM_ID
 
     def delete_room_for_test(self, room_id: str) -> None:
         if not room_id or room_id == DEFAULT_ROOM_ID:
             return
-        with self._connect() as conn:
+        self.delete_room(room_id)
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
             conn.execute("DELETE FROM token_ledger WHERE room_id = ?", (room_id,))
             conn.execute("DELETE FROM ag_sessions WHERE room_id = ?", (room_id,))
-            conn.execute("DELETE FROM messages WHERE room_id = ?", (room_id,))
-            conn.execute("DELETE FROM tasks WHERE room_id = ?", (room_id,))
-            conn.execute("DELETE FROM rooms WHERE id = ?", (room_id,))
 
     def upsert_ag_session(
         self,
@@ -813,7 +909,7 @@ class HubStore:
         ts = now_ms()
         clean_title = " ".join((title or "").split())[:64]
         clean_model = (model or "").strip() or DEFAULT_AG_MODEL
-        with self._connect() as conn:
+        with closing(self._connect()) as conn, conn:
             conn.execute(
                 """
                 INSERT INTO ag_sessions
@@ -841,7 +937,7 @@ class HubStore:
 
     def list_ag_sessions(self, limit: int = 30) -> list[dict[str, Any]]:
         capped = max(1, min(limit, 100))
-        with self._connect() as conn:
+        with closing(self._connect()) as conn, conn:
             rows = conn.execute(
                 "SELECT * FROM ag_sessions ORDER BY updated_at_ms DESC LIMIT ?",
                 (capped,),
@@ -860,7 +956,7 @@ class HubStore:
             ]
 
     def get_ui_prefs(self) -> dict[str, Any]:
-        with self._connect() as conn:
+        with closing(self._connect()) as conn, conn:
             row = conn.execute(
                 "SELECT persona_style, persona_watermark FROM runtime_state WHERE id = 1"
             ).fetchone()
@@ -887,7 +983,7 @@ class HubStore:
                 next_style = cand
         if persona_watermark is not None:
             next_wm = bool(persona_watermark)
-        with self._connect() as conn:
+        with closing(self._connect()) as conn, conn:
             conn.execute(
                 "UPDATE runtime_state SET persona_style = ?, persona_watermark = ?, updated_at_ms = ? WHERE id = 1",
                 (next_style, 1 if next_wm else 0, now_ms()),
@@ -895,7 +991,7 @@ class HubStore:
         return {"personaStyle": next_style, "personaWatermark": next_wm}
 
     def get_last_active_room_id(self) -> str:
-        with self._connect() as conn:
+        with closing(self._connect()) as conn, conn:
             row = conn.execute(
                 "SELECT last_active_room_id FROM runtime_state WHERE id = 1"
             ).fetchone()
@@ -905,7 +1001,7 @@ class HubStore:
         rid = (room_id or "").strip()
         if not rid:
             return
-        with self._connect() as conn:
+        with closing(self._connect()) as conn, conn:
             conn.execute(
                 "UPDATE runtime_state SET last_active_room_id = ?, updated_at_ms = ? WHERE id = 1",
                 (rid, now_ms()),
@@ -914,14 +1010,14 @@ class HubStore:
     def touch_ui_bridge_heartbeat(self, pid: int, ttl_ms: int = 6000) -> None:
         ts = now_ms()
         until = ts + max(2500, int(ttl_ms))
-        with self._connect() as conn:
+        with closing(self._connect()) as conn, conn:
             conn.execute(
                 "UPDATE runtime_state SET ui_bridge_alive_until_ms = ?, ui_bridge_pid = ?, updated_at_ms = ? WHERE id = 1",
                 (until, int(pid or 0), ts),
             )
 
     def is_ui_bridge_alive(self, exclude_pid: int | None = None) -> bool:
-        with self._connect() as conn:
+        with closing(self._connect()) as conn, conn:
             row = conn.execute(
                 "SELECT ui_bridge_alive_until_ms, ui_bridge_pid FROM runtime_state WHERE id = 1"
             ).fetchone()
@@ -947,7 +1043,7 @@ class HubStore:
         ts = now_ms()
         until = ts + max(5000, ttl_ms)
         state = window_state if window_state in ("visible", "tray", "offline") else "offline"
-        with self._connect() as conn:
+        with closing(self._connect()) as conn, conn:
             conn.execute(
                 """
                 INSERT INTO runtime_state
@@ -974,7 +1070,7 @@ class HubStore:
                 )
 
     def get_claude_status(self) -> dict[str, Any]:
-        with self._connect() as conn:
+        with closing(self._connect()) as conn, conn:
             row = conn.execute("SELECT * FROM runtime_state WHERE id = 1").fetchone()
             if row is None:
                 return {
@@ -998,115 +1094,125 @@ class HubStore:
                 "updatedAtMs": int(row["updated_at_ms"]),
             }
 
+    @staticmethod
+    def _quota_sources(conn: sqlite3.Connection) -> dict[str, dict[str, Any]]:
+        row = conn.execute("SELECT claude_quota_json FROM runtime_state WHERE id = 1").fetchone()
+        try:
+            stored = json.loads(row["claude_quota_json"] or "{}") if row else {}
+        except (ValueError, TypeError):
+            return {}
+        if not isinstance(stored, dict) or not stored:
+            return {}
+        if stored.get("version") == 2:
+            return {key: value for key, value in stored.items() if key != "version" and isinstance(value, dict)}
+        # Releases before v2 stored a single flat snapshot.
+        source = "oauth" if stored.get("source") == "oauth_usage" else HubStore._passive_quota_key(stored)
+        stored.setdefault("sampledAtMs", int(stored.get("updatedAtMs") or 0))
+        return {source: stored}
+
+    @staticmethod
+    def _passive_quota_key(sample: dict[str, Any]) -> str:
+        kind = str(sample.get("rateLimitType") or "").lower()
+        return "sevenDay" if any(label in kind for label in ("seven", "week", "7d")) else "fiveHour"
+
     def set_claude_quota(self, quota: dict[str, Any]) -> None:
         if not isinstance(quota, dict) or not quota:
             return
-        cur = self.get_claude_quota() or {}
-        merged = dict(cur)
-        now_sec = int(time.time())
-        rl_type = str(quota.get("rateLimitType") or "").strip().lower()
-        is_seven_day = "seven" in rl_type or "7d" in rl_type or "week" in rl_type
-        new_status = str(quota.get("status") or "").strip().lower()
-
-        old_source = str(cur.get("source") or "").strip().lower()
-        new_source = str(quota.get("source") or "").strip().lower()
-        is_oauth_incoming = new_source == "oauth_usage"
-
-        old_5h_reset = int(cur.get("fiveHourResetsAt") or (cur.get("resetsAt") if not ("seven" in str(cur.get("rateLimitType") or "").lower()) else 0) or 0)
-        new_5h_reset = int(quota.get("fiveHourResetsAt") or (quota.get("resetsAt") if not is_seven_day else 0) or 0)
-        has_new_5h_pct = ("fiveHourRemainingPct" in quota) or (not is_seven_day and "remainingPct" in quota)
-        if not is_seven_day or is_oauth_incoming:
-            window_changed_5h = (new_5h_reset > 0 and old_5h_reset > 0 and abs(new_5h_reset - old_5h_reset) > 60)
-            window_expired_5h = (old_5h_reset > 0 and now_sec > old_5h_reset)
-            # Only wipe 5h pct on passive "allowed" if previous pct was passive (preserve live oauth_usage on same window!)
-            recovered_allowed_5h = (new_status == "allowed" and not has_new_5h_pct and old_source != "oauth_usage")
-            if window_changed_5h or window_expired_5h or recovered_allowed_5h:
-                for k in ("fiveHourUsedPct", "fiveHourRemainingPct", "fiveHourPctResetsAt", "usedPct", "remainingPct"):
-                    merged.pop(k, None)
-
-        old_7d_reset = int(cur.get("sevenDayResetsAt") or 0)
-        new_7d_reset = int(quota.get("sevenDayResetsAt") or (quota.get("resetsAt") if is_seven_day else 0) or 0)
-        has_new_7d_pct = ("sevenDayRemainingPct" in quota) or (is_seven_day and "remainingPct" in quota)
-        if is_seven_day or is_oauth_incoming:
-            window_changed_7d = (new_7d_reset > 0 and old_7d_reset > 0 and abs(new_7d_reset - old_7d_reset) > 60)
-            window_expired_7d = (old_7d_reset > 0 and now_sec > old_7d_reset)
-            recovered_allowed_7d = (new_status == "allowed" and not has_new_7d_pct and old_source != "oauth_usage")
-            if window_changed_7d or window_expired_7d or recovered_allowed_7d:
-                for k in ("sevenDayUsedPct", "sevenDayRemainingPct", "sevenDayPctResetsAt", "usedPct", "remainingPct"):
-                    merged.pop(k, None)
-
-        merged.update(quota)
-        # Preserve oauth_usage marker if passive event arrived on the same active window
-        if old_source == "oauth_usage" and not new_source and ("fiveHourRemainingPct" in merged or "sevenDayRemainingPct" in merged):
-            merged["source"] = "oauth_usage"
-        if has_new_5h_pct and new_5h_reset > 0:
-            merged["fiveHourPctResetsAt"] = new_5h_reset
-        if has_new_7d_pct and new_7d_reset > 0:
-            merged["sevenDayPctResetsAt"] = new_7d_reset
-        merged["updatedAtMs"] = now_ms()
-        with self._connect() as conn:
+        sample = dict(quota)
+        sample["sampledAtMs"] = int(sample.get("sampledAtMs") or sample.get("updatedAtMs") or now_ms())
+        if sample.get("source") == "oauth_usage":
+            source = "oauth"
+        else:
+            source = self._passive_quota_key(sample)
+            sample["source"] = "cli_rate_limit"
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            sources = self._quota_sources(conn)
+            previous = sources.get(source, {})
+            if previous and int(previous.get("sampledAtMs") or 0) >= sample["sampledAtMs"]:
+                return
+            if source != "oauth":
+                old_reset = int(previous.get(f"{source}ResetsAt") or previous.get("resetsAt") or 0)
+                new_reset = int(sample.get(f"{source}ResetsAt") or sample.get("resetsAt") or 0)
+                if old_reset > 0 and abs(new_reset - old_reset) <= 60 and sample.get("status") != "allowed":
+                    sample = {**previous, **sample}
+            sources[source] = sample
             conn.execute(
                 "UPDATE runtime_state SET claude_quota_json = ? WHERE id = 1",
-                (json.dumps(merged, ensure_ascii=False),),
+                (json.dumps({"version": 2, **sources}, ensure_ascii=False),),
             )
 
     def get_claude_quota(self) -> dict[str, Any] | None:
-        with self._connect() as conn:
-            row = conn.execute("SELECT claude_quota_json FROM runtime_state WHERE id = 1").fetchone()
-            if row is None:
-                return None
-            raw = str(row["claude_quota_json"] or "").strip()
-            if not raw:
-                return None
-            try:
-                parsed = json.loads(raw)
-                if not isinstance(parsed, dict):
-                    return None
-            except Exception:
-                return None
-
+        with closing(self._connect()) as conn:
+            sources = self._quota_sources(conn)
+        if not sources:
+            return None
+        oauth = sources.get("oauth", {})
         now_sec = int(time.time())
-        status = str(parsed.get("status") or "").strip().lower()
-        source = str(parsed.get("source") or "").strip().lower()
-        r5 = int(parsed.get("fiveHourResetsAt") or 0)
-        r7 = int(parsed.get("sevenDayResetsAt") or 0)
-        r_gen = int(parsed.get("resetsAt") or 0)
+        out: dict[str, Any] = {}
+        if oauth.get("planType"):
+            out["planType"] = oauth["planType"]
+        if oauth:
+            out["oauthSampledAtMs"] = oauth["sampledAtMs"]
+        status_samples: list[dict[str, Any]] = []
+        for window, rate_type in (("fiveHour", "five_hour"), ("sevenDay", "seven_day")):
+            passive = sources.get(window, {})
+            rem_key, used_key, reset_key = (f"{window}{suffix}" for suffix in ("RemainingPct", "UsedPct", "ResetsAt"))
+            oauth_reset = int(oauth.get(reset_key) or 0)
+            passive_reset = int(passive.get(reset_key) or passive.get("resetsAt") or 0)
+            oauth_live = oauth and (oauth_reset == 0 or oauth_reset > now_sec)
+            passive_live = passive and (passive_reset == 0 or passive_reset > now_sec)
+            oauth_has_pct = oauth_live and rem_key in oauth
+            # A fresh passive reset indicates the OAuth percentages belong to a previous window.
+            window_advanced = (passive_live and passive_reset > 0 and oauth_reset > 0
+                               and passive_reset - oauth_reset > 60)
+            if oauth_has_pct and not window_advanced:
+                current, reset = oauth, oauth_reset or passive_reset
+            elif passive_live:
+                current, reset = passive, passive_reset
+            else:
+                current, reset = {}, 0
+            if reset:
+                out[reset_key] = reset
+            if current:
+                out[f"{window}Source"] = current.get("source") or "cli_rate_limit"
+                remaining = current.get(rem_key, current.get("remainingPct") if current is passive else None)
+                if isinstance(remaining, (int, float)):
+                    used = current.get(used_key, 100 - remaining)
+                    out.update({rem_key: remaining, used_key: used, f"{window}PctResetsAt": reset})
+                    if "remainingPct" not in out:
+                        out.update(remainingPct=remaining, usedPct=used, resetsAt=reset, rateLimitType=rate_type)
+            if passive_live and not (oauth_reset > passive_reset > 0 and oauth_reset - passive_reset > 60):
+                status_samples.append(passive)
 
-        if r5 > 0 and now_sec > r5:
-            for k in ("fiveHourUsedPct", "fiveHourRemainingPct", "fiveHourPctResetsAt", "fiveHourResetsAt"):
-                parsed.pop(k, None)
-            if r_gen == r5:
-                for k in ("usedPct", "remainingPct", "resetsAt"):
-                    parsed.pop(k, None)
-                if status in ("allowed_warning", "rejected"):
-                    parsed["status"] = "allowed"
-        elif status == "allowed":
-            pct_r5 = int(parsed.get("fiveHourPctResetsAt") or 0)
-            rem5 = parsed.get("fiveHourRemainingPct")
-            if (pct_r5 > 0 and r5 > 0 and abs(pct_r5 - r5) > 60) or (
-                source != "oauth_usage" and isinstance(rem5, (int, float)) and float(rem5) <= 20.0
-            ):
-                for k in ("fiveHourUsedPct", "fiveHourRemainingPct", "fiveHourPctResetsAt", "usedPct", "remainingPct"):
-                    parsed.pop(k, None)
-
-        if r7 > 0 and now_sec > r7:
-            for k in ("sevenDayUsedPct", "sevenDayRemainingPct", "sevenDayPctResetsAt", "sevenDayResetsAt"):
-                parsed.pop(k, None)
-            if r_gen == r7:
-                for k in ("usedPct", "remainingPct", "resetsAt"):
-                    parsed.pop(k, None)
-                if status in ("allowed_warning", "rejected"):
-                    parsed["status"] = "allowed"
-        elif status == "allowed":
-            pct_r7 = int(parsed.get("sevenDayPctResetsAt") or 0)
-            rem7 = parsed.get("sevenDayRemainingPct")
-            if (pct_r7 > 0 and r7 > 0 and abs(pct_r7 - r7) > 60) or (
-                source != "oauth_usage" and isinstance(rem7, (int, float)) and float(rem7) <= 20.0
-            ):
-                for k in ("sevenDayUsedPct", "sevenDayRemainingPct", "sevenDayPctResetsAt"):
-                    parsed.pop(k, None)
-
-        return parsed
+        if status_samples:
+            latest_passive = max(status_samples, key=lambda s: int(s["sampledAtMs"]))
+            out["passiveSampledAtMs"] = latest_passive["sampledAtMs"]
+            if latest_passive.get("overageStatus"):
+                out["overageStatus"] = latest_passive["overageStatus"]
+        priority = {"rejected": 2, "allowed_warning": 1, "allowed": 0}
+        oauth_status = "allowed"
+        peak = max((float(out[key]) for key in ("fiveHourUsedPct", "sevenDayUsedPct") if key in out), default=0.0)
+        if peak >= 100.0:
+            oauth_status = "rejected"
+        elif peak >= 80.0:
+            oauth_status = "allowed_warning"
+        passive_status = max(status_samples, key=lambda s: priority.get(s.get("status"), -1), default={})
+        if priority.get(passive_status.get("status"), -1) > priority[oauth_status]:
+            out["status"] = passive_status["status"]
+            out["statusSource"] = "cli_rate_limit"
+        else:
+            out["status"] = oauth_status
+            out["statusSource"] = out.get("fiveHourSource") or out.get("sevenDaySource") or "cli_rate_limit"
+        pct_source = ("oauth_usage" if "oauth_usage" in (out.get("fiveHourSource"), out.get("sevenDaySource"))
+                      else "cli_rate_limit")
+        out["source"] = pct_source
+        sampled = oauth.get("sampledAtMs", 0) if pct_source == "oauth_usage" else out.get("passiveSampledAtMs", 0)
+        if not sampled:
+            sampled = max(int(sample.get("sampledAtMs") or 0) for sample in sources.values())
+        out["sampledAtMs"] = sampled
+        out["updatedAtMs"] = sampled
+        return out
 
     def record_token_ledger(
         self,
@@ -1119,6 +1225,7 @@ class HubStore:
         duration_ms: int,
         cached_input_tokens: int = 0,
         ts_ms: int | None = None,
+        session_id: str = "",
     ) -> dict[str, Any]:
         ts = ts_ms if ts_ms is not None else now_ms()
         inp = max(0, int(input_tokens))
@@ -1127,21 +1234,22 @@ class HubStore:
         total = inp + out
         dur = max(1, int(duration_ms))
         rate = round(out / max(0.25, dur / 1000.0), 1)
-        with self._connect() as conn:
+        with closing(self._connect()) as conn, conn:
             cur = conn.execute(
                 """
                 INSERT INTO token_ledger
                     (room_id, task_id, provider, model, input_tokens, cached_input_tokens,
-                     output_tokens, total_tokens, duration_ms, tok_per_sec, ts_ms)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     output_tokens, total_tokens, duration_ms, tok_per_sec, ts_ms, session_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (room_id or DEFAULT_ROOM_ID, task_id or "", provider or "claude", model or "Claude Sonnet 5.5", inp, cached, out, total, dur, rate, ts),
+                (room_id or DEFAULT_ROOM_ID, task_id or "", provider or "claude", model or "Claude Sonnet 5.5", inp, cached, out, total, dur, rate, ts, session_id or ""),
             )
             return {
                 "id": cur.lastrowid,
                 "roomId": room_id or DEFAULT_ROOM_ID,
                 "taskId": task_id or "",
                 "provider": provider or "claude",
+                "sessionId": session_id or "",
                 "model": model or "Claude Sonnet 5.5",
                 "inputTokens": inp,
                 "cachedInputTokens": cached,
@@ -1153,7 +1261,7 @@ class HubStore:
             }
 
     def list_token_ledger(self, since_ms: int = 0, room_id: str | None = None) -> list[dict[str, Any]]:
-        with self._connect() as conn:
+        with closing(self._connect()) as conn, conn:
             if room_id:
                 rows = conn.execute(
                     "SELECT * FROM token_ledger WHERE room_id = ? AND ts_ms >= ? ORDER BY ts_ms ASC",
@@ -1170,6 +1278,7 @@ class HubStore:
                     "roomId": r["room_id"],
                     "taskId": r["task_id"],
                     "provider": r["provider"],
+                    "sessionId": r["session_id"],
                     "model": r["model"],
                     "inputTokens": int(r["input_tokens"]),
                     "cachedInputTokens": int(r["cached_input_tokens"]),
@@ -1214,7 +1323,7 @@ class HubStore:
     def touch_claude_standby(self, room_id: str = DEFAULT_ROOM_ID, ttl_ms: int = 55000) -> None:
         self.get_or_create_room(room_id)
         until = now_ms() + max(5000, ttl_ms)
-        with self._connect() as conn:
+        with closing(self._connect()) as conn, conn:
             conn.execute(
                 "UPDATE rooms SET claude_standby_until_ms = ? WHERE id = ?",
                 (until, room_id),
@@ -1236,19 +1345,26 @@ class HubStore:
         task_id: str | None = None,
         ts_ms: int | None = None,
     ) -> dict[str, Any]:
-        self.get_or_create_room(room_id)
         ts = ts_ms if ts_ms is not None else now_ms()
-        with self._connect() as conn:
-            cur = conn.execute(
-                """
-                INSERT INTO messages (room_id, sender, sender_name, kind, title, meta, text, task_id, ts_ms)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (room_id, sender, sender_name, kind, title, meta, text, task_id, ts),
-            )
-            conn.execute("UPDATE rooms SET updated_at_ms = ? WHERE id = ?", (ts, room_id))
-            row = conn.execute("SELECT * FROM messages WHERE seq = ?", (cur.lastrowid,)).fetchone()
-            return self._row_to_message(row)
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            self._get_or_create_room_row(conn, room_id)
+            return self._insert_message(conn, room_id, sender, sender_name, kind, title, text, meta, task_id, ts)
+
+    def _insert_message(
+        self, conn: sqlite3.Connection, room_id: str, sender: str, sender_name: str,
+        kind: str, title: str, text: str, meta: str, task_id: str | None, ts: int,
+    ) -> dict[str, Any]:
+        cur = conn.execute(
+            """
+            INSERT INTO messages (room_id, sender, sender_name, kind, title, meta, text, task_id, ts_ms)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (room_id, sender, sender_name, kind, title, meta, text, task_id, ts),
+        )
+        conn.execute("UPDATE rooms SET updated_at_ms = ? WHERE id = ?", (ts, room_id))
+        row = conn.execute("SELECT * FROM messages WHERE seq = ?", (cur.lastrowid,)).fetchone()
+        return self._row_to_message(row)
 
     def read_messages(
         self,
@@ -1258,7 +1374,7 @@ class HubStore:
     ) -> list[dict[str, Any]]:
         self.get_or_create_room(room_id)
         capped = max(1, min(limit, 300))
-        with self._connect() as conn:
+        with closing(self._connect()) as conn, conn:
             if after_seq > 0:
                 rows = conn.execute(
                     "SELECT * FROM messages WHERE room_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?",
@@ -1336,17 +1452,21 @@ class HubStore:
         status: str = "pending",
         handoff_status: str = "none",
         handoff_prompt: str = "",
+        *,
+        relay_round: int | None = None,
     ) -> dict[str, Any]:
-        self.get_or_create_room(room_id)
         task_id = f"task_{uuid.uuid4().hex[:10]}"
         ts = now_ms()
         ctx_json = json.dumps(context_files or [], ensure_ascii=False)
-        with self._connect() as conn:
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            room = self._get_or_create_room_row(conn, room_id)
+            task_round = int(room["relay_round"]) if relay_round is None else relay_round
             conn.execute(
                 """
                 INSERT INTO tasks
-                    (id, room_id, target, kind, sender, prompt, context_files_json, status, result_text, handoff_prompt, handoff_status, created_at_ms, updated_at_ms)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?)
+                    (id, room_id, target, kind, sender, prompt, context_files_json, status, result_text, handoff_prompt, handoff_status, created_at_ms, updated_at_ms, relay_round)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?)
                 """,
                 (
                     task_id,
@@ -1361,6 +1481,7 @@ class HubStore:
                     handoff_status or "none",
                     ts,
                     ts,
+                    task_round,
                 ),
             )
             conn.execute("UPDATE rooms SET updated_at_ms = ? WHERE id = ?", (ts, room_id))
@@ -1368,13 +1489,13 @@ class HubStore:
             return self._row_to_task(row)
 
     def get_task(self, task_id: str) -> dict[str, Any] | None:
-        with self._connect() as conn:
+        with closing(self._connect()) as conn, conn:
             row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
             return self._row_to_task(row) if row else None
 
     def mark_task_in_progress(self, task_id: str) -> None:
         ts = now_ms()
-        with self._connect() as conn:
+        with closing(self._connect()) as conn, conn:
             conn.execute(
                 "UPDATE tasks SET status = 'in_progress', updated_at_ms = ? WHERE id = ? AND status = 'pending'",
                 (ts, task_id),
@@ -1387,7 +1508,7 @@ class HubStore:
         handoff_status: str | None = None,
     ) -> dict[str, Any] | None:
         ts = now_ms()
-        with self._connect() as conn:
+        with closing(self._connect()) as conn, conn:
             row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
             if row is None:
                 return None
@@ -1411,7 +1532,7 @@ class HubStore:
 
     def fail_task(self, task_id: str, error_text: str, status: str = "failed") -> dict[str, Any] | None:
         ts = now_ms()
-        with self._connect() as conn:
+        with closing(self._connect()) as conn, conn:
             row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
             if row is None:
                 return None
@@ -1436,6 +1557,12 @@ class HubStore:
             row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
             if row is None:
                 raise ValueError(f"Task not found: {task_id}")
+            room = conn.execute("SELECT * FROM rooms WHERE id = ?", (row["room_id"],)).fetchone()
+            if room is None:
+                raise ValueError(f"Room has been deleted: {row['room_id']}")
+            error = dispatch_role_error(self._row_to_room(room), row["target"], row["kind"])
+            if error:
+                return {**self._row_to_task(row), "approvalApplied": False, "error": error}
             prompt = str(row["prompt"] or "")
             if extra_note.strip():
                 prompt = (prompt + "\n\n用户补充说明：\n" + extra_note.strip()).strip()
@@ -1455,7 +1582,9 @@ class HubStore:
                 row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
             return {**self._row_to_task(row), "approvalApplied": changed}
 
-    def wait_for_task(self, task_id: str, timeout_sec: float = 600.0) -> dict[str, Any] | None:
+    def wait_for_task(
+        self, task_id: str, timeout_sec: float = 600.0, *, stop_event: Event | None = None,
+    ) -> dict[str, Any] | None:
         deadline = time.monotonic() + max(1.0, float(timeout_sec))
         while True:
             task = self.get_task(task_id)
@@ -1466,7 +1595,11 @@ class HubStore:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return task
-            time.sleep(min(0.35, remaining))
+            interval = min(0.35, remaining)
+            if stop_event is None:
+                time.sleep(interval)
+            elif stop_event.wait(interval):
+                return task
 
     def claim_next_claude_task(self, room_id: str | None = None) -> dict[str, Any] | None:
         with closing(self._connect()) as conn, conn:
@@ -1585,7 +1718,7 @@ class HubStore:
 
     def cancel_pending_claude_tasks(self, room_id: str, *, include_running: bool = True) -> int:
         ts = now_ms()
-        with self._connect() as conn:
+        with closing(self._connect()) as conn, conn:
             cur = conn.execute(
                 """
                 UPDATE tasks
@@ -1599,31 +1732,86 @@ class HubStore:
             )
             return int(cur.rowcount or 0)
 
+    def prepare_codex_ag_handoff(
+        self, room_id: str, turn_id: str, task_id: str | None, result_text: str,
+        relay_round: int, *, auto: bool,
+    ) -> bool:
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            room = conn.execute("SELECT * FROM rooms WHERE id = ?", (room_id,)).fetchone()
+            if room is None or room["relay_round"] != relay_round:
+                return False
+            task_id = task_id or f"codex_plan_{turn_id}"
+            ts = now_ms()
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO tasks
+                    (id, room_id, target, kind, sender, prompt, status, result_text, created_at_ms, updated_at_ms, relay_round)
+                VALUES (?, ?, 'codex', 'plan', 'codex', '', 'completed', ?, ?, ?, ?)
+                """,
+                (task_id, room_id, result_text, ts, ts, relay_round),
+            )
+            handoff_status = "dispatched_to_ag" if auto else "awaiting_approval_ag"
+            changed = conn.execute(
+                """
+                UPDATE tasks SET handoff_status = ?, updated_at_ms = ?
+                WHERE id = ? AND room_id = ? AND relay_round = ? AND target = 'codex' AND kind = 'plan'
+                  AND status = 'completed' AND handoff_status IN ('none', 'completed')
+                """,
+                (handoff_status, ts, task_id, room_id, relay_round),
+            ).rowcount
+            if not changed:
+                return False
+            if auto:
+                self._enqueue_ag_handoff(conn, room_id, "codex", task_id, result_text, "", relay_round)
+            else:
+                self._insert_message(
+                    conn, room_id, "codex", "Codex", "approval_gate",
+                    "计划已就绪 · 等待确认交给 Antigravity 实施", result_text, f"ag_handoff:{task_id}", task_id, ts,
+                )
+            return True
+
+    def _enqueue_ag_handoff(
+        self, conn: sqlite3.Connection, room_id: str, source: str, task_id: str,
+        plan: str, extra_note: str, relay_round: int,
+    ) -> None:
+        summary = (
+            f"【{source.capitalize()} 指挥派单 → 请 Antigravity 按方案落地实施】（任务 {task_id}）：\n\n"
+            f"{plan[:12000]}{extra_note}\n\n请在当前工作区完成实施与验证，随后向 {source.capitalize()} 汇报结果。"
+        )
+        self._enqueue_wake(
+            conn, room_id, source, "antigravity", f"{source}_command_ag", summary,
+            task_id=task_id, dedup_key=f"approve_ag:{task_id}", relay_round=relay_round,
+        )
+
     def approve_codex_handoff(self, task_id: str, extra_note: str = "") -> dict[str, Any]:
         with closing(self._connect()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
             if row is None:
                 raise ValueError(f"Task not found: {task_id}")
-            handoff_prompt = row["handoff_prompt"] or ""
-            if extra_note.strip():
-                handoff_prompt = (handoff_prompt + "\n\n补充说明：\n" + extra_note.strip()).strip()
-            changed = conn.execute(
-                """
-                UPDATE tasks
-                SET handoff_prompt = ?, updated_at_ms = ?,
-                    handoff_status = CASE handoff_status
-                        WHEN 'awaiting_approval_ag' THEN 'dispatched_to_ag'
-                        ELSE 'queued_for_codex'
-                    END
-                WHERE id = ? AND target = 'claude' AND status = 'completed'
-                  AND handoff_status IN ('awaiting_approval', 'awaiting_approval_ag')
-                """,
-                (handoff_prompt, now_ms(), task_id),
-            ).rowcount > 0
-            if changed:
-                row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
-            return {**self._row_to_task(row), "approvalApplied": changed}
+            room = conn.execute("SELECT * FROM rooms WHERE id = ?", (row["room_id"],)).fetchone()
+            handoff = row["handoff_status"]
+            to_ag = handoff == "awaiting_approval_ag"
+            target = row["target"]
+            eligible = row["status"] == "completed" and (
+                (to_ag and target in ("claude", "codex")) or (handoff == "awaiting_approval" and target == "claude")
+            )
+            if not eligible or room is None or row["relay_round"] != room["relay_round"]:
+                return {**self._row_to_task(row), "approvalApplied": False}
+            if to_ag and (room["default_target"] != target or room["pipeline_mode"] not in ("plan_then_ag", "auto_relay_ag")):
+                return {**self._row_to_task(row), "approvalApplied": False}
+            plan = row["handoff_prompt"] or row["result_text"]
+            note = "\n\n补充说明：\n" + extra_note.strip() if extra_note.strip() else ""
+            conn.execute(
+                "UPDATE tasks SET handoff_prompt = ?, handoff_status = ?, updated_at_ms = ? WHERE id = ?",
+                ((row["handoff_prompt"] + note).strip(),
+                 "dispatched_to_ag" if to_ag else "queued_for_codex", now_ms(), task_id),
+            )
+            if to_ag:
+                self._enqueue_ag_handoff(conn, row["room_id"], target, task_id, plan, note, int(row["relay_round"]))
+            updated = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            return {**self._row_to_task(updated), "approvalApplied": True}
 
     def pop_queued_codex_handoffs(self) -> list[dict[str, Any]]:
         with closing(self._connect()) as conn, conn:
@@ -1652,20 +1840,25 @@ class HubStore:
     def list_recent_tasks(self, room_id: str = DEFAULT_ROOM_ID, limit: int = 20) -> list[dict[str, Any]]:
         self.get_or_create_room(room_id)
         capped = max(1, min(limit, 50))
-        with self._connect() as conn:
+        with closing(self._connect()) as conn, conn:
             rows = conn.execute(
                 "SELECT * FROM tasks WHERE room_id = ? ORDER BY updated_at_ms DESC LIMIT ?",
                 (room_id, capped),
             ).fetchall()
             return [self._row_to_task(r) for r in rows]
 
-    def reset_relay_hops(self, room_id: str = DEFAULT_ROOM_ID) -> None:
-        self.get_or_create_room(room_id)
-        with self._connect() as conn:
+    def begin_relay_round(self, room_id: str) -> int:
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            room = self._get_or_create_room_row(conn, room_id)
+            ts = now_ms()
+            relay_round = max(ts, int(room["relay_round"]) + 1)
             conn.execute(
-                "UPDATE rooms SET relay_hop_count = 0, updated_at_ms = ? WHERE id = ?",
-                (now_ms(), room_id),
+                "UPDATE rooms SET relay_hop_count = 0, relay_round = ?, updated_at_ms = ? WHERE id = ?",
+                (relay_round, ts, room_id),
             )
+            self._cancel_queued_wakes(conn, room_id, ts)
+            return relay_round
 
     def enqueue_wake_event(
         self,
@@ -1678,6 +1871,19 @@ class HubStore:
         task_id: str = "",
         msg_seq: int = 0,
         dedup_key: str = "",
+        relay_round: int | None = None,
+    ) -> dict[str, Any] | None:
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            return self._enqueue_wake(
+                conn, room_id, source_agent, target_agent, reason, summary_text,
+                task_id=task_id, msg_seq=msg_seq, dedup_key=dedup_key, relay_round=relay_round,
+            )
+
+    def _enqueue_wake(
+        self, conn: sqlite3.Connection, room_id: str, source_agent: str, target_agent: str,
+        reason: str, summary_text: str, *, task_id: str, dedup_key: str, msg_seq: int = 0,
+        relay_round: int | None = None,
     ) -> dict[str, Any] | None:
         src = (source_agent or "").strip().lower()
         tgt = (target_agent or "").strip().lower()
@@ -1687,51 +1893,44 @@ class HubStore:
             tgt = "antigravity"
         if tgt not in VALID_TARGETS or src == tgt:
             return None
-        self.get_or_create_room(room_id)
+        room = conn.execute("SELECT * FROM rooms WHERE id = ?", (room_id,)).fetchone()
+        if room is None:
+            return None
+        if relay_round is None and task_id:
+            task = conn.execute("SELECT relay_round FROM tasks WHERE id = ? AND room_id = ?", (task_id, room_id)).fetchone()
+            if task is not None:
+                relay_round = int(task["relay_round"])
+        if relay_round is None:
+            relay_round = int(room["relay_round"])
+        if relay_round != room["relay_round"]:
+            return None
         ts = now_ms()
         wid = f"wake_{uuid.uuid4().hex[:10]}"
         dk = (dedup_key or "").strip()
-        with closing(self._connect()) as conn, conn:
-            conn.execute("BEGIN IMMEDIATE")
-            target_ide_cid = ""
-            if tgt == "antigravity":
-                room = conn.execute(
-                    "SELECT ag_engine, ag_ide_conversation_id FROM rooms WHERE id = ?", (room_id,)
-                ).fetchone()
-                if room is None:
-                    return None
-                if room["ag_engine"] == "ide_chat":
-                    target_ide_cid = str(room["ag_ide_conversation_id"] or "")
-            if dk:
-                existing = conn.execute(
-                    "SELECT id FROM wake_events WHERE room_id = ? AND target_agent = ? AND dedup_key = ? LIMIT 1",
-                    (room_id, tgt, dk),
-                ).fetchone()
-                if existing is not None:
-                    return None
-            conn.execute(
-                """
-                INSERT INTO wake_events
-                    (id, room_id, source_agent, target_agent, reason, dedup_key, task_id, msg_seq,
-                     summary_text, target_ide_conversation_id, status, created_at_ms, updated_at_ms)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)
-                """,
-                (wid, room_id, src, tgt, reason or "task_completed", dk, task_id or "",
-                 int(msg_seq or 0), summary_text or "", target_ide_cid, ts, ts),
-            )
+        target_ide_cid = ""
+        if tgt == "antigravity" and room["ag_engine"] == "ide_chat":
+            target_ide_cid = str(room["ag_ide_conversation_id"] or "")
+        if dk and conn.execute(
+            "SELECT 1 FROM wake_events WHERE room_id = ? AND target_agent = ? AND dedup_key = ? LIMIT 1",
+            (room_id, tgt, dk),
+        ).fetchone():
+            return None
+        conn.execute(
+            """
+            INSERT INTO wake_events
+                (id, room_id, source_agent, target_agent, reason, dedup_key, task_id, msg_seq, summary_text,
+                 target_ide_conversation_id, status, created_at_ms, updated_at_ms, relay_round)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?)
+            """,
+            (wid, room_id, src, tgt, reason or "task_completed", dk, task_id or "", int(msg_seq or 0),
+             summary_text or "", target_ide_cid, ts, ts, relay_round),
+        )
         return {
-            "id": wid,
-            "roomId": room_id,
-            "sourceAgent": src,
-            "targetAgent": tgt,
-            "reason": reason or "task_completed",
-            "dedupKey": dk,
-            "taskId": task_id or "",
-            "msgSeq": int(msg_seq or 0),
-            "summaryText": summary_text or "",
-            "targetIdeConversationId": target_ide_cid,
-            "status": "queued",
-            "createdAtMs": ts,
+            "id": wid, "roomId": room_id, "sourceAgent": src, "targetAgent": tgt,
+            "reason": reason or "task_completed", "dedupKey": dk, "taskId": task_id or "",
+            "msgSeq": int(msg_seq or 0), "summaryText": summary_text or "",
+            "targetIdeConversationId": target_ide_cid, "status": "queued", "createdAtMs": ts,
+            "relayRound": relay_round,
         }
 
     def pop_next_wake_events(self) -> list[dict[str, Any]]:
@@ -1750,7 +1949,7 @@ class HubStore:
             for r in rows:
                 rid = str(r["room_id"])
                 room_row = conn.execute("SELECT * FROM rooms WHERE id = ?", (rid,)).fetchone()
-                if room_row is None:
+                if room_row is None or r["relay_round"] != room_row["relay_round"]:
                     conn.execute("UPDATE wake_events SET status = 'cancelled', updated_at_ms = ? WHERE id = ?", (ts, r["id"]))
                     continue
                 room = self._row_to_room(room_row)
@@ -1770,6 +1969,7 @@ class HubStore:
                                 "targetAgent": r["target_agent"],
                                 "reason": r["reason"],
                                 "taskId": r["task_id"],
+                                "relayRound": int(r["relay_round"]),
                                 "msgSeq": int(r["msg_seq"] or 0),
                                 "summaryText": r["summary_text"],
                                 "status": "paused_hop_limit",
@@ -1805,6 +2005,7 @@ class HubStore:
                             "targetAgent": r["target_agent"],
                             "reason": r["reason"],
                             "taskId": r["task_id"],
+                            "relayRound": int(r["relay_round"]),
                             "msgSeq": int(r["msg_seq"] or 0),
                             "summaryText": r["summary_text"],
                             "status": dispatch_status,
@@ -1824,26 +2025,21 @@ class HubStore:
             conn.close()
 
     def resume_paused_wake(self, wake_id: str) -> dict[str, Any]:
-        conn = self._connect()
-        try:
+        with closing(self._connect()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute("SELECT * FROM wake_events WHERE id = ?", (wake_id,)).fetchone()
-            if row is None:
-                raise ValueError(f"Wake event not found: {wake_id}")
+            if row is None or row["status"] != "paused_hop_limit":
+                raise ValueError(f"Wake is no longer paused at the hop limit: {wake_id}")
             rid = str(row["room_id"])
             ts = now_ms()
-            conn.execute("UPDATE rooms SET relay_hop_count = 0, updated_at_ms = ? WHERE id = ?", (ts, rid))
-            conn.execute(
-                "UPDATE wake_events SET status = 'queued', updated_at_ms = ? WHERE id = ? AND status = 'paused_hop_limit'",
-                (ts, wake_id),
-            )
-            conn.execute("COMMIT")
+            updated = conn.execute(
+                "UPDATE rooms SET relay_hop_count = 0, updated_at_ms = ? WHERE id = ? AND relay_round = ?",
+                (ts, rid, row["relay_round"]),
+            ).rowcount
+            if not updated:
+                raise ValueError(f"Wake belongs to an earlier relay round: {wake_id}")
+            conn.execute("UPDATE wake_events SET status = 'queued', updated_at_ms = ? WHERE id = ?", (ts, wake_id))
             return {"ok": True, "wakeId": wake_id, "roomId": rid, "targetAgent": row["target_agent"]}
-        except Exception:
-            conn.execute("ROLLBACK")
-            raise
-        finally:
-            conn.close()
 
     def mark_wake_awaiting_ide_host(self, wake_id: str, prompt_text: str) -> bool:
         with closing(self._connect()) as conn:
@@ -1862,81 +2058,91 @@ class HubStore:
             ).rowcount > 0
 
     def list_pending_ide_wakes(self, room_id: str | None = None) -> list[dict[str, Any]]:
-        with self._connect() as conn:
-            if room_id:
-                rows = conn.execute(
-                    """
-                    SELECT w.*, r.name AS room_name
-                    FROM wake_events w
-                    LEFT JOIN rooms r ON r.id = w.room_id
-                    WHERE w.room_id = ? AND w.status = 'awaiting_ide_host'
-                    ORDER BY w.created_at_ms ASC
-                    LIMIT 10
-                    """,
-                    (room_id,),
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    """
-                    SELECT w.*, r.name AS room_name
-                    FROM wake_events w
-                    LEFT JOIN rooms r ON r.id = w.room_id
-                    WHERE w.status = 'awaiting_ide_host'
-                    ORDER BY w.created_at_ms ASC
-                    LIMIT 20
-                    """
-                ).fetchall()
+        ts = now_ms()
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                """
+                SELECT w.*, r.name AS room_name
+                FROM wake_events w JOIN rooms r ON r.id = w.room_id AND r.relay_round = w.relay_round
+                WHERE (? IS NULL OR w.room_id = ?) AND (
+                    w.status = 'awaiting_ide_host'
+                    OR (w.status = 'failed' AND w.updated_at_ms <= ?)
+                    OR (w.status = 'claimed' AND w.updated_at_ms <= ?)
+                )
+                ORDER BY w.created_at_ms LIMIT ?
+                """,
+                (room_id, room_id, ts - IDE_WAKE_RETRY_MS, ts - IDE_WAKE_CLAIM_MS, 10 if room_id else 20),
+            ).fetchall()
             return [
                 {
-                    "id": r["id"],
-                    "roomId": r["room_id"],
-                    "roomName": r["room_name"] or r["room_id"],
+                    "id": r["id"], "roomId": r["room_id"], "roomName": r["room_name"] or r["room_id"],
                     "targetIdeConversationId": r["target_ide_conversation_id"],
                     "ideConversationId": r["target_ide_conversation_id"],
-                    "sourceAgent": r["source_agent"],
-                    "targetAgent": r["target_agent"],
-                    "reason": r["reason"],
-                    "taskId": r["task_id"],
-                    "prompt": r["summary_text"],
-                    "createdAtMs": int(r["created_at_ms"] or 0),
+                    "sourceAgent": r["source_agent"], "targetAgent": r["target_agent"],
+                    "reason": r["reason"], "taskId": r["task_id"], "prompt": r["summary_text"],
+                    "status": r["status"], "createdAtMs": int(r["created_at_ms"] or 0),
                 }
                 for r in rows
             ]
 
     def ack_ide_wake(
-        self, wake_id: str, room_id: str, target_ide_cid: str, new_status: str = "dispatched",
+        self, wake_id: str, room_id: str, target_ide_cid: str, new_status: str = "claimed",
+        *, claim_token: str = "", marker_seen: bool = False,
     ) -> dict[str, Any]:
-        if new_status not in ("dispatched", "superseded", "cancelled"):
+        ts = now_ms()
+        params: tuple[Any, ...]
+        token = ""
+        if marker_seen and new_status == "dispatched":
+            eligible = "status IN ('awaiting_ide_host', 'failed', 'claimed')"
+            params = ()
+        elif new_status in ("dispatched", "failed"):
+            if not claim_token:
+                raise ValueError("IDE wake claim token is required")
+            eligible = "status = 'claimed' AND ide_claim_token = ?"
+            params = (claim_token,)
+        elif new_status == "claimed":
+            eligible = """target_ide_conversation_id <> '' AND (
+                status = 'awaiting_ide_host' OR (status = 'failed' AND updated_at_ms <= ?)
+                OR (status = 'claimed' AND updated_at_ms <= ?)
+            )"""
+            params = (ts - IDE_WAKE_RETRY_MS, ts - IDE_WAKE_CLAIM_MS)
+            token = uuid.uuid4().hex
+        elif new_status in ("cancelled", "superseded"):
+            eligible = "status IN ('awaiting_ide_host', 'failed') OR (status = 'claimed' AND updated_at_ms <= ?)"
+            params = (ts - IDE_WAKE_CLAIM_MS,)
+        else:
             raise ValueError(f"Invalid IDE wake status: {new_status}")
         with closing(self._connect()) as conn:
-            claimed = conn.execute(
-                """
-                UPDATE wake_events SET status = ?, updated_at_ms = ?
-                WHERE id = ? AND room_id = ? AND target_ide_conversation_id = ?
-                  AND status = 'awaiting_ide_host'
-                  AND (? != 'dispatched' OR (
-                      target_ide_conversation_id != '' AND EXISTS (
-                          SELECT 1 FROM rooms r WHERE r.id = wake_events.room_id AND r.ag_engine = 'ide_chat'
-                            AND r.ag_ide_conversation_id = wake_events.target_ide_conversation_id
-                      )
-                  ))
+            changed = conn.execute(
+                f"""
+                UPDATE wake_events SET status = ?, ide_claim_token = ?, updated_at_ms = ?
+                WHERE id = ? AND room_id = ? AND target_ide_conversation_id = ? AND ({eligible})
+                  AND EXISTS (
+                    SELECT 1 FROM rooms r WHERE r.id = wake_events.room_id AND r.ag_engine = 'ide_chat'
+                      AND r.ag_ide_conversation_id = wake_events.target_ide_conversation_id
+                      AND r.relay_round = wake_events.relay_round
+                  )
                 """,
-                (new_status, now_ms(), wake_id, room_id, target_ide_cid, new_status),
+                (new_status, token, ts, wake_id, room_id, target_ide_cid, *params),
             ).rowcount > 0
-        return {"ok": True, "wakeId": wake_id, "claimed": claimed, "status": new_status}
+        return {"ok": True, "wakeId": wake_id, "changed": changed, "claimed": changed and new_status == "claimed",
+                "claimToken": token if changed else "", "status": new_status}
+
+    @staticmethod
+    def _cancel_queued_wakes(conn: sqlite3.Connection, room_id: str, ts: int) -> int:
+        statuses = ", ".join("?" for _ in PENDING_WAKE_STATUSES)
+        return conn.execute(
+            f"UPDATE wake_events SET status = 'cancelled', updated_at_ms = ? WHERE room_id = ? AND status IN ({statuses})",
+            (ts, room_id, *PENDING_WAKE_STATUSES),
+        ).rowcount
 
     def cancel_queued_wakes(self, room_id: str = DEFAULT_ROOM_ID) -> int:
-        ts = now_ms()
-        with self._connect() as conn:
-            cur = conn.execute(
-                "UPDATE wake_events SET status = 'cancelled', updated_at_ms = ? WHERE room_id = ? AND status IN ('queued', 'paused_hop_limit', 'dispatching_ide', 'awaiting_ide_host')",
-                (ts, room_id),
-            )
-            return int(cur.rowcount or 0)
+        with closing(self._connect()) as conn:
+            return self._cancel_queued_wakes(conn, room_id, now_ms())
 
     def delete_task_and_messages_for_test(self, task_id: str) -> None:
         """Helper used only by smoke tests to keep the user's room spotless."""
-        with self._connect() as conn:
+        with closing(self._connect()) as conn, conn:
             conn.execute("DELETE FROM wake_events WHERE task_id = ?", (task_id,))
             conn.execute("DELETE FROM token_ledger WHERE task_id = ?", (task_id,))
             conn.execute("DELETE FROM messages WHERE task_id = ?", (task_id,))

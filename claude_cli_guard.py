@@ -8,6 +8,7 @@ files — and enforces fail-closed preflight verification before launching `clau
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import datetime
 import http.client
 import ipaddress
@@ -27,7 +28,6 @@ from urllib.parse import urlparse
 
 
 DEFAULT_GUARD_PROXY = "http://127.0.0.1:27894"
-_WFP_CACHE: tuple[float, bool] = (0.0, False)
 _CLAUDE_VER_CACHE: str | None = None
 _CLAUDE_OAUTH_LOCK = threading.Lock()
 _CLAUDE_OAUTH_LAST_OK_MONO = 0.0
@@ -64,21 +64,20 @@ def get_guard_root() -> Path:
     return Path(custom).expanduser() if custom else (Path.home() / ".claude-network-guard")
 
 
-def get_guard_proxy_url() -> str:
-    custom = os.environ.get("CLAUDE_GUARD_PROXY", "").strip()
-    return custom or DEFAULT_GUARD_PROXY
-
-
-def has_local_network_guard() -> bool:
-    root = get_guard_root()
-    return root.is_dir() and (root / "guard.py").is_file()
-
-
-def _parse_host_port(proxy_url: str) -> tuple[str, int]:
+def _validated_proxy(proxy_url: str, *, local_guard: bool) -> tuple[str, str, int]:
     parsed = urlparse(proxy_url if "://" in proxy_url else f"http://{proxy_url}")
-    host = parsed.hostname or "127.0.0.1"
-    port = int(parsed.port or 27894)
-    return host, port
+    host = parsed.hostname or ""
+    port = parsed.port or 27894
+    if (not host or not port or parsed.scheme not in ("http", "https", "socks5", "socks5h")
+            or parsed.path not in ("", "/") or parsed.query or parsed.fragment):
+        raise ValueError("Invalid Claude gateway URL")
+    if host == "localhost":
+        host = "127.0.0.1"
+    if local_guard and (parsed.scheme != "http" or host != "127.0.0.1" or parsed.username is not None):
+        raise ValueError("The local guard must use an unauthenticated IPv4 loopback HTTP gateway")
+    credentials = parsed.netloc.rsplit("@", 1)[0] + "@" if "@" in parsed.netloc else ""
+    address = f"[{host}]" if ":" in host else host
+    return f"{parsed.scheme}://{credentials}{address}:{port}", host, port
 
 
 def _check_tcp_listening(host: str, port: int, timeout: float = 0.8) -> bool:
@@ -89,95 +88,93 @@ def _check_tcp_listening(host: str, port: int, timeout: float = 0.8) -> bool:
         return False
 
 
-def _check_wfp_lock_installed(claude_exe: str = "") -> bool:
-    global _WFP_CACHE
-    now = time.monotonic()
-    if now - _WFP_CACHE[0] < 30.0:
-        return _WFP_CACHE[1]
-    helper_exe = Path(__file__).resolve().parent / "ClaudeCliWfpLock.exe"
-    locked = False
-    live_checked = False
-    if helper_exe.is_file():
-        try:
-            kwargs: dict[str, Any] = {
-                "capture_output": True,
-                "text": True,
-                "encoding": "utf-8",
-                "errors": "replace",
-                "timeout": 3.0,
-            }
-            if os.name == "nt":
-                kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-            proc = subprocess.run([str(helper_exe), "list"], **kwargs)
-            if proc.returncode == 0 and proc.stdout.strip():
-                info = json.loads(proc.stdout.strip())
-                locked = bool(info.get("providerPresent") and int(info.get("filterCount") or 0) >= 4)
-                live_checked = True
-        except Exception:
-            locked = False
-    if not live_checked:
-        local_app = os.environ.get("LOCALAPPDATA", "")
-        if local_app:
-            state_path = Path(local_app) / "codex-app-bridge" / "claude_cli_wfp_state.json"
-            if state_path.is_file():
-                try:
-                    st = json.loads(state_path.read_text(encoding="utf-8-sig"))
-                    if bool(st.get("installed")) and int(st.get("filterCount") or 0) >= 4:
-                        rec_app = str(st.get("app") or "").strip().lower()
-                        cur_app = str(claude_exe or resolve_claude_cli_binary() or "").strip().lower()
-                        locked = (not rec_app) or (not cur_app) or (rec_app == cur_app)
-                except Exception:
-                    locked = False
-    _WFP_CACHE = (now, locked)
-    return locked
+def _check_wfp_lock_installed(claude_exe: str, host: str, port: int) -> bool:
+    """Read the live BFE rules for this executable, address, protocol and port."""
+    if os.name != "nt" or host != "127.0.0.1" or Path(claude_exe).name.lower() != "claude.exe":
+        return False
+    directory = Path(__file__).resolve().parent
+    helper = directory / "ClaudeCliWfpLock.exe"
+    script = directory / "claude_cli_wfp_lock.ps1"
+    if not helper.is_file():
+        return False
+    try:
+        cmd = [str(helper), "verify", "--app", claude_exe, "--port", str(port)]
+        if script.stat().st_mtime_ns > helper.stat().st_mtime_ns:
+            cmd = [
+                "powershell.exe", "-NoProfile", "-NonInteractive", "-File", str(script),
+                "-Action", "verify", "-ClaudeExe", claude_exe, "-GatewayPort", str(port),
+            ]
+        proc = subprocess.run(
+            cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=6.0,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if proc.returncode != 0:
+            return False
+        info = json.loads(proc.stdout)
+        return (
+            isinstance(info, dict) and info.get("verified") is True
+            and os.path.normcase(str(info.get("app") or "")) == os.path.normcase(claude_exe)
+            and info.get("gateway") == f"127.0.0.1:{port}/TCP"
+        )
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return False
 
 
-def check_cli_network_guard(wait_sec: float = 0.0) -> dict[str, Any]:
+@dataclass(frozen=True)
+class CliIsolationContext:
+    mode: str
+    isolated: bool
+    proxy: str
+    guard_root: str
+    wfp_locked: bool
+
+    @classmethod
+    def from_guard(cls, guard: dict[str, Any]) -> CliIsolationContext:
+        return cls(str(guard["mode"]), bool(guard["isolated"]), str(guard["proxy"]),
+                   str(guard.get("guardRoot") or ""), guard.get("wfpLocked") is True)
+
+    def revalidate(self, binary: str) -> None:
+        current = check_cli_network_guard(claude_exe=binary)
+        current_context = self.from_guard(current)
+        # A rule may have been installed since preflight; it may not disappear after being verified.
+        if not current.get("ready") or (self.wfp_locked and not current_context.wfp_locked) or (
+            self.mode, self.isolated, self.proxy, self.guard_root
+        ) != (current_context.mode, current_context.isolated, current_context.proxy, current_context.guard_root):
+            raise RuntimeError("Fail-Closed 隔离拦截：Claude CLI 网关或 WFP 校验状态已变化")
+
+
+def check_cli_network_guard(wait_sec: float = 0.0, *, claude_exe: str | None = None) -> dict[str, Any]:
     """Verify whether Claude Code CLI is permitted to connect under fail-closed guard rules."""
-    guard_root = get_guard_root()
-    proxy_url = get_guard_proxy_url()
-    wfp_locked = _check_wfp_lock_installed()
+    guard_root = get_guard_root().resolve()
+    local_guard = (guard_root / "guard.py").is_file()
+    custom_proxy = os.environ.get("CLAUDE_GUARD_PROXY", "").strip()
+    mode = "guard_fail_closed" if local_guard else "custom_proxy" if custom_proxy else "direct"
+    guard: dict[str, Any] = {
+        "mode": mode, "isolated": mode != "direct",
+        "ready": False, "proxy": "", "exitIp": "", "wfpLocked": False,
+    }
+    if mode == "direct":
+        return {**guard, "ready": True, "reason": "Direct mode (no local .claude-network-guard detected)"}
 
-    if not has_local_network_guard():
-        custom_proxy = os.environ.get("CLAUDE_GUARD_PROXY", "").strip()
-        if custom_proxy:
-            host, port = _parse_host_port(custom_proxy)
-            ok = _check_tcp_listening(host, port)
-            return {
-                "mode": "custom_proxy",
-                "isolated": True,
-                "ready": ok,
-                "proxy": custom_proxy,
-                "exitIp": "",
-                "wfpLocked": wfp_locked,
-                "reason": "Custom proxy reachable" if ok else f"Proxy {custom_proxy} unreachable",
-            }
-        return {
-            "mode": "direct",
-            "isolated": False,
-            "ready": True,
-            "proxy": "",
-            "exitIp": "",
-            "wfpLocked": wfp_locked,
-            "reason": "Direct mode (no local .claude-network-guard detected)",
-        }
+    try:
+        proxy_url, host, port = _validated_proxy(custom_proxy or DEFAULT_GUARD_PROXY, local_guard=local_guard)
+    except ValueError as exc:
+        return {**guard, "reason": str(exc)}
 
-    host, port = _parse_host_port(proxy_url)
+    guard["proxy"] = proxy_url
+    guard["wfpLocked"] = _check_wfp_lock_installed(claude_exe or resolve_claude_cli_binary() or "", host, port)
+    if not local_guard:
+        ok = _check_tcp_listening(host, port)
+        return {**guard, "ready": ok, "reason": "Custom proxy reachable" if ok else f"Proxy {host}:{port} unreachable"}
+    guard["guardRoot"] = str(guard_root)
+
     deadline = time.monotonic() + max(0.0, float(wait_sec))
     last_reason = "Guard status unknown"
     last_exit_ip = ""
 
     while True:
         if (guard_root / "hold.block").exists():
-            return {
-                "mode": "guard_fail_closed",
-                "isolated": True,
-                "ready": False,
-                "proxy": proxy_url,
-                "exitIp": "",
-                "wfpLocked": wfp_locked,
-                "reason": "Manual offline hold.block is active",
-            }
+            return {**guard, "reason": "Manual offline hold.block is active"}
 
         if not _check_tcp_listening(host, port, timeout=0.8):
             last_reason = f"安全网关 {host}:{port} 未运行（请先启动『Claude 安全联网』）"
@@ -188,22 +185,14 @@ def check_cli_network_guard(wait_sec: float = 0.0) -> dict[str, Any]:
             else:
                 try:
                     data = json.loads(status_path.read_text(encoding="utf-8-sig"))
-                    allowed = bool(data.get("allowed"))
+                    allowed = data.get("allowed") is True
                     tx_state = str(data.get("environment_transmission_state") or "")
                     updated = float(data.get("updated") or 0.0)
                     age_s = max(0.0, time.time() - updated) if updated > 0 else 9999.0
                     last_exit_ip = str(data.get("exit_ip") or "")
                     reason = str(data.get("reason") or "")
                     if allowed and tx_state in ("permitted", "") and age_s <= 60.0:
-                        return {
-                            "mode": "guard_fail_closed",
-                            "isolated": True,
-                            "ready": True,
-                            "proxy": proxy_url,
-                            "exitIp": last_exit_ip,
-                            "wfpLocked": wfp_locked,
-                            "reason": reason or "Verified pinned exit",
-                        }
+                        return {**guard, "ready": True, "exitIp": last_exit_ip, "reason": reason or "Verified pinned exit"}
                     if age_s > 60.0:
                         last_reason = f"安全网关状态已过期 ({int(age_s)}s)"
                     else:
@@ -215,27 +204,21 @@ def check_cli_network_guard(wait_sec: float = 0.0) -> dict[str, Any]:
             break
         time.sleep(0.4)
 
-    return {
-        "mode": "guard_fail_closed",
-        "isolated": True,
-        "ready": False,
-        "proxy": proxy_url,
-        "exitIp": last_exit_ip,
-        "wfpLocked": wfp_locked,
-        "reason": last_reason,
-    }
+    return {**guard, "exitIp": last_exit_ip, "reason": last_reason}
 
 
 def build_isolated_cli_env(
     extra_env: dict[str, str] | None = None,
     *,
+    isolation: CliIsolationContext,
     disable_browser_auto_open: bool = False,
 ) -> dict[str, str]:
-    """Build subprocess environment pinning Claude Code CLI traffic strictly to the guard proxy."""
-    env = dict(os.environ)
-    use_proxy = has_local_network_guard() or bool(os.environ.get("CLAUDE_GUARD_PROXY", "").strip())
-    if use_proxy:
-        proxy = get_guard_proxy_url()
+    """Build the launch environment from the verified, immutable isolation context."""
+    env = {**os.environ, **(extra_env or {})}
+    if isolation.isolated:
+        if not isolation.proxy:
+            raise RuntimeError("Fail-Closed 隔离拦截：缺少已经验证的 Claude CLI 网关")
+        proxy = isolation.proxy
         for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
             env[k] = proxy
         env["NO_PROXY"] = "127.0.0.1,localhost"
@@ -252,8 +235,6 @@ def build_isolated_cli_env(
     env["CLAUDE_CODE_DISABLE_AUTOUPDATER"] = "1"
     if disable_browser_auto_open:
         env["BROWSER"] = "none"
-    if extra_env:
-        env.update(extra_env)
     return env
 
 
@@ -438,12 +419,12 @@ def fetch_claude_oauth_quota(
 
     now_m = time.monotonic()
     with _CLAUDE_OAUTH_LOCK:
-        if not force_refresh and now_m < _CLAUDE_OAUTH_BACKOFF_UNTIL_MONO:
+        if now_m < _CLAUDE_OAUTH_BACKOFF_UNTIL_MONO:
             return dict(_CLAUDE_OAUTH_LAST_DATA) if _CLAUDE_OAUTH_LAST_DATA else None
         cooldown = 15.0 if force_refresh else max(30.0, float(min_interval_sec))
         if _CLAUDE_OAUTH_LAST_DATA and (now_m - _CLAUDE_OAUTH_LAST_OK_MONO) < cooldown:
             return dict(_CLAUDE_OAUTH_LAST_DATA)
-        if not force_refresh and (now_m - _CLAUDE_OAUTH_LAST_ATTEMPT_MONO) < min(30.0, cooldown):
+        if _CLAUDE_OAUTH_LAST_ATTEMPT_MONO and (now_m - _CLAUDE_OAUTH_LAST_ATTEMPT_MONO) < min(30.0, cooldown):
             return dict(_CLAUDE_OAUTH_LAST_DATA) if _CLAUDE_OAUTH_LAST_DATA else None
         if _CLAUDE_OAUTH_INFLIGHT:
             return dict(_CLAUDE_OAUTH_LAST_DATA) if _CLAUDE_OAUTH_LAST_DATA else None
@@ -484,6 +465,7 @@ def fetch_claude_oauth_quota(
         parsed_json = json.loads(raw)
         quota = _parse_oauth_usage_payload(parsed_json, sub_type=sub_type)
         if quota:
+            quota["sampledAtMs"] = int(time.time() * 1000)
             with _CLAUDE_OAUTH_LOCK:
                 _CLAUDE_OAUTH_LAST_DATA = dict(quota)
                 _CLAUDE_OAUTH_LAST_OK_MONO = time.monotonic()
@@ -514,12 +496,12 @@ def refresh_claude_oauth_quota_async(
     with _CLAUDE_OAUTH_LOCK:
         if _CLAUDE_OAUTH_INFLIGHT:
             return
-        if not force_refresh and now_m < _CLAUDE_OAUTH_BACKOFF_UNTIL_MONO:
+        if now_m < _CLAUDE_OAUTH_BACKOFF_UNTIL_MONO:
             return
         cooldown = 15.0 if force_refresh else max(30.0, float(min_interval_sec))
         if _CLAUDE_OAUTH_LAST_DATA and (now_m - _CLAUDE_OAUTH_LAST_OK_MONO) < cooldown:
             return
-        if not force_refresh and (now_m - _CLAUDE_OAUTH_LAST_ATTEMPT_MONO) < min(30.0, cooldown):
+        if _CLAUDE_OAUTH_LAST_ATTEMPT_MONO and (now_m - _CLAUDE_OAUTH_LAST_ATTEMPT_MONO) < min(30.0, cooldown):
             return
 
     def _worker() -> None:

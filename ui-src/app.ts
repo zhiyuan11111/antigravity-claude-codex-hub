@@ -223,6 +223,7 @@ interface RoomPaneCache {
   roomId: string;
   roomMeta: Record<string, unknown>;
   codexThreadId: string;
+  bindingGeneration: number;
   historyLoadedThreadId: string;
   collabItems: FeedItem[];
   collabItemIndex: Map<string, number>;
@@ -244,6 +245,7 @@ interface RoomPaneCache {
 
 interface PendingApproval {
   requestId: number | string;
+  connGen?: number;
   method: string;
   roomId?: string;
   threadId?: string | null;
@@ -366,8 +368,14 @@ const FALLBACK_AG_MODELS: ModelInfo[] = [
   { id: "claude-sonnet-5-5-low", displayName: "Claude Sonnet 5.5 (Low)", efforts: ["low", "medium", "high", "xhigh", "max"] },
 ];
 
-const STANDBY_PROMPT =
-  "请进入协同待命模式：循环调用 collab-hub 的 claude_wait_for_task 等待新任务；收到任务后可调用 claude_read_workspace_file / claude_list_workspace_dir 只读查看代码、调用 claude_report_progress 汇报关键进度，完成后调用 claude_submit_plan 提交完整 Markdown 计划和给 Codex 的交接指令，随后继续调用 claude_wait_for_task 保持待命。";
+function claudeStandbyPrompt(roomId: string): string {
+  const roomArg = JSON.stringify(roomId || "default");
+  return (
+    `请进入协同待命模式：循环调用 collab-hub 的 claude_wait_for_task(roomId=${roomArg}) 等待新任务；` +
+    "收到任务后按任务权限使用协同工具，调用 claude_report_progress 汇报关键进度，" +
+    "完成后调用 claude_submit_plan 提交方案或实施结果，随后使用同一 roomId 继续待命。"
+  );
+}
 
 const FALLBACK_MODELS: ModelInfo[] = [
   { id: "gpt-6.2-astra", displayName: "GPT-6.2-Astra", efforts: ["low", "medium", "high", "xhigh", "max", "ultra"] },
@@ -634,6 +642,7 @@ let agPermMode: "readonly_commander" | "full_access" = "readonly_commander";
 let ideConversations: IdeConversationSummary[] = [];
 let hostIdeConvId = "";
 let hostContextIdeConvId: string | undefined;
+let hostContextGeneration = 0;
 let verifiedOwnerIdeConvId = "";
 let verifiedOwnerIdeTitle = "";
 let ideItems: FeedItem[] = [];
@@ -712,7 +721,22 @@ let desiredSplitCount: 1 | 2 | 3 = 1;
 let splitRoomIds: string[] = [];
 let paneWidthPx = typeof window !== "undefined" ? window.innerWidth || 640 : 640;
 let paneCaches = new Map<string, RoomPaneCache>();
-let paneHistoryLoading = new Set<string>();
+let paneHistoryLoading = new Map<string, number>();
+let paneHistoryRequestGeneration = 0;
+let splitLayoutGeneration = 0;
+let splitPollGeneration = 0;
+let viewGeneration = 0;
+let collabPollGeneration = 0;
+let bridgePollGeneration = 0;
+let rolloutPollGeneration = 0;
+let historyRequestGeneration = 0;
+let threadSelectionGeneration = 0;
+let snapshotGeneration = 0;
+let toolInputViewGeneration = -1;
+let threadListGeneration = 0;
+let externalThreadGeneration = 0;
+let roomSettingsGeneration = 0;
+const roomSettingsWrites = new Map<string, Promise<Record<string, unknown>>>();
 let multiCodexCursor = 0;
 let renamingTabRoomId = "";
 let renderedSplitKey = "";
@@ -778,7 +802,7 @@ let bridgeItems: FeedItem[] = [];
 let bridgeItemIndex = new Map<string, number>();
 let pendingLocalUsers: string[] = [];
 let rolloutItems: FeedItem[] = [];
-let rolloutFile = "";
+let rolloutFileId = "";
 let rolloutNextLine: number | undefined;
 let rolloutMeta: Record<string, unknown> = {};
 
@@ -2063,36 +2087,82 @@ function updateProgressStrip(): void {
   }
 }
 
+function resetRollout(): void {
+  rolloutFileId = "";
+  rolloutNextLine = undefined;
+  rolloutItems = [];
+  rolloutMeta = {};
+}
+
+function setViewMode(next: Mode): void {
+  if (mode === next) return;
+  mode = next;
+  viewGeneration++;
+  resetRollout();
+}
+
+function setSelectedThread(next: string): void {
+  if (selectedThreadId === next) return;
+  selectedThreadId = next;
+  viewGeneration++;
+  activeTurnId = null;
+  turnStartedAtMs = null;
+  currentThreadMeta = {};
+  pendingApprovals = [];
+  pendingLocalUsers = [];
+  lastKnownThreadUpdatedAt = 0;
+  resetRollout();
+}
+
+function setBoundCodexThread(next: string): void {
+  if (collabCodexThreadId === next) return;
+  collabCodexThreadId = next;
+  collabCodexCursor = 0;
+  viewGeneration++;
+}
+
+function setSplitRoomIds(next: string[]): void {
+  if (next.length === splitRoomIds.length && next.every((id, i) => id === splitRoomIds[i])) return;
+  splitRoomIds = next;
+  splitLayoutGeneration++;
+  multiCodexCursor = 0;
+}
+
+function setSplitSlot(index: number, roomId: string): void {
+  const next = [...splitRoomIds];
+  next[index] = roomId;
+  setSplitRoomIds(next);
+}
+
+function setDesiredSplitCount(next: 1 | 2 | 3): void {
+  const previous = getEffectiveSplitCount();
+  desiredSplitCount = next;
+  if (getEffectiveSplitCount() !== previous) splitLayoutGeneration++;
+}
+
+function setPaneWidth(next: number): void {
+  const previous = getEffectiveSplitCount();
+  paneWidthPx = next;
+  if (getEffectiveSplitCount() !== previous) splitLayoutGeneration++;
+}
+
+function setPaneThread(cache: RoomPaneCache, threadId: string): void {
+  if (cache.codexThreadId === threadId) return;
+  cache.codexThreadId = threadId;
+  cache.bindingGeneration++;
+}
+
 function setCurrentRoom(roomId: string): void {
   if (roomId === collabRoomId) return;
   collabRoomId = roomId;
   roomSelectionGeneration++;
+  viewGeneration++;
+  resetRollout();
   pendingApprovals = [];
 }
 
 function isCurrentRoom(roomId: string, generation: number): boolean {
   return collabRoomId === roomId && roomSelectionGeneration === generation;
-}
-
-function cacheRoomSettings(room: RoomSummary): void {
-  const index = rooms.findIndex((entry) => entry.id === room.id);
-  if (index < 0) rooms.push(room);
-  else rooms[index] = { ...rooms[index], ...room };
-  const cache = paneCaches.get(room.id);
-  if (cache) {
-    if (typeof room.codexThreadId === "string" && cache.codexThreadId !== room.codexThreadId) {
-      cache.codexThreadId = room.codexThreadId;
-      cache.historyLoadedThreadId = "";
-      cache.bridgeItems = [];
-      cache.bridgeItemIndex = new Map();
-      cache.liveCodexItems = [];
-      cache.liveCodexIndex = new Map();
-      cache.turnUsageByTurnId = new Map();
-      cache.threadMeta = {};
-      cache.lastDigest = "";
-    }
-    cache.roomMeta = { ...cache.roomMeta, ...room };
-  }
 }
 
 async function saveRoomSettings(
@@ -2101,13 +2171,22 @@ async function saveRoomSettings(
   originRoomId = collabRoomId,
   originGeneration = roomSelectionGeneration
 ): Promise<boolean> {
+  const request = ++roomSettingsGeneration;
+  const context = viewGeneration;
+  collabPollGeneration++;
+  splitPollGeneration++;
+  const pending = roomSettingsWrites.get(originRoomId);
+  const write = Promise.resolve(pending).catch(() => undefined)
+    .then(() => callTool("collab_set_pipeline", { ...patch, roomId: originRoomId }));
+  roomSettingsWrites.set(originRoomId, write);
   try {
-    const res = await callTool("collab_set_pipeline", { ...patch, roomId: originRoomId });
+    const res = await write;
     const rm = res.room && typeof res.room === "object" ? res.room as Record<string, unknown> : null;
-    if (!isCurrentRoom(originRoomId, originGeneration)) {
-      if (rm?.id === originRoomId) cacheRoomSettings(rm as unknown as RoomSummary);
-      return res.ok !== false;
+    if (request !== roomSettingsGeneration || context !== viewGeneration || !isCurrentRoom(originRoomId, originGeneration)) {
+      return false;
     }
+    collabPollGeneration++;
+    splitPollGeneration++;
     if (Array.isArray(res.rooms)) rooms = res.rooms as RoomSummary[];
     if (Array.isArray(res.agSessions)) agSessions = res.agSessions as AgSessionSummary[];
     if (Array.isArray(res.ideConversations)) ideConversations = res.ideConversations as IdeConversationSummary[];
@@ -2125,19 +2204,21 @@ async function saveRoomSettings(
     }
     return res.ok !== false && !staleBackend;
   } catch (err) {
-    if (isCurrentRoom(originRoomId, originGeneration)) {
+    if (request === roomSettingsGeneration && context === viewGeneration && isCurrentRoom(originRoomId, originGeneration)) {
       showTransientHint(`保存失败: ${String(err)}`, 4000);
     }
     return false;
+  } finally {
+    if (roomSettingsWrites.get(originRoomId) === write) roomSettingsWrites.delete(originRoomId);
   }
 }
 
 function applyRoomFields(room: Record<string, unknown>, allowViewSwitch: boolean): void {
   if (typeof room.id === "string") setCurrentRoom(room.id);
   if (typeof room.codexThreadId === "string" && room.codexThreadId !== collabCodexThreadId) {
-    collabCodexThreadId = room.codexThreadId;
+    setBoundCodexThread(room.codexThreadId);
     if (!explicitThreadArg && mode !== "rollout") {
-      selectedThreadId = collabCodexThreadId;
+      setSelectedThread(collabCodexThreadId);
       currentThreadMeta = {};
       bridgeItems = [];
       bridgeItemIndex = new Map();
@@ -2208,7 +2289,7 @@ function applyRoomFields(room: Record<string, unknown>, allowViewSwitch: boolean
     !explicitThreadArg &&
     (room.viewMode === "collab" || room.viewMode === "bridge" || room.viewMode === "claude" || room.viewMode === "rollout")
   ) {
-    mode = room.viewMode;
+    setViewMode(room.viewMode);
   }
 }
 
@@ -3198,8 +3279,7 @@ function openFileInEditor(target: string): void {
     void app
       .request(
         { method: "com.google.antigravity/toggle-aux-pane", params: { tabType: "fileView", uri } },
-        // @ts-expect-error passthrough parser
-        { parse: (v: unknown) => v }
+        { "~standard": { version: 1, vendor: "codex-app-bridge", validate: (value: unknown) => ({ value }) } }
       )
       .catch(() => {
         showTransientHint("当前视图无法直接拉起 IDE 侧栏，可点「系统打开」", 3200);
@@ -4107,6 +4187,7 @@ async function verifyOwnerIdeConvAfterDelivery(
   const text = sentText.trim();
   if (!text) return;
   const contextId = hostContextIdeConvId;
+  const context = hostContextGeneration;
   try {
     const det = await callTool("collab_set_pipeline", {
       action: "detect_ide_delivery",
@@ -4116,7 +4197,7 @@ async function verifyOwnerIdeConvAfterDelivery(
       targetIdeConversationId: expectedTargetCid,
       ...(wakeId ? { wakeId } : {}),
     });
-    if (contextId !== hostContextIdeConvId || det.matched !== true || typeof det.conversationId !== "string") return;
+    if (context !== hostContextGeneration || det.matched !== true || typeof det.conversationId !== "string") return;
     const actualCid = det.conversationId.trim();
     if (!actualCid || (expectedTargetCid && actualCid !== expectedTargetCid) || (contextId && actualCid !== contextId)) return;
     verifiedOwnerIdeConvId = actualCid;
@@ -4135,34 +4216,46 @@ function isSafeToAutoDeliverIdeWake(w: PendingIdeWake): boolean {
 async function deliverIdeWakeViaHost(w: PendingIdeWake): Promise<void> {
   if (!w.id || deliveredIdeWakeIds.has(w.id) || claimingIdeWakeIds.has(w.id) || !isSafeToAutoDeliverIdeWake(w)) return;
   if (w.prompt.split("\n", 1)[0].trim() !== `[hub-wake:${w.id}]`) return;
+  const hostContext = hostContextGeneration;
+  const wakeArgs = { action: "ack_ide_wake", roomId: w.roomId, wakeId: w.id,
+    targetIdeConversationId: w.targetIdeConversationId };
   claimingIdeWakeIds.add(w.id);
+  let claimToken = "";
+  let sent = false;
   try {
-    const ackRes = await callTool("collab_set_pipeline", {
-      action: "ack_ide_wake",
-      roomId: w.roomId,
-      wakeId: w.id,
-      targetIdeConversationId: w.targetIdeConversationId,
-    });
-    const ack = ackRes.ack as Record<string, unknown> | undefined;
-    if (ack?.claimed !== true) return;
-    rememberDeliveredWakeId(w.id);
-    pendingIdeWakes = pendingIdeWakes.filter((item) => item.id !== w.id);
-    if (!isSafeToAutoDeliverIdeWake(w)) {
-      showTransientHint("IDE 对话已切换，唤醒未发送。", 4500);
-      return;
-    }
+    const result = await callTool("collab_set_pipeline", { ...wakeArgs, wakeStatus: "claimed" });
+    const ack = result.ack as Record<string, unknown> | undefined;
+    if (ack?.claimed !== true || typeof ack.claimToken !== "string" || !ack.claimToken) return;
+    claimToken = ack.claimToken;
+    if (hostContext !== hostContextGeneration || !isSafeToAutoDeliverIdeWake(w)) return;
+
     const sentAtMs = Date.now();
-    await app.sendMessage({
+    const delivery = await app.sendMessage({
       role: "user",
       content: [{ type: "text", text: w.prompt }],
     });
-    showTransientHint("✓ 已向绑定的 IDE 对话发送唤醒", 2800);
-    if (!verifiedOwnerIdeConvId) {
-      void verifyOwnerIdeConvAfterDelivery(w.prompt, sentAtMs, w.targetIdeConversationId, w.id);
+    if (delivery.isError) throw new Error("IDE 宿主拒绝了投递");
+    sent = true;
+    rememberDeliveredWakeId(w.id);
+    pendingIdeWakes = pendingIdeWakes.filter((item) => item.id !== w.id);
+    if (hostContext === hostContextGeneration) {
+      showTransientHint("✓ 已向绑定的 IDE 对话发送唤醒", 2800);
+      if (!verifiedOwnerIdeConvId) {
+        void verifyOwnerIdeConvAfterDelivery(w.prompt, sentAtMs, w.targetIdeConversationId, w.id);
+      }
     }
   } catch (err) {
-    showTransientHint(`IDE 唤醒注入失败: ${String(err)}`, 4500);
+    if (hostContext === hostContextGeneration) showTransientHint(`IDE 唤醒注入失败: ${String(err)}`, 4500);
   } finally {
+    if (claimToken) {
+      try {
+        await callTool("collab_set_pipeline", {
+          ...wakeArgs, wakeStatus: sent ? "dispatched" : "failed", wakeClaimToken: claimToken,
+        });
+      } catch {
+        // The claim expires; the next poll reconciles the unique transcript marker before retrying.
+      }
+    }
     claimingIdeWakeIds.delete(w.id);
     renderApprovals();
     renderTabBar();
@@ -4546,11 +4639,9 @@ function renderApprovals(): void {
           targetIdeConversationId: w.targetIdeConversationId || "",
           wakeStatus: "cancelled",
         });
-        if (Array.isArray(res.pendingIdeWakes)) {
-          pendingIdeWakes = res.pendingIdeWakes as PendingIdeWake[];
-        } else {
-          pendingIdeWakes = pendingIdeWakes.filter((item) => item.id !== w.id);
-        }
+        const ack = res.ack as Record<string, unknown> | undefined;
+        if (ack?.changed !== true) throw new Error("唤醒已由其他面板领取或状态已改变");
+        pendingIdeWakes = pendingIdeWakes.filter((item) => item.id !== w.id);
         if (res.roomStatuses) applyRoomStatuses(res.roomStatuses);
         renderApprovals();
         renderTabBar();
@@ -4591,11 +4682,11 @@ function renderApprovals(): void {
         btn.disabled = true;
         try {
           await callTool("codex_respond_approval", {
-            requestId: req.requestId, decision,
+            requestId: req.requestId, connGen: req.connGen, decision,
             ...(req.roomId ? { roomId: req.roomId } : {}),
             ...(req.threadId ? { threadId: req.threadId } : {}),
           });
-          pendingApprovals = pendingApprovals.filter((p) => p.requestId !== req.requestId);
+          pendingApprovals = pendingApprovals.filter((p) => p.requestId !== req.requestId || p.connGen !== req.connGen);
           renderApprovals();
           await pollOnce();
         } catch (err) {
@@ -5029,7 +5120,8 @@ function buildApprovalGateCard(item: FeedItem): HTMLElement {
     btn.disabled = true;
     btn.textContent = `正在派发给 ${targetName}...`;
     try {
-      await callTool(isDirectorDispatch ? "collab_approve_dispatch" : "collab_approve_handoff", { taskId });
+      const result = await callTool(isDirectorDispatch ? "collab_approve_dispatch" : "collab_approve_handoff", { taskId });
+      if (result.ok === false) throw new Error(String(result.error || "当前任务已经处理或无法继续交接"));
       approvedTaskIds.add(taskId);
       btn.className = "icon-btn success";
       btn.textContent = `✓ 已派发给 ${targetName}`;
@@ -5757,6 +5849,7 @@ function getOrCreatePaneCache(roomId: string): RoomPaneCache {
       roomId,
       roomMeta: r ? { ...r } : { id: roomId },
       codexThreadId: r?.codexThreadId || "",
+      bindingGeneration: 0,
       historyLoadedThreadId: "",
       collabItems: [],
       collabItemIndex: new Map<string, number>(),
@@ -5783,7 +5876,7 @@ function getOrCreatePaneCache(roomId: string): RoomPaneCache {
 function syncActiveRoomToCache(): void {
   if (!collabRoomId) return;
   const c = getOrCreatePaneCache(collabRoomId);
-  c.codexThreadId = collabCodexThreadId;
+  setPaneThread(c, collabCodexThreadId);
   if (collabCodexThreadId && bridgeItems.length > 0) {
     c.historyLoadedThreadId = collabCodexThreadId;
   }
@@ -5850,8 +5943,8 @@ function restoreRoomFromCache(roomId: string): boolean {
   turnUsageByTurnId = c.turnUsageByTurnId;
   codexTurnModels = c.codexTurnModels;
   currentThreadMeta = c.threadMeta;
-  collabCodexThreadId = c.codexThreadId;
-  selectedThreadId = c.codexThreadId;
+  setBoundCodexThread(c.codexThreadId);
+  setSelectedThread(c.codexThreadId);
   return c.collabItems.length > 0 && c.collabLastSeq > 0;
 }
 
@@ -5915,7 +6008,7 @@ function ensureSplitRoomIds(count: number): void {
   while (cleaned.length < count) {
     cleaned.push("__empty__");
   }
-  splitRoomIds = cleaned.slice(0, count);
+  setSplitRoomIds(cleaned.slice(0, count));
 }
 
 function getRoomDotState(rid: string): { cls: string; tip: string } {
@@ -6076,9 +6169,9 @@ function renderTabBar(): void {
       if (getEffectiveSplitCount() >= 2 && !splitRoomIds.includes(r.id)) {
         const curIdx = splitRoomIds.indexOf(collabRoomId);
         if (curIdx !== -1) {
-          splitRoomIds[curIdx] = r.id;
+          setSplitSlot(curIdx, r.id);
         } else if (splitRoomIds.length) {
-          splitRoomIds[0] = r.id;
+          setSplitSlot(0, r.id);
         }
       }
       void switchRoom(r.id);
@@ -6254,16 +6347,21 @@ function renderTabAddPopover(): void {
 
 async function quickCreateRoomTab(placeInSlot?: number): Promise<void> {
   try {
+    const originMode = mode;
+    const context = viewGeneration;
+    const layout = splitLayoutGeneration;
     showTransientHint("正在新建协同对话标签...", 3000);
     const res = await callTool("collab_set_pipeline", {
       action: "create_room",
       roomId: collabRoomId,
       roomName: "",
       newAgSession: true,
-      newCodexThread: true,
+      newCodexThread: originMode !== "claude",
       newClaudeChat: false,
+      viewMode: originMode,
       cwd: roomCwd,
     });
+    if (context !== viewGeneration || layout !== splitLayoutGeneration) return;
     if (Array.isArray(res.rooms)) rooms = res.rooms as RoomSummary[];
     if (Array.isArray(res.agSessions)) agSessions = res.agSessions as AgSessionSummary[];
     const newRoom = (res.room && typeof res.room === "object" ? res.room : null) as Record<string, unknown> | null;
@@ -6272,17 +6370,16 @@ async function quickCreateRoomTab(placeInSlot?: number): Promise<void> {
     if (newTid) {
       rememberLocalStartedThread(newTid, undefined, roomCwd);
     }
-    await refreshThreads();
     if (newId) {
       if (placeInSlot !== undefined && placeInSlot >= 0) {
-        splitRoomIds[placeInSlot] = newId;
+        setSplitSlot(placeInSlot, newId);
       } else if (getEffectiveSplitCount() >= 2) {
         const emptyIdx = splitRoomIds.indexOf("__empty__");
-        if (emptyIdx !== -1) splitRoomIds[emptyIdx] = newId;
-        else splitRoomIds[0] = newId;
+        if (emptyIdx !== -1) setSplitSlot(emptyIdx, newId);
+        else setSplitSlot(0, newId);
       }
       await switchRoom(newId);
-      showTransientHint("✓ 已新建对话标签页", 2000);
+      if (collabRoomId === newId) showTransientHint("✓ 已新建对话标签页", 2000);
     }
   } catch (err) {
     showTransientHint(`新建标签失败: ${String(err)}`, 4000);
@@ -6291,6 +6388,8 @@ async function quickCreateRoomTab(placeInSlot?: number): Promise<void> {
 
 async function openIdeConvAsTab(ideConversationId: string, placeInSlot?: number): Promise<void> {
   if (!ideConversationId) return;
+  const context = viewGeneration;
+  const layout = splitLayoutGeneration;
   try {
     showTransientHint("正在将本地 IDE 对话打开为标签页...", 2500);
     const res = await callTool("collab_set_pipeline", {
@@ -6298,6 +6397,7 @@ async function openIdeConvAsTab(ideConversationId: string, placeInSlot?: number)
       roomId: collabRoomId,
       ideConversationId,
     });
+    if (context !== viewGeneration || layout !== splitLayoutGeneration) return;
     if (Array.isArray(res.rooms)) rooms = res.rooms as RoomSummary[];
     if (Array.isArray(res.ideConversations)) ideConversations = res.ideConversations as IdeConversationSummary[];
     if (res.roomStatuses) applyRoomStatuses(res.roomStatuses);
@@ -6305,13 +6405,13 @@ async function openIdeConvAsTab(ideConversationId: string, placeInSlot?: number)
     const rid = rm && typeof rm.id === "string" ? rm.id : "";
     if (rid) {
       if (placeInSlot !== undefined && placeInSlot >= 0) {
-        splitRoomIds[placeInSlot] = rid;
+        setSplitSlot(placeInSlot, rid);
       } else if (getEffectiveSplitCount() >= 2 && !splitRoomIds.includes(rid)) {
         const emptyIdx = splitRoomIds.indexOf("__empty__");
-        if (emptyIdx !== -1) splitRoomIds[emptyIdx] = rid;
+        if (emptyIdx !== -1) setSplitSlot(emptyIdx, rid);
         else {
           const curIdx = splitRoomIds.indexOf(collabRoomId);
-          splitRoomIds[curIdx !== -1 ? curIdx : 0] = rid;
+          setSplitSlot(curIdx !== -1 ? curIdx : 0, rid);
         }
       }
       await switchRoom(rid);
@@ -6324,6 +6424,8 @@ async function openIdeConvAsTab(ideConversationId: string, placeInSlot?: number)
 
 async function openThreadAsTab(threadId: string, placeInSlot?: number): Promise<void> {
   if (!threadId) return;
+  const context = viewGeneration;
+  const layout = splitLayoutGeneration;
   try {
     showTransientHint("正在将 Codex 会话打开为标签页...", 2500);
     const res = await callTool("collab_set_pipeline", {
@@ -6331,6 +6433,7 @@ async function openThreadAsTab(threadId: string, placeInSlot?: number): Promise<
       roomId: collabRoomId,
       threadId,
     });
+    if (context !== viewGeneration || layout !== splitLayoutGeneration) return;
     if (Array.isArray(res.rooms)) rooms = res.rooms as RoomSummary[];
     if (Array.isArray(res.ideConversations)) ideConversations = res.ideConversations as IdeConversationSummary[];
     if (Array.isArray(res.pendingIdeWakes)) {
@@ -6343,13 +6446,13 @@ async function openThreadAsTab(threadId: string, placeInSlot?: number): Promise<
     const rid = rm && typeof rm.id === "string" ? rm.id : "";
     if (rid) {
       if (placeInSlot !== undefined && placeInSlot >= 0) {
-        splitRoomIds[placeInSlot] = rid;
+        setSplitSlot(placeInSlot, rid);
       } else if (getEffectiveSplitCount() >= 2 && !splitRoomIds.includes(rid)) {
         const emptyIdx = splitRoomIds.indexOf("__empty__");
-        if (emptyIdx !== -1) splitRoomIds[emptyIdx] = rid;
+        if (emptyIdx !== -1) setSplitSlot(emptyIdx, rid);
         else {
           const curIdx = splitRoomIds.indexOf(collabRoomId);
-          splitRoomIds[curIdx !== -1 ? curIdx : 0] = rid;
+          setSplitSlot(curIdx !== -1 ? curIdx : 0, rid);
         }
       }
       await switchRoom(rid);
@@ -6361,12 +6464,15 @@ async function openThreadAsTab(threadId: string, placeInSlot?: number): Promise<
 }
 
 async function reopenRoomTab(roomId: string): Promise<void> {
+  const context = viewGeneration;
+  const layout = splitLayoutGeneration;
   try {
     const res = await callTool("collab_set_pipeline", {
       action: "set_tab_open",
       roomId,
       tabOpen: true,
     });
+    if (context !== viewGeneration || layout !== splitLayoutGeneration) return;
     if (Array.isArray(res.rooms)) rooms = res.rooms as RoomSummary[];
     if (Array.isArray(res.ideConversations)) ideConversations = res.ideConversations as IdeConversationSummary[];
     if (Array.isArray(res.pendingIdeWakes)) {
@@ -6377,7 +6483,7 @@ async function reopenRoomTab(roomId: string): Promise<void> {
     if (res.roomStatuses) applyRoomStatuses(res.roomStatuses);
     if (getEffectiveSplitCount() >= 2 && !splitRoomIds.includes(roomId)) {
       const emptyIdx = splitRoomIds.indexOf("__empty__");
-      if (emptyIdx !== -1) splitRoomIds[emptyIdx] = roomId;
+      if (emptyIdx !== -1) setSplitSlot(emptyIdx, roomId);
     }
     await switchRoom(roomId);
   } catch (err) {
@@ -6405,7 +6511,7 @@ async function hideRoomTab(roomId: string): Promise<void> {
       renderApprovals();
     }
     if (res.roomStatuses) applyRoomStatuses(res.roomStatuses);
-    splitRoomIds = splitRoomIds.filter((id) => id !== roomId);
+    setSplitRoomIds(splitRoomIds.filter((id) => id !== roomId));
     if (collabRoomId === roomId) {
       const nextOpen = getOpenRooms()[0];
       if (nextOpen && nextOpen.id !== roomId) {
@@ -6560,10 +6666,10 @@ function buildSplitPaneStructure(effCount: 2 | 3): void {
       if (existingIdx !== -1 && existingIdx !== slotIdx) {
         // Swap columns cleanly so no duplicate room panes appear
         const prev = splitRoomIds[slotIdx];
-        splitRoomIds[slotIdx] = chosen;
-        splitRoomIds[existingIdx] = prev;
+        setSplitSlot(slotIdx, chosen);
+        setSplitSlot(existingIdx, prev);
       } else {
-        splitRoomIds[slotIdx] = chosen;
+        setSplitSlot(slotIdx, chosen);
       }
       renderedSplitKey = "";
       void switchRoom(chosen);
@@ -6583,7 +6689,7 @@ function buildSplitPaneStructure(effCount: 2 | 3): void {
       ev.stopPropagation();
       const nextCount = (effCount - 1) as 1 | 2;
       splitRoomIds.splice(slotIdx, 1);
-      desiredSplitCount = nextCount;
+      setDesiredSplitCount(nextCount);
       if (rid === collabRoomId && splitRoomIds[0] && splitRoomIds[0] !== "__empty__") {
         renderedSplitKey = "";
         void switchRoom(splitRoomIds[0]);
@@ -6739,15 +6845,22 @@ function syncSplitLayout(force = false): void {
   }
 }
 
-async function loadSecondaryPaneHistory(roomId: string, threadId: string): Promise<void> {
+async function loadSecondaryPaneHistory(roomId: string, threadId: string, force = false): Promise<void> {
   if (!roomId || !threadId) return;
-  const loadKey = `${roomId}:${threadId}`;
-  if (paneHistoryLoading.has(loadKey)) return;
-  paneHistoryLoading.add(loadKey);
+  const cache = getOrCreatePaneCache(roomId);
+  const context = viewGeneration;
+  const layout = splitLayoutGeneration;
+  const binding = cache.bindingGeneration;
+  const loadKey = JSON.stringify([context, layout, roomId, threadId, binding]);
+  if (!force && paneHistoryLoading.has(loadKey)) return;
+  const request = ++paneHistoryRequestGeneration;
+  const current = () => context === viewGeneration && layout === splitLayoutGeneration
+    && binding === cache.bindingGeneration && cache.codexThreadId === threadId
+    && paneCaches.get(roomId) === cache && paneHistoryLoading.get(loadKey) === request;
+  paneHistoryLoading.set(loadKey, request);
   try {
     const data = await callTool("codex_thread_history", { threadId, limit: 8 });
-    const cache = getOrCreatePaneCache(roomId);
-    cache.codexThreadId = threadId;
+    if (!current() || (typeof data.threadId === "string" && data.threadId !== threadId)) return;
     cache.historyLoadedThreadId = threadId;
     if (data.threadMeta && typeof data.threadMeta === "object") {
       cache.threadMeta = data.threadMeta as Record<string, unknown>;
@@ -6796,7 +6909,7 @@ async function loadSecondaryPaneHistory(roomId: string, threadId: string): Promi
   } catch {
     // Ignore transient secondary history error
   } finally {
-    paneHistoryLoading.delete(loadKey);
+    if (paneHistoryLoading.get(loadKey) === request) paneHistoryLoading.delete(loadKey);
   }
 }
 
@@ -6808,6 +6921,11 @@ async function pollSecondarySplitRooms(): Promise<void> {
     .slice(0, eff)
     .filter((id) => id && id !== "__empty__" && id !== collabRoomId);
   if (!secondaryIds.length) return;
+  const context = viewGeneration;
+  const layout = splitLayoutGeneration;
+  const primaryPoll = collabPollGeneration;
+  const request = ++splitPollGeneration;
+  const bindings = secondaryIds.map((rid) => [rid, getOrCreatePaneCache(rid).bindingGeneration] as const);
 
   const afterSeqs: Record<string, number> = {};
   for (const rid of secondaryIds) {
@@ -6820,6 +6938,9 @@ async function pollSecondarySplitRooms(): Promise<void> {
       afterSeqs,
       codexCursor: multiCodexCursor,
     });
+    if (context !== viewGeneration || layout !== splitLayoutGeneration || request !== splitPollGeneration
+        || primaryPoll !== collabPollGeneration
+        || bindings.some(([rid, gen]) => paneCaches.get(rid)?.bindingGeneration !== gen)) return;
     if (Array.isArray(res.rooms)) rooms = res.rooms as RoomSummary[];
     if (Array.isArray(res.ideConversations)) ideConversations = res.ideConversations as IdeConversationSummary[];
     if (Array.isArray(res.pendingIdeWakes)) {
@@ -6840,7 +6961,7 @@ async function pollSecondarySplitRooms(): Promise<void> {
         cache.roomMeta = p.room as Record<string, unknown>;
         const nextTid = typeof cache.roomMeta.codexThreadId === "string" ? cache.roomMeta.codexThreadId : "";
         if (cache.codexThreadId !== nextTid) {
-          cache.codexThreadId = nextTid;
+          setPaneThread(cache, nextTid);
           cache.historyLoadedThreadId = "";
           cache.bridgeItems = [];
           cache.bridgeItemIndex.clear();
@@ -6984,7 +7105,7 @@ async function pollSecondarySplitRooms(): Promise<void> {
       if (method === "turn/completed") {
         cache.liveCodexItems = [];
         cache.liveCodexIndex.clear();
-        void loadSecondaryPaneHistory(cache.roomId, evTid);
+        void loadSecondaryPaneHistory(cache.roomId, evTid, true);
       } else if (method === "item/agentMessage/delta") {
         upsertItemInStore(
           cache.liveCodexItems,
@@ -7105,7 +7226,7 @@ function rememberLocalStartedThread(tid: string, meta?: Record<string, unknown>,
   });
 }
 
-function mergeLocalStartedThreads(serverThreads: ThreadSummary[]): ThreadSummary[] {
+function mergeLocalStartedThreads(serverThreads: ThreadSummary[], limit = 25): ThreadSummary[] {
   const seen = new Set(serverThreads.map((t) => t.id));
   const extra: ThreadSummary[] = [];
   for (const [tid, summary] of localStartedThreads.entries()) {
@@ -7116,7 +7237,7 @@ function mergeLocalStartedThreads(serverThreads: ThreadSummary[]): ThreadSummary
     extra.push(summary);
   }
   extra.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
-  return [...extra, ...serverThreads];
+  return [...extra, ...serverThreads].slice(0, limit);
 }
 
 function populateThreadSelect(): void {
@@ -7161,23 +7282,31 @@ function populateThreadSelect(): void {
   if (current && list.some((t) => t.id === current)) {
     els.threadSelect.value = current;
   } else if (list[0] && !followsRoom) {
-    selectedThreadId = list[0].id;
+    setSelectedThread(list[0].id);
     els.threadSelect.value = selectedThreadId;
   }
 }
 
 async function refreshThreads(): Promise<void> {
+  const context = viewGeneration;
+  const request = ++threadListGeneration;
+  const current = () => context === viewGeneration && request === threadListGeneration;
   try {
     const data = await callTool("codex_thread_list", { limit: 25, sortKey: "updated_at" });
+    if (!current()) return;
     const rawList = Array.isArray(data.data) ? (data.data as ThreadSummary[]) : [];
     threads = mergeLocalStartedThreads(rawList);
     populateThreadSelect();
   } catch (err) {
-    showTransientHint(`加载会话失败: ${String(err)}`, 4000);
+    if (current()) showTransientHint(`加载会话失败: ${String(err)}`, 4000);
   }
 }
 
 async function loadThreadHistory(threadId: string): Promise<void> {
+  if (threadId && threadId !== selectedThreadId && (explicitThreadArg || threadId !== collabCodexThreadId)) return;
+  const context = viewGeneration;
+  const request = ++historyRequestGeneration;
+  const current = () => context === viewGeneration && request === historyRequestGeneration;
   if (!threadId) {
     bridgeItems = [];
     bridgeItemIndex.clear();
@@ -7186,6 +7315,7 @@ async function loadThreadHistory(threadId: string): Promise<void> {
   }
   try {
     const data = await callTool("codex_thread_history", { threadId, limit: 8 });
+    if (!current() || (typeof data.threadId === "string" && data.threadId !== threadId)) return;
     if (data.threadMeta && typeof data.threadMeta === "object") {
       currentThreadMeta = data.threadMeta as Record<string, unknown>;
       const upd = Number((currentThreadMeta as { updatedAt?: number }).updatedAt || 0);
@@ -7200,47 +7330,63 @@ async function loadThreadHistory(threadId: string): Promise<void> {
     updateRouteChip();
     renderFeed(true);
   } catch (err) {
-    showTransientHint(`读取历史失败: ${String(err)}`, 4000);
+    if (current()) showTransientHint(`读取历史失败: ${String(err)}`, 4000);
   }
 }
 
 async function switchActiveThread(newThreadId: string): Promise<void> {
   if (!newThreadId || newThreadId === selectedThreadId) return;
-  selectedThreadId = newThreadId;
+  setSelectedThread(newThreadId);
+  const context = viewGeneration;
+  bridgeItems = [];
+  bridgeItemIndex.clear();
   if (!threads.some((t) => t.id === newThreadId)) {
     await refreshThreads();
+    if (context !== viewGeneration) return;
   }
-  els.threadSelect.value = selectedThreadId;
-  activeTurnId = null;
-  turnStartedAtMs = null;
-  currentThreadMeta = {};
-  await loadThreadHistory(selectedThreadId);
+  els.threadSelect.value = newThreadId;
+  await loadThreadHistory(newThreadId);
 }
 
 async function pollCollabOnce(
   reset = false,
   allowViewSwitch = false,
   markActive = false
-): Promise<void> {
+): Promise<boolean> {
   const reqRoomId = collabRoomId;
-  const reqGeneration = roomSelectionGeneration;
+  const context = viewGeneration;
+  const request = ++collabPollGeneration;
+  const current = () => context === viewGeneration && request === collabPollGeneration
+    && !roomSettingsWrites.has(reqRoomId);
+  if (!current()) return false;
   const reqArgs: Record<string, unknown> = {
     roomId: reqRoomId,
     afterSeq: reset ? 0 : collabLastSeq,
     codexCursor: collabCodexCursor,
   };
   if (markActive) reqArgs.markActive = true;
-  const data = await callTool("collab_read_room", reqArgs);
-  if (!isCurrentRoom(reqRoomId, reqGeneration)) return;
+  let data: Record<string, unknown>;
+  try {
+    data = await callTool("collab_read_room", reqArgs);
+  } catch (err) {
+    if (current()) throw err;
+    return false;
+  }
+  if (!current()) return false;
   codexBridgeError = false;
   applyCollabRoomState(data, reset, allowViewSwitch);
   renderFeed();
+  const appliedContext = viewGeneration;
   if (getEffectiveSplitCount() >= 2) {
     await pollSecondarySplitRooms();
   }
+  return appliedContext === viewGeneration && request === collabPollGeneration;
 }
 
 async function pollBridgeOnce(): Promise<void> {
+  const context = viewGeneration;
+  const request = ++bridgePollGeneration;
+  const current = () => context === viewGeneration && request === bridgePollGeneration;
   const pinnedToRoomThread = Boolean(collabCodexThreadId && getOpenRooms().length > 1);
   const effectiveAutoFollow = autoFollow && !pinnedToRoomThread;
   const args: Record<string, unknown> = {
@@ -7253,7 +7399,19 @@ async function pollBridgeOnce(): Promise<void> {
     args.threadId = selectedThreadId;
     if (selectedThreadId === collabCodexThreadId) args.roomId = collabRoomId;
   }
-  const data = await callTool("codex_read_events", args);
+  let data: Record<string, unknown>;
+  try {
+    data = await callTool("codex_read_events", args);
+  } catch (err) {
+    if (current()) throw err;
+    return;
+  }
+  if (!current()) return;
+  const lastActiveTid = typeof data.lastActiveThreadId === "string" ? data.lastActiveThreadId : "";
+  if (effectiveAutoFollow && lastActiveTid && lastActiveTid !== selectedThreadId) {
+    await switchActiveThread(lastActiveTid);
+    return;
+  }
   codexBridgeError = false;
   if (data.threadPermissions) {
     applyThreadPermissions(data.threadPermissions);
@@ -7267,11 +7425,6 @@ async function pollBridgeOnce(): Promise<void> {
   }
 
   const events = Array.isArray(data.events) ? (data.events as Array<Record<string, unknown>>) : [];
-  const lastActiveTid = typeof data.lastActiveThreadId === "string" ? data.lastActiveThreadId : "";
-
-  if (effectiveAutoFollow && lastActiveTid && lastActiveTid !== selectedThreadId) {
-    await switchActiveThread(lastActiveTid);
-  }
 
   const allActive = (data.allActiveTurns && typeof data.allActiveTurns === "object"
     ? data.allActiveTurns
@@ -7291,13 +7444,16 @@ async function pollBridgeOnce(): Promise<void> {
     } else if (!turnStartedAtMs) {
       turnStartedAtMs = Date.now();
     }
+  } else {
+    activeTurnId = null;
+    turnStartedAtMs = null;
   }
 
   if (events.length) {
     applyIncomingEvents(events);
   }
   pendingApprovals = Array.isArray(data.pendingApprovalRequests)
-    ? (data.pendingApprovalRequests as PendingApproval[])
+    ? (data.pendingApprovalRequests as PendingApproval[]).filter((req) => !req.threadId || req.threadId === selectedThreadId)
     : [];
   renderApprovals();
   if (events.length || pendingApprovals.length) {
@@ -7309,20 +7465,33 @@ async function pollBridgeOnce(): Promise<void> {
 }
 
 async function pollRolloutOnce(): Promise<void> {
+  const context = viewGeneration;
+  const request = ++rolloutPollGeneration;
+  const current = () => context === viewGeneration && request === rolloutPollGeneration;
   const args: Record<string, unknown> = { limit: 50 };
   if (selectedThreadId) args.threadId = selectedThreadId;
-  if (rolloutNextLine !== undefined) args.from_line = rolloutNextLine;
-  const data = await callTool("codex_tail_rollout", args);
+  if (rolloutFileId && rolloutNextLine !== undefined) {
+    args.fileId = rolloutFileId;
+    args.from_line = rolloutNextLine;
+  }
+  let data: Record<string, unknown>;
+  try {
+    data = await callTool("codex_tail_rollout", args);
+  } catch (err) {
+    if (current()) throw err;
+    return;
+  }
+  if (!current()) return;
   codexBridgeError = false;
-  const file = String(data.file || "");
-  if (file && file !== rolloutFile) {
-    rolloutFile = file;
-    rolloutItems = [];
+  const fileId = String(data.fileId || "");
+  if (fileId !== rolloutFileId) {
+    resetRollout();
+    rolloutFileId = fileId;
   }
   if (data.sessionMeta && typeof data.sessionMeta === "object") {
     rolloutMeta = data.sessionMeta as Record<string, unknown>;
   }
-  if (typeof data.nextLine === "number") {
+  if (fileId && typeof data.nextLine === "number") {
     rolloutNextLine = data.nextLine;
   }
 
@@ -7363,8 +7532,11 @@ async function syncExternalThreadUpdatesIfNeeded(): Promise<void> {
   if (idlePollTicks % 6 !== 0) return;
   const boundTid = mode === "collab" || mode === "bridge" ? collabCodexThreadId || selectedThreadId : selectedThreadId;
   if (!boundTid) return;
+  const context = viewGeneration;
+  const request = ++externalThreadGeneration;
   try {
     const data = await callTool("codex_thread_list", { limit: 10, sortKey: "updated_at" });
+    if (context !== viewGeneration || request !== externalThreadGeneration || activeTurnId) return;
     const latest = Array.isArray(data.data) ? (data.data as ThreadSummary[]) : [];
     const match = latest.find((t) => t.id === boundTid);
     const upd = Number(match?.updatedAt || 0);
@@ -7380,14 +7552,17 @@ async function syncExternalThreadUpdatesIfNeeded(): Promise<void> {
 async function pollOnce(): Promise<void> {
   if (pollingBusy) return;
   pollingBusy = true;
+  const context = viewGeneration;
   try {
     if (mode === "collab" || mode === "claude") {
       await pollCollabOnce(false);
     } else if (mode === "bridge") {
       if (explicitThreadArg && selectedThreadId && selectedThreadId !== collabCodexThreadId) {
         await pollBridgeOnce();
+        if (context !== viewGeneration) return;
         if (getEffectiveSplitCount() >= 2) {
           await pollSecondarySplitRooms();
+          if (context !== viewGeneration) return;
           renderSplitPanes(false);
         }
         renderTabBar();
@@ -7397,8 +7572,9 @@ async function pollOnce(): Promise<void> {
     } else {
       await pollRolloutOnce();
     }
-    await syncExternalThreadUpdatesIfNeeded();
+    if (context === viewGeneration) await syncExternalThreadUpdatesIfNeeded();
   } catch (err) {
+    if (context !== viewGeneration) return;
     codexBridgeError = true;
     updateTopBadges();
     showTransientHint(`同步异常: ${String(err)}`, 4000);
@@ -7430,11 +7606,12 @@ async function handleSend(): Promise<void> {
   const isAgMention = /^@(?:ag|antigravity)\b/i.test(rawText);
   const isClaudeMention = /^@claude\b/i.test(rawText);
   const isCodexMention = /^@codex\b/i.test(rawText);
+  const sendContext = viewGeneration;
   const effTarget = getEffectiveTarget();
   const routeViaCollabHub =
     mode === "collab" ||
     mode === "claude" ||
-    (mode === "bridge" && (isAgMention || (effTarget === "antigravity" && !isCodexMention)));
+    (mode === "bridge" && (isAgMention || isClaudeMention || (effTarget === "antigravity" && !isCodexMention)));
 
   if (routeViaCollabHub) {
     els.sendBtn.disabled = true;
@@ -7444,10 +7621,10 @@ async function handleSend(): Promise<void> {
       if (isAgMention) {
         target = "antigravity";
         prompt = rawText.replace(/^@(?:ag|antigravity)\b[:：\s]*/i, "").trim() || rawText;
-      } else if (isClaudeMention && (mode === "collab" || mode === "claude")) {
+      } else if (isClaudeMention) {
         target = "claude";
         prompt = rawText.replace(/^@claude\b[:：\s]*/i, "").trim() || rawText;
-      } else if (isCodexMention && mode === "collab") {
+      } else if (isCodexMention) {
         target = "codex";
         prompt = rawText.replace(/^@codex\b[:：\s]*/i, "").trim() || rawText;
       }
@@ -7455,15 +7632,6 @@ async function handleSend(): Promise<void> {
         target,
         prompt,
         roomId: collabRoomId,
-        pipelineMode: collabPipelineMode,
-        kind:
-          target === "antigravity"
-            ? "orchestrate"
-            : target === "claude"
-              ? claudePermMode === "full_access"
-                ? "implement"
-                : "plan"
-              : "implement",
         wakeClaude: wakeMode !== "manual",
         sender: "panel",
         wait_ms: 0,
@@ -7473,6 +7641,11 @@ async function handleSend(): Promise<void> {
         if (codexEffort) assignArgs.effort = codexEffort;
       }
       const res = await callTool("collab_assign_task", assignArgs);
+      if (sendContext !== viewGeneration) return;
+      if (res.blocked === true || (res.ok === false && !res.claudeCli)) {
+        showTransientHint(String(res.error || "任务未派发"), 4500);
+        return;
+      }
       els.promptInput.value = "";
       autoResizeComposer();
       const wake = res.wakeup as Record<string, unknown> | undefined;
@@ -7488,10 +7661,12 @@ async function handleSend(): Promise<void> {
             );
           } else {
             const sentAtMs = Date.now();
-            await app.sendMessage({
+            const result = await app.sendMessage({
               role: "user",
               content: [{ type: "text", text: idePrompt }],
             });
+            if (sendContext !== viewGeneration) return;
+            if (result.isError) throw new Error("IDE 宿主拒绝了消息");
             showTransientHint("✓ 已直接发送到左侧 Antigravity IDE 主对话", 2600);
             if (!verifiedOwnerIdeConvId) {
               void verifyOwnerIdeConvAfterDelivery(idePrompt, sentAtMs, boundCid);
@@ -7510,14 +7685,14 @@ async function handleSend(): Promise<void> {
       } else if (target === "claude" && wake && wake.woke === false && wake.hint) {
         showTransientHint(String(wake.hint), 4500);
       } else if (target === "antigravity") {
-        showTransientHint("已发给 Antigravity 总指挥", 2500);
+        showTransientHint("已发给 Antigravity", 2500);
       } else {
         showTransientHint(target === "claude" ? "已派给 Claude" : "已派给 Codex", 2500);
       }
       autoScroll = true;
       await pollCollabOnce(false);
     } catch (err) {
-      showTransientHint(`发送失败: ${String(err)}`, 4500);
+      if (sendContext === viewGeneration) showTransientHint(`发送失败: ${String(err)}`, 4500);
     } finally {
       els.sendBtn.disabled = false;
     }
@@ -7533,22 +7708,25 @@ async function handleSend(): Promise<void> {
     return;
   }
 
+  if (mode === "rollout") {
+    setViewMode("bridge");
+    updateModeChrome();
+  }
   els.sendBtn.disabled = true;
+  const codexContext = viewGeneration;
   try {
-    if (mode === "rollout") {
-      mode = "bridge";
-      updateModeChrome();
-    }
-
     if (activeTurnId) {
       pendingLocalUsers.push(codexText);
-      await callTool("codex_steer_turn", {
+      const expectedTurn = activeTurnId;
+      const response = await callTool("codex_steer_turn", {
         threadId: selectedThreadId,
         expectedTurnId: activeTurnId,
         text: codexText,
         sender: "panel",
       });
-      upsertBridgeItem(`user:${Date.now()}`, "user", "panel", "我", "我", activeTurnId.slice(0, 8), codexText, true, Date.now(), false);
+      if (codexContext !== viewGeneration) return;
+      if (response.ok === false) throw new Error(String(response.error || "Codex 当前轮次未接收插话"));
+      upsertBridgeItem(`user:${Date.now()}`, "user", "panel", "我", "我", expectedTurn.slice(0, 8), codexText, true, Date.now(), false);
     } else {
       pendingLocalUsers.push(codexText);
       upsertBridgeItem(`user:${Date.now()}`, "user", "panel", "我", "我", selectedThreadId.slice(0, 8), codexText, true, Date.now(), false);
@@ -7563,6 +7741,8 @@ async function handleSend(): Promise<void> {
       if (codexModel && selectedThreadId === collabCodexThreadId) turnArgs.model = codexModel;
       if (codexEffort && selectedThreadId === collabCodexThreadId) turnArgs.effort = codexEffort;
       const res = await callTool("codex_send_turn", turnArgs);
+      if (codexContext !== viewGeneration) return;
+      if (res.ok === false) throw new Error(String(res.error || "Codex 未接收任务"));
       const turnObj = (res.turn && typeof res.turn === "object" ? res.turn : {}) as Record<string, unknown>;
       const turn = (turnObj.turn && typeof turnObj.turn === "object" ? turnObj.turn : {}) as Record<string, unknown>;
       if (typeof turn.id === "string") activeTurnId = turn.id;
@@ -7574,6 +7754,7 @@ async function handleSend(): Promise<void> {
     renderFeed(true);
     await pollOnce();
   } catch (err) {
+    if (codexContext !== viewGeneration) return;
     upsertBridgeItem(`err:${Date.now()}`, "error", "codex", "Codex", "发送失败", "", String(err), true, Date.now(), false);
     renderFeed(true);
   } finally {
@@ -7585,6 +7766,7 @@ async function handleCreateThread(): Promise<void> {
   const originRoomId = collabRoomId;
   const originGeneration = roomSelectionGeneration;
   const originMode = mode;
+  const creationContext = viewGeneration;
   const cwd = els.cwdInput.value.trim() || roomCwd;
   els.createThreadBtn.disabled = true;
   try {
@@ -7595,6 +7777,7 @@ async function handleCreateThread(): Promise<void> {
     if (cwd) args.cwd = cwd;
     if (codexModel) args.model = codexModel;
     const res = await callTool("codex_thread_start", args);
+    if (creationContext !== viewGeneration) return;
     const thread = (res.thread && typeof res.thread === "object" ? res.thread : {}) as Record<string, unknown>;
     if (typeof thread.id !== "string" || !thread.id) return;
     const threadId = thread.id;
@@ -7607,8 +7790,8 @@ async function handleCreateThread(): Promise<void> {
       if (!bound) return;
     }
     if (!isCurrentRoom(originRoomId, originGeneration)) return;
-    selectedThreadId = threadId;
-    if (originMode !== "rollout") collabCodexThreadId = threadId;
+    setSelectedThread(threadId);
+    if (originMode !== "rollout") setBoundCodexThread(threadId);
     currentThreadMeta = thread;
     lastKnownThreadUpdatedAt = 0;
     bridgeItems = [];
@@ -7617,8 +7800,9 @@ async function handleCreateThread(): Promise<void> {
     activeTurnId = null;
     els.newThreadDrawer.classList.remove("open");
     populateThreadSelect();
+    const refreshedContext = viewGeneration;
     await refreshThreads();
-    if (!isCurrentRoom(originRoomId, originGeneration)) return;
+    if (refreshedContext !== viewGeneration || !isCurrentRoom(originRoomId, originGeneration)) return;
     updateTopBadges();
     showTransientHint(`已创建新 Codex 会话 (${threadId.slice(0, 8)})`, 2500);
     renderFeed(true);
@@ -7632,6 +7816,8 @@ async function handleCreateThread(): Promise<void> {
 }
 
 async function handleCreateRoom(): Promise<void> {
+  const context = viewGeneration;
+  const originMode = mode;
   els.createRoomBtn.disabled = true;
   try {
     const roomName = els.newRoomNameInput.value.trim();
@@ -7645,8 +7831,10 @@ async function handleCreateRoom(): Promise<void> {
       newAgSession,
       newCodexThread,
       newClaudeChat,
+      viewMode: originMode,
       cwd: els.cwdInput.value.trim() || roomCwd,
     });
+    if (context !== viewGeneration) return;
     if (Array.isArray(res.rooms)) rooms = res.rooms as RoomSummary[];
     if (Array.isArray(res.agSessions)) agSessions = res.agSessions as AgSessionSummary[];
     if (Array.isArray(res.ideConversations)) ideConversations = res.ideConversations as IdeConversationSummary[];
@@ -7654,7 +7842,7 @@ async function handleCreateRoom(): Promise<void> {
     if (res.room && typeof res.room === "object") {
       const r = res.room as Record<string, unknown>;
       applyRoomFields(r, false);
-      selectedThreadId = collabCodexThreadId;
+      setSelectedThread(collabCodexThreadId);
       if (newCodexThread && collabCodexThreadId) {
         rememberLocalStartedThread(collabCodexThreadId, undefined, els.cwdInput.value.trim() || roomCwd);
       }
@@ -7670,9 +7858,15 @@ async function handleCreateRoom(): Promise<void> {
     collabLiveClaudeItems = [];
     collabLastSeq = 0;
     lastKnownThreadUpdatedAt = 0;
-    await refreshThreads();
-    await loadThreadHistory(collabCodexThreadId);
+    const createdContext = viewGeneration;
+    if (originMode !== "claude" || collabCodexThreadId) {
+      await refreshThreads();
+      if (createdContext !== viewGeneration) return;
+      await loadThreadHistory(collabCodexThreadId);
+      if (createdContext !== viewGeneration) return;
+    }
     await pollCollabOnce(true);
+    if (createdContext !== viewGeneration) return;
     const ca = res.claudeAction as Record<string, unknown> | undefined;
     if (newClaudeChat && ca && ca.ok === false && !ca.skipped && ca.hint) {
       showTransientHint(`频道已建，Claude 提示: ${String(ca.hint)}`, 4500);
@@ -7689,12 +7883,13 @@ async function handleCreateRoom(): Promise<void> {
 async function switchRoom(nextRoomId: string): Promise<void> {
   if (!nextRoomId || nextRoomId === collabRoomId) return;
   userSwitchedRoom = true;
+  explicitThreadArg = false;
   syncActiveRoomToCache();
   setCurrentRoom(nextRoomId);
   const generation = roomSelectionGeneration;
   const targetMeta = rooms.find((r) => r.id === nextRoomId);
-  collabCodexThreadId = targetMeta?.codexThreadId || "";
-  selectedThreadId = collabCodexThreadId;
+  setBoundCodexThread(targetMeta?.codexThreadId || "");
+  setSelectedThread(collabCodexThreadId);
   activeTurnId = null;
   turnStartedAtMs = null;
   const hadCache = restoreRoomFromCache(nextRoomId);
@@ -7705,7 +7900,7 @@ async function switchRoom(nextRoomId: string): Promise<void> {
       targetMeta.viewMode === "claude" ||
       targetMeta.viewMode === "rollout")
   ) {
-    mode = targetMeta.viewMode;
+    setViewMode(targetMeta.viewMode);
   }
   lastKnownThreadUpdatedAt = 0;
   lastRenderedCount = 0;
@@ -7713,13 +7908,15 @@ async function switchRoom(nextRoomId: string): Promise<void> {
   markVisibleRoomsSeen();
   updateModeChrome();
   renderFeed(true);
-  await pollCollabOnce(!hadCache, true, true);
-  if (!isCurrentRoom(nextRoomId, generation)) return;
-  selectedThreadId = collabCodexThreadId;
+  const applied = await pollCollabOnce(!hadCache, true, true);
+  if (!applied || !isCurrentRoom(nextRoomId, generation)) return;
+  if (!explicitThreadArg) setSelectedThread(collabCodexThreadId);
+  const context = viewGeneration;
   populateThreadSelect();
   const activeCache = getOrCreatePaneCache(collabRoomId);
   if (collabCodexThreadId && activeCache.historyLoadedThreadId !== collabCodexThreadId) {
     await loadThreadHistory(collabCodexThreadId);
+    if (context !== viewGeneration) return;
   }
   syncActiveRoomToCache();
   updateModeChrome();
@@ -7766,7 +7963,7 @@ function hydrateFromSnapshot(data: Record<string, unknown>): void {
     threads = data.threads as ThreadSummary[];
   }
   if (typeof data.selectedThreadId === "string" && data.selectedThreadId) {
-    selectedThreadId = data.selectedThreadId;
+    setSelectedThread(data.selectedThreadId);
   }
   if (data.threadMeta && typeof data.threadMeta === "object") {
     currentThreadMeta = data.threadMeta as Record<string, unknown>;
@@ -7813,7 +8010,7 @@ function hydrateFromSnapshot(data: Record<string, unknown>): void {
     lastKnownThreadUpdatedAt = Math.max(lastKnownThreadUpdatedAt, Number(matchedThread.updatedAt));
   }
   if (!explicitThreadArg && collabCodexThreadId && collabCodexThreadId !== selectedThreadId) {
-    selectedThreadId = collabCodexThreadId;
+    setSelectedThread(collabCodexThreadId);
     void loadThreadHistory(selectedThreadId);
   }
   populateThreadSelect();
@@ -7832,18 +8029,20 @@ app.ontoolinput = ({ arguments: args }) => {
     explicitIdeConvArg = a.ideConversationId.trim();
   }
   if (typeof a.threadId === "string" && a.threadId.trim()) {
-    selectedThreadId = a.threadId.trim();
+    setSelectedThread(a.threadId.trim());
     explicitThreadArg = true;
-    mode = "bridge";
+    setViewMode("bridge");
     updateModeChrome();
   }
+  toolInputViewGeneration = viewGeneration;
 };
 
 app.ontoolresult = (result) => {
-  if (userSwitchedRoom) return;
+  if (userSwitchedRoom || (toolInputViewGeneration >= 0 && toolInputViewGeneration !== viewGeneration)) return;
   const payload = parseToolPayload(result);
   if (payload) {
     hydratedFromToolResult = true;
+    snapshotGeneration++;
     hydrateFromSnapshot(payload);
   }
 };
@@ -7861,6 +8060,7 @@ function applyHostConversationContext(ctx: unknown): void {
   const next = String(data.conversationId || data.cascadeId || "").trim();
   if (hostContextIdeConvId !== next) {
     hostContextIdeConvId = next;
+    hostContextGeneration++;
     verifiedOwnerIdeConvId = "";
     verifiedOwnerIdeTitle = "";
   }
@@ -7902,7 +8102,7 @@ els.tabAddPopover.onclick = (ev) => {
 els.splitToggleBtn.onclick = () => {
   toggleTabAddPopover(false);
   if (paneWidthPx <= 720) {
-    desiredSplitCount = desiredSplitCount === 1 ? 2 : 1;
+    setDesiredSplitCount(desiredSplitCount === 1 ? 2 : 1);
     renderTabBar();
     showTransientHint(
       desiredSplitCount > 1
@@ -7913,9 +8113,9 @@ els.splitToggleBtn.onclick = () => {
     return;
   }
   if (paneWidthPx <= 960) {
-    desiredSplitCount = desiredSplitCount === 1 ? 2 : 1;
+    setDesiredSplitCount(desiredSplitCount === 1 ? 2 : 1);
   } else {
-    desiredSplitCount = desiredSplitCount === 1 ? 2 : desiredSplitCount === 2 ? 3 : 1;
+    setDesiredSplitCount(desiredSplitCount === 1 ? 2 : desiredSplitCount === 2 ? 3 : 1);
   }
   renderedSplitKey = "";
   markVisibleRoomsSeen();
@@ -7936,7 +8136,7 @@ if (typeof ResizeObserver !== "undefined" && els.appShell) {
       const nextW = Math.round(entry.contentRect.width);
       if (nextW > 0 && Math.abs(nextW - paneWidthPx) >= 4) {
         const prevEff = getEffectiveSplitCount();
-        paneWidthPx = nextW;
+        setPaneWidth(nextW);
         const nextEff = getEffectiveSplitCount();
         if (prevEff !== nextEff) {
           renderedSplitKey = "";
@@ -8138,7 +8338,9 @@ els.headerRefreshBtn.onclick = async () => {
 
 // Settings controls
 async function switchViewMode(nextMode: Mode): Promise<void> {
-  mode = nextMode;
+  setViewMode(nextMode);
+  const roomId = collabRoomId;
+  const roomGeneration = roomSelectionGeneration;
   const patch: Record<string, unknown> = { viewMode: nextMode };
   if (nextMode === "claude" && collabTarget === "codex") {
     collabTarget = "claude";
@@ -8148,12 +8350,12 @@ async function switchViewMode(nextMode: Mode): Promise<void> {
     patch.defaultTarget = "codex";
   }
   updateModeChrome();
-  void saveRoomSettings(patch, true);
+  const saved = await saveRoomSettings(patch, true);
+  if (!saved || !isCurrentRoom(roomId, roomGeneration) || mode !== nextMode) return;
   if (nextMode === "collab" || nextMode === "claude") {
-    await pollCollabOnce(false);
-    renderFeed(true);
+    if (await pollCollabOnce(false)) renderFeed(true);
   } else if (nextMode === "bridge") {
-    await pollCollabOnce(false);
+    if (!await pollCollabOnce(false)) return;
     const tid = collabCodexThreadId || selectedThreadId;
     if (tid && !bridgeItems.length) {
       await loadThreadHistory(tid);
@@ -8161,8 +8363,7 @@ async function switchViewMode(nextMode: Mode): Promise<void> {
       renderFeed(true);
     }
   } else {
-    rolloutNextLine = undefined;
-    rolloutItems = [];
+    resetRollout();
     await pollOnce();
   }
 }
@@ -8181,7 +8382,8 @@ els.modeRolloutBtn.onclick = () => void switchViewMode("rollout");
 els.roomSelect.onchange = () => void switchRoom(els.roomSelect.value);
 els.toggleNewRoomBtn.onclick = () => {
   els.renameRoomDrawer.classList.remove("open");
-  els.newRoomDrawer.classList.toggle("open");
+  const opened = els.newRoomDrawer.classList.toggle("open");
+  if (opened) els.chkNewCodexThread.checked = mode !== "claude";
 };
 els.createRoomBtn.onclick = () => void handleCreateRoom();
 
@@ -8294,7 +8496,7 @@ els.deleteRoomBtn.onclick = async () => {
       roomId: collabRoomId,
     });
     paneCaches.delete(deletedId);
-    splitRoomIds = splitRoomIds.filter((id) => id !== deletedId);
+    setSplitRoomIds(splitRoomIds.filter((id) => id !== deletedId));
     renderedSplitKey = "";
     collabItems = [];
     collabItemIndex.clear();
@@ -8305,7 +8507,7 @@ els.deleteRoomBtn.onclick = async () => {
     lastKnownThreadUpdatedAt = 0;
     lastRenderedCount = 0;
     applyCollabRoomState(res, true);
-    selectedThreadId = collabCodexThreadId;
+    setSelectedThread(collabCodexThreadId);
     populateThreadSelect();
     await loadThreadHistory(collabCodexThreadId);
     renderFeed(true);
@@ -8380,6 +8582,8 @@ els.forceReloadBtn.onclick = async () => {
   els.forceReloadBtn.disabled = true;
   const prevText = els.forceReloadBtn.textContent;
   els.forceReloadBtn.textContent = "重载中...";
+  const context = viewGeneration;
+  const request = ++snapshotGeneration;
   try {
     paneCaches.clear();
     renderedSplitKey = "";
@@ -8388,9 +8592,12 @@ els.forceReloadBtn.onclick = async () => {
       threadId: mode !== "collab" ? selectedThreadId : undefined,
       turnLimit: 8,
     });
+    if (context !== viewGeneration || request !== snapshotGeneration) return;
     hydrateFromSnapshot(snap);
+    const appliedContext = viewGeneration;
     if (getEffectiveSplitCount() >= 2) {
       await pollSecondarySplitRooms();
+      if (appliedContext !== viewGeneration || request !== snapshotGeneration) return;
     }
     showTransientHint("✓ 已完整重载多端协同台 v2.5.1", 2500);
   } catch (err) {
@@ -8804,7 +9011,7 @@ els.wakeModeToggleBtn.onclick = () => {
 };
 
 els.copyStandbyBtn.onclick = () => {
-  void navigator.clipboard?.writeText(STANDBY_PROMPT).then(() => {
+  void navigator.clipboard?.writeText(claudeStandbyPrompt(collabRoomId)).then(() => {
     els.copyStandbyBtn.textContent = "已复制";
     setTimeout(() => {
       els.copyStandbyBtn.textContent = "复制待命口令";
@@ -8853,16 +9060,24 @@ els.autoFollowBtn.onclick = () => {
 els.threadSelect.onchange = async () => {
   const tid = els.threadSelect.value;
   if (!tid) return;
-  selectedThreadId = tid;
+  const request = ++threadSelectionGeneration;
+  const roomId = collabRoomId;
+  const roomGeneration = roomSelectionGeneration;
+  const startMode = mode;
+  const current = () => request === threadSelectionGeneration && selectedThreadId === tid
+    && mode === startMode && isCurrentRoom(roomId, roomGeneration);
+  setSelectedThread(tid);
   lastKnownThreadUpdatedAt = 0;
   if (mode === "collab") {
-    await saveRoomSettings({ codexThreadId: tid }, true);
+    const saved = await saveRoomSettings({ codexThreadId: tid }, true);
+    if (!saved || !current()) return;
     await loadThreadHistory(tid);
-    showTransientHint("已切换并绑定 Codex 会话", 2000);
+    if (current()) showTransientHint("已切换并绑定 Codex 会话", 2000);
     return;
   }
   if (mode === "bridge") {
-    await saveRoomSettings({ codexThreadId: tid }, true);
+    const saved = await saveRoomSettings({ codexThreadId: tid }, true);
+    if (!saved || !current()) return;
   }
   activeTurnId = null;
   turnStartedAtMs = null;
@@ -8872,8 +9087,12 @@ els.threadSelect.onchange = async () => {
     rolloutItems = [];
     await pollOnce();
   } else {
+    const context = viewGeneration;
+    const historyRequest = ++historyRequestGeneration;
+    const currentResume = () => current() && context === viewGeneration && historyRequest === historyRequestGeneration;
     try {
       const res = await callTool("codex_thread_resume", { threadId: tid });
+      if (!currentResume()) return;
       if (res.thread && typeof res.thread === "object") {
         currentThreadMeta = res.thread as Record<string, unknown>;
       }
@@ -8888,9 +9107,9 @@ els.threadSelect.onchange = async () => {
       } else {
         await loadThreadHistory(tid);
       }
-      showTransientHint("已切换会话", 2000);
+      if (current() && context === viewGeneration) showTransientHint("已切换会话", 2000);
     } catch {
-      await loadThreadHistory(tid);
+      if (currentResume()) await loadThreadHistory(tid);
     }
   }
 };
@@ -9129,6 +9348,11 @@ async function boot(): Promise<void> {
   applyHostConversationContext(ctx);
 
   if (!hydratedFromToolResult) {
+    const context = viewGeneration;
+    const request = ++snapshotGeneration;
+    const hostContext = hostContextGeneration;
+    const current = () => !userSwitchedRoom && context === viewGeneration
+      && request === snapshotGeneration && hostContext === hostContextGeneration;
     try {
       const snapArgs: Record<string, unknown> = {
         cursor: eventCursor,
@@ -9139,12 +9363,14 @@ async function boot(): Promise<void> {
       const bootIdeCid = explicitIdeConvArg || hostContextIdeConvId;
       if (bootIdeCid) snapArgs.ideConversationId = bootIdeCid;
       const snap = await callTool("codex_ui_snapshot", snapArgs);
-      if (!userSwitchedRoom) {
-        hydrateFromSnapshot(snap);
-      }
+      if (current()) hydrateFromSnapshot(snap);
     } catch {
-      await refreshThreads();
-      await pollCollabOnce(true);
+      if (current()) {
+        await refreshThreads();
+        if (!userSwitchedRoom && request === snapshotGeneration && hostContext === hostContextGeneration) {
+          await pollCollabOnce(true);
+        }
+      }
     }
   }
 

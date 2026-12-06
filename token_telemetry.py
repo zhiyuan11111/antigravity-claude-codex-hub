@@ -183,6 +183,545 @@ class TokenTelemetryCollector:
         self._last_thread_rate: dict[str, float] = {}
         self._threads_cache: tuple[float, list[dict[str, Any]]] = (0.0, [])
         self._claude_jsonl_cache: dict[str, tuple[int, int, list[dict[str, Any]]]] = {}
+        self._ctx_breakdown_cache: dict[str, tuple[int, int, dict[str, Any]]] = {}
+
+    @staticmethod
+    def _est_tok(text: str) -> int:
+        if not text:
+            return 0
+        return max(1, int(len(text.encode("utf-8", errors="ignore")) * 0.30))
+
+    @staticmethod
+    def _infer_claude_window(model: str, ctx_tokens: int) -> int:
+        m = (model or "").lower()
+        if ctx_tokens > 200_000:
+            return 1_000_000
+        if any(tag in m for tag in ("opus-5", "sonnet-5", "opus-4-6", "sonnet-4-6", "1m")):
+            return 1_000_000
+        return 200_000
+
+    @staticmethod
+    def _build_context_snapshot(
+        *,
+        provider: str,
+        model: str,
+        session_id: str,
+        context_tokens: int,
+        context_window: int,
+        cache_read: int,
+        cache_write: int,
+        uncached_input: int,
+        last_output: int,
+        raw_buckets: dict[str, int],
+        counts: dict[str, int],
+        top_raw: list[tuple[int, str, str]],
+        compacted: bool = False,
+    ) -> dict[str, Any]:
+        ctx_tok = max(0, int(context_tokens))
+        ctx_win = max(1, int(context_window))
+        used_pct = round(min(100.0, ctx_tok / ctx_win * 100.0), 1) if ctx_tok > 0 else 0.0
+        free_tok = max(0, ctx_win - ctx_tok)
+        free_pct = round(max(0.0, 100.0 - used_pct), 1)
+
+        raw_sum = sum(max(0, v) for v in raw_buckets.values())
+        cat_tokens: dict[str, int] = {}
+        scale = 1.0
+        if ctx_tok > 0:
+            if raw_sum <= 0:
+                cat_tokens["system"] = ctx_tok
+            elif raw_sum <= ctx_tok:
+                for k, v in raw_buckets.items():
+                    if v > 0:
+                        cat_tokens[k] = int(v)
+                overhead = ctx_tok - sum(cat_tokens.values())
+                if overhead > 0:
+                    cat_tokens["system"] = cat_tokens.get("system", 0) + overhead
+            else:
+                # Sampled text exceeds API context (e.g. compaction or heuristic drift):
+                # keep a modest system/tool-schema baseline and scale sampled buckets proportionally.
+                sys_base = min(int(ctx_tok * 0.08), 16_000) if raw_buckets.get("system", 0) == 0 else 0
+                target_sum = max(1, ctx_tok - sys_base)
+                scale = target_sum / raw_sum
+                for k, v in raw_buckets.items():
+                    if v > 0:
+                        cat_tokens[k] = max(1, int(round(v * scale)))
+                if sys_base > 0:
+                    cat_tokens["system"] = cat_tokens.get("system", 0) + sys_base
+                diff = ctx_tok - sum(cat_tokens.values())
+                if diff != 0 and cat_tokens:
+                    biggest = max(cat_tokens, key=lambda k: cat_tokens[k])
+                    cat_tokens[biggest] = max(0, cat_tokens[biggest] + diff)
+
+        labels = {
+            "system": ("系统提示与工具定义", "system"),
+            "tool_result": ("工具返回与文件读取", "tool_result"),
+            "tool_use": ("工具调用参数", "tool_use"),
+            "images": ("图片与视觉输入", "images"),
+            "assistant": ("模型回复", "assistant"),
+            "thinking": ("深度思考", "thinking"),
+            "user": ("用户消息", "user"),
+        }
+        categories: list[dict[str, Any]] = []
+        for k, tok in sorted(cat_tokens.items(), key=lambda kv: kv[1], reverse=True):
+            if tok <= 0:
+                continue
+            lbl, key_id = labels.get(k, (k, k))
+            categories.append(
+                {
+                    "key": key_id,
+                    "label": lbl,
+                    "tokens": int(tok),
+                    "pctOfWindow": round(tok / ctx_win * 100.0, 1),
+                    "pctOfUsed": round(tok / ctx_tok * 100.0, 1) if ctx_tok > 0 else 0.0,
+                    "count": int(counts.get(k, 0)),
+                }
+            )
+
+        top_raw.sort(key=lambda x: x[0], reverse=True)
+        top_items: list[dict[str, Any]] = []
+        for raw_t, cat_k, desc in top_raw[:5]:
+            est_t = max(1, int(round(raw_t * scale)))
+            top_items.append(
+                {
+                    "category": cat_k,
+                    "label": desc[:72],
+                    "tokens": est_t,
+                    "pctOfWindow": round(est_t / ctx_win * 100.0, 1),
+                }
+            )
+
+        gross_in = max(0, uncached_input) + max(0, cache_read) + max(0, cache_write)
+        cache_hit = round(cache_read / gross_in * 100.0, 1) if gross_in > 0 else 0.0
+        return {
+            "provider": provider,
+            "model": model,
+            "sessionId": session_id,
+            "contextTokens": ctx_tok,
+            "contextWindow": ctx_win,
+            "usedPct": used_pct,
+            "freeTokens": free_tok,
+            "freePct": free_pct,
+            "compacted": compacted,
+            "cache": {
+                "hitPct": cache_hit,
+                "cacheRead": max(0, int(cache_read)),
+                "cacheWrite": max(0, int(cache_write)),
+                "uncachedInput": max(0, int(uncached_input)),
+                "lastOutput": max(0, int(last_output)),
+            },
+            "categories": categories,
+            "topItems": top_items,
+        }
+
+    def _sample_claude_context(self, session_id: str) -> dict[str, Any] | None:
+        sid = (session_id or "").strip()
+        if not sid:
+            return None
+        projects_dir = Path.home() / ".claude" / "projects"
+        if not projects_dir.is_dir():
+            return None
+        target: Path | None = None
+        try:
+            for p in projects_dir.glob(f"*/{sid}.jsonl"):
+                if p.is_file():
+                    target = p
+                    break
+        except OSError:
+            return None
+        if target is None:
+            return None
+        try:
+            st = target.stat()
+            mtime_ns, size = st.st_mtime_ns, st.st_size
+        except OSError:
+            return None
+        ckey = f"claude:{target}"
+        with self._lock:
+            cached = self._ctx_breakdown_cache.get(ckey)
+        if cached and cached[0] == mtime_ns and cached[1] == size:
+            return cached[2]
+
+        last_usage: dict[str, Any] = {}
+        last_model = ""
+        buckets = {"user": 0, "assistant": 0, "thinking": 0, "tool_use": 0, "tool_result": 0, "images": 0, "system": 0}
+        counts = {"user": 0, "assistant": 0, "thinking": 0, "tool_use": 0, "tool_result": 0, "images": 0, "system": 0}
+        top_raw: list[tuple[int, str, str]] = []
+        tool_names: dict[str, str] = {}
+        compacted = False
+
+        try:
+            with target.open("r", encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    if not line.strip():
+                        continue
+                    try:
+                        obj = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(obj, dict):
+                        continue
+                    if obj.get("subtype") == "compact_boundary" or obj.get("isCompactSummary"):
+                        # Reset sampled buckets at compaction boundary so breakdown reflects live window
+                        buckets = {k: 0 for k in buckets}
+                        counts = {k: 0 for k in counts}
+                        top_raw = []
+                        compacted = True
+                        if obj.get("isCompactSummary"):
+                            msg_c = obj.get("message") if isinstance(obj.get("message"), dict) else {}
+                            s_tok = self._est_tok(str(msg_c.get("content") or ""))
+                            buckets["system"] += s_tok
+                            counts["system"] += 1
+                        continue
+                    msg = obj.get("message") if isinstance(obj.get("message"), dict) else None
+                    if not msg:
+                        continue
+                    if msg.get("model"):
+                        last_model = str(msg["model"])
+                    if isinstance(msg.get("usage"), dict):
+                        last_usage = msg["usage"]
+                    role = str(msg.get("role") or "")
+                    content = msg.get("content")
+                    if isinstance(content, str):
+                        t = self._est_tok(content)
+                        k = "user" if role == "user" else "assistant"
+                        buckets[k] += t
+                        counts[k] += 1
+                        if t >= 800:
+                            top_raw.append((t, k, f"{'用户指令' if k == 'user' else '模型回复'} · {' '.join(content.split())[:48]}"))
+                    elif isinstance(content, list):
+                        for b in content:
+                            if not isinstance(b, dict):
+                                continue
+                            bt = str(b.get("type") or "")
+                            if bt == "text":
+                                txt = str(b.get("text") or "")
+                                t = self._est_tok(txt)
+                                k = "user" if role == "user" else "assistant"
+                                buckets[k] += t
+                                counts[k] += 1
+                                if t >= 800:
+                                    top_raw.append((t, k, f"{'用户指令' if k == 'user' else '模型回复'} · {' '.join(txt.split())[:48]}"))
+                            elif bt == "thinking":
+                                t = self._est_tok(str(b.get("thinking") or ""))
+                                buckets["thinking"] += t
+                                counts["thinking"] += 1
+                            elif bt == "tool_use":
+                                tname = str(b.get("name") or "tool")
+                                tid = str(b.get("id") or "")
+                                tin = b.get("input") if isinstance(b.get("input"), dict) else {}
+                                short_arg = str(tin.get("file_path") or tin.get("path") or tin.get("command") or tin.get("pattern") or "")
+                                label = f"{tname}: {' '.join(short_arg.split())[:42]}" if short_arg else tname
+                                if tid:
+                                    tool_names[tid] = label
+                                t = self._est_tok(json.dumps(tin, ensure_ascii=False))
+                                buckets["tool_use"] += t
+                                counts["tool_use"] += 1
+                                if t >= 800:
+                                    top_raw.append((t, "tool_use", f"调用 {label}"))
+                            elif bt == "tool_result":
+                                tid = str(b.get("tool_use_id") or "")
+                                label = tool_names.get(tid, "工具返回")
+                                rc = b.get("content")
+                                res_tok = 0
+                                img_cnt = 0
+                                if isinstance(rc, list):
+                                    for sub in rc:
+                                        if isinstance(sub, dict) and sub.get("type") == "image":
+                                            img_cnt += 1
+                                            buckets["images"] += 1600
+                                            counts["images"] += 1
+                                        else:
+                                            res_tok += self._est_tok(str(sub.get("text") if isinstance(sub, dict) else sub))
+                                else:
+                                    res_tok = self._est_tok(str(rc or ""))
+                                if res_tok > 0:
+                                    buckets["tool_result"] += res_tok
+                                    counts["tool_result"] += 1
+                                    if res_tok >= 800:
+                                        top_raw.append((res_tok, "tool_result", f"返回 {label}"))
+                                if img_cnt > 0:
+                                    top_raw.append((img_cnt * 1600, "images", f"图片 {label} ({img_cnt}张)"))
+                            elif bt == "image":
+                                buckets["images"] += 1600
+                                counts["images"] += 1
+        except OSError:
+            return None
+
+        inp = int(last_usage.get("input_tokens") or 0)
+        c_rd = int(last_usage.get("cache_read_input_tokens") or 0)
+        c_wr = int(last_usage.get("cache_creation_input_tokens") or 0)
+        out = int(last_usage.get("output_tokens") or 0)
+        ctx_tok = inp + c_rd + c_wr
+        if ctx_tok <= 0 and sum(buckets.values()) <= 0:
+            return None
+        ctx_win = self._infer_claude_window(last_model, ctx_tok)
+        snap = self._build_context_snapshot(
+            provider="claude",
+            model=last_model or "Claude CLI",
+            session_id=sid,
+            context_tokens=ctx_tok,
+            context_window=ctx_win,
+            cache_read=c_rd,
+            cache_write=c_wr,
+            uncached_input=inp,
+            last_output=out,
+            raw_buckets=buckets,
+            counts=counts,
+            top_raw=top_raw,
+            compacted=compacted,
+        )
+        with self._lock:
+            self._ctx_breakdown_cache[ckey] = (mtime_ns, size, snap)
+        return snap
+
+    def _sample_codex_context(
+        self,
+        rpath: str,
+        session_id: str,
+        model: str,
+        context_tokens: int,
+        context_window: int,
+        last_u: dict[str, int],
+    ) -> dict[str, Any] | None:
+        if context_tokens <= 0:
+            return None
+        p = Path(rpath) if rpath else None
+        if p is None or not p.is_file():
+            return self._build_context_snapshot(
+                provider="codex",
+                model=model or "Codex",
+                session_id=session_id,
+                context_tokens=context_tokens,
+                context_window=context_window or 258_400,
+                cache_read=int(last_u.get("cached_input_tokens") or 0),
+                cache_write=0,
+                uncached_input=max(0, int(last_u.get("input_tokens") or 0) - int(last_u.get("cached_input_tokens") or 0)),
+                last_output=int(last_u.get("output_tokens") or 0),
+                raw_buckets={},
+                counts={},
+                top_raw=[],
+            )
+        try:
+            st = p.stat()
+            mtime_ns, size = st.st_mtime_ns, st.st_size
+        except OSError:
+            return None
+        ckey = f"codex:{p}"
+        with self._lock:
+            cached = self._ctx_breakdown_cache.get(ckey)
+        if cached and cached[0] == mtime_ns and cached[1] == size:
+            return cached[2]
+
+        buckets = {"user": 0, "assistant": 0, "thinking": 0, "tool_use": 0, "tool_result": 0, "images": 0, "system": 0}
+        counts = {"user": 0, "assistant": 0, "thinking": 0, "tool_use": 0, "tool_result": 0, "images": 0, "system": 0}
+        top_raw: list[tuple[int, str, str]] = []
+        call_names: dict[str, str] = {}
+        compacted = False
+        try:
+            with p.open("r", encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    if '"response_item"' not in line and '"compacted"' not in line:
+                        continue
+                    try:
+                        obj = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(obj, dict):
+                        continue
+                    typ = str(obj.get("type") or "")
+                    if typ == "compacted":
+                        buckets = {k: 0 for k in buckets}
+                        counts = {k: 0 for k in counts}
+                        top_raw = []
+                        compacted = True
+                        continue
+                    if typ != "response_item":
+                        continue
+                    pl = obj.get("payload") if isinstance(obj.get("payload"), dict) else {}
+                    pt = str(pl.get("type") or "")
+                    if pt == "message":
+                        role = str(pl.get("role") or "")
+                        content = pl.get("content")
+                        txt_parts: list[str] = []
+                        if isinstance(content, list):
+                            for b in content:
+                                if not isinstance(b, dict):
+                                    continue
+                                bt = str(b.get("type") or "")
+                                if "image" in bt:
+                                    buckets["images"] += 1600
+                                    counts["images"] += 1
+                                else:
+                                    t_s = str(b.get("text") or "")
+                                    if t_s:
+                                        txt_parts.append(t_s)
+                        elif isinstance(content, str):
+                            txt_parts.append(content)
+                        joined = "\n".join(txt_parts)
+                        t = self._est_tok(joined)
+                        k = "system" if role in ("developer", "system") else ("user" if role == "user" else "assistant")
+                        buckets[k] += t
+                        counts[k] += 1
+                        if t >= 800 and k != "system":
+                            top_raw.append((t, k, f"{'用户指令' if k == 'user' else '模型回复'} · {' '.join(joined.split())[:46]}"))
+                    elif pt == "reasoning":
+                        summary = pl.get("summary")
+                        rtxt = json.dumps(summary, ensure_ascii=False) if summary else ""
+                        t = self._est_tok(rtxt)
+                        buckets["thinking"] += t
+                        counts["thinking"] += 1
+                    elif pt in ("function_call", "custom_tool_call"):
+                        cname = str(pl.get("name") or "tool")
+                        cid = str(pl.get("call_id") or "")
+                        raw_args = str(pl.get("arguments") or pl.get("input") or "")
+                        lbl = f"{cname}: {' '.join(raw_args.split())[:40]}"
+                        if cid:
+                            call_names[cid] = lbl
+                        t = self._est_tok(raw_args)
+                        buckets["tool_use"] += t
+                        counts["tool_use"] += 1
+                        if t >= 800:
+                            top_raw.append((t, "tool_use", f"调用 {lbl}"))
+                    elif pt in ("function_call_output", "custom_tool_call_output"):
+                        cid = str(pl.get("call_id") or "")
+                        lbl = call_names.get(cid, "命令输出")
+                        raw_out = str(pl.get("output") or "")
+                        t = self._est_tok(raw_out)
+                        buckets["tool_result"] += t
+                        counts["tool_result"] += 1
+                        if t >= 800:
+                            top_raw.append((t, "tool_result", f"返回 {lbl}"))
+        except OSError:
+            return None
+
+        c_rd = int(last_u.get("cached_input_tokens") or 0)
+        inp_tot = int(last_u.get("input_tokens") or 0)
+        out = int(last_u.get("output_tokens") or 0)
+        snap = self._build_context_snapshot(
+            provider="codex",
+            model=model or "Codex",
+            session_id=session_id,
+            context_tokens=context_tokens,
+            context_window=context_window or 258_400,
+            cache_read=c_rd,
+            cache_write=0,
+            uncached_input=max(0, inp_tot - c_rd),
+            last_output=out,
+            raw_buckets=buckets,
+            counts=counts,
+            top_raw=top_raw,
+            compacted=compacted,
+        )
+        with self._lock:
+            self._ctx_breakdown_cache[ckey] = (mtime_ns, size, snap)
+        return snap
+
+    def _sample_ag_ide_context(self, conv_id: str, fallback_model: str = "") -> dict[str, Any] | None:
+        cid = (conv_id or "").strip()
+        if not cid:
+            return None
+        tp = Path.home() / ".gemini" / "antigravity" / "brain" / cid / ".system_generated" / "logs" / "transcript.jsonl"
+        if not tp.is_file():
+            return None
+        try:
+            st = tp.stat()
+            mtime_ns, size = st.st_mtime_ns, st.st_size
+        except OSError:
+            return None
+        ckey = f"ag:{tp}"
+        with self._lock:
+            cached = self._ctx_breakdown_cache.get(ckey)
+        if cached and cached[0] == mtime_ns and cached[1] == size:
+            return cached[2]
+
+        buckets = {"user": 0, "assistant": 0, "thinking": 0, "tool_use": 0, "tool_result": 0, "images": 0, "system": 0}
+        counts = {"user": 0, "assistant": 0, "thinking": 0, "tool_use": 0, "tool_result": 0, "images": 0, "system": 0}
+        top_raw: list[tuple[int, str, str]] = []
+        last_model = fallback_model
+        last_in = 0
+        last_cr = 0
+        last_out = 0
+        compacted = False
+
+        try:
+            with tp.open("r", encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    if not line.strip():
+                        continue
+                    try:
+                        obj = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(obj, dict):
+                        continue
+                    typ = str(obj.get("type") or "")
+                    content = str(obj.get("content") or "")
+                    if typ == "CONTEXT_SUMMARY" or "<CONTEXT_SUMMARY>" in content:
+                        buckets = {k: 0 for k in buckets}
+                        counts = {k: 0 for k in counts}
+                        top_raw = []
+                        compacted = True
+                        t = self._est_tok(content)
+                        buckets["system"] += t
+                        counts["system"] += 1
+                        continue
+                    if typ == "USER_INPUT":
+                        clean_u = content.replace("<USER_REQUEST>", "").replace("</USER_REQUEST>", "").strip()
+                        t = self._est_tok(clean_u)
+                        buckets["user"] += t
+                        counts["user"] += 1
+                        if t >= 800:
+                            top_raw.append((t, "user", f"用户指令 · {' '.join(clean_u.split())[:46]}"))
+                    elif typ == "PLANNER_RESPONSE":
+                        if obj.get("model"):
+                            last_model = str(obj["model"])
+                        inp = int(obj.get("input_tokens") or 0)
+                        crd = int(obj.get("cache_read_tokens") or 0)
+                        out = int(obj.get("output_tokens") or 0)
+                        if inp + crd > 0:
+                            last_in, last_cr, last_out = inp, crd, out
+                        t = self._est_tok(content)
+                        buckets["assistant"] += t
+                        counts["assistant"] += 1
+                        th = str(obj.get("thinking") or "")
+                        if th:
+                            buckets["thinking"] += self._est_tok(th)
+                            counts["thinking"] += 1
+                    elif typ == "GENERIC" or "TOOL" in typ or "COMMAND" in typ or "FILE" in typ:
+                        t = self._est_tok(content)
+                        if ".png" in content.lower() or ".jpg" in content.lower() or "image" in content.lower():
+                            buckets["images"] += 1600
+                            counts["images"] += 1
+                        buckets["tool_result"] += t
+                        counts["tool_result"] += 1
+                        if t >= 800:
+                            top_raw.append((t, "tool_result", f"工具步骤 · {' '.join(content.split())[:44]}"))
+        except OSError:
+            return None
+
+        ctx_tok = last_in + last_cr
+        if ctx_tok <= 0:
+            return None
+        m_low = (last_model or "").lower()
+        ctx_win = 200_000 if ("claude-" in m_low and "5-5" not in m_low and ctx_tok <= 200_000) else 1_000_000
+        snap = self._build_context_snapshot(
+            provider="antigravity",
+            model=last_model or "Antigravity",
+            session_id=cid,
+            context_tokens=ctx_tok,
+            context_window=ctx_win,
+            cache_read=last_cr,
+            cache_write=0,
+            uncached_input=last_in,
+            last_output=last_out,
+            raw_buckets=buckets,
+            counts=counts,
+            top_raw=top_raw,
+            compacted=compacted,
+        )
+        with self._lock:
+            self._ctx_breakdown_cache[ckey] = (mtime_ns, size, snap)
+        return snap
 
     def _scan_claude_cli_jsonl(self, month_epoch: int, today_epoch: int, recorded_session_ids: set[str]) -> tuple[int, int, list[dict[str, Any]]]:
         """Incrementally read local ~/.claude/projects/**/*.jsonl for CLI sessions not in hub ledger."""
@@ -1142,6 +1681,11 @@ class TokenTelemetryCollector:
         room: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Compute current session + today + month + per-model breakdown in <5ms warm."""
+        if room is None and hub_store is not None and room_id:
+            try:
+                room = hub_store.get_or_create_room(room_id)
+            except Exception:
+                room = None
         if (tz_mode or "utc8").lower() == "utc8":
             now_local = datetime.now(timezone(timedelta(hours=8)))
         else:
@@ -1198,6 +1742,9 @@ class TokenTelemetryCollector:
         today_total = 0
         month_total = 0
         quota_info: dict[str, Any] | None = None
+        codex_rpath = ""
+        codex_last_u: dict[str, int] = _zero_usage()
+        codex_eff_model = ""
 
         for t in threads:
             tid = t["id"]
@@ -1228,6 +1775,9 @@ class TokenTelemetryCollector:
             if is_active:
                 session_usage = dict(tot)
                 last_u = tail.get("last") or _zero_usage()
+                codex_rpath = rpath
+                codex_last_u = dict(last_u)
+                codex_eff_model = eff_model
                 context_window = int(tail.get("contextWindow") or 258400)
                 context_tokens = int(last_u.get("total_tokens") or 0)
                 if context_window > 0 and context_tokens > 0:
@@ -1322,14 +1872,95 @@ class TokenTelemetryCollector:
         except Exception:
             pass
 
-        if room and room.get("defaultTarget") == "antigravity":
-            ag_ctx = int(room.get("agContextTokens") or 0)
-            if ag_ctx > 0:
-                ag_model_low = str(room.get("agModel") or "").lower()
-                ag_win = 200_000 if "claude-" in ag_model_low else 1_000_000
-                context_tokens = ag_ctx
-                context_window = ag_win
-                context_used_pct = round(min(100.0, context_tokens / context_window * 100.0), 1)
+        # Build per-provider real context breakdown snapshots (cached by file mtime+size)
+        ctx_by_provider: dict[str, dict[str, Any]] = {}
+        try:
+            codex_snap = self._sample_codex_context(
+                codex_rpath,
+                active_thread_id or "",
+                codex_eff_model,
+                context_tokens,
+                context_window,
+                codex_last_u,
+            )
+            if codex_snap:
+                ctx_by_provider["codex"] = codex_snap
+        except Exception:
+            pass
+
+        if room:
+            try:
+                cl_sid = str(room.get("claudeCliSessionId") or "").strip()
+                if cl_sid:
+                    cl_snap = self._sample_claude_context(cl_sid)
+                    if cl_snap:
+                        ctx_by_provider["claude"] = cl_snap
+            except Exception:
+                pass
+            try:
+                ag_eng = str(room.get("agEngine") or "ide_chat")
+                ag_ide_cid = str(room.get("agIdeConversationId") or "").strip()
+                if ag_eng != "agy_cli" and ag_ide_cid:
+                    ag_snap = self._sample_ag_ide_context(ag_ide_cid, str(room.get("agModel") or ""))
+                    if ag_snap:
+                        ctx_by_provider["antigravity"] = ag_snap
+                else:
+                    ag_ctx = int(room.get("agContextTokens") or 0)
+                    if ag_ctx > 0:
+                        ag_model_low = str(room.get("agModel") or "").lower()
+                        ag_win = 200_000 if ("claude-" in ag_model_low and "5-5" not in ag_model_low and ag_ctx <= 200_000) else 1_000_000
+                        ctx_by_provider["antigravity"] = self._build_context_snapshot(
+                            provider="antigravity",
+                            model=str(room.get("agModel") or "Antigravity"),
+                            session_id=str(room.get("agConversationId") or ""),
+                            context_tokens=ag_ctx,
+                            context_window=ag_win,
+                            cache_read=0,
+                            cache_write=0,
+                            uncached_input=ag_ctx,
+                            last_output=0,
+                            raw_buckets={},
+                            counts={},
+                            top_raw=[],
+                        )
+            except Exception:
+                pass
+
+        # Choose active context provider matching room viewMode & defaultTarget!
+        view_mode = str(room.get("viewMode") or "collab") if room else "collab"
+        def_target = str(room.get("defaultTarget") or "antigravity") if room else "antigravity"
+        ag_exec = str(room.get("agExecutor") or "codex") if room else "codex"
+        if view_mode == "claude":
+            preferred_order = ["claude"]
+        elif view_mode in ("bridge", "rollout"):
+            preferred_order = ["codex"]
+        elif def_target == "claude":
+            preferred_order = ["claude", "antigravity", "codex"]
+        elif def_target == "codex":
+            preferred_order = ["codex", "antigravity", "claude"]
+        else:
+            preferred_order = ["antigravity", "claude" if ag_exec == "claude" else "codex", "codex", "claude"]
+
+        active_ctx_provider = ""
+        active_ctx_snap: dict[str, Any] | None = None
+        for p_key in preferred_order:
+            if p_key in ctx_by_provider:
+                active_ctx_provider = p_key
+                active_ctx_snap = ctx_by_provider[p_key]
+                break
+
+        if active_ctx_snap:
+            context_tokens = int(active_ctx_snap["contextTokens"])
+            context_window = int(active_ctx_snap["contextWindow"])
+            context_used_pct = float(active_ctx_snap["usedPct"])
+        elif view_mode == "claude":
+            # In Claude solo without an active CLI session yet, never display stale Codex context!
+            context_tokens = 0
+            context_window = 1_000_000
+            context_used_pct = 0.0
+            active_ctx_provider = "claude"
+
+        if room and def_target == "antigravity":
             if latest_ledger_rate > 0 and current_rate <= 0:
                 current_rate = round(latest_ledger_rate, 1)
 
@@ -1389,6 +2020,11 @@ class TokenTelemetryCollector:
                 "contextTokens": context_tokens,
                 "contextWindow": context_window,
                 "contextUsedPct": context_used_pct,
+                "contextProvider": active_ctx_provider,
+            },
+            "contextBreakdown": {
+                "activeProvider": active_ctx_provider,
+                "byProvider": ctx_by_provider,
             },
             "currentTokPerSec": current_rate,
             "todayTokens": today_total,

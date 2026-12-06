@@ -186,6 +186,39 @@
           </div>
         </div>
 
+        <div id="contextPopover" class="telemetry-popover context-popover hidden" role="dialog" aria-label="上下文分布采样">
+          <div class="tele-pop-head">
+            <span class="tele-pop-title">
+              <span class="ctx-ring" id="ctxPopRing"></span>
+              <span>上下文分布</span>
+            </span>
+            <div id="ctxProviderTabs" class="segmented compact-seg"></div>
+          </div>
+
+          <div class="ctx-hero">
+            <div class="ctx-hero-row">
+              <span id="ctxHeroUsed" class="ctx-hero-used">0 / 0 tok</span>
+              <span id="ctxHeroModel" class="ctx-hero-model">--</span>
+            </div>
+            <div id="ctxStackedBar" class="ctx-stacked-bar" aria-label="上下文分类占比条"></div>
+            <div class="ctx-hero-sub">
+              <span id="ctxHeroPct">占用 0.0%</span>
+              <span id="ctxHeroFree">剩余 100%</span>
+            </div>
+          </div>
+
+          <div id="ctxCatList" class="ctx-cat-list"></div>
+
+          <div id="ctxCacheStrip" class="ctx-cache-strip"></div>
+
+          <div id="ctxTopWrap" class="ctx-top-wrap hidden">
+            <div class="ctx-section-title">占用大户采样 (Top 5)</div>
+            <div id="ctxTopList" class="ctx-top-list"></div>
+          </div>
+
+          <div class="ctx-footnote">总量取自官方 API 精确回执，分类占比与大户按当前会话记录采样估算。</div>
+        </div>
+
         <div class="composer-card">
           <textarea
             id="promptInput"
@@ -220,10 +253,10 @@
                 <span class="tele-sep">·</span>
                 <span class="tele-cache-text">缓存 <strong id="teleCacheVal">0%</strong></span>
               </button>
-              <span id="teleCtxWrap" class="tele-ctx" title="当前上下文窗口占用">
+              <button id="teleCtxWrap" class="tele-pill-btn tele-ctx" type="button" title="点击展开上下文窗口分布与采样明细">
                 <span id="teleCtxRing" class="ctx-ring"></span>
                 <span>上下文 <strong id="teleCtxVal">0%</strong></span>
-              </span>
+              </button>
               <button id="teleQuotaWrap" class="tele-quota hidden" type="button" title="点击展开三端剩余额度明细">
                 <span id="teleQuotaChips" class="tele-quota-chips"></span>
               </button>
@@ -645,7 +678,7 @@
           </div>
         </div>
         <div class="settings-foot">
-          <span id="settingsVersionLabel" class="settings-ver">多端协同台 v2.5.6</span>
+          <span id="settingsVersionLabel" class="settings-ver">多端协同台 v2.6.0</span>
           <button id="forceReloadBtn" class="ghost-link-btn" type="button" title="强制重新拉取完整会话、消息与统计数据">↻ 强制重载数据</button>
         </div>
       </section>

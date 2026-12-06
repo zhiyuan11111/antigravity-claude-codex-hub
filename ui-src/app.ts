@@ -58,6 +58,7 @@ interface TelemetrySummary {
     contextTokens: number;
     contextWindow: number;
     contextUsedPct: number;
+    contextProvider?: string;
   };
   currentTokPerSec: number;
   todayTokens: number;
@@ -97,6 +98,44 @@ interface TelemetrySummary {
   byModelMonth: ModelStatItem[];
   liveTurn?: TurnUsage | null;
   agLiveTurn?: TurnUsage | null;
+  contextBreakdown?: {
+    activeProvider?: string;
+    byProvider?: Record<
+      string,
+      {
+        provider: string;
+        model: string;
+        sessionId: string;
+        contextTokens: number;
+        contextWindow: number;
+        usedPct: number;
+        freeTokens: number;
+        freePct: number;
+        compacted?: boolean;
+        cache?: {
+          hitPct: number;
+          cacheRead: number;
+          cacheWrite: number;
+          uncachedInput: number;
+          lastOutput: number;
+        };
+        categories: Array<{
+          key: string;
+          label: string;
+          tokens: number;
+          pctOfWindow: number;
+          pctOfUsed: number;
+          count: number;
+        }>;
+        topItems?: Array<{
+          category: string;
+          label: string;
+          tokens: number;
+          pctOfWindow: number;
+        }>;
+      }
+    >;
+  } | null;
 }
 
 interface FeedItem {
@@ -353,6 +392,18 @@ const els = {
   scrollBottomBtn: document.getElementById("scrollBottomBtn") as HTMLButtonElement,
   // Telemetry popover (Image 3) & bottom bar (Image 2)
   telemetryPopover: document.getElementById("telemetryPopover") as HTMLElement,
+  contextPopover: document.getElementById("contextPopover") as HTMLElement,
+  ctxPopRing: document.getElementById("ctxPopRing") as HTMLElement,
+  ctxProviderTabs: document.getElementById("ctxProviderTabs") as HTMLElement,
+  ctxHeroUsed: document.getElementById("ctxHeroUsed") as HTMLElement,
+  ctxHeroModel: document.getElementById("ctxHeroModel") as HTMLElement,
+  ctxStackedBar: document.getElementById("ctxStackedBar") as HTMLElement,
+  ctxHeroPct: document.getElementById("ctxHeroPct") as HTMLElement,
+  ctxHeroFree: document.getElementById("ctxHeroFree") as HTMLElement,
+  ctxCatList: document.getElementById("ctxCatList") as HTMLElement,
+  ctxCacheStrip: document.getElementById("ctxCacheStrip") as HTMLElement,
+  ctxTopWrap: document.getElementById("ctxTopWrap") as HTMLElement,
+  ctxTopList: document.getElementById("ctxTopList") as HTMLElement,
   refreshQuotaBtn: document.getElementById("refreshQuotaBtn") as HTMLButtonElement,
   popAgGeminiRow: document.getElementById("popAgGeminiRow") as HTMLElement,
   popAgGeminiVal: document.getElementById("popAgGeminiVal") as HTMLElement,
@@ -380,7 +431,7 @@ const els = {
   teleToggleBtn: document.getElementById("teleToggleBtn") as HTMLButtonElement,
   teleTotalVal: document.getElementById("teleTotalVal") as HTMLElement,
   teleCacheVal: document.getElementById("teleCacheVal") as HTMLElement,
-  teleCtxWrap: document.getElementById("teleCtxWrap") as HTMLElement,
+  teleCtxWrap: document.getElementById("teleCtxWrap") as HTMLButtonElement,
   teleCtxRing: document.getElementById("teleCtxRing") as HTMLElement,
   teleCtxVal: document.getElementById("teleCtxVal") as HTMLElement,
   teleQuotaWrap: document.getElementById("teleQuotaWrap") as HTMLButtonElement,
@@ -1709,12 +1760,24 @@ function renderTelemetry(): void {
   }
   els.teleTotalVal.textContent = `${formatCompactTokens(s.totalTokens)} tok`;
   els.teleCacheVal.textContent = `${(s.cacheHitPct ?? 0).toFixed(1)}%`;
+  const ctxProvRaw = String(s.contextProvider || telemetryData?.contextBreakdown?.activeProvider || "");
+  const ctxProvLbl =
+    ctxProvRaw === "claude"
+      ? "Claude"
+      : ctxProvRaw === "antigravity"
+        ? "Antigravity"
+        : ctxProvRaw === "codex"
+          ? "Codex"
+          : "";
   els.teleCtxVal.textContent = `${ctxPct}%`;
   els.teleCtxRing.style.setProperty("--pct", `${ctxPct}%`);
   els.teleCtxWrap.title =
-    s.contextWindow > 0
-      ? `上下文窗口占用: ${formatExactInt(s.contextTokens)} / ${formatExactInt(s.contextWindow)} (${(s.contextUsedPct ?? 0).toFixed(1)}%)`
-      : "当前上下文窗口占用";
+    s.contextWindow > 0 && s.contextTokens > 0
+      ? `${ctxProvLbl ? `${ctxProvLbl} ` : ""}上下文窗口占用: ${formatExactInt(s.contextTokens)} / ${formatExactInt(s.contextWindow)} (${(s.contextUsedPct ?? 0).toFixed(1)}%) · 点击查看分布采样`
+      : "点击查看上下文窗口分布与采样明细";
+  if (!els.contextPopover.classList.contains("hidden")) {
+    renderContextPopover();
+  }
 
   // Popover: Complete 3-AI Quota Breakdown (AG Gemini + AG 3P + Claude Pro + Codex)
   const formatDualWin = (
@@ -2100,9 +2163,193 @@ async function refreshAllQuotas(quiet = false): Promise<void> {
   }
 }
 
+let selectedContextProvider = "";
+
+function renderContextPopover(): void {
+  const cb = telemetryData?.contextBreakdown;
+  const byProv = cb?.byProvider && typeof cb.byProvider === "object" ? cb.byProvider : {};
+  const availableKeys = ["claude", "codex", "antigravity"].filter((k) => Boolean(byProv[k]));
+  const preferredDefault =
+    mode === "claude"
+      ? "claude"
+      : mode === "bridge"
+        ? "codex"
+        : String(cb?.activeProvider || telemetryData?.session?.contextProvider || "");
+  if (!selectedContextProvider || !byProv[selectedContextProvider]) {
+    selectedContextProvider =
+      preferredDefault && byProv[preferredDefault]
+        ? preferredDefault
+        : availableKeys[0] || preferredDefault || "claude";
+  }
+
+  const provLabels: Record<string, string> = {
+    claude: "Claude",
+    codex: "Codex",
+    antigravity: "AG",
+  };
+  els.ctxProviderTabs.innerHTML = "";
+  if (availableKeys.length > 0) {
+    for (const pk of availableKeys) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = `seg-btn${pk === selectedContextProvider ? " active" : ""}`;
+      btn.textContent = provLabels[pk] || pk;
+      btn.onclick = (ev) => {
+        ev.stopPropagation();
+        selectedContextProvider = pk;
+        renderContextPopover();
+      };
+      els.ctxProviderTabs.appendChild(btn);
+    }
+  }
+
+  const snap = byProv[selectedContextProvider];
+  if (!snap) {
+    els.ctxPopRing.style.setProperty("--pct", "0%");
+    els.ctxHeroUsed.textContent = "暂无当前端上下文数据";
+    els.ctxHeroModel.textContent = provLabels[selectedContextProvider] || "";
+    els.ctxStackedBar.innerHTML = "";
+    els.ctxHeroPct.textContent = "占用 0.0%";
+    els.ctxHeroFree.textContent = "剩余 100%";
+    els.ctxCatList.innerHTML =
+      '<div class="tele-model-empty">当前端尚未产生本地会话记录（重启 MCP 服务端或执行一轮对话后即可采样）。</div>';
+    els.ctxCacheStrip.innerHTML = "";
+    els.ctxCacheStrip.classList.add("hidden");
+    els.ctxTopWrap.classList.add("hidden");
+    return;
+  }
+
+  const usedPct = Math.max(0, Math.min(100, Number(snap.usedPct || 0)));
+  els.ctxPopRing.style.setProperty("--pct", `${Math.round(usedPct)}%`);
+  els.ctxHeroUsed.textContent = `${formatCompactTokens(snap.contextTokens)} / ${formatCompactTokens(snap.contextWindow)} tok`;
+  els.ctxHeroModel.textContent = `${snap.model || provLabels[snap.provider] || ""}${snap.compacted ? " · 已压缩" : ""}`;
+  els.ctxHeroPct.textContent = `已占用 ${usedPct.toFixed(1)}% (${formatExactInt(snap.contextTokens)})`;
+  els.ctxHeroFree.textContent = `剩余 ${formatCompactTokens(snap.freeTokens)} (${Number(snap.freePct || 0).toFixed(1)}%)`;
+
+  els.ctxStackedBar.innerHTML = "";
+  for (const cat of snap.categories || []) {
+    if (!cat || cat.tokens <= 0) continue;
+    const seg = document.createElement("span");
+    seg.className = `ctx-seg ${cat.key}`;
+    const wPct = Math.max(0.6, Math.min(100, Number(cat.pctOfWindow || 0)));
+    seg.style.width = `${wPct}%`;
+    seg.title = `${cat.label}: ~${formatExactInt(cat.tokens)} tok (${cat.pctOfWindow.toFixed(1)}%)`;
+    els.ctxStackedBar.appendChild(seg);
+  }
+
+  const countUnit: Record<string, string> = {
+    images: "张",
+    user: "条",
+    assistant: "条",
+    thinking: "段",
+    tool_use: "次",
+    tool_result: "次",
+    system: "项",
+  };
+  els.ctxCatList.innerHTML = "";
+  for (const cat of snap.categories || []) {
+    if (!cat || cat.tokens <= 0) continue;
+    const row = document.createElement("div");
+    row.className = "ctx-cat-row";
+    const left = document.createElement("span");
+    left.className = "ctx-cat-left";
+    const dot = document.createElement("span");
+    dot.className = `ctx-dot ${cat.key}`;
+    left.appendChild(dot);
+    const lbl = document.createElement("span");
+    lbl.textContent = cat.label;
+    left.appendChild(lbl);
+    if (cat.count > 0) {
+      const cnt = document.createElement("span");
+      cnt.className = "ctx-cat-count";
+      cnt.textContent = `${cat.count}${countUnit[cat.key] || "项"}`;
+      left.appendChild(cnt);
+    }
+    const right = document.createElement("span");
+    right.className = "ctx-cat-right";
+    right.innerHTML = `~${formatCompactTokens(cat.tokens)} tok<span class="ctx-pct">${cat.pctOfWindow.toFixed(1)}%</span>`;
+    row.appendChild(left);
+    row.appendChild(right);
+    els.ctxCatList.appendChild(row);
+  }
+
+  // Free space row
+  const freeRow = document.createElement("div");
+  freeRow.className = "ctx-cat-row free-row";
+  freeRow.innerHTML = `<span class="ctx-cat-left"><span class="ctx-dot free"></span><span>剩余可用窗口</span></span><span class="ctx-cat-right">${formatCompactTokens(snap.freeTokens)} tok<span class="ctx-pct">${Number(snap.freePct || 0).toFixed(1)}%</span></span>`;
+  els.ctxCatList.appendChild(freeRow);
+
+  // Cache strip
+  const cache = snap.cache;
+  if (cache && (cache.cacheRead > 0 || cache.cacheWrite > 0 || cache.uncachedInput > 0)) {
+    els.ctxCacheStrip.classList.remove("hidden");
+    const parts = [
+      `<span>缓存命中 <strong>${cache.hitPct.toFixed(1)}%</strong></span>`,
+      `<span>缓存读 <strong>${formatCompactTokens(cache.cacheRead)}</strong></span>`,
+    ];
+    if (cache.cacheWrite > 0) {
+      parts.push(`<span>缓存写 <strong>${formatCompactTokens(cache.cacheWrite)}</strong></span>`);
+    }
+    parts.push(`<span>未缓存 <strong>${formatCompactTokens(cache.uncachedInput)}</strong></span>`);
+    if (cache.lastOutput > 0) {
+      parts.push(`<span>最近输出 <strong>${formatCompactTokens(cache.lastOutput)}</strong></span>`);
+    }
+    els.ctxCacheStrip.innerHTML = parts.join("");
+  } else {
+    els.ctxCacheStrip.classList.add("hidden");
+  }
+
+  // Top heavy sampled items
+  const tops = Array.isArray(snap.topItems) ? snap.topItems : [];
+  els.ctxTopList.innerHTML = "";
+  if (tops.length > 0) {
+    els.ctxTopWrap.classList.remove("hidden");
+    for (const item of tops) {
+      const row = document.createElement("div");
+      row.className = "ctx-top-row";
+      const left = document.createElement("span");
+      left.className = "ctx-top-left";
+      const dot = document.createElement("span");
+      dot.className = `ctx-dot ${item.category}`;
+      left.appendChild(dot);
+      const lbl = document.createElement("span");
+      lbl.className = "ctx-top-label";
+      lbl.textContent = item.label;
+      lbl.title = item.label;
+      left.appendChild(lbl);
+      const tok = document.createElement("span");
+      tok.className = "ctx-top-tok";
+      tok.textContent = `~${formatCompactTokens(item.tokens)} tok (${item.pctOfWindow.toFixed(1)}%)`;
+      row.appendChild(left);
+      row.appendChild(tok);
+      els.ctxTopList.appendChild(row);
+    }
+  } else {
+    els.ctxTopWrap.classList.add("hidden");
+  }
+}
+
+function toggleContextPopover(force?: boolean): void {
+  const isHidden = els.contextPopover.classList.contains("hidden");
+  const nextOpen = force !== undefined ? force : isHidden;
+  if (nextOpen) {
+    toggleTelemetryPopover(false);
+    selectedContextProvider = "";
+  }
+  els.contextPopover.classList.toggle("hidden", !nextOpen);
+  els.teleCtxWrap.classList.toggle("active", nextOpen);
+  if (nextOpen) {
+    renderContextPopover();
+  }
+}
+
 function toggleTelemetryPopover(force?: boolean): void {
   const isHidden = els.telemetryPopover.classList.contains("hidden");
   const nextOpen = force !== undefined ? force : isHidden;
+  if (nextOpen) {
+    els.contextPopover.classList.add("hidden");
+    els.teleCtxWrap.classList.remove("active");
+  }
   els.telemetryPopover.classList.toggle("hidden", !nextOpen);
   els.teleToggleBtn.classList.toggle("active", nextOpen);
   if (nextOpen) {
@@ -6673,6 +6920,13 @@ els.refreshQuotaBtn.onclick = (ev) => {
 els.telemetryPopover.onclick = (ev) => {
   ev.stopPropagation();
 };
+els.teleCtxWrap.onclick = (ev) => {
+  ev.stopPropagation();
+  toggleContextPopover();
+};
+els.contextPopover.onclick = (ev) => {
+  ev.stopPropagation();
+};
 els.modelScopeSessionBtn.onclick = () => {
   modelScope = "session";
   renderTelemetry();
@@ -6700,15 +6954,25 @@ document.addEventListener("click", (ev) => {
   ) {
     toggleTelemetryPopover(false);
   }
+  if (
+    !els.contextPopover.classList.contains("hidden") &&
+    target &&
+    !els.contextPopover.contains(target) &&
+    !els.teleCtxWrap.contains(target)
+  ) {
+    toggleContextPopover(false);
+  }
 });
 
 // Header & Settings open/close
 els.openSettingsBtn.onclick = () => {
   toggleTelemetryPopover(false);
+  toggleContextPopover(false);
   openSettings();
 };
 els.routeSummaryBtn.onclick = () => {
   toggleTelemetryPopover(false);
+  toggleContextPopover(false);
   openSettings();
 };
 els.closeSettingsBtn.onclick = () => closeSettings();
@@ -6745,6 +7009,8 @@ window.addEventListener("keydown", (ev) => {
       toggleTabAddPopover(false);
     } else if (!els.telemetryPopover.classList.contains("hidden")) {
       toggleTelemetryPopover(false);
+    } else if (!els.contextPopover.classList.contains("hidden")) {
+      toggleContextPopover(false);
     } else if (!els.settingsModal.classList.contains("hidden")) {
       closeSettings();
     }

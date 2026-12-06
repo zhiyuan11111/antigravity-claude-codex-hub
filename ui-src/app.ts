@@ -1737,6 +1737,7 @@ function getPersonaStatusText(key: PersonaKey): string {
 
 function syncPersonaChrome(hasFeedMessages = true): void {
   document.body.dataset.personaStyle = personaStyle;
+  document.body.dataset.commander = getEffectiveTarget();
   if (!els.agTopAvatar.getAttribute("src")) {
     els.agTopAvatar.src = PERSONA_ASSETS.antigravity.avatar;
     els.claudeTopAvatar.src = PERSONA_ASSETS.claude.avatar;
@@ -5255,6 +5256,19 @@ function renderFeedItemsToEl(
   const lastIdxByCodexTurn = new Map<string, number>();
   const firstIdxByTask = new Map<string, number>();
   const lastIdxByTask = new Map<string, number>();
+  const turnSegmentsByKey = new Map<string, number[]>();
+  const getGroupTurnKey = (g: SenderGroup): string => {
+    if (g.items.length === 1 && g.items[0].kind === "relay_notice") return "";
+    if (g.sender === "codex") {
+      const tid = getGroupCodexTurnId(g);
+      return tid ? `codex:${tid}` : "";
+    }
+    if (g.sender === "antigravity" || g.sender === "claude") {
+      const tid = getGroupTaskId(g);
+      return tid ? `${g.sender}:${tid}` : "";
+    }
+    return "";
+  };
   groups.forEach((g, idx) => {
     if (g.sender === "codex") {
       const tid = getGroupCodexTurnId(g);
@@ -5273,7 +5287,61 @@ function renderFeedItemsToEl(
         lastIdxByTask.set(k, idx);
       }
     }
+    const tk = getGroupTurnKey(g);
+    if (tk) {
+      let arr = turnSegmentsByKey.get(tk);
+      if (!arr) {
+        arr = [];
+        turnSegmentsByKey.set(tk, arr);
+      }
+      arr.push(idx);
+    }
   });
+
+  const getTurnOriginSnippet = (originGrpIdx: number): string => {
+    const og = groups[originGrpIdx];
+    if (!og) return "";
+    const textItem = og.items.find((it) => it.kind === "assistant" && it.text.trim()) || og.items.find((it) => it.text.trim());
+    if (textItem && textItem.text.trim()) {
+      const clean = textItem.text.replace(/[#*`>\n\r]+/g, " ").replace(/\s+/g, " ").trim();
+      return clean.length > 46 ? `${clean.slice(0, 46)}…` : clean;
+    }
+    const prevGrp = originGrpIdx > 0 ? groups[originGrpIdx - 1] : undefined;
+    if (prevGrp) {
+      const pTxt = prevGrp.items.find((it) => it.text.trim())?.text || "";
+      const clean = pTxt.replace(/[#*`>\n\r]+/g, " ").replace(/\s+/g, " ").trim();
+      if (clean) return clean.length > 46 ? `${clean.slice(0, 46)}…` : clean;
+    }
+    const firstTool = og.items.find((it) => it.title)?.title || "";
+    return firstTool.slice(0, 46);
+  };
+
+  const setTurnHoverHighlight = (turnKey: string, active: boolean) => {
+    const escaped = turnKey.replace(/["\\]/g, "\\$&");
+    const rows = containerEl.querySelectorAll<HTMLElement>(`.wx-row[data-turn-key="${escaped}"]`);
+    for (const r of rows) {
+      r.classList.toggle("turn-hover-linked", active);
+    }
+  };
+
+  const jumpToTurnSegment = (turnKey: string, targetSegNum: number) => {
+    const escaped = turnKey.replace(/["\\]/g, "\\$&");
+    const targetRow = containerEl.querySelector<HTMLElement>(
+      `.wx-row[data-turn-key="${escaped}"][data-seg-idx="${targetSegNum}"]`
+    );
+    if (!targetRow) return;
+    if (containerEl === els.feed) {
+      autoScroll = false;
+      updateScrollButtonUI();
+    }
+    targetRow.scrollIntoView({ behavior: "smooth", block: "center" });
+    targetRow.classList.remove("turn-jump-flash");
+    void targetRow.offsetWidth;
+    targetRow.classList.add("turn-jump-flash");
+    window.setTimeout(() => {
+      targetRow.classList.remove("turn-jump-flash");
+    }, 1500);
+  };
 
   const frag = document.createDocumentFragment();
   let prevDividerTs: number | undefined;
@@ -5351,6 +5419,13 @@ function renderFeedItemsToEl(
 
     const metaRow = document.createElement("div");
     metaRow.className = "wx-meta";
+    if (personaStyle === "anime" && isPersonaSender(grp.sender)) {
+      const motif = document.createElement("span");
+      motif.className = `wx-motif ${grp.sender}`;
+      motif.textContent = grp.sender === "antigravity" ? "✦" : grp.sender === "claude" ? "✳" : "❖";
+      motif.setAttribute("aria-hidden", "true");
+      metaRow.appendChild(motif);
+    }
     const nameSpan = document.createElement("span");
     nameSpan.className = "wx-name";
     nameSpan.textContent = grp.senderName;
@@ -5366,7 +5441,18 @@ function renderFeedItemsToEl(
     const isCodexSplitTurn = Boolean(
       codexTid && firstCodexIdx !== undefined && lastCodexIdx !== undefined && firstCodexIdx !== lastCodexIdx
     );
-    const isCodexContinuation = Boolean(codexTid && firstCodexIdx !== undefined && firstCodexIdx !== grpIdx);
+    const turnKey = getGroupTurnKey(grp);
+    const turnSegs = turnKey ? turnSegmentsByKey.get(turnKey) : undefined;
+    const isSplitTurn = Boolean(turnSegs && turnSegs.length >= 2);
+    const segPos = isSplitTurn && turnSegs ? turnSegs.indexOf(grpIdx) + 1 : 0;
+    const segTotal = isSplitTurn && turnSegs ? turnSegs.length : 0;
+    const originGrpIdx = isSplitTurn && turnSegs ? turnSegs[0] : grpIdx;
+    const finalGrpIdx = isSplitTurn && turnSegs ? turnSegs[turnSegs.length - 1] : grpIdx;
+    if (isSplitTurn && turnKey) {
+      row.dataset.turnKey = turnKey;
+      row.dataset.segIdx = String(segPos);
+      row.dataset.turnSender = grp.sender;
+    }
     const activeTurnUsages = ctx ? ctx.turnUsages : turnUsageByTurnId;
     const codexOriginMs = codexTid
       ? (grpUsage?.usage.startedAtMs && grpUsage.usage.startedAtMs > 0 ? grpUsage.usage.startedAtMs : 0) ||
@@ -5376,6 +5462,7 @@ function renderFeedItemsToEl(
           : 0) ||
         (firstCodexIdx !== undefined ? groups[firstCodexIdx]?.firstTs || grp.firstTs : grp.firstTs)
       : 0;
+    const splitOriginMs = codexOriginMs || groups[originGrpIdx]?.firstTs || grp.firstTs;
 
     const modelInfo = resolveGroupModelInfo(grp, grpUsage, ctx);
     const isLiveGroup = Boolean(grpUsage?.isLive || grp.items.some((i) => i.running));
@@ -5394,12 +5481,24 @@ function renderFeedItemsToEl(
       metaRow.appendChild(mBadge);
     }
 
-    if (isCodexContinuation && codexOriginMs > 0) {
-      const contBadge = document.createElement("span");
-      contBadge.className = "wx-cont-badge";
-      contBadge.textContent = `续 ${formatTimeClock(codexOriginMs)}`;
-      contBadge.title = `续接 ${formatFullDateTime(codexOriginMs)} 启动的同一轮 Codex 任务（期间插入了其他端对话）`;
-      metaRow.appendChild(contBadge);
+    if (isSplitTurn && turnKey && segPos >= 1) {
+      const isOriginSeg = segPos === 1;
+      const contBtn = document.createElement("button");
+      contBtn.type = "button";
+      contBtn.className = `wx-cont-badge ${grp.sender}${isOriginSeg ? " is-origin" : ""}`;
+      contBtn.textContent = isOriginSeg ? `第 1/${segTotal} 段 ↓` : `↳ 第 ${segPos}/${segTotal} 段 ↑`;
+      const originSnippet = getTurnOriginSnippet(originGrpIdx);
+      const originTimeStr = formatFullDateTime(splitOriginMs);
+      contBtn.title = isOriginSeg
+        ? `同一轮 ${grp.senderName} 任务（${originTimeStr} 启动，共 ${segTotal} 段）${originSnippet ? `\n起点摘要：${originSnippet}` : ""}\n点击跳转至最终段（第 ${segTotal}/${segTotal} 段），悬停联动高亮整轮`
+        : `续自 ${originTimeStr} 启动的同一轮 ${grp.senderName} 任务（第 ${segPos}/${segTotal} 段）${originSnippet ? `\n起点摘要：${originSnippet}` : ""}\n点击跳回第 1 段起点，悬停联动高亮整轮`;
+      contBtn.onmouseenter = () => setTurnHoverHighlight(turnKey, true);
+      contBtn.onmouseleave = () => setTurnHoverHighlight(turnKey, false);
+      contBtn.onclick = (ev) => {
+        ev.stopPropagation();
+        jumpToTurnSegment(turnKey, isOriginSeg ? segTotal : 1);
+      };
+      metaRow.appendChild(contBtn);
     }
 
     const timeSpan = document.createElement("span");
@@ -5424,12 +5523,12 @@ function renderFeedItemsToEl(
       if (staticParts.length > 0 || liveStartMs > 0 || doneDurText) {
         const tokBadge = document.createElement("span");
         tokBadge.className = isLive ? "wx-tok-badge live" : "wx-tok-badge";
-        const splitTip = isCodexSplitTurn && codexOriginMs > 0
-          ? ` · 注：该轮期间插入了其他端对话，此项为自 ${formatTimeClock(codexOriginMs)} 起的整轮累计用量与总耗时`
+        const splitTip = isSplitTurn && splitOriginMs > 0
+          ? ` · 注：该轮共拆分为 ${segTotal} 段，此项为自 ${formatTimeClock(splitOriginMs)} 起的整轮累计用量与总耗时`
           : "";
         tokBadge.title = `${formatTurnUsageTooltip(usage)}${splitTip}`;
 
-        if (isCodexSplitTurn) {
+        if (isSplitTurn) {
           tokBadge.appendChild(document.createTextNode("整轮 "));
         }
         if (staticParts.length > 0) {
@@ -5449,13 +5548,13 @@ function renderFeedItemsToEl(
         }
         metaRow.appendChild(tokBadge);
       }
-    } else if (isCodexSplitTurn && lastCodexIdx !== grpIdx) {
+    } else if ((isCodexSplitTurn || isSplitTurn) && finalGrpIdx !== grpIdx) {
       const segDurMs = Math.max(0, grp.lastTs - grp.firstTs);
       if (segDurMs >= 1000) {
         const segBadge = document.createElement("span");
         segBadge.className = "wx-tok-badge";
         segBadge.textContent = `本段 ${formatDurationMs(segDurMs)}`;
-        segBadge.title = "该轮 Codex 在此期间被其他端对话穿插分段，整轮累计 Token 与总耗时汇总在下方最终段";
+        segBadge.title = `该轮 ${grp.senderName} 任务在此期间被穿插分段，整轮累计 Token 与总耗时汇总在下方第 ${segTotal}/${segTotal} 段`;
         metaRow.appendChild(segBadge);
       }
     }

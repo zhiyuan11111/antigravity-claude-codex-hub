@@ -11,9 +11,11 @@ description: >-
 
 ## 执行步骤
 
-1. **自动定位当前对话绑定的频道**
+1. **自动定位当前对话绑定的频道与真实角色（严防串角色）**
    - 调用 `director_get_team_state`（省略 `roomId` 以自动匹配当前前台 IDE 对话；若已知当前对话 ID 可传入 `ideConversationId`）。
-   - 检查返回的 `resolvedRoomId`、`room`、`rooms`、`defaultExecutor` 及三端 `health`（Codex / Claude 在线状态）。
+   - **第一时间核对返回的 `commander`、`executor`、`antigravityRole` 和 `roleDirective`**：
+     - **若 `antigravityRole == "executor"`**（例如 `Claude 指挥 → Antigravity 实施` 或 `Codex 指挥 → Antigravity 实施`）：**你就是实施端**！严禁调用 `director_dispatch_task(..., kind="implement")` 把施工反向派给指挥端。此时如果已有明确方案/用户修改意见，直接由你在工作区动手实施并自检；如果确实需要先请指挥端出方案或复核，仅允许传 `kind="plan"` 或 `kind="review"`。
+     - **若 `antigravityRole == "commander"`**：继续下面第 2–4 步，由你统筹拆单派发。
    - 如果当前对话尚未绑定任何频道（`matchedIdeConvId` 为空且 `rooms` 中无同名/关联频道）：
      - 先看 `rooms` 里是否有与当前任务主题对应的频道（如 `枪械系统`、`ui 视觉`、`地图建设`），匹配明确则直接选用；
      - 否则简短提示用户在右侧协同台点「+ 新建频道」并绑定当前 IDE 对话（或询问用户希望派往哪个已有频道）。

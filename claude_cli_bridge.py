@@ -332,6 +332,19 @@ class ClaudeCliBridgeManager:
         room = self._hub.get_or_create_room(room_id)
         session_id = str(room.get("claudeCliSessionId") or "").strip()
         perm_mode = str(room.get("claudePermMode") or "readonly_plan")
+        is_claude_commander_ag = (
+            room.get("defaultTarget") == "claude"
+            and str(room.get("pipelineMode") or "") in ("plan_then_ag", "auto_relay_ag")
+        )
+        effective_perm_mode = "readonly_plan" if (is_claude_commander_ag or kind in ("plan", "review")) else perm_mode
+        effective_prompt = prompt
+        if is_claude_commander_ag:
+            effective_prompt = (
+                "【角色锁定：当前频道为「Claude 指挥 → Antigravity 实施」模式。"
+                "你是只读指挥/规划端，严禁直接修改代码或运行长耗时渲染施工；"
+                "请只做核查并输出清晰可执行的实施计划与验收口径，完成后系统会自动交由 Antigravity 动手实施。】\n\n"
+                + prompt
+            )
         model_arg = _map_claude_cli_model(str(room.get("claudeModel") or ""))
         effort_arg = _map_claude_cli_effort(str(room.get("claudeEffort") or ""))
         cwd = str(room.get("cwd") or DEFAULT_CWD)
@@ -340,7 +353,7 @@ class ClaudeCliBridgeManager:
 
         try:
             ok, final_text, err_text, new_sid, usage_info = self._exec_once(
-                st, room_id, binary, prompt, task_id, session_id, perm_mode, model_arg, effort_arg, cwd
+                st, room_id, binary, effective_prompt, task_id, session_id, effective_perm_mode, model_arg, effort_arg, cwd
             )
             # Auto-recover once if a stale --resume session ID failed
             if not ok and session_id and not st.interrupted and any(
@@ -349,7 +362,7 @@ class ClaudeCliBridgeManager:
                 _log(f"Stale Claude CLI session {session_id[:8]} in {room_id}; retrying fresh session.")
                 self._hub.update_room(room_id, claudeCliSessionId="")
                 ok, final_text, err_text, new_sid, usage_info = self._exec_once(
-                    st, room_id, binary, prompt, task_id, "", perm_mode, model_arg, effort_arg, cwd
+                    st, room_id, binary, effective_prompt, task_id, "", effective_perm_mode, model_arg, effort_arg, cwd
                 )
 
             if new_sid and new_sid != session_id:

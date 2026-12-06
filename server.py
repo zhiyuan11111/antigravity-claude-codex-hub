@@ -3344,19 +3344,71 @@ def dispatch_tool(
             return last_rid, ide_cid, all_rooms
         return DEFAULT_ROOM_ID, ide_cid, all_rooms
 
+    def _compute_room_roles(room_obj: dict[str, Any]) -> dict[str, str]:
+        dt = str(room_obj.get("defaultTarget") or "antigravity").strip().lower()
+        pm = str(room_obj.get("pipelineMode") or "free").strip().lower()
+        ag_exec = str(room_obj.get("agExecutor") or "codex").strip().lower()
+        vm = str(room_obj.get("viewMode") or "collab").strip().lower()
+        if dt == "claude" and pm in ("auto_relay_ag", "plan_then_ag"):
+            return {
+                "commander": "claude",
+                "executor": "antigravity",
+                "antigravityRole": "executor",
+                "roleDirective": (
+                    "【角色锁定】当前频道处于「Claude 指挥 → Antigravity 实施」模式："
+                    "你（Antigravity）是实施端，不是总指挥！请由你直接在工作区动手编码/修改/渲染/验证，"
+                    "严禁使用 director_dispatch_task(target='claude', kind='implement') 把实施任务反向派给指挥端 Claude；"
+                    "仅在需要指挥端出方案或复核时，才传 kind='plan' 或 kind='review'。"
+                ),
+            }
+        if dt == "codex" and pm in ("auto_relay_ag", "plan_then_ag"):
+            return {
+                "commander": "codex",
+                "executor": "antigravity",
+                "antigravityRole": "executor",
+                "roleDirective": (
+                    "【角色锁定】当前频道处于「Codex 指挥 → Antigravity 实施」模式："
+                    "你（Antigravity）是实施端，不是总指挥！请由你直接在工作区动手编码/修改/验证，"
+                    "严禁使用 director_dispatch_task(target='codex', kind='implement') 把实施任务反向派给指挥端 Codex；"
+                    "仅在需要指挥端出方案或复核时，才传 kind='plan' 或 kind='review'。"
+                ),
+            }
+        if dt == "claude" and pm in ("auto_relay", "plan_then_exec"):
+            return {
+                "commander": "claude",
+                "executor": "codex",
+                "antigravityRole": "observer",
+                "roleDirective": "当前频道处于「Claude 规划 → Codex 实施」模式，请尊重当前流水线分工。",
+            }
+        eff_exec = "claude" if (vm == "claude" or ag_exec == "claude") else "codex"
+        return {
+            "commander": "antigravity",
+            "executor": eff_exec,
+            "antigravityRole": "commander",
+            "roleDirective": (
+                f"当前频道处于「Antigravity 总指挥 → {eff_exec.capitalize()} 实施」模式："
+                f"请拆单并调用 director_dispatch_task(target='{eff_exec}', wait=false) 异步派发后立刻休眠等待自动唤醒。"
+            ),
+        }
+
     if name == "director_get_team_state":
         room_id, matched_cid, all_rooms = _resolve_director_room_id(
             args.get("roomId"), args.get("ideConversationId")
         )
         msg_limit = max(1, min(int(args.get("msgLimit", 20)), 60))
         room = bridge.hub.get_or_create_room(room_id)
+        roles = _compute_room_roles(room)
         rooms_brief = [
             {
                 "id": r.get("id"),
                 "name": r.get("name"),
                 "viewMode": r.get("viewMode"),
                 "agIdeConversationId": r.get("agIdeConversationId") or "",
+                "defaultTarget": r.get("defaultTarget") or "antigravity",
+                "pipelineMode": r.get("pipelineMode") or "free",
                 "agExecutor": r.get("agExecutor") or "codex",
+                "commander": _compute_room_roles(r)["commander"],
+                "executor": _compute_room_roles(r)["executor"],
                 "codexModel": r.get("codexModel") or "",
                 "claudeModel": r.get("claudeModel") or "",
                 "tabOpen": bool(r.get("tabOpen")),
@@ -3367,9 +3419,13 @@ def dispatch_tool(
             "ok": True,
             "resolvedRoomId": room_id,
             "matchedIdeConvId": matched_cid,
+            "commander": roles["commander"],
+            "executor": roles["executor"],
+            "antigravityRole": roles["antigravityRole"],
+            "roleDirective": roles["roleDirective"],
             "room": room,
             "rooms": rooms_brief,
-            "defaultExecutor": str(room.get("agExecutor") or "codex"),
+            "defaultExecutor": roles["executor"],
             "health": {
                 "antigravity": bridge.get_effective_ag_health(room_id),
                 "claude": bridge.get_claude_health(room_id),
@@ -3384,7 +3440,8 @@ def dispatch_tool(
             args.get("roomId"), args.get("ideConversationId")
         )
         room = bridge.hub.get_or_create_room(room_id)
-        # Antigravity is already awake & dispatching a new task -> supersede any stale pending wakes for this room.
+        roles = _compute_room_roles(room)
+        # Antigravity is already awake & dispatching -> supersede any stale pending wakes for this room.
         try:
             bridge.hub.cancel_queued_wakes(room_id)
         except Exception:
@@ -3402,8 +3459,32 @@ def dispatch_tool(
             raise ValueError("prompt cannot be empty")
         cl_engine = str(room.get("claudeEngine") or "desktop")
         cl_perm = str(room.get("claudePermMode") or "readonly_plan")
-        default_kind = "implement" if (target == "codex" or cl_perm == "full_access" or room.get("agExecutor") == "claude") else "plan"
-        kind = str(args.get("kind") or default_kind)
+        default_kind = (
+            "plan"
+            if (roles["antigravityRole"] == "executor" and target == roles["commander"])
+            else "implement"
+            if (target == "codex" or cl_perm == "full_access" or room.get("agExecutor") == "claude")
+            else "plan"
+        )
+        kind = str(args.get("kind") or default_kind).strip().lower()
+        # HARD ROLE GUARD: prevent Antigravity from accidentally dispatching implementation to the Commander!
+        if roles["antigravityRole"] == "executor" and target == roles["commander"] and kind not in ("plan", "review"):
+            return {
+                "ok": False,
+                "blocked": True,
+                "reason": "role_inversion_blocked",
+                "roomId": room_id,
+                "roomName": room.get("name") or room_id,
+                "commander": roles["commander"],
+                "executor": roles["executor"],
+                "antigravityRole": "executor",
+                "error": (
+                    f"角色串台拦截：频道「{room.get('name') or room_id}」当前处于"
+                    f"【{roles['commander'].capitalize()} 指挥 → Antigravity 实施】模式，"
+                    f"你（Antigravity）是实施端，禁止把实施任务（kind='{kind}'）反向派给指挥端 {roles['commander'].capitalize()}！"
+                    "请由你直接在当前工作区动手实施；如果只是请指挥端出方案或做复核，请显式传 kind='plan' 或 kind='review'。"
+                ),
+            }
         context_files = [str(p) for p in args.get("contextFiles", [])] if isinstance(args.get("contextFiles"), list) else []
         wait = bool(args.get("wait", False))
         timeout_sec = max(10, min(int(args.get("timeoutSec", 600)), 1800))

@@ -11,6 +11,7 @@ Allows the 3-AI Collaboration Hub to:
 
 from __future__ import annotations
 
+from contextlib import closing
 from datetime import datetime
 import ctypes
 from ctypes import wintypes
@@ -18,6 +19,7 @@ import json
 import os
 from pathlib import Path
 import re
+import sqlite3
 import subprocess
 import threading
 import time
@@ -39,8 +41,41 @@ _BG_TASK_DONE_RE = re.compile(
 )
 _BG_MSG_SENDER_RE = re.compile(r"\[Message\][^\n]*?sender=([^\s]+)", re.IGNORECASE)
 _BG_TIMER_PREFIX_RE = re.compile(r"^(?:Timer|Cron)\s*:", re.IGNORECASE)
+_PBTXT_TITLE_RE = re.compile(r'\btitle\s*:\s*"((?:[^"\\]|\\.)*)"')
+_PBTXT_OCT_RE = re.compile(r"\\([0-7]{3})")
 _TURN_ACTIVE_STALE_SEC = 360.0
 _BG_TASK_STALE_SEC = 900.0
+
+
+def _decode_pbtxt_string(raw: str) -> str:
+    """Decode protobuf text-format string literal (UTF-8 literal or C/octal escapes)."""
+    if not raw:
+        return ""
+    if "\\" not in raw:
+        return raw.strip()
+    buf = bytearray()
+    i = 0
+    n = len(raw)
+    while i < n:
+        ch = raw[i]
+        if ch == "\\" and i + 1 < n:
+            nxt = raw[i + 1]
+            if "0" <= nxt <= "7":
+                end = min(n, i + 4)
+                oct_digits = raw[i + 1 : end]
+                m = re.match(r"^[0-7]{1,3}", oct_digits)
+                if m:
+                    buf.append(int(m.group(0), 8) & 0xFF)
+                    i += 1 + len(m.group(0))
+                    continue
+            esc_map = {"n": b"\n", "r": b"\r", "t": b"\t", '"': b'"', "'": b"'", "\\": b"\\"}
+            if nxt in esc_map:
+                buf.extend(esc_map[nxt])
+                i += 2
+                continue
+        buf.extend(ch.encode("utf-8"))
+        i += 1
+    return buf.decode("utf-8", errors="replace").strip()
 
 
 def _parse_iso_ms(raw: Any) -> int:
@@ -154,11 +189,14 @@ class IdeConversationBridge:
 
     def __init__(self, brain_root: Path | None = None) -> None:
         self._brain_root = brain_root or BRAIN_ROOT
+        self._ag_root = self._brain_root.parent
         self._lock = threading.RLock()
         self._list_cache: tuple[float, list[dict[str, Any]]] = (0.0, [])
         self._rpc_backoff_until: float = 0.0
         self._transcript_cache: dict[tuple[str, int], tuple[int, int, list[dict[str, Any]], dict[str, Any]]] = {}
         self._title_cache: dict[str, str] = {}
+        self._ann_title_cache: dict[str, tuple[int, int, str]] = {}
+        self._summary_titles_cache: tuple[float, dict[str, str]] = (0.0, {})
         self._fg_conv_cache: tuple[float, str] = (0.0, "")
 
     def get_current_env_conv_id(self) -> str:
@@ -167,11 +205,79 @@ class IdeConversationBridge:
     def _transcript_path(self, conv_id: str) -> Path:
         return self._brain_root / conv_id / ".system_generated" / "logs" / "transcript.jsonl"
 
+    def _read_annotation_title(self, conv_id: str) -> str:
+        """Read user-set / official Antigravity title from `annotations/<cid>.pbtxt`."""
+        ann_path = self._ag_root / "annotations" / f"{conv_id}.pbtxt"
+        try:
+            st = ann_path.stat()
+            mtime_ns, size = st.st_mtime_ns, st.st_size
+        except OSError:
+            with self._lock:
+                self._ann_title_cache.pop(conv_id, None)
+            return ""
+        with self._lock:
+            cached = self._ann_title_cache.get(conv_id)
+            if cached and cached[0] == mtime_ns and cached[1] == size:
+                return cached[2]
+        title = ""
+        try:
+            raw = ann_path.read_text(encoding="utf-8", errors="replace")
+            m = _PBTXT_TITLE_RE.search(raw)
+            if m:
+                title = " ".join(_decode_pbtxt_string(m.group(1)).split())[:64]
+        except OSError:
+            title = ""
+        with self._lock:
+            self._ann_title_cache[conv_id] = (mtime_ns, size, title)
+        return title
+
+    def _read_summary_db_titles(self, force: bool = False) -> dict[str, str]:
+        """Read official Antigravity conversation titles from `conversation_summaries.db` (read-only)."""
+        now_m = time.monotonic()
+        with self._lock:
+            ts, cached = self._summary_titles_cache
+            if not force and (now_m - ts) < 5.0 and cached:
+                return cached
+        db_path = self._ag_root / "conversation_summaries.db"
+        if not db_path.is_file():
+            return {}
+        out: dict[str, str] = {}
+        try:
+            uri = f"file:{db_path.as_posix()}?mode=ro"
+            with closing(sqlite3.connect(uri, uri=True, timeout=0.6)) as conn:
+                for cid, title, preview in conn.execute(
+                    "SELECT conversation_id, title, preview FROM conversation_summaries"
+                ):
+                    cid_s = str(cid or "").strip()
+                    if not cid_s:
+                        continue
+                    t = " ".join(str(title or "").split())[:64]
+                    if not t:
+                        t = " ".join(str(preview or "").split())[:64]
+                    if t:
+                        out[cid_s] = t
+        except (sqlite3.Error, OSError):
+            with self._lock:
+                return self._summary_titles_cache[1]
+        with self._lock:
+            self._summary_titles_cache = (time.monotonic(), out)
+        return out
+
     def _guess_disk_title(self, conv_id: str, tp: Path) -> str:
+        # 1) User-renamed / official sidebar annotation (`annotations/<cid>.pbtxt`)
+        ann_title = self._read_annotation_title(conv_id)
+        if ann_title:
+            return ann_title
+        # 2) Official Antigravity SQLite summary title (`conversation_summaries.db`)
+        sum_title = self._read_summary_db_titles().get(conv_id, "")
+        if sum_title:
+            return sum_title
+        # 3) Cached title from RPC or earlier transcript parse
         with self._lock:
             cached = self._title_cache.get(conv_id)
             if cached:
                 return cached
+        # 4) Last-resort fallback: first explicit USER_INPUT in transcript.jsonl
         title = ""
         try:
             with tp.open("rb") as fh:
@@ -372,7 +478,9 @@ class IdeConversationBridge:
         with self._lock:
             cached = self._transcript_cache.get(cache_key)
             if cached and cached[0] == mtime_ns and cached[1] == size:
-                return list(cached[2][-limit:]), self._evaluate_live_running(cid, cached[3])
+                live_meta = self._evaluate_live_running(cid, cached[3])
+                live_meta["title"] = self._guess_disk_title(cid, tp)
+                return list(cached[2][-limit:]), live_meta
 
         # Keep the surviving event branch, including tool state updates with no chat text.
         records: list[tuple[int, int, dict[str, Any]]] = []

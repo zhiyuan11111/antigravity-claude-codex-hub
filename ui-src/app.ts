@@ -2730,7 +2730,7 @@ function renderTelemetry(): void {
       tone: claudeChipTone,
       resetTag: formatResetChipTag(claudeResetSec),
     });
-  } else if (mode !== "collab" || collabTarget === "codex") {
+  } else if (mode !== "collab") {
     if (codexMin !== null) {
       bottomChips.push({
         prefix: "CX",
@@ -2739,38 +2739,52 @@ function renderTelemetry(): void {
         resetTag: mode === "bridge" ? formatResetChipTag(codexResetSec) : "",
       });
     }
-  } else if (collabTarget === "claude") {
-    bottomChips.push({
-      prefix: "CL",
-      valueText: claudeChipText,
-      tone: claudeChipTone,
-      resetTag: formatResetChipTag(claudeResetSec),
-    });
   } else {
-    // Antigravity commander mode: show AG + active executor (secondary hides on <440px narrow panes)
+    // Multi-AI collab mode: show all three ends (AG · CL · CX) live in the bottom bar;
+    // primary chip follows active target so ultra-narrow (<440px) panes always keep the active end visible.
+    const primaryKey = collabTarget === "claude" ? "CL" : collabTarget === "codex" ? "CX" : "AG";
+    const candidates: Array<{
+      prefix: string;
+      valueText: string;
+      tone: "ok" | "low" | "muted";
+      resetTag?: string;
+    }> = [];
     if (agActiveMin !== null) {
-      bottomChips.push({
+      candidates.push({
         prefix: "AG",
         valueText: `${agActiveMin.toFixed(0)}%`,
         tone: agActiveMin < 20 ? "low" : "ok",
         resetTag: formatResetChipTag(agActiveResetSec),
       });
     }
-    if (agExecutor === "claude") {
-      bottomChips.push({
+    if (claudeMin !== null || claudeChipText !== "--") {
+      candidates.push({
         prefix: "CL",
         valueText: claudeChipText,
         tone: claudeChipTone,
-        secondary: bottomChips.length > 0,
+        resetTag: formatResetChipTag(claudeResetSec),
       });
-    } else if (codexMin !== null) {
-      bottomChips.push({
+    }
+    if (codexMin !== null) {
+      candidates.push({
         prefix: "CX",
         valueText: `${codexMin.toFixed(0)}%`,
         tone: codexMin < 20 ? "low" : "ok",
-        secondary: bottomChips.length > 0,
+        resetTag: formatResetChipTag(codexResetSec),
       });
     }
+    const compactMulti = candidates.length >= 2;
+    const hasExplicitPrimary = candidates.some((c) => c.prefix === primaryKey);
+    candidates.forEach((c, idx) => {
+      const isPrimary = hasExplicitPrimary ? c.prefix === primaryKey : idx === 0;
+      bottomChips.push({
+        prefix: c.prefix,
+        valueText: c.valueText,
+        tone: c.tone,
+        resetTag: compactMulti ? "" : c.resetTag,
+        secondary: !isPrimary,
+      });
+    });
   }
 
   els.teleQuotaChips.innerHTML = "";

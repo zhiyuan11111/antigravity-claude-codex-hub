@@ -42,15 +42,19 @@ MODEL_DISPLAY_MAP: dict[str, str] = {
     "gemini-4-hydrogen-high": "Gemini 4 Hydrogen (High)",
     "gemini-4-hydrogen-medium": "Gemini 4 Hydrogen (Medium)",
     "gemini-4-hydrogen-low": "Gemini 4 Hydrogen (Low)",
+    "gemini-4-hydrogen-tiered-high": "Gemini 4 Hydrogen Tiered (High)",
     "gemini-pro-orchestrator-neon": "Orchestrator (Neon)",
     "gemini-pro-orchestrator": "Orchestrator (Carbon)",
     "gemini-pro-orchestrator-argon": "Orchestrator (Argon)",
+    "claude-opus-5-5": "Claude Opus 5.5",
     "claude-opus-5-5-high": "Claude Opus 5.5 (High)",
     "claude-opus-5-5-medium": "Claude Opus 5.5 (Medium)",
     "claude-opus-5-5-low": "Claude Opus 5.5 (Low)",
+    "claude-sonnet-5-5": "Claude Sonnet 5.5",
     "claude-sonnet-5-5-high": "Claude Sonnet 5.5 (High)",
     "claude-sonnet-5-5-medium": "Claude Sonnet 5.5 (Medium)",
     "claude-sonnet-5-5-low": "Claude Sonnet 5.5 (Low)",
+    "claude-haiku-5-5": "Claude Haiku 5.5",
 }
 
 
@@ -61,6 +65,18 @@ def format_model_display(model_id: str) -> str:
     low = clean.lower()
     if low in MODEL_DISPLAY_MAP:
         return MODEL_DISPLAY_MAP[low]
+    if low.startswith("claude-"):
+        parts = low.split("-")
+        # e.g. claude-opus-5-5, claude-sonnet-4-6-high, claude-opus-4-1-20250805
+        if len(parts) >= 4 and parts[1] in ("opus", "sonnet", "haiku") and parts[2].isdigit() and parts[3].isdigit():
+            fam = parts[1].capitalize()
+            ver = f"{parts[2]}.{parts[3]}"
+            tail = parts[4:]
+            effort_map = {"xhigh": "XHigh", "high": "High", "medium": "Medium", "low": "Low", "max": "Max"}
+            if tail and tail[-1] in effort_map:
+                return f"Claude {fam} {ver} ({effort_map[tail[-1]]})"
+            return f"Claude {fam} {ver}"
+        return clean
     if low.startswith("claude") or any(k in low for k in ("sonnet", "opus", "haiku")):
         return clean if clean.lower().startswith("claude") else f"Claude {clean}"
     return clean
@@ -2289,6 +2305,7 @@ class TokenTelemetryCollector:
                 except OSError:
                     continue
                 recs = self._read_ag_transcript_usage_records(tp)
+                conv_models: set[str] = set()
                 for r in recs:
                     ts = float(r.get("ts") or 0.0)
                     tot = int(r["total_tokens"])
@@ -2297,6 +2314,7 @@ class TokenTelemetryCollector:
                         if ts >= today_epoch:
                             today_add += tot
                         m = r["model"]
+                        conv_models.add(m)
                         b = by_model.get(m)
                         if b is None:
                             b = {
@@ -2305,15 +2323,35 @@ class TokenTelemetryCollector:
                                 "cached_input_tokens": 0,
                                 "output_tokens": 0,
                                 "total_tokens": 0,
+                                "_tps_sum": 0.0,
+                                "_tps_cnt": 0,
                             }
                             by_model[m] = b
                         b["input_tokens"] += int(r["input_tokens"])
                         b["cached_input_tokens"] += int(r["cached_input_tokens"])
                         b["output_tokens"] += int(r["output_tokens"])
                         b["total_tokens"] += tot
+                if conv_models:
+                    try:
+                        ags = self._sample_ag_session_stats(entry.name) or {}
+                        ag_tps = float(ags.get("sessionTps") or ags.get("latestTps") or 0.0)
+                        if ag_tps > 0:
+                            for m in conv_models:
+                                b = by_model.get(m)
+                                if b is not None:
+                                    b["_tps_sum"] += ag_tps
+                                    b["_tps_cnt"] += 1
+                    except Exception:
+                        pass
         except OSError:
             pass
-        result = (today_add, month_add, list(by_model.values()))
+        out_rows: list[dict[str, Any]] = []
+        for b in by_model.values():
+            cnt = int(b.pop("_tps_cnt", 0))
+            tps_sum = float(b.pop("_tps_sum", 0.0))
+            b["avg_tps"] = round(tps_sum / cnt, 1) if cnt > 0 else 0.0
+            out_rows.append(b)
+        result = (today_add, month_add, out_rows)
         with self._lock:
             self._ag_brain_scan_cache = (time.monotonic(), month_epoch, today_epoch, result)
         return result
@@ -2478,6 +2516,8 @@ class TokenTelemetryCollector:
 
             room_ledger = hub_store.list_token_ledger(since_ms=0, room_id=room_id)
             for row in room_ledger:
+                if str(row.get("model") or "").strip() == "<synthetic>":
+                    continue
                 prov = str(row.get("provider") or "").lower()
                 if prov == "claude" and not include_claude_session:
                     continue
@@ -2555,6 +2595,8 @@ class TokenTelemetryCollector:
             month_ledger = hub_store.list_token_ledger(since_ms=month_epoch * 1000, room_id=None)
             covered_legacy = self._covered_legacy_claude_rows(month_ledger, cli_extra)
             for row in month_ledger:
+                if str(row.get("model") or "").strip() == "<synthetic>":
+                    continue
                 if row["provider"].lower() == "claude" and (
                     row.get("sessionId") in claude_jsonl_sids or row["id"] in covered_legacy
                 ):
@@ -2573,22 +2615,35 @@ class TokenTelemetryCollector:
 
             today_total += cli_t_add
             month_total += cli_m_add
+            cli_month_by_m: dict[str, dict[str, Any]] = {}
+            cli_month_sids_by_m: dict[str, set[str]] = {}
             for rec in cli_extra:
                 if rec["ts"] < month_epoch:
                     continue
-                _add_model_bucket(
-                    month_models,
-                    rec["model"],
-                    "claude",
-                    {
-                        "input_tokens": rec["input_tokens"],
-                        "cached_input_tokens": rec["cached_input_tokens"],
-                        "output_tokens": rec["output_tokens"],
-                        "reasoning_output_tokens": 0,
-                        "total_tokens": rec["total_tokens"],
-                    },
-                    0.0,
-                )
+                m_key = rec["model"]
+                bm = cli_month_by_m.get(m_key)
+                if bm is None:
+                    bm = _zero_usage()
+                    cli_month_by_m[m_key] = bm
+                bm["input_tokens"] += int(rec["input_tokens"])
+                bm["cached_input_tokens"] += int(rec["cached_input_tokens"])
+                bm["output_tokens"] += int(rec["output_tokens"])
+                bm["total_tokens"] += int(rec["total_tokens"])
+                sid_val = str(rec.get("sessionId") or "").strip()
+                if sid_val:
+                    cli_month_sids_by_m.setdefault(m_key, set()).add(sid_val)
+            for m_key, u in cli_month_by_m.items():
+                tps_vals: list[float] = []
+                for sid_val in cli_month_sids_by_m.get(m_key, set()):
+                    try:
+                        cs = self._sample_claude_session_stats(sid_val) or {}
+                        ct = float(cs.get("sessionTps") or cs.get("latestTps") or 0.0)
+                        if ct > 1.5:
+                            tps_vals.append(ct)
+                    except Exception:
+                        pass
+                avg_cl_tps = round(sum(tps_vals) / len(tps_vals), 1) if tps_vals else 0.0
+                _add_model_bucket(month_models, m_key, "claude", u, avg_cl_tps)
 
             # Also include Antigravity IDE conversations across ~/.gemini/antigravity/brain/* in today/month totals
             ag_t_add, ag_m_add, ag_extra = self._scan_ag_ide_brain_jsonl(month_epoch, today_epoch)
@@ -2606,7 +2661,7 @@ class TokenTelemetryCollector:
                         "reasoning_output_tokens": 0,
                         "total_tokens": rec["total_tokens"],
                     },
-                    0.0,
+                    float(rec.get("avg_tps") or 0.0),
                 )
         except Exception:
             pass

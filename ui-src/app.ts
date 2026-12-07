@@ -289,6 +289,7 @@ interface AgHealth {
   conversationId?: string;
   permMode?: "readonly_commander" | "full_access" | string;
   orchestrateMode?: "auto_orchestrate" | "confirm_before_dispatch" | string;
+  canCreateIdeConversation?: boolean;
 }
 
 interface IdeConversationSummary {
@@ -502,6 +503,7 @@ const els = {
   promptInput: document.getElementById("promptInput") as HTMLTextAreaElement,
   routeSummaryBtn: document.getElementById("routeSummaryBtn") as HTMLButtonElement,
   footerInfo: document.getElementById("footerInfo") as HTMLElement,
+  uiToast: document.getElementById("uiToast") as HTMLElement,
   interruptBtn: document.getElementById("interruptBtn") as HTMLButtonElement,
   sendBtn: document.getElementById("sendBtn") as HTMLButtonElement,
   sendBtnLabel: document.getElementById("sendBtnLabel") as HTMLSpanElement,
@@ -889,10 +891,24 @@ async function callTool(name: string, args: Record<string, unknown>): Promise<Re
 
 function showTransientHint(text: string, ttlMs = 3000): void {
   els.footerInfo.textContent = text;
+  const anyModalOpen =
+    !els.settingsModal.classList.contains("hidden") ||
+    !els.personaModal.classList.contains("hidden") ||
+    !els.fileViewerModal.classList.contains("hidden");
+  if (text && anyModalOpen) {
+    els.uiToast.textContent = text;
+    els.uiToast.classList.toggle("warn", /失败|拦截|无权|请先|未继承|⚠️|🔒/.test(text));
+    els.uiToast.classList.remove("hidden");
+  } else if (!text) {
+    els.uiToast.classList.add("hidden");
+    els.uiToast.textContent = "";
+  }
   if (footerHintTimer) window.clearTimeout(footerHintTimer);
   if (text && ttlMs > 0) {
     footerHintTimer = window.setTimeout(() => {
       els.footerInfo.textContent = "";
+      els.uiToast.classList.add("hidden");
+      els.uiToast.textContent = "";
     }, ttlMs);
   }
 }
@@ -1117,6 +1133,10 @@ function applyHealthBundle(health: unknown): void {
       conversationId: typeof a.conversationId === "string" ? a.conversationId : agConversationId,
       permMode: typeof a.permMode === "string" ? a.permMode : agPermMode,
       orchestrateMode: typeof a.orchestrateMode === "string" ? a.orchestrateMode : agOrchestrateMode,
+      canCreateIdeConversation:
+        typeof a.canCreateIdeConversation === "boolean"
+          ? a.canCreateIdeConversation
+          : agHealth.canCreateIdeConversation,
     };
   }
   if (h.claude && typeof h.claude === "object") {
@@ -1530,14 +1550,20 @@ function syncSettingsControls(): void {
   els.agEngineIdeBtn.classList.toggle("active", !isAgCli);
   els.agEngineCliBtn.classList.toggle("active", isAgCli);
   els.agSessionLabel.textContent = isAgCli ? "内置 agy CLI 会话" : "绑定左侧 IDE 本地对话";
+  const canCreateIde = agHealth.canCreateIdeConversation === true;
+  els.newAgSessionBtn.textContent = isAgCli || canCreateIde ? "+ 新建" : "↻ 刷新列表";
   els.newAgSessionBtn.title = isAgCli
     ? "开启新的内置 agy CLI 总指挥会话"
-    : "通过官方 ConversationService 新建本地 Antigravity IDE 对话";
+    : canCreateIde
+      ? "通过官方 ConversationService 新建本地 Antigravity IDE 对话"
+      : "MCP 进程无权直接创建左侧 IDE 标签；请先在左侧 Antigravity 点「+」新建对话，再点此刷新并绑定";
   els.agIdeHint.textContent = isAgCli
     ? "独立后台 agy.exe 进程模式：上下文与左侧 IDE 隔离，支持多标签无人值守并发。"
     : agIdeConversationId
       ? "实时同步左侧 IDE 对话（用户发言 + Antigravity 回复/Token）；发给 @ag 或自动唤醒将直接注入当前左侧对话（后台其他标签启用防串台保护）。"
-      : "请选择左侧正在进行的 Antigravity IDE 对话以实时同步记录，或点「+ 新建」创建新 IDE 对话。";
+      : canCreateIde
+        ? "请选择左侧正在进行的 Antigravity IDE 对话以实时同步记录，或点「+ 新建」创建新 IDE 对话。"
+        : "请选择左侧正在进行的 Antigravity IDE 对话；若需新建，请先在左侧 IDE 点「+」，再点右侧「↻ 刷新列表」绑定。";
 
   els.claudeEngineDesktopBtn.classList.toggle("active", !isClaudeCli);
   els.claudeEngineCliBtn.classList.toggle("active", isClaudeCli);
@@ -3199,11 +3225,17 @@ function renderTelemetry(): void {
 
     const nameEl = document.createElement("span");
     nameEl.className = "model-stat-name";
-    nameEl.title = `${m.displayName} (${m.model})`;
+    const provFull = isAg ? "Antigravity" : isClaude ? "Claude CLI" : "Codex";
+    const provTag = isAg ? "AG" : isClaude ? "CL" : "CX";
+    nameEl.title = `${m.displayName} (${m.model}) · 来源：${provFull}`;
     const dot = document.createElement("span");
     dot.className = `model-dot ${providerCls}`;
     nameEl.appendChild(dot);
     nameEl.appendChild(document.createTextNode(m.displayName || m.model));
+    const pTag = document.createElement("span");
+    pTag.className = `model-prov-tag ${providerCls}`;
+    pTag.textContent = provTag;
+    nameEl.appendChild(pTag);
 
     const totEl = document.createElement("span");
     totEl.className = "model-stat-total";
@@ -9843,13 +9875,41 @@ els.newAgSessionBtn.onclick = async () => {
   els.newAgSessionBtn.disabled = true;
   try {
     if (agEngine === "ide_chat") {
+      if (agHealth.canCreateIdeConversation === false) {
+        try {
+          const res = await callTool("collab_set_pipeline", {
+            action: "refresh_ide_conversations",
+            roomId: collabRoomId,
+          });
+          if (Array.isArray(res.ideConversations)) ideConversations = res.ideConversations as IdeConversationSummary[];
+          if (res.health) applyHealthBundle(res.health);
+        } catch {
+          await pollCollabOnce(false);
+        }
+        populateAgSessionSelect();
+        updateModeChrome();
+        els.agIdeHint.textContent = `已刷新左侧 IDE 对话列表（共 ${ideConversations.length} 个）。如需新建 IDE 对话，请先在左侧 Antigravity 点「+」，再点「↻ 刷新列表」选中绑定。`;
+        showTransientHint(`✓ 已刷新左侧 IDE 对话列表（共 ${ideConversations.length} 个）`, 3200);
+        return;
+      }
       const res = await callTool("collab_set_pipeline", {
         action: "new_ide_conversation",
         roomId: collabRoomId,
       });
-      if (Array.isArray(res.rooms)) rooms = res.rooms as RoomSummary[];
       if (Array.isArray(res.ideConversations)) ideConversations = res.ideConversations as IdeConversationSummary[];
       if (res.health) applyHealthBundle(res.health);
+      if (res.ok === false || res.needsIdeManualNew) {
+        agHealth.canCreateIdeConversation = false;
+        populateAgSessionSelect();
+        updateModeChrome();
+        const errText = String(
+          res.error || "当前 MCP 进程无权直接创建左侧 IDE 标签；请先在左侧 Antigravity 点「+」新建对话，再点「↻ 刷新列表」绑定。"
+        );
+        els.agIdeHint.textContent = errText;
+        showTransientHint(errText, 5200);
+        return;
+      }
+      if (Array.isArray(res.rooms)) rooms = res.rooms as RoomSummary[];
       if (res.room && typeof res.room === "object") {
         applyRoomFields(res.room as Record<string, unknown>, false);
       }
@@ -9871,9 +9931,20 @@ els.newAgSessionBtn.onclick = async () => {
     }
     collabLiveAgItems = [];
     updateModeChrome();
-    showTransientHint("已开启新的 Antigravity CLI 会话", 2400);
+    showTransientHint("✓ 已开启新的 Antigravity CLI 会话", 2600);
   } catch (err) {
-    showTransientHint(`新建会话失败: ${String(err)}`, 4000);
+    const msg = String(err);
+    if (agEngine === "ide_chat" && /ANTIGRAVITY_LS_ADDRESS|ConversationService/i.test(msg)) {
+      agHealth.canCreateIdeConversation = false;
+      await pollCollabOnce(false).catch(() => {});
+      populateAgSessionSelect();
+      updateModeChrome();
+      const friendly = "当前 MCP 进程无权直接创建左侧 IDE 标签；请先在左侧 Antigravity 点「+」新建对话，再点「↻ 刷新列表」绑定。";
+      els.agIdeHint.textContent = friendly;
+      showTransientHint(friendly, 5500);
+    } else {
+      showTransientHint(`新建会话失败: ${msg}`, 4500);
+    }
   } finally {
     els.newAgSessionBtn.disabled = false;
   }

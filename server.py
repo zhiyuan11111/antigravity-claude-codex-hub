@@ -791,6 +791,10 @@ class AppServerBridge:
             "conversationId": ide_cid,
             "permMode": str(room.get("agPermMode") or "readonly_commander"),
             "orchestrateMode": str(room.get("agOrchestrateMode") or "auto_orchestrate"),
+            "canCreateIdeConversation": bool(
+                os.environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip()
+                and os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "").strip()
+            ),
         }
 
     def get_rooms_live_status(self) -> dict[str, dict[str, Any]]:
@@ -2922,6 +2926,7 @@ TOOLS: list[dict[str, Any]] = [
                         "detect_ide_delivery",
                         "open_ide_conv_as_room",
                         "new_ide_conversation",
+                        "refresh_ide_conversations",
                         "set_tab_open",
                         "set_ui_prefs",
                         "save_image",
@@ -4302,9 +4307,33 @@ def dispatch_tool(
                 **det,
             }
 
+        if action == "refresh_ide_conversations":
+            return {
+                "ok": True,
+                "ideConversations": bridge.ide.list_conversations(limit=30, force=True),
+                "health": {
+                    "antigravity": bridge.get_effective_ag_health(room_id),
+                    "claude": bridge.get_claude_health(room_id),
+                    "codex": bridge.get_codex_health(),
+                },
+            }
+
         if action == "new_ide_conversation":
             title = str(args.get("roomName") or "").strip()
-            created = bridge.ide.create_conversation(title=title, model="pro")
+            try:
+                created = bridge.ide.create_conversation(title=title, model="pro")
+            except RuntimeError as exc:
+                return {
+                    "ok": False,
+                    "needsIdeManualNew": True,
+                    "error": str(exc),
+                    "ideConversations": bridge.ide.list_conversations(limit=30, force=True),
+                    "health": {
+                        "antigravity": bridge.get_effective_ag_health(room_id),
+                        "claude": bridge.get_claude_health(room_id),
+                        "codex": bridge.get_codex_health(),
+                    },
+                }
             new_cid = str(created.get("conversationId") or "").strip()
             updated = bridge.hub.update_room(
                 room_id,

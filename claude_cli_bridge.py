@@ -26,6 +26,14 @@ from claude_cli_guard import (
     resolve_claude_cli_binary,
 )
 from hub_store import DEFAULT_CWD, DEFAULT_ROOM_ID, HubStore, estimate_text_tokens, extract_mentions, now_ms, room_roles
+from ide_bridge import IdeConversationBridge
+
+
+def _clip_ctx(text: str, max_chars: int) -> str:
+    clean = " ".join((text or "").split())
+    if len(clean) <= max_chars:
+        return clean
+    return clean[: max(0, max_chars - 1)].rstrip() + "…"
 
 
 def _log(msg: str) -> None:
@@ -346,6 +354,134 @@ class ClaudeCliBridgeManager:
                     if k in item:
                         prev[k] = item[k]
 
+    def _build_room_context_prefix(
+        self,
+        room: dict[str, Any],
+        task_id: str,
+        raw_prompt: str,
+        is_fresh_session: bool,
+    ) -> str:
+        """Build a channel-isolated context briefing so Claude CLI never snoops other rooms' ~/.claude/projects/ sessions."""
+        room_id = str(room.get("id") or DEFAULT_ROOM_ID)
+        room_name = str(room.get("name") or room_id).strip()
+        cwd = str(room.get("cwd") or DEFAULT_CWD).strip()
+        ide_cid = str(room.get("agIdeConversationId") or "").strip()
+
+        lines: list[str] = [
+            "【多端协同台 · 频道隔离上下文】",
+            f"- 当前频道：「{room_name}」（room_id: `{room_id}`）",
+            f"- 工作目录：`{cwd}`",
+            "- 严格隔离红线：同工作目录下多个频道共用 `~/.claude/projects/` 存储目录；**严禁**扫描、列举或读取 `~/.claude/projects/` 下任何历史 `.jsonl` 会话文件（那些属于其他无关频道如「ui 视觉」「地图建设」等，读取必导致串台）。请仅基于本会话记忆、下方本频道最新上下文及工作区实际文件作答。",
+        ]
+
+        budget = 6800 if is_fresh_session else 3200
+        used = 0
+        raw_norm = " ".join((raw_prompt or "").split())
+
+        # 1) Recent Hub room messages (full recent window on fresh session; only post-Claude delta on resumed session)
+        try:
+            msgs = self._hub.read_messages(room_id, limit=30)
+        except Exception:
+            msgs = []
+        last_claude_ts = 0
+        if not is_fresh_session:
+            last_claude_seq = 0
+            for m in msgs:
+                if str(m.get("sender") or "") == "claude" and str(m.get("kind") or "") in ("assistant", "plan"):
+                    last_claude_seq = max(last_claude_seq, int(m.get("seq") or 0))
+                    last_claude_ts = max(last_claude_ts, int(m.get("createdAtMs") or 0))
+            rel_msgs = [m for m in msgs if int(m.get("seq") or 0) > last_claude_seq]
+        else:
+            rel_msgs = msgs
+
+        msg_lines: list[str] = []
+        for m in rel_msgs:
+            kind = str(m.get("kind") or "")
+            if kind not in ("user", "assistant", "plan"):
+                continue
+            text = str(m.get("text") or "").strip()
+            if not text:
+                continue
+            if kind == "user" and raw_norm and " ".join(text.split()) == raw_norm:
+                continue
+            who = str(m.get("senderName") or m.get("sender") or kind)
+            snippet = _clip_ctx(text, 480 if is_fresh_session else 360)
+            msg_lines.append(f"  - [{who}] {snippet}")
+        if msg_lines:
+            max_items = 10 if is_fresh_session else 6
+            chosen = msg_lines[-max_items:]
+            block: list[str] = []
+            for ln in chosen:
+                if used + len(ln) > int(budget * 0.50):
+                    break
+                block.append(ln)
+                used += len(ln)
+            if block:
+                hdr = "- 本频道近期对话摘要：" if is_fresh_session else "- 自你上次发言后本频道新增对话："
+                lines.append(hdr)
+                lines.extend(block)
+
+        # 2) Recent tasks in THIS room (captures active Codex/AG briefs & worktree paths even if messages are terse)
+        try:
+            tasks = self._hub.list_recent_tasks(room_id, limit=6)
+        except Exception:
+            tasks = []
+        task_lines: list[str] = []
+        for t in tasks:
+            tid = str(t.get("id") or "")
+            if not tid or tid == task_id:
+                continue
+            if not is_fresh_session and last_claude_ts > 0 and int(t.get("updatedAtMs") or 0) <= last_claude_ts:
+                continue
+            tgt = str(t.get("target") or "")
+            st_lbl = str(t.get("status") or "")
+            t_prompt = _clip_ctx(str(t.get("prompt") or ""), 420 if is_fresh_session else 260)
+            t_res = _clip_ctx(str(t.get("resultText") or ""), 320 if is_fresh_session else 220)
+            entry = f"  - [{tgt} · {st_lbl} · {tid}] 指令：{t_prompt}"
+            if t_res:
+                entry += f" | 结果：{t_res}"
+            if used + len(entry) > int(budget * 0.80):
+                break
+            task_lines.append(entry)
+            used += len(entry)
+            if len(task_lines) >= (3 if is_fresh_session else 2):
+                break
+        if task_lines:
+            lines.append("- 本频道近期任务单（仅限本频道）：")
+            lines.extend(task_lines)
+
+        # 3) Bound Antigravity IDE conversation turns (for discussions happening in the left IDE pane of THIS room)
+        if ide_cid and used < budget - 300:
+            try:
+                ide_items, ide_meta = IdeConversationBridge().read_transcript_items(ide_cid, limit=8)
+                ide_title = _clip_ctx(str(ide_meta.get("title") or ""), 80)
+                ide_lines: list[str] = []
+                for it in ide_items:
+                    if not is_fresh_session and last_claude_ts > 0 and int(it.get("tsMs") or 0) <= last_claude_ts:
+                        continue
+                    txt = str(it.get("text") or "").strip()
+                    if not txt:
+                        continue
+                    who = str(it.get("senderName") or it.get("sender") or "IDE")
+                    snippet = _clip_ctx(txt, 380 if is_fresh_session else 260)
+                    ide_lines.append(f"  - [{who}] {snippet}")
+                if ide_lines:
+                    chosen_ide = ide_lines[-(4 if is_fresh_session else 2):]
+                    kept_ide: list[str] = []
+                    for ln in chosen_ide:
+                        if used + len(ln) > budget:
+                            break
+                        kept_ide.append(ln)
+                        used += len(ln)
+                    if kept_ide:
+                        title_tag = f"（{ide_title}）" if ide_title else ""
+                        lines.append(f"- 本频道绑定的左侧 IDE 对话近期轮次{title_tag}：")
+                        lines.extend(kept_ide)
+            except Exception:
+                pass
+
+        return "\n".join(lines) + "\n\n【本轮用户/指挥端指令】\n"
+
     def _run_worker(
         self, st: _RoomCliState, run: _CliRun, binary: str, prompt: str, kind: str,
         isolation: CliIsolationContext,
@@ -357,14 +493,19 @@ class ClaudeCliBridgeManager:
             perm_mode = str(room.get("claudePermMode") or "readonly_plan")
             is_claude_commander_ag = room_roles(room) == ("claude", "antigravity")
             effective_perm_mode = perm_mode if not is_claude_commander_ag and kind == "implement" else "readonly_plan"
-            effective_prompt = prompt
-            if is_claude_commander_ag and kind == "plan":
-                effective_prompt = (
-                    "【角色锁定：当前频道为「Claude 指挥 → Antigravity 实施」模式。"
-                    "你是只读指挥/规划端，严禁直接修改代码或运行长耗时渲染施工；"
-                    "请只做核查并输出清晰可执行的实施计划与验收口径，完成后系统会自动交由 Antigravity 动手实施。】\n\n"
-                    + prompt
-                )
+
+            def _compose_prompt(fresh: bool) -> str:
+                role_hdr = ""
+                if is_claude_commander_ag and kind == "plan":
+                    role_hdr = (
+                        "【角色锁定：当前频道为「Claude 指挥 → Antigravity 实施」模式。"
+                        "你是只读指挥/规划端，严禁直接修改代码或运行长耗时渲染施工；"
+                        "请只做核查并输出清晰可执行的实施计划与验收口径，完成后系统会自动交由 Antigravity 动手实施。】\n\n"
+                    )
+                ctx_hdr = self._build_room_context_prefix(room, task_id, prompt, is_fresh_session=fresh)
+                return role_hdr + ctx_hdr + prompt
+
+            effective_prompt = _compose_prompt(fresh=not bool(session_id))
             model_arg = _map_claude_cli_model(str(room.get("claudeModel") or ""))
             effort_arg = _map_claude_cli_effort(str(room.get("claudeEffort") or ""))
             cwd = str(room.get("cwd") or DEFAULT_CWD)
@@ -381,8 +522,9 @@ class ClaudeCliBridgeManager:
                         return
                     _log(f"Stale Claude CLI session {session_id[:8]} in {room_id}; retrying fresh session.")
                     self._hub.update_room(room_id, claudeCliSessionId="")
+                fresh_prompt = _compose_prompt(fresh=True)
                 ok, final_text, err_text, new_sid, usage_info = self._exec_once(
-                    st, run, binary, effective_prompt, "", effective_perm_mode, model_arg, effort_arg, cwd, isolation,
+                    st, run, binary, fresh_prompt, "", effective_perm_mode, model_arg, effort_arg, cwd, isolation,
                 )
                 session_id = ""
 

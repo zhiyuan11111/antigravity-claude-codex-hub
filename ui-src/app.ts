@@ -3728,7 +3728,11 @@ function renderMarkdown(text: string, scopeKey = "md"): { root: HTMLElement; bin
       copyBtn.innerHTML = `${copyIconSvg}<span>复制</span>`;
       const codeStr = codeLines.join("\n");
       copyBtn.onclick = () => {
-        void navigator.clipboard?.writeText(codeStr).then(() => {
+        void copyTextToClipboard(codeStr).then((ok) => {
+          if (!ok) {
+            showTransientHint("复制受限，请手动选中代码按 Ctrl+C", 2500);
+            return;
+          }
           copyBtn.classList.add("copied");
           copyBtn.innerHTML = `${checkIconSvg}<span>已复制</span>`;
           setTimeout(() => {
@@ -4232,6 +4236,36 @@ function parseIdeMessages(raw: unknown): FeedItem[] {
   return out;
 }
 
+async function copyTextToClipboard(text: string): Promise<boolean> {
+  if (!text) return false;
+  try {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // Sandboxed webview iframes often block navigator.clipboard via Permissions-Policy.
+  }
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.top = "-9999px";
+    ta.style.left = "-9999px";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    ta.setSelectionRange(0, text.length);
+    const ok = document.execCommand("copy");
+    document.body.removeChild(ta);
+    return Boolean(ok);
+  } catch {
+    return false;
+  }
+}
+
 function getVerifiedOwnerIdeConvId(): string {
   return (hostContextIdeConvId ?? (verifiedOwnerIdeConvId || hostIdeConvId)).trim();
 }
@@ -4281,9 +4315,18 @@ function isSafeToAutoDeliverIdeWake(w: PendingIdeWake): boolean {
   return hostCanSendMessage && Boolean(targetCid) && getVerifiedOwnerIdeConvId() === targetCid;
 }
 
-async function deliverIdeWakeViaHost(w: PendingIdeWake): Promise<void> {
-  if (!w.id || deliveredIdeWakeIds.has(w.id) || claimingIdeWakeIds.has(w.id) || !isSafeToAutoDeliverIdeWake(w)) return;
-  if (w.prompt.split("\n", 1)[0].trim() !== `[hub-wake:${w.id}]`) return;
+async function deliverIdeWakeViaHost(w: PendingIdeWake, manualConfirm = false): Promise<void> {
+  if (!w.id || deliveredIdeWakeIds.has(w.id) || claimingIdeWakeIds.has(w.id)) return;
+  if (!hostCanSendMessage) return;
+  const targetCid = (w.targetIdeConversationId || "").trim();
+  const ownerCid = getVerifiedOwnerIdeConvId();
+  if (!manualConfirm) {
+    if (!isSafeToAutoDeliverIdeWake(w)) return;
+    if (w.prompt.split("\n", 1)[0].trim() !== `[hub-wake:${w.id}]`) return;
+  } else if (ownerCid && targetCid && ownerCid !== targetCid) {
+    showTransientHint("当前侧栏归属的 IDE 对话与目标不一致，已拦截发送", 3500);
+    return;
+  }
   const hostContext = hostContextGeneration;
   const wakeArgs = { action: "ack_ide_wake", roomId: w.roomId, wakeId: w.id,
     targetIdeConversationId: w.targetIdeConversationId };
@@ -4293,9 +4336,13 @@ async function deliverIdeWakeViaHost(w: PendingIdeWake): Promise<void> {
   try {
     const result = await callTool("collab_set_pipeline", { ...wakeArgs, wakeStatus: "claimed" });
     const ack = result.ack as Record<string, unknown> | undefined;
-    if (ack?.claimed !== true || typeof ack.claimToken !== "string" || !ack.claimToken) return;
+    if (ack?.claimed !== true || typeof ack.claimToken !== "string" || !ack.claimToken) {
+      if (manualConfirm) showTransientHint("该唤醒已被处理或状态已更新", 2600);
+      return;
+    }
     claimToken = ack.claimToken;
-    if (hostContext !== hostContextGeneration || !isSafeToAutoDeliverIdeWake(w)) return;
+    if (hostContext !== hostContextGeneration) return;
+    if (!manualConfirm && !isSafeToAutoDeliverIdeWake(w)) return;
 
     const sentAtMs = Date.now();
     const delivery = await app.sendMessage({
@@ -4307,7 +4354,7 @@ async function deliverIdeWakeViaHost(w: PendingIdeWake): Promise<void> {
     rememberDeliveredWakeId(w.id);
     pendingIdeWakes = pendingIdeWakes.filter((item) => item.id !== w.id);
     if (hostContext === hostContextGeneration) {
-      showTransientHint("✓ 已向绑定的 IDE 对话发送唤醒", 2800);
+      showTransientHint("✓ 已向左侧 IDE 对话发送唤醒", 2800);
       if (!verifiedOwnerIdeConvId) {
         void verifyOwnerIdeConvAfterDelivery(w.prompt, sentAtMs, w.targetIdeConversationId, w.id);
       }
@@ -4671,7 +4718,9 @@ function renderApprovals(): void {
     sub.className = "ide-wake-sub";
     sub.textContent = isOwnerMismatch
       ? `唤醒目标是「${targetTitle}」。请切到目标对话的侧栏接收。`
-      : `当前侧栏无法核验自动投递目标，请复制唤醒文本并在「${targetTitle}」中确认后发送。`;
+      : hostCanSendMessage
+        ? `请确认左侧当前打开的是「${targetTitle}」，点击下方「一键发送」即可投递（成功一次后本窗口同对话将自动唤醒）。`
+        : `当前侧栏不支持直发消息，请复制唤醒文本并在「${targetTitle}」中发送。`;
     card.appendChild(sub);
 
     const detail = document.createElement("pre");
@@ -4682,13 +4731,35 @@ function renderApprovals(): void {
     const actions = document.createElement("div");
     actions.className = "approval-actions";
 
+    if (hostCanSendMessage && !isOwnerMismatch) {
+      const sendBtn = document.createElement("button");
+      sendBtn.type = "button";
+      sendBtn.className = "icon-btn primary";
+      sendBtn.textContent = claimingIdeWakeIds.has(w.id) ? "发送中..." : "确认已切好，一键发送";
+      sendBtn.disabled = claimingIdeWakeIds.has(w.id);
+      sendBtn.onclick = async () => {
+        sendBtn.disabled = true;
+        sendBtn.textContent = "发送中...";
+        await deliverIdeWakeViaHost(w, true);
+      };
+      actions.appendChild(sendBtn);
+    }
+
     const copyBtn = document.createElement("button");
     copyBtn.type = "button";
     copyBtn.className = "icon-btn";
     copyBtn.textContent = "复制唤醒文本";
     copyBtn.onclick = () => {
-      void navigator.clipboard?.writeText(w.prompt).then(() => {
-        showTransientHint("已复制 IDE 唤醒文本", 2000);
+      void copyTextToClipboard(w.prompt).then((ok) => {
+        if (ok) {
+          copyBtn.textContent = "✓ 已复制";
+          showTransientHint("✓ 已复制 IDE 唤醒文本", 2000);
+          window.setTimeout(() => {
+            if (copyBtn.isConnected) copyBtn.textContent = "复制唤醒文本";
+          }, 1500);
+        } else {
+          showTransientHint("剪贴板受限，请直接选中上方文本框按 Ctrl+C 复制", 3500);
+        }
       });
     };
     actions.appendChild(copyBtn);
@@ -8492,8 +8563,8 @@ els.fileViewerCloseBtn.onclick = () => closeFileViewerModal();
 els.fileViewerBackdrop.onclick = () => closeFileViewerModal();
 els.fileViewerCopyPathBtn.onclick = () => {
   if (!fileViewerCurrentPath) return;
-  void navigator.clipboard?.writeText(fileViewerCurrentPath).then(() => {
-    showTransientHint("已复制文件路径", 1800);
+  void copyTextToClipboard(fileViewerCurrentPath).then((ok) => {
+    showTransientHint(ok ? "✓ 已复制文件路径" : "复制受限，请手动复制路径", 2000);
   });
 };
 els.fileViewerOpenIdeBtn.onclick = () => {
@@ -9213,8 +9284,13 @@ els.wakeModeToggleBtn.onclick = () => {
 };
 
 els.copyStandbyBtn.onclick = () => {
-  void navigator.clipboard?.writeText(claudeStandbyPrompt(collabRoomId)).then(() => {
-    els.copyStandbyBtn.textContent = "已复制";
+  void copyTextToClipboard(claudeStandbyPrompt(collabRoomId)).then((ok) => {
+    if (!ok) {
+      showTransientHint("剪贴板受限，请手动复制待命口令", 2500);
+      return;
+    }
+    els.copyStandbyBtn.textContent = "✓ 已复制";
+    showTransientHint("✓ 已复制待命口令", 1800);
     setTimeout(() => {
       els.copyStandbyBtn.textContent = "复制待命口令";
     }, 1500);

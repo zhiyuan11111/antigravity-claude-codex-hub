@@ -36,6 +36,97 @@ def _clip_ctx(text: str, max_chars: int) -> str:
     return clean[: max(0, max_chars - 1)].rstrip() + "…"
 
 
+class _ClaudeSessionOutputTracker:
+    """Incrementally reads finalized per-message `output_tokens` from Claude CLI's own session JSONL.
+
+    Claude Code CLI's stdout `--output-format stream-json` emits early `message_start` placeholder
+    `output_tokens` (often 1~9) on intermediate `assistant` frames, while the session `.jsonl` file
+    under `~/.claude/projects/*/<session_id>.jsonl` carries the true finalized `output_tokens`
+    (including thinking + text + tool_use).
+    """
+
+    def __init__(self) -> None:
+        self._sid = ""
+        self._path: Path | None = None
+        self._last_probe_mono = 0.0
+        self._mtime_ns = 0
+        self._size = 0
+        self._outputs: dict[str, int] = {}
+
+    def _locate(self, session_id: str) -> Path | None:
+        if not session_id:
+            return None
+        if self._sid == session_id and self._path is not None and self._path.is_file():
+            return self._path
+        now_m = time.monotonic()
+        if self._sid == session_id and (now_m - self._last_probe_mono) < 2.0:
+            return self._path
+        self._sid = session_id
+        self._last_probe_mono = now_m
+        self._path = None
+        self._mtime_ns = 0
+        self._size = 0
+        self._outputs = {}
+        proj_root = Path.home() / ".claude" / "projects"
+        if not proj_root.is_dir():
+            return None
+        fname = f"{session_id}.jsonl"
+        try:
+            for d in proj_root.iterdir():
+                if not d.is_dir():
+                    continue
+                cand = d / fname
+                if cand.is_file():
+                    self._path = cand
+                    return cand
+        except OSError:
+            pass
+        return None
+
+    def get_outputs(self, session_id: str) -> dict[str, int]:
+        p = self._locate(session_id)
+        if p is None:
+            return self._outputs
+        try:
+            st = p.stat()
+        except OSError:
+            return self._outputs
+        if st.st_mtime_ns == self._mtime_ns and st.st_size == self._size:
+            return self._outputs
+        self._mtime_ns = st.st_mtime_ns
+        self._size = st.st_size
+        out_map: dict[str, int] = {}
+        try:
+            with p.open("rb") as fh:
+                if st.st_size > 2_500_000:
+                    fh.seek(st.st_size - 2_500_000)
+                    fh.readline()
+                raw = fh.read().decode("utf-8", errors="replace")
+            for ln in raw.splitlines():
+                if '"assistant"' not in ln or '"output_tokens"' not in ln:
+                    continue
+                try:
+                    obj = json.loads(ln)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(obj, dict) or obj.get("type") != "assistant":
+                    continue
+                msg = obj.get("message")
+                if not isinstance(msg, dict):
+                    continue
+                mid = str(msg.get("id") or "").strip()
+                u = msg.get("usage")
+                if not mid or not isinstance(u, dict):
+                    continue
+                ot = int(u.get("output_tokens") or 0)
+                if ot > out_map.get(mid, 0):
+                    out_map[mid] = ot
+        except OSError:
+            return self._outputs
+        self._outputs = out_map
+        return self._outputs
+
+
 def _log(msg: str) -> None:
     sys.stderr.write(f"[claude-cli-bridge] {msg}\n")
     sys.stderr.flush()
@@ -530,6 +621,7 @@ class ClaudeCliBridgeManager:
 
             # Always record consumed tokens & refresh OAuth quota even when interrupted or rate-limited
             dur_ms = int(usage_info.get("durationMs") or max(500, now_ms() - run.started_at_ms))
+            api_dur_ms = int(usage_info.get("durationApiMs") or 0)
             inp_tok = int(usage_info.get("inputTokens") or 0)
             cached_tok = int(usage_info.get("cachedInputTokens") or 0)
             out_tok = int(usage_info.get("outputTokens") or 0)
@@ -545,6 +637,7 @@ class ClaudeCliBridgeManager:
                     output_tokens=out_tok,
                     duration_ms=dur_ms,
                     session_id=new_sid or session_id,
+                    api_duration_ms=api_dur_ms if api_dur_ms > 0 else None,
                 )
             refresh_claude_oauth_quota_async(self._hub, min_interval_sec=45.0)
 
@@ -737,8 +830,13 @@ class ClaudeCliBridgeManager:
         usage_info: dict[str, Any] = {}
         tool_id_map: dict[str, str] = {}
         step_usage_by_msg: dict[str, tuple[int, int, int]] = {}
+        msg_est_out: dict[str, int] = {}
+        msg_last_mono: dict[str, float] = {}
+        jsonl_tracker = _ClaudeSessionOutputTracker()
         step_seq = 0
         t0 = time.monotonic()
+        llm_wait_start: float | None = t0
+        active_llm_sec = 0.0
 
         if proc.stdout:
             for raw_line in proc.stdout:
@@ -759,23 +857,76 @@ class ClaudeCliBridgeManager:
                     captured_sid = sid
 
                 if ev_type == "assistant":
+                    now_m = time.monotonic()
                     msg_obj = ev.get("message") if isinstance(ev.get("message"), dict) else {}
                     m_name = str(msg_obj.get("model") or "").strip()
                     if m_name:
                         usage_info["model"] = m_name
+                    mid = str(msg_obj.get("id") or f"step_{step_seq}")
+                    content = msg_obj.get("content") if isinstance(msg_obj.get("content"), list) else []
+
+                    # Track active LLM API generation time (exclude local tool execution intervals)
+                    if mid not in msg_last_mono:
+                        if llm_wait_start is not None and now_m > llm_wait_start:
+                            active_llm_sec += min(now_m - llm_wait_start, 180.0)
+                        msg_last_mono[mid] = now_m
+                    else:
+                        dt_mid = now_m - msg_last_mono[mid]
+                        if dt_mid > 0:
+                            active_llm_sec += min(dt_mid, 60.0)
+                        msg_last_mono[mid] = now_m
+
+                    # Accumulate content-block token estimate as floor against stream-json's placeholder output_tokens (1~9)
+                    block_est = 0
+                    has_tool_use = False
+                    for block in content:
+                        if not isinstance(block, dict):
+                            continue
+                        btype = str(block.get("type") or "")
+                        if btype == "thinking":
+                            block_est += estimate_text_tokens(str(block.get("thinking") or ""))
+                        elif btype == "text":
+                            block_est += estimate_text_tokens(str(block.get("text") or ""))
+                        elif btype == "tool_use":
+                            has_tool_use = True
+                            t_in = block.get("input")
+                            if isinstance(t_in, dict):
+                                try:
+                                    block_est += estimate_text_tokens(json.dumps(t_in, ensure_ascii=False))
+                                except Exception:
+                                    pass
+                    if block_est > 0:
+                        msg_est_out[mid] = msg_est_out.get(mid, 0) + block_est
+                    if has_tool_use:
+                        # Local tool execution begins now; pause LLM clock until `user` tool_result arrives
+                        llm_wait_start = None
+
                     m_usage = msg_obj.get("usage") if isinstance(msg_obj.get("usage"), dict) else None
-                    if m_usage:
-                        mid = str(msg_obj.get("id") or f"step_{step_seq}")
-                        m_in = int(m_usage.get("input_tokens") or 0)
-                        m_cr = int(m_usage.get("cache_read_input_tokens") or 0)
-                        m_cw = int(m_usage.get("cache_creation_input_tokens") or 0)
-                        m_out = int(m_usage.get("output_tokens") or 0)
-                        step_usage_by_msg[mid] = (m_in + m_cr + m_cw, m_cr, m_out)
+                    if m_usage or block_est > 0:
+                        jsonl_outs = jsonl_tracker.get_outputs(captured_sid) if captured_sid else {}
+                        if m_usage:
+                            m_in = int(m_usage.get("input_tokens") or 0)
+                            m_cr = int(m_usage.get("cache_read_input_tokens") or 0)
+                            m_cw = int(m_usage.get("cache_creation_input_tokens") or 0)
+                            m_out = int(m_usage.get("output_tokens") or 0)
+                            prev_u = step_usage_by_msg.get(mid, (0, 0, 0))
+                            eff_out = max(prev_u[2], m_out, jsonl_outs.get(mid, 0), msg_est_out.get(mid, 0))
+                            step_usage_by_msg[mid] = (max(prev_u[0], m_in + m_cr + m_cw), max(prev_u[1], m_cr), eff_out)
+                        elif mid in step_usage_by_msg:
+                            prev_u = step_usage_by_msg[mid]
+                            eff_out = max(prev_u[2], jsonl_outs.get(mid, 0), msg_est_out.get(mid, 0))
+                            step_usage_by_msg[mid] = (prev_u[0], prev_u[1], eff_out)
+                        # Backfill any earlier message IDs whose finalized output_tokens have landed in JSONL
+                        if jsonl_outs:
+                            for k_mid, prev_u in list(step_usage_by_msg.items()):
+                                j_out = jsonl_outs.get(k_mid, 0)
+                                if j_out > prev_u[2]:
+                                    step_usage_by_msg[k_mid] = (prev_u[0], prev_u[1], j_out)
                         sum_in = sum(v[0] for v in step_usage_by_msg.values())
                         sum_cr = sum(v[1] for v in step_usage_by_msg.values())
                         sum_out = sum(v[2] for v in step_usage_by_msg.values())
-                        elapsed_s = max(0.2, time.monotonic() - t0)
-                        live_rate = round(sum_out / elapsed_s, 1) if sum_out > 0 else 0.0
+                        eff_sec = active_llm_sec if active_llm_sec >= 0.4 else max(0.3, now_m - t0)
+                        live_rate = round(sum_out / eff_sec, 1) if sum_out > 0 else 0.0
                         with st.lock:
                             if run.live_usage is None:
                                 run.live_usage = {"provider": "claude", "turnId": task_id, "startedAtMs": run.started_at_ms, "running": True}
@@ -791,7 +942,6 @@ class ClaudeCliBridgeManager:
                                 "tokPerSec": live_rate,
                                 "running": True,
                             })
-                    content = msg_obj.get("content") if isinstance(msg_obj.get("content"), list) else []
                     for block in content:
                         if not isinstance(block, dict):
                             continue
@@ -862,6 +1012,8 @@ class ClaudeCliBridgeManager:
                                 task_id=task_id,
                             )
                 elif ev_type == "user":
+                    # Tool execution finished; next Anthropic API request starts now
+                    llm_wait_start = time.monotonic()
                     msg_obj = ev.get("message") if isinstance(ev.get("message"), dict) else {}
                     content = msg_obj.get("content") if isinstance(msg_obj.get("content"), list) else []
                     for block in content:
@@ -899,6 +1051,8 @@ class ClaudeCliBridgeManager:
                         result_text = ev["result"].strip()
                     if isinstance(ev.get("duration_ms"), (int, float)):
                         usage_info["durationMs"] = int(ev["duration_ms"])
+                    if isinstance(ev.get("duration_api_ms"), (int, float)) and int(ev["duration_api_ms"]) > 0:
+                        usage_info["durationApiMs"] = int(ev["duration_api_ms"])
                     u = ev.get("usage") if isinstance(ev.get("usage"), dict) else {}
                     if u:
                         inp = int(u.get("input_tokens") or 0)
@@ -909,9 +1063,13 @@ class ClaudeCliBridgeManager:
                         usage_info["inputTokens"] = gross_in
                         usage_info["cachedInputTokens"] = c_rd
                         usage_info["outputTokens"] = out
+                        api_s = (usage_info.get("durationApiMs") or int(active_llm_sec * 1000) or usage_info.get("durationMs") or 1000) / 1000.0
+                        final_rate = round(out / max(0.25, api_s), 1) if out > 0 else 0.0
                         with st.lock:
                             if run.live_usage is not None:
                                 run.live_usage["totalTokens"] = gross_in + out
+                                run.live_usage["outputTokens"] = out
+                                run.live_usage["tokPerSec"] = final_rate
                     mu = ev.get("modelUsage") if isinstance(ev.get("modelUsage"), dict) else {}
                     if mu and not usage_info.get("model"):
                         usage_info["model"] = next(iter(mu.keys()), "")
@@ -920,6 +1078,21 @@ class ClaudeCliBridgeManager:
         t_err.join(timeout=2.0)
         if not usage_info.get("durationMs"):
             usage_info["durationMs"] = int((time.monotonic() - t0) * 1000)
+        if not usage_info.get("durationApiMs") and active_llm_sec > 0.2:
+            usage_info["durationApiMs"] = int(active_llm_sec * 1000)
+        if not usage_info.get("inputTokens") and step_usage_by_msg:
+            usage_info["inputTokens"] = sum(v[0] for v in step_usage_by_msg.values())
+            usage_info["cachedInputTokens"] = sum(v[1] for v in step_usage_by_msg.values())
+        if step_usage_by_msg:
+            jsonl_outs = jsonl_tracker.get_outputs(captured_sid) if captured_sid else {}
+            if jsonl_outs:
+                for k_mid, prev_u in list(step_usage_by_msg.items()):
+                    j_out = jsonl_outs.get(k_mid, 0)
+                    if j_out > prev_u[2]:
+                        step_usage_by_msg[k_mid] = (prev_u[0], prev_u[1], j_out)
+            step_sum_out = sum(v[2] for v in step_usage_by_msg.values())
+            if step_sum_out > int(usage_info.get("outputTokens") or 0):
+                usage_info["outputTokens"] = step_sum_out
 
         final_reply = result_text or "\n\n".join(assistant_texts).strip()
         if rc == 0 and final_reply:

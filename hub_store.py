@@ -1240,6 +1240,7 @@ class HubStore:
         cached_input_tokens: int = 0,
         ts_ms: int | None = None,
         session_id: str = "",
+        api_duration_ms: int | None = None,
     ) -> dict[str, Any]:
         ts = ts_ms if ts_ms is not None else now_ms()
         inp = max(0, int(input_tokens))
@@ -1247,7 +1248,8 @@ class HubStore:
         out = max(0, int(output_tokens))
         total = inp + out
         dur = max(1, int(duration_ms))
-        rate = round(out / max(0.25, dur / 1000.0), 1)
+        rate_dur_ms = int(api_duration_ms) if (api_duration_ms is not None and int(api_duration_ms) > 0) else dur
+        rate = round(out / max(0.25, rate_dur_ms / 1000.0), 1) if out > 0 else 0.0
         with closing(self._connect()) as conn, conn:
             cur = conn.execute(
                 """

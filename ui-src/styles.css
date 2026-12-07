@@ -2187,7 +2187,7 @@ body[data-theme="light"] .md-code-head {
 .tele-quota-chip.low strong,
 .tele-quota-val.danger,
 .tele-quota-val.low {
-  color: var(--danger);
+  color: var(--err);
 }
 
 .tele-quota-chip.muted strong,
@@ -2272,6 +2272,123 @@ html[data-theme="light"] .quota-card {
   flex-shrink: 0;
 }
 
+.quota-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.quota-card-expiry {
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-3);
+  white-space: nowrap;
+  flex-shrink: 0;
+  background: transparent;
+  border: none;
+  padding: 0;
+  font-family: inherit;
+  line-height: 1.2;
+}
+
+button.quota-card-expiry {
+  cursor: pointer;
+  border-radius: 4px;
+  padding: 1px 4px;
+  margin-right: -4px;
+  transition: background 0.14s, color 0.14s;
+}
+
+button.quota-card-expiry:hover {
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--text-1);
+}
+
+html[data-theme="light"] button.quota-card-expiry:hover {
+  background: rgba(15, 23, 42, 0.07);
+}
+
+.quota-card-expiry.ok {
+  color: var(--ok);
+}
+
+.quota-card-expiry.warn {
+  color: var(--warn);
+  font-weight: 500;
+}
+
+.quota-card-expiry.danger {
+  color: var(--err);
+  font-weight: 600;
+}
+
+.quota-card-expiry.is-unset {
+  color: var(--text-3);
+  opacity: 0.72;
+}
+
+.quota-card-expiry.is-unset:hover {
+  opacity: 1;
+  color: var(--accent);
+}
+
+.quota-expiry-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 8px 9px;
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.045);
+  border: 1px solid var(--border-strong);
+}
+
+html[data-theme="light"] .quota-expiry-editor {
+  background: rgba(15, 23, 42, 0.035);
+}
+
+.quota-expiry-editor-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--text-2);
+}
+
+.quota-expiry-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.quota-expiry-row {
+  display: grid;
+  grid-template-columns: 96px 1fr;
+  align-items: center;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--text-1);
+}
+
+.quota-expiry-k {
+  display: inline-flex;
+  align-items: center;
+  white-space: nowrap;
+}
+
+.quota-date-input {
+  height: 25px;
+  padding: 2px 7px;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color-scheme: dark;
+}
+
+html[data-theme="light"] .quota-date-input {
+  color-scheme: light;
+}
+
 .quota-bars {
   display: flex;
   flex-direction: column;
@@ -2280,11 +2397,19 @@ html[data-theme="light"] .quota-card {
 
 .quota-bar-row {
   display: grid;
-  grid-template-columns: 24px 1fr 34px;
+  grid-template-columns: 24px 1fr 34px 74px;
   align-items: center;
-  gap: 7px;
+  gap: 6px;
   font-size: 11px;
   line-height: 1.2;
+}
+
+.quota-bar-reset {
+  text-align: right;
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-3);
+  white-space: nowrap;
 }
 
 .quota-bar-label {
@@ -2345,7 +2470,7 @@ html[data-theme="light"] .quota-bar-track {
 }
 
 .quota-bar-pct.danger {
-  color: var(--danger);
+  color: var(--err);
 }
 
 .quota-bar-pct.muted {
@@ -2368,7 +2493,7 @@ html[data-theme="light"] .quota-bar-track {
 }
 
 .quota-card-status.danger {
-  color: var(--danger);
+  color: var(--err);
 }
 
 /* Hover Preview Card for Bottom Quota Pill */
@@ -2376,7 +2501,7 @@ html[data-theme="light"] .quota-bar-track {
   position: fixed;
   z-index: 9998;
   pointer-events: none;
-  width: min(326px, calc(100vw - 16px));
+  width: min(384px, calc(100vw - 16px));
   padding: 10px 11px;
   border-radius: 12px;
   background: rgba(15, 19, 29, 0.95);
@@ -2533,8 +2658,8 @@ html[data-theme="light"] .quota-hover-card {
   left: auto;
   right: 10px;
   transform: none;
-  width: min(344px, calc(100vw - 20px));
-  max-height: min(480px, calc(100vh - 120px));
+  width: min(392px, calc(100vw - 16px));
+  max-height: min(520px, calc(100vh - 110px));
   padding: 12px 13px;
   gap: 9px;
 }

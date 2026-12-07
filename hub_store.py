@@ -338,6 +338,7 @@ class HubStore:
                 ("last_active_room_id", "TEXT NOT NULL DEFAULT ''"),
                 ("persona_style", "TEXT NOT NULL DEFAULT 'anime'"),
                 ("persona_watermark", "INTEGER NOT NULL DEFAULT 1"),
+                ("plan_expiry_json", "TEXT NOT NULL DEFAULT '{}'"),
             ):
                 if col_name not in rt_cols:
                     conn.execute(f"ALTER TABLE runtime_state ADD COLUMN {col_name} {col_def}")
@@ -969,40 +970,76 @@ class HubStore:
                 for r in rows
             ]
 
+    @staticmethod
+    def _sanitize_plan_expiry(raw: Any) -> dict[str, str]:
+        if not isinstance(raw, dict):
+            return {}
+        out: dict[str, str] = {}
+        for key in ("ag", "claude", "codex"):
+            val = raw.get(key)
+            if not isinstance(val, str):
+                continue
+            clean = val.strip()
+            if len(clean) == 10 and clean[4] == "-" and clean[7] == "-":
+                y, m, d = clean[:4], clean[5:7], clean[8:10]
+                if y.isdigit() and m.isdigit() and d.isdigit() and 1 <= int(m) <= 12 and 1 <= int(d) <= 31:
+                    out[key] = clean
+        return out
+
     def get_ui_prefs(self) -> dict[str, Any]:
         with closing(self._connect()) as conn, conn:
             row = conn.execute(
-                "SELECT persona_style, persona_watermark FROM runtime_state WHERE id = 1"
+                "SELECT persona_style, persona_watermark, plan_expiry_json FROM runtime_state WHERE id = 1"
             ).fetchone()
             if row is None:
-                return {"personaStyle": "anime", "personaWatermark": True}
+                return {"personaStyle": "anime", "personaWatermark": True, "planExpiry": {}}
             st = str(row["persona_style"] or "anime").strip().lower()
             if st not in ("anime", "minimal"):
                 st = "anime"
             wm = bool(int(row["persona_watermark"]) if row["persona_watermark"] is not None else 1)
-            return {"personaStyle": st, "personaWatermark": wm}
+            plan_exp: dict[str, str] = {}
+            try:
+                raw_json = row["plan_expiry_json"] if "plan_expiry_json" in row.keys() else "{}"
+                parsed = json.loads(raw_json or "{}")
+                plan_exp = self._sanitize_plan_expiry(parsed)
+            except Exception:
+                plan_exp = {}
+            return {"personaStyle": st, "personaWatermark": wm, "planExpiry": plan_exp}
 
     def set_ui_prefs(
         self,
         *,
         persona_style: str | None = None,
         persona_watermark: bool | None = None,
+        plan_expiry: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         cur = self.get_ui_prefs()
         next_style = cur["personaStyle"]
         next_wm = cur["personaWatermark"]
+        next_exp = dict(cur.get("planExpiry") or {})
         if persona_style is not None:
             cand = str(persona_style).strip().lower()
             if cand in ("anime", "minimal"):
                 next_style = cand
         if persona_watermark is not None:
             next_wm = bool(persona_watermark)
+        if isinstance(plan_expiry, dict):
+            for key in ("ag", "claude", "codex"):
+                if key not in plan_expiry:
+                    continue
+                val = str(plan_expiry.get(key) or "").strip()
+                if not val:
+                    next_exp.pop(key, None)
+                else:
+                    cleaned = self._sanitize_plan_expiry({key: val})
+                    if key in cleaned:
+                        next_exp[key] = cleaned[key]
         with closing(self._connect()) as conn, conn:
             conn.execute(
-                "UPDATE runtime_state SET persona_style = ?, persona_watermark = ?, updated_at_ms = ? WHERE id = 1",
-                (next_style, 1 if next_wm else 0, now_ms()),
+                "UPDATE runtime_state SET persona_style = ?, persona_watermark = ?, plan_expiry_json = ?, updated_at_ms = ? WHERE id = 1",
+                (next_style, 1 if next_wm else 0, json.dumps(next_exp, ensure_ascii=False), now_ms()),
             )
-        return {"personaStyle": next_style, "personaWatermark": next_wm}
+        return {"personaStyle": next_style, "personaWatermark": next_wm, "planExpiry": next_exp}
 
     def get_last_active_room_id(self) -> str:
         with closing(self._connect()) as conn, conn:

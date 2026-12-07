@@ -76,6 +76,7 @@ interface TelemetrySummary {
     secondaryResetsAt?: number;
     planType?: string;
     creditsBalance?: number | null;
+    planExpiresAt?: number | null;
   } | null;
   agQuota?: {
     gemini?: AgQuotaBucket | null;
@@ -456,6 +457,12 @@ const els = {
   speedSessionTps: document.getElementById("speedSessionTps") as HTMLElement,
   speedLatestTps: document.getElementById("speedLatestTps") as HTMLElement,
   speedTextThink: document.getElementById("speedTextThink") as HTMLElement,
+  editPlanExpiryBtn: document.getElementById("editPlanExpiryBtn") as HTMLButtonElement,
+  quotaExpiryEditor: document.getElementById("quotaExpiryEditor") as HTMLElement,
+  savePlanExpiryBtn: document.getElementById("savePlanExpiryBtn") as HTMLButtonElement,
+  expAgInput: document.getElementById("expAgInput") as HTMLInputElement,
+  expClaudeInput: document.getElementById("expClaudeInput") as HTMLInputElement,
+  expCodexInput: document.getElementById("expCodexInput") as HTMLInputElement,
   refreshQuotaBtn: document.getElementById("refreshQuotaBtn") as HTMLButtonElement,
   popQuotaCards: document.getElementById("popQuotaCards") as HTMLElement,
   popTotalExact: document.getElementById("popTotalExact") as HTMLElement,
@@ -1936,10 +1943,69 @@ function syncPersonaChrome(hasFeedMessages = true): void {
   }
 }
 
+type PlanExpiryProvider = "ag" | "claude" | "codex";
+type PlanExpiryMap = Partial<Record<PlanExpiryProvider, string>>;
+
+const PLAN_EXPIRY_STORAGE_KEY = "hub_plan_expiry_v1";
+
+function normalizePlanExpiryMap(raw: unknown): PlanExpiryMap {
+  if (!raw || typeof raw !== "object") return {};
+  const src = raw as Record<string, unknown>;
+  const out: PlanExpiryMap = {};
+  for (const key of ["ag", "claude", "codex"] as const) {
+    const val = typeof src[key] === "string" ? src[key].trim() : "";
+    if (/^\d{4}-\d{2}-\d{2}$/.test(val)) {
+      out[key] = val;
+    }
+  }
+  return out;
+}
+
+function loadLocalPlanExpiry(): PlanExpiryMap {
+  try {
+    const raw = window.localStorage.getItem(PLAN_EXPIRY_STORAGE_KEY);
+    if (!raw) return {};
+    return normalizePlanExpiryMap(JSON.parse(raw));
+  } catch {
+    return {};
+  }
+}
+
+function persistLocalPlanExpiry(map: PlanExpiryMap): void {
+  try {
+    window.localStorage.setItem(PLAN_EXPIRY_STORAGE_KEY, JSON.stringify(map));
+  } catch {
+    // Ignore storage quota / sandbox errors
+  }
+}
+
+let planExpiry: PlanExpiryMap = loadLocalPlanExpiry();
+let planExpirySyncedFromLocal = false;
+
+function syncPlanExpiryInputs(): void {
+  els.expAgInput.value = planExpiry.ag || "";
+  els.expClaudeInput.value = planExpiry.claude || "";
+  els.expCodexInput.value = planExpiry.codex || "";
+}
+
+function togglePlanExpiryEditor(force?: boolean, focusProvider?: PlanExpiryProvider): void {
+  const isHidden = els.quotaExpiryEditor.classList.contains("hidden");
+  const nextOpen = force !== undefined ? force : isHidden;
+  els.quotaExpiryEditor.classList.toggle("hidden", !nextOpen);
+  els.editPlanExpiryBtn.textContent = nextOpen ? "收起" : "到期日";
+  if (nextOpen) {
+    syncPlanExpiryInputs();
+    if (focusProvider === "ag") els.expAgInput.focus();
+    else if (focusProvider === "claude") els.expClaudeInput.focus();
+    else if (focusProvider === "codex") els.expCodexInput.focus();
+  }
+}
+
 function applyUiPrefs(raw: unknown): void {
   if (!raw || typeof raw !== "object") return;
   const p = raw as Record<string, unknown>;
   let changed = false;
+  let expiryChanged = false;
   if (p.personaStyle === "anime" || p.personaStyle === "minimal") {
     if (personaStyle !== p.personaStyle) {
       personaStyle = p.personaStyle;
@@ -1950,17 +2016,45 @@ function applyUiPrefs(raw: unknown): void {
     personaWatermark = p.personaWatermark;
     changed = true;
   }
+  if ("planExpiry" in p && p.planExpiry && typeof p.planExpiry === "object") {
+    const remote = normalizePlanExpiryMap(p.planExpiry);
+    const hasRemote = Object.keys(remote).length > 0;
+    const hasLocal = Object.keys(planExpiry).length > 0;
+    if (!hasRemote && hasLocal && !planExpirySyncedFromLocal) {
+      planExpirySyncedFromLocal = true;
+      void saveUiPrefs({ planExpiry: { ag: planExpiry.ag || "", claude: planExpiry.claude || "", codex: planExpiry.codex || "" } });
+    } else if (JSON.stringify(remote) !== JSON.stringify(planExpiry)) {
+      planExpiry = remote;
+      persistLocalPlanExpiry(planExpiry);
+      expiryChanged = true;
+    }
+  }
   syncPersonaChrome(activeFeedItems().length > 0);
   if (changed) {
     renderFeed(true);
   }
+  if (expiryChanged) {
+    renderTelemetry();
+  }
 }
 
-async function saveUiPrefs(patch: { personaStyle?: "anime" | "minimal"; personaWatermark?: boolean }): Promise<void> {
+async function saveUiPrefs(patch: {
+  personaStyle?: "anime" | "minimal";
+  personaWatermark?: boolean;
+  planExpiry?: Record<string, string>;
+}): Promise<void> {
   if (patch.personaStyle) personaStyle = patch.personaStyle;
   if (typeof patch.personaWatermark === "boolean") personaWatermark = patch.personaWatermark;
+  if (patch.planExpiry) {
+    planExpiry = normalizePlanExpiryMap(patch.planExpiry);
+    planExpirySyncedFromLocal = true;
+    persistLocalPlanExpiry(planExpiry);
+    renderTelemetry();
+  }
   syncPersonaChrome(activeFeedItems().length > 0);
-  renderFeed(true);
+  if (patch.personaStyle !== undefined || patch.personaWatermark !== undefined) {
+    renderFeed(true);
+  }
   try {
     const res = await callTool("collab_set_pipeline", {
       action: "set_ui_prefs",
@@ -2499,11 +2593,16 @@ function renderTelemetry(): void {
     label: string;
     pct: number;
     tone: QuotaTone;
+    resetText: string;
   }
   interface QuotaCardSpec {
     dotClass: "ag" | "claude" | "codex";
+    providerKey: PlanExpiryProvider;
+    showExpirySlot: boolean;
     title: string;
-    resetText: string;
+    expiryText: string;
+    expiryTone: QuotaTone;
+    expiryTip?: string;
     bars: QuotaBarSpec[];
     statusText?: string;
     statusTone?: QuotaTone;
@@ -2533,6 +2632,51 @@ function renderTelemetry(): void {
     return `${pad(p.mo)}/${pad(p.da)} ${pad(p.h)}:${pad(p.mi)}`;
   };
 
+  const formatPlanExpiryBadge = (
+    manualDate?: string,
+    autoEpochSec?: number | null,
+  ): { text: string; tone: QuotaTone; tip: string } => {
+    let isoDate = manualDate && /^\d{4}-\d{2}-\d{2}$/.test(manualDate) ? manualDate : "";
+    let isAuto = false;
+    if (!isoDate && autoEpochSec && Number.isFinite(autoEpochSec) && autoEpochSec > 86400) {
+      const ap = getClockParts(autoEpochSec * 1000);
+      if (ap) {
+        const pad = (n: number) => String(n).padStart(2, "0");
+        isoDate = `${ap.y}-${pad(ap.mo)}-${pad(ap.da)}`;
+        isAuto = true;
+      }
+    }
+    if (!isoDate) return { text: "", tone: "muted", tip: "" };
+    const [yy, mm, dd] = isoDate.split("-").map((x) => Number(x));
+    const nowP = getClockParts(Date.now());
+    const todayUtc = nowP
+      ? Date.UTC(nowP.y, nowP.mo - 1, nowP.da)
+      : Date.UTC(new Date().getFullYear(), new Date().getMonth(), new Date().getDate());
+    const targetUtc = Date.UTC(yy, mm - 1, dd);
+    const diffDays = Math.round((targetUtc - todayUtc) / 86400000);
+    const md = `${String(mm).padStart(2, "0")}/${String(dd).padStart(2, "0")}`;
+    const srcTag = isAuto ? "（自动读取）" : "";
+    if (diffDays < 0) {
+      return {
+        text: `已过期 ${md}`,
+        tone: "danger",
+        tip: `套餐到期：${isoDate}（已过期 ${Math.abs(diffDays)} 天）${srcTag}`,
+      };
+    }
+    if (diffDays === 0) {
+      return { text: "今日到期", tone: "danger", tip: `套餐到期：${isoDate}（今日到期）${srcTag}` };
+    }
+    if (diffDays === 1) {
+      return { text: "明日到期", tone: "danger", tip: `套餐到期：${isoDate}（明日到期）${srcTag}` };
+    }
+    const tone: QuotaTone = diffDays <= 5 ? "warn" : "muted";
+    return {
+      text: `到期 ${md} · 剩${diffDays}天`,
+      tone,
+      tip: `套餐到期：${isoDate}（剩余 ${diffDays} 天）${srcTag}`,
+    };
+  };
+
   const formatResetChipTag = (epochSec?: number | null): string => {
     if (!epochSec || !Number.isFinite(epochSec) || epochSec <= 86400) return "";
     const tsMs = epochSec * 1000;
@@ -2558,18 +2702,29 @@ function renderTelemetry(): void {
     return null;
   };
 
-  const buildBars = (fiveRem: number | null | undefined, sevenRem: number | null | undefined): QuotaBarSpec[] => {
+  const buildBars = (
+    fiveRem: number | null | undefined,
+    fiveResetSec: number | null | undefined,
+    sevenRem: number | null | undefined,
+    sevenResetSec: number | null | undefined,
+  ): QuotaBarSpec[] => {
     const out: QuotaBarSpec[] = [];
     if (typeof fiveRem === "number" && Number.isFinite(fiveRem)) {
       const clamped = Math.max(0, Math.min(100, fiveRem));
-      out.push({ label: "5h", pct: clamped, tone: quotaPctTone(clamped) });
+      const rst = formatResetCompact(fiveResetSec) || (clamped >= 100 ? "满额" : "—");
+      out.push({ label: "5h", pct: clamped, tone: quotaPctTone(clamped), resetText: rst });
     }
     if (typeof sevenRem === "number" && Number.isFinite(sevenRem)) {
       const clamped = Math.max(0, Math.min(100, sevenRem));
-      out.push({ label: "7天", pct: clamped, tone: quotaPctTone(clamped) });
+      const rst = formatResetCompact(sevenResetSec) || (clamped >= 100 ? "满额" : "—");
+      out.push({ label: "7天", pct: clamped, tone: quotaPctTone(clamped), resetText: rst });
     }
     return out;
   };
+
+  const agExp = formatPlanExpiryBadge(planExpiry.ag, null);
+  const claudeExp = formatPlanExpiryBadge(planExpiry.claude, null);
+  const codexExp = formatPlanExpiryBadge(planExpiry.codex, telemetryData?.quota?.planExpiresAt ?? null);
 
   const quotaCards: QuotaCardSpec[] = [];
 
@@ -2589,19 +2744,28 @@ function renderTelemetry(): void {
     const r7 = agGem.weeklyResetsAt ? `7天 重置：${formatFullDateTime(agGem.weeklyResetsAt * 1000)}` : "";
     quotaCards.push({
       dotClass: "ag",
+      providerKey: "ag",
+      showExpirySlot: true,
       title: "AG · Gemini",
-      resetText: formatResetCompact(agGemResetSec),
-      bars: buildBars(agGem.fiveHourRemainingPct, agGem.weeklyRemainingPct),
-      tip: ["Antigravity Gemini 配额池", r5, r7].filter(Boolean).join("\n"),
+      expiryText: agExp.text,
+      expiryTone: agExp.tone,
+      expiryTip: agExp.tip,
+      bars: buildBars(agGem.fiveHourRemainingPct, agGem.fiveHourResetsAt, agGem.weeklyRemainingPct, agGem.weeklyResetsAt),
+      tip: ["Antigravity Gemini 配额池", r5, r7, agExp.tip].filter(Boolean).join("\n"),
     });
   } else {
     quotaCards.push({
       dotClass: "ag",
+      providerKey: "ag",
+      showExpirySlot: true,
       title: "AG · Gemini",
-      resetText: "",
+      expiryText: agExp.text,
+      expiryTone: agExp.tone,
+      expiryTip: agExp.tip,
       bars: [],
       statusText: "点击右上角 ↻ 刷新拉取实时额度",
       statusTone: "muted",
+      tip: agExp.tip || undefined,
     });
   }
 
@@ -2612,16 +2776,22 @@ function renderTelemetry(): void {
     const r7 = ag3p.weeklyResetsAt ? `7天 重置：${formatFullDateTime(ag3p.weeklyResetsAt * 1000)}` : "";
     quotaCards.push({
       dotClass: "ag",
+      providerKey: "ag",
+      showExpirySlot: false,
       title: "AG · Claude/GPT",
-      resetText: formatResetCompact(ag3pResetSec),
-      bars: buildBars(ag3p.fiveHourRemainingPct, ag3p.weeklyRemainingPct),
-      tip: ["Antigravity Claude/GPT 配额池", r5, r7].filter(Boolean).join("\n"),
+      expiryText: "",
+      expiryTone: "muted",
+      bars: buildBars(ag3p.fiveHourRemainingPct, ag3p.fiveHourResetsAt, ag3p.weeklyRemainingPct, ag3p.weeklyResetsAt),
+      tip: ["Antigravity Claude/GPT 配额池", r5, r7, agExp.tip].filter(Boolean).join("\n"),
     });
   } else {
     quotaCards.push({
       dotClass: "ag",
+      providerKey: "ag",
+      showExpirySlot: false,
       title: "AG · Claude/GPT",
-      resetText: "",
+      expiryText: "",
+      expiryTone: "muted",
       bars: [],
       statusText: "暂无数据",
       statusTone: "muted",
@@ -2665,10 +2835,14 @@ function renderTelemetry(): void {
     const srcLabel = isOauthLive ? "隔离网关实时 OAuth 采集" : "CLI 被动采集";
     quotaCards.push({
       dotClass: "claude",
+      providerKey: "claude",
+      showExpirySlot: true,
       title: claudeCardTitle,
-      resetText: formatResetCompact(claudeResetSec),
-      bars: buildBars(rawRem5, rawRem7),
-      tip: [`${claudeCardTitle}（${srcLabel}）`, r5, r7].filter(Boolean).join("\n"),
+      expiryText: claudeExp.text,
+      expiryTone: claudeExp.tone,
+      expiryTip: claudeExp.tip,
+      bars: buildBars(rawRem5, activeCq5Reset, rawRem7, activeCq7Reset),
+      tip: [`${claudeCardTitle}（${srcLabel}）`, r5, r7, claudeExp.tip].filter(Boolean).join("\n"),
     });
   } else if (cq && (cq.status || claudeResetSec > 0)) {
     const stLow = (cq5Expired && cq7Expired) ? "allowed" : claudeStatusLow;
@@ -2677,25 +2851,35 @@ function renderTelemetry(): void {
     const statusLabel = isDanger ? "已限额" : isWarn ? "接近限额" : "正常";
     claudeChipText = statusLabel;
     claudeChipTone = isDanger ? "danger" : isWarn ? "warn" : "ok";
+    const rCompact = formatResetCompact(claudeResetSec);
     const rFull = claudeResetSec > 0 ? `5h 重置：${formatFullDateTime(claudeResetSec * 1000)}` : "";
     quotaCards.push({
       dotClass: "claude",
+      providerKey: "claude",
+      showExpirySlot: true,
       title: claudeCardTitle,
-      resetText: formatResetCompact(claudeResetSec),
+      expiryText: claudeExp.text,
+      expiryTone: claudeExp.tone,
+      expiryTip: claudeExp.tip,
       bars: [],
-      statusText: `${statusLabel}（未到阈值或等待 OAuth 刷新）`,
+      statusText: `${statusLabel}${rCompact ? ` · ${rCompact}重置` : "（未到阈值或等待 OAuth 刷新）"}`,
       statusTone: claudeChipTone,
-      tip: [`${claudeCardTitle}（CLI 被动采集）`, rFull].filter(Boolean).join("\n"),
+      tip: [`${claudeCardTitle}（CLI 被动采集）`, rFull, claudeExp.tip].filter(Boolean).join("\n"),
     });
   } else {
     const waitTxt = claudeEngine === "cli" ? "CLI 首轮后自动同步" : "桌面版不开放接口";
     quotaCards.push({
       dotClass: "claude",
+      providerKey: "claude",
+      showExpirySlot: true,
       title: claudeCardTitle,
-      resetText: "",
+      expiryText: claudeExp.text,
+      expiryTone: claudeExp.tone,
+      expiryTip: claudeExp.tip,
       bars: [],
       statusText: waitTxt,
       statusTone: "muted",
+      tip: claudeExp.tip || undefined,
     });
   }
 
@@ -2707,10 +2891,12 @@ function renderTelemetry(): void {
     const isPrim7d = q.windowMinutes >= 10000;
     const rem5 = isPrim7d ? (typeof q.secondaryRemainingPct === "number" ? q.secondaryRemainingPct : null) : q.remainingPct;
     const rem7 = isPrim7d ? q.remainingPct : (typeof q.secondaryRemainingPct === "number" ? q.secondaryRemainingPct : null);
+    const reset5 = isPrim7d ? (q.secondaryResetsAt || 0) : (q.resetsAt || 0);
+    const reset7 = isPrim7d ? (q.resetsAt || 0) : (q.secondaryResetsAt || 0);
     codexMin = pickMinPct(rem5, rem7) ?? q.remainingPct;
-    codexResetSec = Number(q.resetsAt || q.secondaryResetsAt || 0);
-    const resetText = q.resetsAt > 0 ? `主窗口重置：${formatFullDateTime(q.resetsAt * 1000)}` : "";
-    const secReset = q.secondaryResetsAt && q.secondaryResetsAt > 0 ? `7天重置：${formatFullDateTime(q.secondaryResetsAt * 1000)}` : "";
+    codexResetSec = Number(reset5 || reset7 || 0);
+    const r5Text = reset5 > 0 ? `5h 重置：${formatFullDateTime(reset5 * 1000)}` : "";
+    const r7Text = reset7 > 0 ? `7天 重置：${formatFullDateTime(reset7 * 1000)}` : "";
     const planText = q.planType ? `Codex (${q.planType})` : "Codex";
     const credText =
       typeof q.creditsBalance === "number" && Number.isFinite(q.creditsBalance)
@@ -2718,29 +2904,38 @@ function renderTelemetry(): void {
         : "";
     quotaCards.push({
       dotClass: "codex",
+      providerKey: "codex",
+      showExpirySlot: true,
       title: planText,
-      resetText: formatResetCompact(codexResetSec),
-      bars: buildBars(rem5, rem7),
-      tip: [planText, credText, resetText, secReset].filter(Boolean).join("\n"),
+      expiryText: codexExp.text,
+      expiryTone: codexExp.tone,
+      expiryTip: codexExp.tip,
+      bars: buildBars(rem5, reset5, rem7, reset7),
+      tip: [planText, credText, r5Text, r7Text, codexExp.tip].filter(Boolean).join("\n"),
     });
   } else {
     quotaCards.push({
       dotClass: "codex",
+      providerKey: "codex",
+      showExpirySlot: true,
       title: "Codex",
-      resetText: "",
+      expiryText: codexExp.text,
+      expiryTone: codexExp.tone,
+      expiryTip: codexExp.tip,
       bars: [],
       statusText: "暂无本地额度记录",
       statusTone: "muted",
+      tip: codexExp.tip || undefined,
     });
   }
 
   // Render unified dual-track quota cards into both Popover & Hover Preview Card
-  const renderQuotaCardsInto = (container: HTMLElement, cards: QuotaCardSpec[], withTooltips: boolean): void => {
+  const renderQuotaCardsInto = (container: HTMLElement, cards: QuotaCardSpec[], interactive: boolean): void => {
     container.innerHTML = "";
     for (const c of cards) {
       const card = document.createElement("div");
       card.className = "quota-card";
-      if (withTooltips && c.tip) card.title = c.tip;
+      if (interactive && c.tip) card.title = c.tip;
 
       const head = document.createElement("div");
       head.className = "quota-card-head";
@@ -2752,11 +2947,37 @@ function renderTelemetry(): void {
       name.appendChild(document.createTextNode(c.title));
       head.appendChild(name);
 
-      if (c.resetText) {
-        const rst = document.createElement("span");
-        rst.className = "quota-card-reset";
-        rst.textContent = c.resetText;
-        head.appendChild(rst);
+      if (c.showExpirySlot) {
+        if (c.expiryText) {
+          if (interactive) {
+            const btn = document.createElement("button");
+            btn.type = "button";
+            btn.className = `quota-card-expiry ${c.expiryTone}`;
+            btn.textContent = c.expiryText;
+            btn.title = `${c.expiryTip || c.expiryText}\n点击修改套餐到期日`;
+            btn.onclick = (ev) => {
+              ev.stopPropagation();
+              togglePlanExpiryEditor(true, c.providerKey);
+            };
+            head.appendChild(btn);
+          } else {
+            const sp = document.createElement("span");
+            sp.className = `quota-card-expiry ${c.expiryTone}`;
+            sp.textContent = c.expiryText;
+            head.appendChild(sp);
+          }
+        } else if (interactive) {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "quota-card-expiry is-unset";
+          btn.textContent = "设到期日";
+          btn.title = "点击设置套餐到期时间";
+          btn.onclick = (ev) => {
+            ev.stopPropagation();
+            togglePlanExpiryEditor(true, c.providerKey);
+          };
+          head.appendChild(btn);
+        }
       }
       card.appendChild(head);
 
@@ -2778,9 +2999,13 @@ function renderTelemetry(): void {
           const pctEl = document.createElement("span");
           pctEl.className = `quota-bar-pct ${b.tone}`;
           pctEl.textContent = `${Math.round(b.pct)}%`;
+          const rstEl = document.createElement("span");
+          rstEl.className = "quota-bar-reset";
+          rstEl.textContent = b.resetText;
           row.appendChild(lbl);
           row.appendChild(track);
           row.appendChild(pctEl);
+          row.appendChild(rstEl);
           barsWrap.appendChild(row);
         }
         card.appendChild(barsWrap);
@@ -3297,7 +3522,9 @@ function toggleQuotaPopover(force?: boolean): void {
   }
   els.quotaPopover.classList.toggle("hidden", !nextOpen);
   els.teleQuotaWrap.classList.toggle("active", nextOpen);
-  if (nextOpen) {
+  if (!nextOpen) {
+    togglePlanExpiryEditor(false);
+  } else {
     renderTelemetry();
     els.quotaPopover.scrollTop = 0;
     if (!telemetryData?.agQuota) {
@@ -8565,6 +8792,22 @@ els.teleQuotaWrap.onclick = (ev) => {
 };
 els.quotaPopover.onclick = (ev) => {
   ev.stopPropagation();
+};
+els.editPlanExpiryBtn.onclick = (ev) => {
+  ev.stopPropagation();
+  togglePlanExpiryEditor();
+};
+els.savePlanExpiryBtn.onclick = (ev) => {
+  ev.stopPropagation();
+  void saveUiPrefs({
+    planExpiry: {
+      ag: els.expAgInput.value.trim(),
+      claude: els.expClaudeInput.value.trim(),
+      codex: els.expCodexInput.value.trim(),
+    },
+  });
+  togglePlanExpiryEditor(false);
+  showTransientHint("✓ 已保存套餐到期时间", 1800);
 };
 els.refreshQuotaBtn.onclick = (ev) => {
   ev.stopPropagation();

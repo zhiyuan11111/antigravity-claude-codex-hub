@@ -9,6 +9,7 @@ so warm queries across gigabytes of rollouts stay under ~5ms.
 from __future__ import annotations
 
 from bisect import bisect_left, bisect_right
+import base64
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
@@ -2778,6 +2779,12 @@ class TokenTelemetryCollector:
         except Exception:
             ag_quota_info = None
 
+        if quota_info is not None:
+            codex_plan_exp = _read_codex_plan_expiry()
+            if codex_plan_exp is not None:
+                quota_info = dict(quota_info)
+                quota_info["planExpiresAt"] = codex_plan_exp
+
         return {
             "session": {
                 "totalTokens": s_total,
@@ -2810,3 +2817,42 @@ class TokenTelemetryCollector:
             "liveTurn": live_override or None,
             "agLiveTurn": ag_live_override or None,
         }
+
+
+_CODEX_PLAN_EXPIRY_CACHE: tuple[float, int | None] = (0.0, None)
+
+
+def _read_codex_plan_expiry() -> int | None:
+    """Read chatgpt_subscription_active_until from ~/.codex/auth.json id_token JWT (cached 60s)."""
+    global _CODEX_PLAN_EXPIRY_CACHE
+    now = time.time()
+    ts, cached = _CODEX_PLAN_EXPIRY_CACHE
+    if now - ts < 60.0:
+        return cached
+    result: int | None = None
+    try:
+        auth_path = Path.home() / ".codex" / "auth.json"
+        if auth_path.exists():
+            data = json.loads(auth_path.read_text(encoding="utf-8"))
+            tokens = data.get("tokens") if isinstance(data, dict) else None
+            id_tok = tokens.get("id_token") if isinstance(tokens, dict) else None
+            if isinstance(id_tok, str) and id_tok.count(".") >= 2:
+                seg = id_tok.split(".")[1]
+                seg += "=" * (-len(seg) % 4)
+                payload = json.loads(base64.urlsafe_b64decode(seg.encode("ascii")).decode("utf-8"))
+                auth_claim = payload.get("https://api.openai.com/auth") if isinstance(payload, dict) else None
+                raw_until = auth_claim.get("chatgpt_subscription_active_until") if isinstance(auth_claim, dict) else None
+                if isinstance(raw_until, (int, float)) and raw_until > 86400:
+                    result = int(raw_until)
+                elif isinstance(raw_until, str) and raw_until.strip():
+                    iso = raw_until.strip().replace("Z", "+00:00")
+                    dt = datetime.fromisoformat(iso)
+                    if dt.tzinfo is None:
+                        dt = dt.replace(tzinfo=timezone.utc)
+                    ep = int(dt.timestamp())
+                    if ep > 86400:
+                        result = ep
+    except Exception:
+        result = None
+    _CODEX_PLAN_EXPIRY_CACHE = (now, result)
+    return result

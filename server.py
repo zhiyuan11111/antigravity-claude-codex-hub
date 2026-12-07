@@ -2839,6 +2839,7 @@ TOOLS: list[dict[str, Any]] = [
                 "tabOpen": {"type": "boolean"},
                 "personaStyle": {"type": "string", "enum": ["anime", "minimal"]},
                 "personaWatermark": {"type": "boolean"},
+                "planExpiry": {"type": "object"},
                 "autoMentionAgOnCodexDone": {"type": "boolean"},
                 "maxRelayHops": {"type": "integer", "minimum": 0},
                 "agEngine": {"type": "string", "enum": ["ide_chat", "agy_cli"]},
@@ -4137,6 +4138,7 @@ def dispatch_tool(
             prefs = bridge.hub.set_ui_prefs(
                 persona_style=str(args["personaStyle"]) if "personaStyle" in args else None,
                 persona_watermark=bool(args["personaWatermark"]) if "personaWatermark" in args else None,
+                plan_expiry=args["planExpiry"] if isinstance(args.get("planExpiry"), dict) else None,
             )
             return {"ok": True, "uiPrefs": prefs}
 

@@ -131,7 +131,30 @@
               </svg>
               <span>三端剩余额度 (5h / 7天)</span>
             </span>
-            <button id="refreshQuotaBtn" class="ghost-link-btn" type="button" title="刷新 Antigravity 与本地额度">↻ 刷新</button>
+            <span class="quota-head-actions">
+              <button id="editPlanExpiryBtn" class="ghost-link-btn" type="button" title="设置各端套餐到期时间">到期日</button>
+              <button id="refreshQuotaBtn" class="ghost-link-btn" type="button" title="刷新 Antigravity 与本地额度">↻ 刷新</button>
+            </span>
+          </div>
+          <div id="quotaExpiryEditor" class="quota-expiry-editor hidden">
+            <div class="quota-expiry-editor-head">
+              <span>套餐到期时间（留空清除）</span>
+              <button id="savePlanExpiryBtn" class="icon-btn compact-btn primary" type="button">保存</button>
+            </div>
+            <div class="quota-expiry-grid">
+              <label class="quota-expiry-row">
+                <span class="quota-expiry-k"><span class="quota-dot ag"></span>Antigravity</span>
+                <input id="expAgInput" class="input-sm quota-date-input" type="date" />
+              </label>
+              <label class="quota-expiry-row">
+                <span class="quota-expiry-k"><span class="quota-dot claude"></span>Claude</span>
+                <input id="expClaudeInput" class="input-sm quota-date-input" type="date" />
+              </label>
+              <label class="quota-expiry-row">
+                <span class="quota-expiry-k"><span class="quota-dot codex"></span>Codex</span>
+                <input id="expCodexInput" class="input-sm quota-date-input" type="date" />
+              </label>
+            </div>
           </div>
           <div id="popQuotaCards" class="quota-card-list"></div>
         </div>
@@ -744,7 +767,7 @@
           </div>
         </div>
         <div class="settings-foot">
-          <span id="settingsVersionLabel" class="settings-ver">多端协同台 v2.9.17</span>
+          <span id="settingsVersionLabel" class="settings-ver">多端协同台 v2.9.18</span>
           <button id="forceReloadBtn" class="ghost-link-btn" type="button" title="强制重新拉取完整会话、消息与统计数据">↻ 强制重载数据</button>
         </div>
       </section>

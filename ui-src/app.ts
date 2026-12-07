@@ -434,6 +434,7 @@ const els = {
   scrollBottomBtn: document.getElementById("scrollBottomBtn") as HTMLButtonElement,
   // Telemetry popover (Image 3) & bottom bar (Image 2)
   telemetryPopover: document.getElementById("telemetryPopover") as HTMLElement,
+  quotaPopover: document.getElementById("quotaPopover") as HTMLElement,
   contextPopover: document.getElementById("contextPopover") as HTMLElement,
   ctxPopRing: document.getElementById("ctxPopRing") as HTMLElement,
   ctxProviderTabs: document.getElementById("ctxProviderTabs") as HTMLElement,
@@ -3247,6 +3248,7 @@ function toggleSpeedPopover(force?: boolean): void {
   const nextOpen = force !== undefined ? force : isHidden;
   if (nextOpen) {
     toggleTelemetryPopover(false);
+    toggleQuotaPopover(false);
     toggleContextPopover(false);
     selectedSpeedProvider = "";
   }
@@ -3262,6 +3264,7 @@ function toggleContextPopover(force?: boolean): void {
   const nextOpen = force !== undefined ? force : isHidden;
   if (nextOpen) {
     toggleTelemetryPopover(false);
+    toggleQuotaPopover(false);
     els.speedPopover.classList.add("hidden");
     els.teleSpeedWrap.classList.remove("active");
     selectedContextProvider = "";
@@ -3273,10 +3276,35 @@ function toggleContextPopover(force?: boolean): void {
   }
 }
 
+function toggleQuotaPopover(force?: boolean): void {
+  const isHidden = els.quotaPopover.classList.contains("hidden");
+  const nextOpen = force !== undefined ? force : isHidden;
+  if (nextOpen) {
+    hideQuotaHoverCard();
+    els.telemetryPopover.classList.add("hidden");
+    els.teleToggleBtn.classList.remove("active");
+    els.contextPopover.classList.add("hidden");
+    els.teleCtxWrap.classList.remove("active");
+    els.speedPopover.classList.add("hidden");
+    els.teleSpeedWrap.classList.remove("active");
+  }
+  els.quotaPopover.classList.toggle("hidden", !nextOpen);
+  els.teleQuotaWrap.classList.toggle("active", nextOpen);
+  if (nextOpen) {
+    renderTelemetry();
+    els.quotaPopover.scrollTop = 0;
+    if (!telemetryData?.agQuota) {
+      void refreshAllQuotas(true);
+    }
+  }
+}
+
 function toggleTelemetryPopover(force?: boolean): void {
   const isHidden = els.telemetryPopover.classList.contains("hidden");
   const nextOpen = force !== undefined ? force : isHidden;
   if (nextOpen) {
+    els.quotaPopover.classList.add("hidden");
+    els.teleQuotaWrap.classList.remove("active");
     els.contextPopover.classList.add("hidden");
     els.teleCtxWrap.classList.remove("active");
     els.speedPopover.classList.add("hidden");
@@ -3286,9 +3314,7 @@ function toggleTelemetryPopover(force?: boolean): void {
   els.teleToggleBtn.classList.toggle("active", nextOpen);
   if (nextOpen) {
     renderTelemetry();
-    if (!telemetryData?.agQuota) {
-      void refreshAllQuotas(true);
-    }
+    els.telemetryPopover.scrollTop = 0;
   }
 }
 
@@ -8528,7 +8554,10 @@ els.teleToggleBtn.onclick = (ev) => {
 els.teleQuotaWrap.onclick = (ev) => {
   ev.stopPropagation();
   toggleTabAddPopover(false);
-  toggleTelemetryPopover();
+  toggleQuotaPopover();
+};
+els.quotaPopover.onclick = (ev) => {
+  ev.stopPropagation();
 };
 els.refreshQuotaBtn.onclick = (ev) => {
   ev.stopPropagation();
@@ -8570,11 +8599,18 @@ document.addEventListener("click", (ev) => {
     toggleTabAddPopover(false);
   }
   if (
+    !els.quotaPopover.classList.contains("hidden") &&
+    target &&
+    !els.quotaPopover.contains(target) &&
+    !els.teleQuotaWrap.contains(target)
+  ) {
+    toggleQuotaPopover(false);
+  }
+  if (
     !els.telemetryPopover.classList.contains("hidden") &&
     target &&
     !els.telemetryPopover.contains(target) &&
-    !els.teleToggleBtn.contains(target) &&
-    !els.teleQuotaWrap.contains(target)
+    !els.teleToggleBtn.contains(target)
   ) {
     toggleTelemetryPopover(false);
   }
@@ -8598,12 +8634,14 @@ document.addEventListener("click", (ev) => {
 
 // Header & Settings open/close
 els.openSettingsBtn.onclick = () => {
+  toggleQuotaPopover(false);
   toggleTelemetryPopover(false);
   toggleContextPopover(false);
   toggleSpeedPopover(false);
   openSettings(els.openSettingsBtn);
 };
 els.routeSummaryBtn.onclick = () => {
+  toggleQuotaPopover(false);
   toggleTelemetryPopover(false);
   toggleContextPopover(false);
   toggleSpeedPopover(false);
@@ -8679,6 +8717,8 @@ window.addEventListener("keydown", (ev) => {
       closeSettings();
     } else if (!els.tabAddPopover.classList.contains("hidden")) {
       toggleTabAddPopover(false);
+    } else if (!els.quotaPopover.classList.contains("hidden")) {
+      toggleQuotaPopover(false);
     } else if (!els.telemetryPopover.classList.contains("hidden")) {
       toggleTelemetryPopover(false);
     } else if (!els.contextPopover.classList.contains("hidden")) {
@@ -9785,7 +9825,7 @@ function initQuotaHoverCard(): void {
   quotaHoverCardsList = list;
 
   const showCard = () => {
-    if (!quotaHoverCardEl || !els.telemetryPopover.classList.contains("hidden")) return;
+    if (!quotaHoverCardEl || !els.quotaPopover.classList.contains("hidden")) return;
     if (els.teleQuotaWrap.classList.contains("hidden")) return;
     if (!quotaHoverCardsList?.childElementCount) renderTelemetry();
     quotaHoverCardEl.classList.remove("hidden");
@@ -9804,7 +9844,7 @@ function initQuotaHoverCard(): void {
   };
 
   const scheduleShow = () => {
-    if (!els.telemetryPopover.classList.contains("hidden")) return;
+    if (!els.quotaPopover.classList.contains("hidden")) return;
     if (quotaHoverTimer !== null) window.clearTimeout(quotaHoverTimer);
     quotaHoverTimer = window.setTimeout(() => {
       quotaHoverTimer = null;

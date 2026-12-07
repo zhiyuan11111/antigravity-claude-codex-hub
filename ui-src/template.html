@@ -122,6 +122,20 @@
       </div>
 
       <footer class="composer-wrap">
+        <div id="quotaPopover" class="telemetry-popover quota-popover hidden" role="dialog" aria-label="三端剩余额度">
+          <div class="tele-pop-head quota-pop-head">
+            <span class="tele-pop-title">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <circle cx="12" cy="12" r="9"></circle>
+                <path d="M12 7v5l3 2"></path>
+              </svg>
+              <span>三端剩余额度 (5h / 7天)</span>
+            </span>
+            <button id="refreshQuotaBtn" class="ghost-link-btn" type="button" title="刷新 Antigravity 与本地额度">↻ 刷新</button>
+          </div>
+          <div id="popQuotaCards" class="quota-card-list"></div>
+        </div>
+
         <div id="telemetryPopover" class="telemetry-popover hidden" role="dialog" aria-label="Token 用量统计">
           <div class="tele-pop-head">
             <span class="tele-pop-title">
@@ -133,14 +147,6 @@
               <span>Token 用量</span>
             </span>
             <span id="popTotalExact" class="tele-pop-exact">0 tok</span>
-          </div>
-
-          <div id="popQuotaBlock" class="tele-pop-quotas">
-            <div class="tele-quotas-head">
-              <span class="tele-quotas-title">三端剩余额度 (5h / 7天)</span>
-              <button id="refreshQuotaBtn" class="ghost-link-btn" type="button" title="刷新 Antigravity 与本地额度">↻ 刷新</button>
-            </div>
-            <div id="popQuotaCards" class="quota-card-list"></div>
           </div>
 
           <div class="tele-pop-rows">
@@ -738,7 +744,7 @@
           </div>
         </div>
         <div class="settings-foot">
-          <span id="settingsVersionLabel" class="settings-ver">多端协同台 v2.9.15</span>
+          <span id="settingsVersionLabel" class="settings-ver">多端协同台 v2.9.16</span>
           <button id="forceReloadBtn" class="ghost-link-btn" type="button" title="强制重新拉取完整会话、消息与统计数据">↻ 强制重载数据</button>
         </div>
       </section>

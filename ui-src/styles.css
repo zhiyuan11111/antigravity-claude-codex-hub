@@ -2529,6 +2529,25 @@ html[data-theme="light"] .quota-hover-card {
   gap: 12px;
 }
 
+.telemetry-popover.quota-popover {
+  left: auto;
+  right: 10px;
+  transform: none;
+  width: min(344px, calc(100vw - 20px));
+  max-height: min(480px, calc(100vh - 120px));
+  padding: 12px 13px;
+  gap: 9px;
+}
+
+.quota-pop-head {
+  padding-bottom: 8px;
+}
+
+.tele-quota.active {
+  background: var(--surface-2);
+  border-color: var(--border-strong);
+}
+
 :root[data-theme="light"] .telemetry-popover,
 body[data-theme="light"] .telemetry-popover {
   border-color: var(--border-strong);

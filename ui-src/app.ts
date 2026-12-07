@@ -5281,7 +5281,13 @@ function shouldInsertDivider(prevTs: number | undefined, currTs: number | undefi
 }
 
 function normalizeUserMsgForMatch(text: string): string {
-  return (text || "")
+  let clean = text || "";
+  if (clean.startsWith("[多端协同台上下文 · 频道")) {
+    const marker = "\n[用户指令]\n";
+    const idx = clean.indexOf(marker);
+    if (idx !== -1) clean = clean.slice(idx + marker.length);
+  }
+  return clean
     .replace(/^@(?:claude|codex|antigravity|ag)(?![a-zA-Z_])[:：\s]*/i, "")
     .replace(/!\[[^\]]*\]\([^)]+\)/g, "")
     .replace(/\[附带本地图片[^\]]*\][\s\S]*$/m, "")

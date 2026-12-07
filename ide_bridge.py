@@ -145,17 +145,31 @@ def _read_turn_start_before_window(path: Path, end: int, first_step: int) -> int
     return 0
 
 
+_HUB_CTX_HEADER = "[多端协同台上下文 · 频道"
+_HUB_CTX_USER_MARKER = "\n[用户指令]\n"
+
+
+def _strip_hub_context_wrapper(text: str) -> str:
+    if not text:
+        return ""
+    if text.startswith(_HUB_CTX_HEADER):
+        idx = text.find(_HUB_CTX_USER_MARKER)
+        if idx != -1:
+            return text[idx + len(_HUB_CTX_USER_MARKER) :].strip()
+    return text
+
+
 def _extract_clean_user_text(raw_content: str) -> str:
     if not raw_content:
         return ""
     m = _USER_REQ_RE.search(raw_content)
     if m:
-        return m.group(1).strip()
+        return _strip_hub_context_wrapper(m.group(1).strip())
     # Strip trailing <ADDITIONAL_METADATA> block if present without <USER_REQUEST>
     idx = raw_content.find("<ADDITIONAL_METADATA>")
     if idx != -1:
         raw_content = raw_content[:idx]
-    return raw_content.strip()
+    return _strip_hub_context_wrapper(raw_content.strip())
 
 
 def _call_conversation_service(method: str, body: dict[str, Any], timeout: float = 3.5) -> dict[str, Any] | None:
@@ -676,7 +690,7 @@ class IdeConversationBridge:
         wake_id: str = "",
     ) -> dict[str, Any]:
         """Ground-truth detection: find which IDE conversation actually received a recent `app.sendMessage` text."""
-        needle = " ".join((text_snippet or "").split())
+        needle = " ".join(_strip_hub_context_wrapper(text_snippet or "").split())
         marker = ide_wake_marker(wake_id) if wake_id else ""
         if (not needle and not marker) or (wake_id and not target_ide_cid) or not self._brain_root.is_dir():
             return {"matched": False, "conversationId": "", "title": ""}

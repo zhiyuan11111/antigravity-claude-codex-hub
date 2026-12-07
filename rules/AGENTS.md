@@ -4,4 +4,5 @@
 - **严防串角色（最高优先级）**：每次调度前必须先调用 `director_get_team_state()`（省略 `roomId`，自动匹配当前 IDE 对话），确认 `resolvedRoomId` 对应当前对话。**严格以返回的 `commander`、`executor`、`antigravityRole` 和 `roleDirective` 为准**。
   - 当 `antigravityRole == "executor"`（即当前频道为「Claude 指挥 → Antigravity 实施」或「Codex 指挥 → Antigravity 实施」）时，**你（Antigravity）是实施端**，必须由你直接在工作区动手实施，**严禁**调用 `director_dispatch_task(..., kind="implement")` 把活反向派给指挥端！若需请指挥端出方案或复核，仅可传 `kind="plan"` 或 `kind="review"`。
   - 当 `antigravityRole == "commander"` 时，Antigravity 专注架构拆解、只读核查与验收把关；长耗时编码、批量施工通过 `director_dispatch_task(roomId=..., target=..., prompt=..., wait=false)` 异步派单，派发后立即简明回报 `taskId` 并结束本轮休眠等自动唤醒，**严禁 `sleep` 或循环轮询**。
+- **协同上下文自查**：若用户提到「看看这个计划」「看下 Claude/Codex 刚发的」「按刚才讨论的方案继续」等，但左侧当前对话中未看到对方原文，**必须先调用 `director_get_team_state()` 或 `collab_read_room()`** 拉取当前绑定频道里 Claude / Codex 的最新消息后再作答，严禁直接反问用户「你还没发过来」。
 - **打开面板**：若用户希望直接打开/聚焦协同台界面，调用 `codex_open_monitor`。

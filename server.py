@@ -2536,6 +2536,77 @@ def _format_images_markdown(paths: list[str]) -> str:
     return "\n".join(f"![{Path(p).name}]({Path(p).as_posix()})" for p in paths)
 
 
+def _build_ag_room_context_prefix(
+    bridge: "CodexAppBridge",
+    room: dict[str, Any],
+    user_prompt: str,
+) -> str:
+    """Attach unread Claude/Codex messages from this Hub room so Antigravity IDE/CLI sees plans immediately."""
+    room_id = str(room.get("id") or DEFAULT_ROOM_ID)
+    room_name = str(room.get("name") or room_id).strip()
+    try:
+        raw_msgs = bridge.hub.read_messages(room_id, after_seq=0, limit=150)
+    except Exception:
+        return ""
+
+    dialogue = [
+        m for m in raw_msgs
+        if str(m.get("kind") or "") in ("user", "assistant", "plan")
+        and str(m.get("text") or "").strip()
+    ]
+    if not dialogue:
+        return ""
+
+    last_ag_ts = 0
+    for m in dialogue:
+        if str(m.get("sender") or "") == "antigravity" and str(m.get("kind") or "") in ("assistant", "plan"):
+            last_ag_ts = max(last_ag_ts, int(m.get("tsMs") or 0))
+    if str(room.get("agEngine") or "ide_chat") != "agy_cli":
+        ide_cid = str(room.get("agIdeConversationId") or "").strip()
+        if ide_cid:
+            try:
+                ide_msgs, _ = bridge.ide.read_messages(ide_cid, limit=8)
+                for im in ide_msgs:
+                    if str(im.get("kind") or "") == "assistant":
+                        last_ag_ts = max(last_ag_ts, int(im.get("tsMs") or 0))
+            except Exception:
+                pass
+
+    unread_peer = [
+        m for m in dialogue
+        if str(m.get("sender") or "") in ("claude", "codex")
+        and str(m.get("kind") or "") in ("assistant", "plan")
+        and int(m.get("tsMs") or 0) > last_ag_ts
+    ]
+    if not unread_peer:
+        return ""
+
+    # Include up to the latest 4 unread Claude/Codex turns (giving the most recent turn generous space so plans/paths aren't cut off)
+    recent_peer = unread_peer[-4:]
+    budget = 5500
+    used = 0
+    snippets: list[str] = []
+    for idx, m in enumerate(reversed(recent_peer)):
+        who = str(m.get("senderName") or m.get("sender") or "AI").strip()
+        txt = str(m.get("text") or "").strip()
+        cap = 3600 if idx == 0 else 900
+        if len(txt) > cap:
+            txt = txt[:cap].rstrip() + "\n...（已截断，完整内容可调用 collab_read_room 查看）"
+        entry = f"- [{who}]:\n{txt}"
+        if used + len(entry) > budget and snippets:
+            break
+        snippets.append(entry)
+        used += len(entry)
+    snippets.reverse()
+
+    header = (
+        f"[多端协同台上下文 · 频道「{room_name}」(`{room_id}`)]\n"
+        f"以下是你上一轮之后本频道中 Claude / Codex 的最新发言"
+        f"（如需更早或完整记录，请调用 `collab_read_room(roomId=\"{room_id}\")` 或 `director_get_team_state(roomId=\"{room_id}\")`）：\n\n"
+    )
+    return header + "\n\n".join(snippets) + "\n\n[用户指令]\n"
+
+
 RESOURCES: list[dict[str, Any]] = [
     {
         "uri": MONITOR_APP_URI,
@@ -3874,6 +3945,8 @@ def dispatch_tool(
             if valid_images:
                 img_lines = "\n".join(f"- {p}" for p in valid_images)
                 ag_prompt = f"{prompt}\n\n[附带本地图片，请使用 read_file 查看]：\n{img_lines}"
+            hub_ctx_prefix = _build_ag_room_context_prefix(bridge, room, prompt)
+            ag_full_prompt = f"{hub_ctx_prefix}{ag_prompt}" if hub_ctx_prefix else ag_prompt
             if str(room.get("agEngine") or "ide_chat") != "agy_cli":
                 return {
                     "ok": True,
@@ -3881,7 +3954,7 @@ def dispatch_tool(
                     "engine": "ide_chat",
                     "deliverViaIdeHost": True,
                     "ideConversationId": str(room.get("agIdeConversationId") or ""),
-                    "idePrompt": ag_prompt,
+                    "idePrompt": ag_full_prompt,
                     "room": room,
                 }
             task = bridge.hub.create_task(
@@ -3889,7 +3962,7 @@ def dispatch_tool(
                 target="antigravity",
                 kind=kind,
                 sender=sender,
-                prompt=ag_prompt,
+                prompt=ag_full_prompt,
                 context_files=context_files,
                 relay_round=relay_round,
             )
@@ -3907,7 +3980,7 @@ def dispatch_tool(
             cl_health = bridge.get_claude_health(room_id)
             ag_res = bridge.agy.send_prompt(
                 room_id=room_id,
-                prompt=ag_prompt,
+                prompt=ag_full_prompt,
                 task_id=task["id"],
                 claude_online=bool(cl_health.get("online")),
             )
@@ -4086,6 +4159,11 @@ def dispatch_tool(
             }
             for r in all_rooms
         ]
+        raw_recent = bridge.hub.read_messages(room_id, after_seq=0, limit=max(msg_limit * 5, 120))
+        clean_recent = [
+            m for m in raw_recent
+            if str(m.get("kind") or "") in ("user", "assistant", "plan", "relay_notice", "approval_gate", "error")
+        ][-msg_limit:]
         return {
             "ok": True,
             **resolution,
@@ -4098,7 +4176,7 @@ def dispatch_tool(
                 "codex": bridge.get_codex_health(),
             },
             "recentTasks": bridge.hub.list_recent_tasks(room_id, limit=12),
-            "recentMessages": bridge.hub.read_messages(room_id, after_seq=0, limit=msg_limit),
+            "recentMessages": clean_recent,
         }
 
     if name == "director_dispatch_task":

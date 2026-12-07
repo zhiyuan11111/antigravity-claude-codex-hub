@@ -61,7 +61,7 @@ def estimate_text_tokens(text: str) -> int:
 _FENCE_RE = re.compile(r"```[\s\S]*?```", re.MULTILINE)
 _INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
 _MENTION_RE = re.compile(
-    r"(?<![A-Za-z0-9_.-])@(antigravity|ag|总指挥|claude|codex)(?![A-Za-z0-9_.-])",
+    r"(?<![A-Za-z0-9_.-])@(antigravity|ag|总指挥|claude|codex)(?![A-Za-z_])",
     re.IGNORECASE,
 )
 

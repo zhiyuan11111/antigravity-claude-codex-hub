@@ -1669,6 +1669,13 @@ function getActiveRoomName(): string {
   return (cur?.name || collabRoomId || "默认协同频道").trim();
 }
 
+const AG_MENTION_PREFIX_RE = /^@(?:ag|antigravity)(?![a-zA-Z_])/i;
+const CLAUDE_MENTION_PREFIX_RE = /^@claude(?![a-zA-Z_])/i;
+const CODEX_MENTION_PREFIX_RE = /^@codex(?![a-zA-Z_])/i;
+const AG_MENTION_STRIP_RE = /^@(?:ag|antigravity)(?![a-zA-Z_])[:：\s]*/i;
+const CLAUDE_MENTION_STRIP_RE = /^@claude(?![a-zA-Z_])[:：\s]*/i;
+const CODEX_MENTION_STRIP_RE = /^@codex(?![a-zA-Z_])[:：\s]*/i;
+
 function updateRouteChip(): void {
   els.routeSummaryBtn.classList.remove("override-ag", "override-claude", "override-codex");
   const raw = els.promptInput.value.trimStart().toLowerCase();
@@ -1688,13 +1695,13 @@ function updateRouteChip(): void {
           ? "三端自由"
           : "Codex";
     const modeShort = agOrchestrateMode === "confirm_before_dispatch" ? "确认派发" : "全自动";
-    if (/^@(?:ag|antigravity)\b/.test(raw)) {
+    if (AG_MENTION_PREFIX_RE.test(raw)) {
       els.routeSummaryBtn.textContent = `${roomPrefix}本次 → @${agModeTag}`;
       els.routeSummaryBtn.classList.add("override-ag");
-    } else if (raw.startsWith("@claude")) {
+    } else if (CLAUDE_MENTION_PREFIX_RE.test(raw)) {
       els.routeSummaryBtn.textContent = `${roomPrefix}本次 → @${claudeShortTag} · ${claudeLbl}`;
       els.routeSummaryBtn.classList.add("override-claude");
-    } else if (raw.startsWith("@codex")) {
+    } else if (CODEX_MENTION_PREFIX_RE.test(raw)) {
       els.routeSummaryBtn.textContent = `${roomPrefix}本次 → @Codex · ${effectiveCodexModelLabel()}`;
       els.routeSummaryBtn.classList.add("override-codex");
     } else if (collabTarget === "antigravity") {
@@ -1727,10 +1734,10 @@ function updateRouteChip(): void {
     const effTag = effRaw ? ` (${effRaw})` : "";
     const permTag = claudePermMode === "full_access" ? "全权限" : "只读";
     const modeShort = agOrchestrateMode === "confirm_before_dispatch" ? "确认派发" : "全自动";
-    if (/^@(?:ag|antigravity)\b/.test(raw)) {
+    if (AG_MENTION_PREFIX_RE.test(raw)) {
       els.routeSummaryBtn.textContent = `${roomPrefix}本次 → @${agModeTag}`;
       els.routeSummaryBtn.classList.add("override-ag");
-    } else if (/^@claude\b/.test(raw)) {
+    } else if (CLAUDE_MENTION_PREFIX_RE.test(raw)) {
       els.routeSummaryBtn.textContent = `${roomPrefix}本次 → @${claudeTag} · ${claudeLbl}${effTag}`;
       els.routeSummaryBtn.classList.add("override-claude");
     } else if (effTarget === "antigravity") {
@@ -1766,10 +1773,10 @@ function updateRouteChip(): void {
         : threadPermissions.sandbox === "read-only"
           ? "只读"
           : "工作区可写";
-    if (/^@(?:ag|antigravity)\b/.test(raw)) {
+    if (AG_MENTION_PREFIX_RE.test(raw)) {
       els.routeSummaryBtn.textContent = `${roomPrefix}本次 → @${agModeTag}`;
       els.routeSummaryBtn.classList.add("override-ag");
-    } else if (/^@codex\b/.test(raw)) {
+    } else if (CODEX_MENTION_PREFIX_RE.test(raw)) {
       els.routeSummaryBtn.textContent = `${roomPrefix}本次 → @Codex · ${effectiveCodexModelLabel()}${effTag}`;
       els.routeSummaryBtn.classList.add("override-codex");
     } else if (effTarget === "antigravity") {
@@ -2106,8 +2113,8 @@ function updateProgressStrip(): void {
     (mode === "bridge" && (canInterruptAg || Boolean(activeTurnId)));
   els.interruptBtn.classList.toggle("hidden", !canInterrupt);
   const rawInput = els.promptInput.value.trimStart();
-  const isAgOverride = /^@(?:ag|antigravity)\b/i.test(rawInput);
-  const isCodexOverride = /^@codex\b/i.test(rawInput);
+  const isAgOverride = AG_MENTION_PREFIX_RE.test(rawInput);
+  const isCodexOverride = CODEX_MENTION_PREFIX_RE.test(rawInput);
   const sendingToCodexInBridge =
     mode === "bridge" && (isCodexOverride || (getEffectiveTarget() === "codex" && !isAgOverride));
   els.sendBtnLabel.textContent = sendingToCodexInBridge && activeTurnId ? "插话" : "发送";
@@ -7993,9 +8000,9 @@ async function handleSend(): Promise<void> {
   const rawText = els.promptInput.value.trim();
   if (!rawText) return;
 
-  const isAgMention = /^@(?:ag|antigravity)\b/i.test(rawText);
-  const isClaudeMention = /^@claude\b/i.test(rawText);
-  const isCodexMention = /^@codex\b/i.test(rawText);
+  const isAgMention = AG_MENTION_PREFIX_RE.test(rawText);
+  const isClaudeMention = CLAUDE_MENTION_PREFIX_RE.test(rawText);
+  const isCodexMention = CODEX_MENTION_PREFIX_RE.test(rawText);
   const sendContext = viewGeneration;
   const effTarget = getEffectiveTarget();
   const routeViaCollabHub =
@@ -8010,13 +8017,13 @@ async function handleSend(): Promise<void> {
       let prompt = rawText;
       if (isAgMention) {
         target = "antigravity";
-        prompt = rawText.replace(/^@(?:ag|antigravity)\b[:：\s]*/i, "").trim() || rawText;
+        prompt = rawText.replace(AG_MENTION_STRIP_RE, "").trim() || rawText;
       } else if (isClaudeMention) {
         target = "claude";
-        prompt = rawText.replace(/^@claude\b[:：\s]*/i, "").trim() || rawText;
+        prompt = rawText.replace(CLAUDE_MENTION_STRIP_RE, "").trim() || rawText;
       } else if (isCodexMention) {
         target = "codex";
-        prompt = rawText.replace(/^@codex\b[:：\s]*/i, "").trim() || rawText;
+        prompt = rawText.replace(CODEX_MENTION_STRIP_RE, "").trim() || rawText;
       }
       const assignArgs: Record<string, unknown> = {
         target,
@@ -8090,7 +8097,7 @@ async function handleSend(): Promise<void> {
   }
 
   const codexText = isCodexMention
-    ? rawText.replace(/^@codex\b[:：\s]*/i, "").trim() || rawText
+    ? rawText.replace(CODEX_MENTION_STRIP_RE, "").trim() || rawText
     : rawText;
 
   if (!selectedThreadId) {

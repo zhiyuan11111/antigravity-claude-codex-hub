@@ -183,7 +183,12 @@ def _extract_user_inputs_text(content: Any) -> str:
         if ctype == "text" and isinstance(c.get("text"), str):
             parts.append(c["text"])
         elif ctype in ("image", "localImage"):
-            parts.append(f"[image: {c.get('path') or c.get('url') or c.get('fileId') or ''}]")
+            raw_ref = str(c.get("path") or c.get("url") or c.get("fileId") or "").strip()
+            if ctype == "localImage" and raw_ref:
+                p_obj = Path(raw_ref)
+                parts.append(f"![{p_obj.name or 'image'}]({p_obj.as_posix()})")
+            else:
+                parts.append(f"[image: {raw_ref}]")
         elif ctype in ("skill", "mention"):
             parts.append(f"[{ctype}: {c.get('name') or c.get('path') or ''}]")
     return "\n".join(p for p in parts if p)
@@ -2442,6 +2447,91 @@ def read_local_image_data_url(raw_path: str, max_width: int = 1600) -> dict[str,
     }
 
 
+_UPLOAD_MIME_TO_EXT: dict[str, str] = {
+    "image/png": ".png",
+    "image/jpeg": ".jpg",
+    "image/jpg": ".jpg",
+    "image/webp": ".webp",
+    "image/gif": ".gif",
+    "image/bmp": ".bmp",
+}
+
+
+def save_uploaded_image(
+    data_url: str,
+    *,
+    base_dir: Path,
+    file_name: str = "",
+    room_id: str = "",
+) -> dict[str, Any]:
+    """Decode a base64 image data URL from the chat composer and persist it locally for all 3 AIs."""
+    raw_str = (data_url or "").strip()
+    if not raw_str.startswith("data:"):
+        raise ValueError("仅支持 data:image/... 格式的图片数据")
+    comma_idx = raw_str.find(",")
+    if comma_idx < 0:
+        raise ValueError("图片数据格式无效")
+    header = raw_str[5:comma_idx].lower()
+    b64_payload = raw_str[comma_idx + 1:].strip()
+    if ";base64" not in header:
+        raise ValueError("图片数据必须为 base64 编码")
+    mime = header.split(";", 1)[0].strip()
+    ext = _UPLOAD_MIME_TO_EXT.get(mime)
+    if not ext:
+        raise ValueError(f"不支持的图片类型: {mime or '(unknown)'}")
+    try:
+        raw_bytes = base64.b64decode(b64_payload, validate=True)
+    except Exception as exc:
+        raise ValueError(f"图片 base64 解码失败: {exc}") from exc
+    if not raw_bytes:
+        raise ValueError("图片内容为空")
+    if len(raw_bytes) > 15 * 1024 * 1024:
+        raise ValueError(f"图片过大 ({len(raw_bytes) // (1024 * 1024)} MB)，单张上限 15 MB")
+
+    safe_stem = re.sub(r"[^A-Za-z0-9_-]+", "_", Path(file_name or "image").stem).strip("_")[:36] or "image"
+    day_dir = base_dir / "uploads" / time.strftime("%Y%m%d")
+    day_dir.mkdir(parents=True, exist_ok=True)
+    room_tag = re.sub(r"[^A-Za-z0-9_-]+", "", room_id or "")[:16]
+    prefix = f"{room_tag}_" if room_tag else ""
+    dest = day_dir / f"{prefix}{int(time.time() * 1000)}_{uuid.uuid4().hex[:6]}_{safe_stem}{ext}"
+    dest.write_bytes(raw_bytes)
+    return {
+        "ok": True,
+        "path": str(dest),
+        "posixPath": dest.as_posix(),
+        "name": dest.name,
+        "sizeBytes": len(raw_bytes),
+    }
+
+
+def _collect_valid_local_images(raw_images: Any, max_count: int = 8) -> list[str]:
+    if not isinstance(raw_images, list):
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw_images:
+        if not isinstance(item, str) or not item.strip():
+            continue
+        try:
+            p = _normalize_local_path(item.strip())
+        except Exception:
+            continue
+        if not p.is_file() or p.suffix.lower() not in IMAGE_EXTS:
+            continue
+        key = str(p)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(key)
+        if len(out) >= max_count:
+            break
+    return out
+
+
+def _format_images_markdown(paths: list[str]) -> str:
+    return "\n".join(f"![{Path(p).name}]({Path(p).as_posix()})" for p in paths)
+
+
 RESOURCES: list[dict[str, Any]] = [
     {
         "uri": MONITOR_APP_URI,
@@ -2600,6 +2690,11 @@ TOOLS: list[dict[str, Any]] = [
             "properties": {
                 "threadId": {"type": "string"},
                 "text": {"type": "string", "description": "Prompt text to send into the Codex conversation."},
+                "images": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional local image file paths to attach as native localImage inputs.",
+                },
                 "kind": {"type": "string", "enum": ["implement", "plan", "review", "custom"]},
                 "roomId": {"type": "string", "description": "Optional room bound to this thread."},
                 "cwd": {"type": "string"},
@@ -2631,6 +2726,11 @@ TOOLS: list[dict[str, Any]] = [
                 "threadId": {"type": "string"},
                 "expectedTurnId": {"type": "string"},
                 "text": {"type": "string"},
+                "images": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional local image file paths to attach as native localImage inputs.",
+                },
                 "sender": {"type": "string", "enum": ["antigravity", "panel"], "default": "antigravity"},
             },
             "required": ["threadId", "expectedTurnId", "text"],
@@ -2718,6 +2818,11 @@ TOOLS: list[dict[str, Any]] = [
                     "type": "array",
                     "items": {"type": "string"},
                     "description": "Optional file paths to preload as read-only context for Claude.",
+                },
+                "images": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional local image file paths attached from the chat composer.",
                 },
                 "kind": {"type": "string", "enum": ["orchestrate", "plan", "review", "implement", "custom"], "default": "plan"},
                 "pipelineMode": {"type": "string", "enum": ["free", "plan_then_exec", "auto_relay", "plan_then_ag", "auto_relay_ag"]},
@@ -2819,6 +2924,7 @@ TOOLS: list[dict[str, Any]] = [
                         "new_ide_conversation",
                         "set_tab_open",
                         "set_ui_prefs",
+                        "save_image",
                         "open_thread_as_room",
                         "rename_room",
                         "clear_room_messages",
@@ -2840,6 +2946,8 @@ TOOLS: list[dict[str, Any]] = [
                 "personaStyle": {"type": "string", "enum": ["anime", "minimal"]},
                 "personaWatermark": {"type": "boolean"},
                 "planExpiry": {"type": "object"},
+                "imageDataUrl": {"type": "string"},
+                "fileName": {"type": "string"},
                 "autoMentionAgOnCodexDone": {"type": "boolean"},
                 "maxRelayHops": {"type": "integer", "minimum": 0},
                 "agEngine": {"type": "string", "enum": ["ide_chat", "agy_cli"]},
@@ -3596,9 +3704,12 @@ def dispatch_tool(
         bound_room = _room_for_codex_thread(bridge.hub, thread_id, str(args.get("roomId") or "").strip())
         room = bound_room or bridge.hub.get_or_create_room(DEFAULT_ROOM_ID)
         owner = str(bound_room["id"]) if bound_room else ""
-        prompt = str(args["text"]).strip()
-        if not prompt:
+        prompt = str(args.get("text") or "").strip()
+        valid_images = _collect_valid_local_images(args.get("images"))
+        if not prompt and not valid_images:
             raise ValueError("prompt cannot be empty")
+        if not prompt and valid_images:
+            prompt = "请查看附带的图片。"
         kind = str(args.get("kind") or (default_task_kind(room, "codex") if owner else "implement")).strip().lower()
         if owner:
             blocked = _role_block(room, "codex", kind)
@@ -3612,10 +3723,13 @@ def dispatch_tool(
             task_id = bridge.hub.create_task(
                 owner, "codex", kind, sender, prompt, relay_round=relay_round,
             )["id"]
+        input_items: list[dict[str, Any]] = [{"type": "text", "text": args.get("text") or prompt, "text_elements": []}]
+        for img_path in valid_images:
+            input_items.append({"type": "localImage", "path": img_path})
         params: dict[str, Any] = {
             "threadId": thread_id,
             "clientUserMessageId": f"{sender}:{uuid.uuid4().hex[:12]}",
-            "input": [{"type": "text", "text": args["text"], "text_elements": []}],
+            "input": input_items,
         }
         if args.get("cwd"):
             params["cwd"] = args["cwd"]
@@ -3652,11 +3766,16 @@ def dispatch_tool(
         thread_id = args["threadId"]
         sender = str(args.get("sender") or "antigravity")
         bridge.note_thread_activity(thread_id)
+        valid_images = _collect_valid_local_images(args.get("images"))
+        steer_text = str(args.get("text") or "").strip() or ("请查看附带的图片。" if valid_images else "")
+        steer_inputs: list[dict[str, Any]] = [{"type": "text", "text": steer_text, "text_elements": []}]
+        for img_path in valid_images:
+            steer_inputs.append({"type": "localImage", "path": img_path})
         params = {
             "threadId": thread_id,
             "expectedTurnId": args["expectedTurnId"],
             "clientUserMessageId": f"{sender}:{uuid.uuid4().hex[:12]}",
-            "input": [{"type": "text", "text": args["text"], "text_elements": []}],
+            "input": steer_inputs,
         }
         return bridge.request("turn/steer", params)
 
@@ -3718,9 +3837,12 @@ def dispatch_tool(
     if name == "collab_assign_task":
         room_id = str(args.get("roomId") or DEFAULT_ROOM_ID)
         target = str(args["target"]).strip().lower()
-        prompt = str(args["prompt"]).strip()
-        if not prompt:
+        prompt = str(args.get("prompt") or "").strip()
+        valid_images = _collect_valid_local_images(args.get("images"))
+        if not prompt and not valid_images:
             raise ValueError("prompt cannot be empty")
+        if not prompt and valid_images:
+            prompt = "请查看附带的图片。"
         cwd = args.get("cwd")
         sender = str(args.get("sender") or "antigravity")
         sender_name = "我" if sender == "panel" else "Antigravity"
@@ -3732,6 +3854,10 @@ def dispatch_tool(
         if blocked:
             return blocked
         context_files = [str(p) for p in args["contextFiles"]] if isinstance(args.get("contextFiles"), list) else []
+        for img_p in valid_images:
+            if img_p not in context_files:
+                context_files.append(img_p)
+        img_md_block = _format_images_markdown(valid_images) if valid_images else ""
         if sender != "panel" and target != "antigravity" and room["agOrchestrateMode"] == "confirm_before_dispatch":
             return _create_dispatch_gate(bridge, room, target, kind, prompt, context_files)
         relay_round = bridge.hub.begin_relay_round(room_id) if sender == "panel" else int(room["relayRound"])
@@ -3739,6 +3865,10 @@ def dispatch_tool(
             room = bridge.hub.update_room(room_id, cwd=cwd)
 
         if target == "antigravity":
+            ag_prompt = prompt
+            if valid_images:
+                img_lines = "\n".join(f"- {p}" for p in valid_images)
+                ag_prompt = f"{prompt}\n\n[附带本地图片，请使用 read_file 查看]：\n{img_lines}"
             if str(room.get("agEngine") or "ide_chat") != "agy_cli":
                 return {
                     "ok": True,
@@ -3746,7 +3876,7 @@ def dispatch_tool(
                     "engine": "ide_chat",
                     "deliverViaIdeHost": True,
                     "ideConversationId": str(room.get("agIdeConversationId") or ""),
-                    "idePrompt": prompt,
+                    "idePrompt": ag_prompt,
                     "room": room,
                 }
             task = bridge.hub.create_task(
@@ -3754,24 +3884,25 @@ def dispatch_tool(
                 target="antigravity",
                 kind=kind,
                 sender=sender,
-                prompt=prompt,
+                prompt=ag_prompt,
                 context_files=context_files,
                 relay_round=relay_round,
             )
+            ag_display = f"{prompt}\n{img_md_block}" if img_md_block else prompt
             bridge.hub.add_message(
                 room_id,
                 sender,
                 sender_name,
                 "user",
                 sender_name,
-                prompt,
+                ag_display,
                 meta=task["id"],
                 task_id=task["id"],
             )
             cl_health = bridge.get_claude_health(room_id)
             ag_res = bridge.agy.send_prompt(
                 room_id=room_id,
-                prompt=prompt,
+                prompt=ag_prompt,
                 task_id=task["id"],
                 claude_online=bool(cl_health.get("online")),
             )
@@ -3794,16 +3925,21 @@ def dispatch_tool(
             }
 
         prefix = "@Claude " if target == "claude" else "@Codex "
-        display_text = prompt if prompt.lower().startswith(("@claude", "@codex")) else f"{prefix}{prompt}"
+        display_base = prompt if prompt.lower().startswith(("@claude", "@codex")) else f"{prefix}{prompt}"
+        display_text = f"{display_base}\n{img_md_block}" if img_md_block else display_base
 
         if target == "claude":
             cl_engine = str(room.get("claudeEngine") or "desktop")
+            claude_prompt = prompt
+            if valid_images:
+                img_lines = "\n".join(f"- {p}" for p in valid_images)
+                claude_prompt = f"{prompt}\n\n[附带本地图片，请直接调用 Read 工具查看内容]：\n{img_lines}"
             task = bridge.hub.create_task(
                 room_id=room_id,
                 target="claude",
                 kind=kind,
                 sender=sender,
-                prompt=prompt,
+                prompt=claude_prompt,
                 context_files=context_files,
                 relay_round=relay_round,
             )
@@ -3820,7 +3956,7 @@ def dispatch_tool(
             if cl_engine == "cli":
                 cli_res = bridge.claude_cli.send_prompt(
                     room_id=room_id,
-                    prompt=prompt,
+                    prompt=claude_prompt,
                     task_id=task["id"],
                     kind=kind,
                 )
@@ -3876,10 +4012,13 @@ def dispatch_tool(
                 task_id=task["id"],
             )
             cursor = bridge.current_seq()
+            codex_inputs: list[dict[str, Any]] = [{"type": "text", "text": prompt, "text_elements": []}]
+            for img_p in valid_images:
+                codex_inputs.append({"type": "localImage", "path": img_p})
             turn_params: dict[str, Any] = {
                 "threadId": tid,
                 "clientUserMessageId": f"{sender}:hub_{task['id']}",
-                "input": [{"type": "text", "text": prompt, "text_elements": []}],
+                "input": codex_inputs,
             }
             eff_model = args.get("model") or room.get("codexModel")
             eff_effort = args.get("effort") or room.get("codexEffort")
@@ -4141,6 +4280,14 @@ def dispatch_tool(
                 plan_expiry=args["planExpiry"] if isinstance(args.get("planExpiry"), dict) else None,
             )
             return {"ok": True, "uiPrefs": prefs}
+
+        if action == "save_image":
+            return save_uploaded_image(
+                str(args.get("imageDataUrl") or ""),
+                base_dir=bridge.hub.db_path.parent,
+                file_name=str(args.get("fileName") or ""),
+                room_id=room_id,
+            )
 
         if action == "detect_ide_delivery":
             sent_text = str(args.get("sentText") or "").strip()

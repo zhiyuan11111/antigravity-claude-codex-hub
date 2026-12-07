@@ -176,6 +176,15 @@ interface FeedItem {
   running?: boolean;
   fromHub?: boolean;
   turnUsage?: TurnUsage;
+  optimistic?: boolean;
+  optimisticRaw?: string;
+  localImages?: Array<{
+    name: string;
+    dataUrl: string;
+    width?: number;
+    height?: number;
+    sizeBytes?: number;
+  }>;
 }
 
 interface ThreadSummary {
@@ -486,6 +495,10 @@ const els = {
   teleCtxVal: document.getElementById("teleCtxVal") as HTMLElement,
   teleQuotaWrap: document.getElementById("teleQuotaWrap") as HTMLButtonElement,
   teleQuotaChips: document.getElementById("teleQuotaChips") as HTMLElement,
+  composerCard: document.getElementById("composerCard") as HTMLElement,
+  composerAttachBar: document.getElementById("composerAttachBar") as HTMLElement,
+  imageFileInput: document.getElementById("imageFileInput") as HTMLInputElement,
+  attachImageBtn: document.getElementById("attachImageBtn") as HTMLButtonElement,
   promptInput: document.getElementById("promptInput") as HTMLTextAreaElement,
   routeSummaryBtn: document.getElementById("routeSummaryBtn") as HTMLButtonElement,
   footerInfo: document.getElementById("footerInfo") as HTMLElement,
@@ -814,6 +827,17 @@ let rolloutMeta: Record<string, unknown> = {};
 
 let expandedKeys = new Set<string>();
 let expandedImages = new Set<string>();
+let collapsedImages = new Set<string>();
+interface PendingImageAttachment {
+  id: string;
+  name: string;
+  dataUrl: string;
+  sizeBytes: number;
+  width?: number;
+  height?: number;
+}
+let pendingImages: PendingImageAttachment[] = [];
+const optimisticUsersByRoom = new Map<string, FeedItem[]>();
 interface CachedImageInfo {
   dataUrl: string;
   width?: number;
@@ -3908,7 +3932,11 @@ function splitTableRow(line: string): string[] {
   return line.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map((c) => c.trim());
 }
 
-function renderMarkdown(text: string, scopeKey = "md"): { root: HTMLElement; bindFooterToggle: (slot: HTMLElement) => void } {
+function renderMarkdown(
+  text: string,
+  scopeKey = "md",
+  autoExpandImages = false
+): { root: HTMLElement; bindFooterToggle: (slot: HTMLElement) => void } {
   const root = document.createElement("div");
   root.className = "md-body";
   const shelf = document.createElement("div");
@@ -4030,10 +4058,12 @@ function renderMarkdown(text: string, scopeKey = "md"): { root: HTMLElement; bin
   const toggleImage = (entry: MarkdownImageEntry, force?: boolean) => {
     const nextOpen = force !== undefined ? force : !expandedImages.has(entry.imgKey);
     if (nextOpen) {
+      collapsedImages.delete(entry.imgKey);
       expandedImages.add(entry.imgKey);
       mountImageCard(entry);
     } else {
       expandedImages.delete(entry.imgKey);
+      collapsedImages.add(entry.imgKey);
       const oldCard = cardByKey.get(entry.imgKey);
       if (oldCard) {
         oldCard.remove();
@@ -4228,10 +4258,12 @@ function renderMarkdown(text: string, scopeKey = "md"): { root: HTMLElement; bin
   }
 
   root.appendChild(shelf);
-  // Restore any images the user already expanded before re-render
+  // Restore any images the user already expanded before re-render (or auto-expand user bubble images)
   for (const entry of dedupImages()) {
-    if (expandedImages.has(entry.imgKey)) {
+    if (expandedImages.has(entry.imgKey) || (autoExpandImages && !collapsedImages.has(entry.imgKey))) {
+      expandedImages.add(entry.imgKey);
       mountImageCard(entry);
+      syncChipState(entry.imgKey, true);
     }
   }
 
@@ -5216,6 +5248,43 @@ function shouldInsertDivider(prevTs: number | undefined, currTs: number | undefi
   return a.y !== b.y || a.mo !== b.mo || a.da !== b.da;
 }
 
+function normalizeUserMsgForMatch(text: string): string {
+  return (text || "")
+    .replace(/^@(?:claude|codex|antigravity|ag)(?![a-zA-Z_])[:：\s]*/i, "")
+    .replace(/!\[[^\]]*\]\([^)]+\)/g, "")
+    .replace(/\[附带本地图片[^\]]*\][\s\S]*$/m, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function addOptimisticUserBubble(roomId: string, item: FeedItem): void {
+  const rid = roomId || "default";
+  const arr = optimisticUsersByRoom.get(rid) || [];
+  arr.push(item);
+  optimisticUsersByRoom.set(rid, arr);
+}
+
+function removeOptimisticUserBubble(roomId: string, key: string): void {
+  const rid = roomId || "default";
+  const arr = optimisticUsersByRoom.get(rid);
+  if (!arr) return;
+  const next = arr.filter((x) => x.key !== key);
+  if (next.length) optimisticUsersByRoom.set(rid, next);
+  else optimisticUsersByRoom.delete(rid);
+}
+
+function updateOptimisticUserBubble(
+  roomId: string,
+  key: string,
+  patch: Partial<FeedItem>
+): void {
+  const rid = roomId || "default";
+  const arr = optimisticUsersByRoom.get(rid);
+  if (!arr) return;
+  const found = arr.find((x) => x.key === key);
+  if (found) Object.assign(found, patch);
+}
+
 function buildMergedCollabItems(
   bridgeList: FeedItem[],
   bridgeIdx: Map<string, number>,
@@ -5223,7 +5292,8 @@ function buildMergedCollabItems(
   liveCodexList: FeedItem[],
   liveAgList: FeedItem[],
   ideList: FeedItem[] = [],
-  liveClaudeList: FeedItem[] = []
+  liveClaudeList: FeedItem[] = [],
+  roomId = ""
 ): FeedItem[] {
   const merged: Array<{ item: FeedItem; order: number; ts: number }> = [];
   const seenKeys = new Set<string>();
@@ -5272,6 +5342,33 @@ function buildMergedCollabItems(
     if (cli.taskId && completedClaudeTaskIds.has(cli.taskId)) continue;
     merged.push({ item: cli, order: ord++, ts: cli.tsMs });
   }
+  const optList = roomId ? optimisticUsersByRoom.get(roomId) : undefined;
+  if (optList && optList.length) {
+    const now = Date.now();
+    const realUsers = merged
+      .map((m) => m.item)
+      .filter((it) => it.kind === "user");
+    const keepOpts: FeedItem[] = [];
+    for (const opt of optList) {
+      if (now - opt.tsMs > 120_000) continue;
+      const optNorm = normalizeUserMsgForMatch(opt.optimisticRaw || opt.text);
+      const matched = realUsers.some((ru) => {
+        if (opt.taskId && ru.taskId && opt.taskId === ru.taskId) return true;
+        if (ru.tsMs < opt.tsMs - 20_000) return false;
+        const ruNorm = normalizeUserMsgForMatch(ru.text);
+        if (!optNorm) return Boolean(ru.text.includes("![") || ru.text.includes("附带的图片"));
+        return ruNorm === optNorm || (optNorm.length >= 12 && (ruNorm.includes(optNorm) || optNorm.includes(ruNorm)));
+      });
+      if (!matched) {
+        keepOpts.push(opt);
+        merged.push({ item: opt, order: ord++, ts: opt.tsMs });
+      }
+    }
+    if (keepOpts.length !== optList.length) {
+      if (keepOpts.length) optimisticUsersByRoom.set(roomId, keepOpts);
+      else optimisticUsersByRoom.delete(roomId);
+    }
+  }
   merged.sort((a, b) => (a.ts !== b.ts ? a.ts - b.ts : a.order - b.order));
   return merged.map((m) => m.item);
 }
@@ -5317,7 +5414,8 @@ function activeFeedItems(): FeedItem[] {
       collabLiveCodexItems,
       collabLiveAgItems,
       agEngine === "ide_chat" ? ideItems : [],
-      collabLiveClaudeItems
+      collabLiveClaudeItems,
+      collabRoomId
     );
   }
   if (mode === "claude") {
@@ -5329,7 +5427,8 @@ function activeFeedItems(): FeedItem[] {
       [],
       collabLiveAgItems,
       agEngine === "ide_chat" ? ideItems : [],
-      collabLiveClaudeItems
+      collabLiveClaudeItems,
+      collabRoomId
     );
   }
   if (mode === "bridge") {
@@ -5341,7 +5440,8 @@ function activeFeedItems(): FeedItem[] {
       collabLiveCodexItems,
       collabLiveAgItems,
       agEngine === "ide_chat" ? ideItems : [],
-      []
+      [],
+      collabRoomId
     );
   }
   return rolloutItems;
@@ -6300,7 +6400,7 @@ function renderFeedItemsToEl(
       } else {
         flushSteps();
         const bubble = document.createElement("div");
-        bubble.className = `wx-bubble ${item.kind === "error" ? "error" : item.sender}`;
+        bubble.className = `wx-bubble ${item.kind === "error" ? "error" : item.sender}${item.optimistic ? " is-optimistic" : ""}`;
         if (
           personaStyle === "anime" &&
           personaWatermark &&
@@ -6315,7 +6415,34 @@ function renderFeedItemsToEl(
           wmImg.setAttribute("aria-hidden", "true");
           bubble.appendChild(wmImg);
         }
-        const mdRes = renderMarkdown(item.text || "(等待输出...)", `${ctx.roomId}:${item.key}`);
+        const mdRes = renderMarkdown(item.text || "(等待输出...)", `${ctx.roomId}:${item.key}`, item.kind === "user");
+        if (item.localImages && item.localImages.length) {
+          const localShelf = document.createElement("div");
+          localShelf.className = "md-img-shelf";
+          for (const li of item.localImages) {
+            const card = document.createElement("div");
+            card.className = "md-img-card";
+            const body = document.createElement("div");
+            body.className = "md-img-body";
+            const img = document.createElement("img");
+            img.className = "md-img-preview";
+            img.src = li.dataUrl;
+            img.alt = li.name;
+            img.title = `${li.name}（点击放大查看）`;
+            img.onclick = () =>
+              openImageLightbox(li.name, "", {
+                dataUrl: li.dataUrl,
+                width: li.width,
+                height: li.height,
+                sizeBytes: li.sizeBytes,
+                name: li.name,
+              });
+            body.appendChild(img);
+            card.appendChild(body);
+            localShelf.appendChild(card);
+          }
+          mdRes.root.appendChild(localShelf);
+        }
         bubble.appendChild(mdRes.root);
         const foot = document.createElement("div");
         foot.className = "wx-bubble-foot";
@@ -6323,6 +6450,12 @@ function renderFeedItemsToEl(
         footLeft.className = "wx-bubble-foot-left";
         mdRes.bindFooterToggle(footLeft);
         foot.appendChild(footLeft);
+        if (item.optimistic) {
+          const optTag = document.createElement("span");
+          optTag.className = "wx-optimistic-tag";
+          optTag.textContent = "发送中…";
+          foot.appendChild(optTag);
+        }
         const itemTime = document.createElement("span");
         itemTime.className = "wx-item-time";
         itemTime.textContent = formatTimeClock(item.tsMs);
@@ -7162,7 +7295,8 @@ function getPaneFeedItems(roomId: string): FeedItem[] {
       c.liveCodexItems,
       c.liveAgItems,
       paneEngine === "ide_chat" ? c.ideItems : [],
-      []
+      [],
+      roomId
     );
   }
   if (paneMode === "claude") {
@@ -7174,7 +7308,8 @@ function getPaneFeedItems(roomId: string): FeedItem[] {
       [],
       c.liveAgItems,
       paneEngine === "ide_chat" ? c.ideItems : [],
-      c.liveClaudeItems
+      c.liveClaudeItems,
+      roomId
     );
   }
   return buildMergedCollabItems(
@@ -7184,7 +7319,8 @@ function getPaneFeedItems(roomId: string): FeedItem[] {
     c.liveCodexItems,
     c.liveAgItems,
     paneEngine === "ide_chat" ? c.ideItems : [],
-    c.liveClaudeItems
+    c.liveClaudeItems,
+    roomId
   );
 }
 
@@ -8223,43 +8359,292 @@ function autoResizeComposer(): void {
   updateProgressStrip();
 }
 
+const MAX_COMPOSER_IMAGES = 6;
+
+function readFileAsDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ""));
+    reader.onerror = () => reject(new Error("读取图片失败"));
+    reader.readAsDataURL(file);
+  });
+}
+
+function loadImageElement(src: string): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error("图片解码失败"));
+    img.src = src;
+  });
+}
+
+async function prepareComposerImage(file: File): Promise<PendingImageAttachment> {
+  let dataUrl = await readFileAsDataUrl(file);
+  let width: number | undefined;
+  let height: number | undefined;
+  let sizeBytes = file.size || 0;
+  try {
+    const img = await loadImageElement(dataUrl);
+    width = img.naturalWidth || img.width;
+    height = img.naturalHeight || img.height;
+    const isGif = file.type === "image/gif";
+    const maxDim = 2048;
+    const needsResize = !isGif && ((width && width > maxDim) || (height && height > maxDim));
+    const needsCompress = !isGif && sizeBytes > 2_000_000;
+    if (needsResize || needsCompress) {
+      const scale = needsResize && width && height ? Math.min(1, maxDim / Math.max(width, height)) : 1;
+      const cw = Math.max(1, Math.round((width || 1) * scale));
+      const ch = Math.max(1, Math.round((height || 1) * scale));
+      const canvas = document.createElement("canvas");
+      canvas.width = cw;
+      canvas.height = ch;
+      const ctx = canvas.getContext("2d");
+      if (ctx) {
+        ctx.drawImage(img, 0, 0, cw, ch);
+        const outMime = file.type === "image/png" ? "image/png" : "image/jpeg";
+        const compressed = outMime === "image/png" ? canvas.toDataURL("image/png") : canvas.toDataURL("image/jpeg", 0.9);
+        if (compressed.length < dataUrl.length || needsResize) {
+          dataUrl = compressed;
+          width = cw;
+          height = ch;
+          sizeBytes = Math.round((compressed.length * 3) / 4);
+        }
+      }
+    }
+  } catch {
+    // Keep original dataUrl if canvas inspection fails
+  }
+  const fallbackExt = (file.type.split("/")[1] || "png").replace(/[^a-z0-9]/gi, "") || "png";
+  const cleanName = (file.name || "").trim() || `paste_${Date.now().toString().slice(-5)}.${fallbackExt}`;
+  return {
+    id: `att_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+    name: cleanName,
+    dataUrl,
+    sizeBytes,
+    width,
+    height,
+  };
+}
+
+function renderComposerAttachments(): void {
+  els.composerAttachBar.innerHTML = "";
+  const has = pendingImages.length > 0;
+  els.composerAttachBar.classList.toggle("hidden", !has);
+  els.attachImageBtn.classList.toggle("has-files", has);
+  if (!has) return;
+  for (const att of pendingImages) {
+    const chip = document.createElement("div");
+    chip.className = "composer-attach-item";
+
+    const img = document.createElement("img");
+    img.className = "composer-attach-thumb";
+    img.src = att.dataUrl;
+    img.alt = att.name;
+    img.title = `${att.name}（点击预览）`;
+    img.onclick = () =>
+      openImageLightbox(att.name, "", {
+        dataUrl: att.dataUrl,
+        width: att.width,
+        height: att.height,
+        sizeBytes: att.sizeBytes,
+        name: att.name,
+      });
+
+    const meta = document.createElement("div");
+    meta.className = "composer-attach-meta";
+    const nameEl = document.createElement("span");
+    nameEl.className = "composer-attach-name";
+    nameEl.textContent = att.name;
+    nameEl.title = att.name;
+    const sizeEl = document.createElement("span");
+    sizeEl.className = "composer-attach-size";
+    const kb = Math.max(1, Math.round(att.sizeBytes / 1024));
+    sizeEl.textContent =
+      att.width && att.height
+        ? `${att.width}×${att.height} · ${kb >= 1024 ? `${(kb / 1024).toFixed(1)}M` : `${kb}K`}`
+        : kb >= 1024
+          ? `${(kb / 1024).toFixed(1)} MB`
+          : `${kb} KB`;
+    meta.appendChild(nameEl);
+    meta.appendChild(sizeEl);
+
+    const rmBtn = document.createElement("button");
+    rmBtn.type = "button";
+    rmBtn.className = "composer-attach-rm";
+    rmBtn.title = "移除图片";
+    rmBtn.textContent = "×";
+    rmBtn.onclick = (ev) => {
+      ev.stopPropagation();
+      pendingImages = pendingImages.filter((x) => x.id !== att.id);
+      renderComposerAttachments();
+    };
+
+    chip.appendChild(img);
+    chip.appendChild(meta);
+    chip.appendChild(rmBtn);
+    els.composerAttachBar.appendChild(chip);
+  }
+}
+
+async function addComposerImages(files: FileList | File[]): Promise<void> {
+  const list = Array.from(files).filter((f) => f && f.type.startsWith("image/"));
+  if (!list.length) return;
+  const remaining = MAX_COMPOSER_IMAGES - pendingImages.length;
+  if (remaining <= 0) {
+    showTransientHint(`单条消息最多附带 ${MAX_COMPOSER_IMAGES} 张图片`, 2600);
+    return;
+  }
+  const picked = list.slice(0, remaining);
+  if (list.length > remaining) {
+    showTransientHint(`已添加前 ${remaining} 张图片（单条上限 ${MAX_COMPOSER_IMAGES} 张）`, 2600);
+  }
+  for (const file of picked) {
+    try {
+      const prepared = await prepareComposerImage(file);
+      pendingImages.push(prepared);
+    } catch (err) {
+      showTransientHint(`图片读取失败: ${String(err)}`, 3200);
+    }
+  }
+  renderComposerAttachments();
+  els.promptInput.focus();
+}
+
+async function uploadPendingImages(
+  items: PendingImageAttachment[],
+  roomId: string
+): Promise<Array<{ path: string; posixPath: string; name: string; att: PendingImageAttachment }>> {
+  const results = await Promise.all(
+    items.map(async (att) => {
+      const res = await callTool("collab_set_pipeline", {
+        action: "save_image",
+        roomId,
+        imageDataUrl: att.dataUrl,
+        fileName: att.name,
+      });
+      const savedPath = String(res.path || "").trim();
+      if (!savedPath) {
+        throw new Error("后端未返回图片路径（请重载一次多端协同台插件后再试）");
+      }
+      const posixPath = String(res.posixPath || savedPath.replace(/\\/g, "/"));
+      const info: CachedImageInfo = {
+        dataUrl: att.dataUrl,
+        width: att.width,
+        height: att.height,
+        sizeBytes: att.sizeBytes,
+        name: String(res.name || att.name),
+      };
+      imagePreviewCache.set(`${cleanLinkTarget(savedPath)}::1600`, info);
+      imagePreviewCache.set(`${cleanLinkTarget(posixPath)}::1600`, info);
+      return { path: savedPath, posixPath, name: info.name || att.name, att };
+    })
+  );
+  return results;
+}
+
 async function handleSend(): Promise<void> {
   const rawText = els.promptInput.value.trim();
-  if (!rawText) return;
+  const attachments = [...pendingImages];
+  if (!rawText && !attachments.length) return;
 
   const isAgMention = AG_MENTION_PREFIX_RE.test(rawText);
   const isClaudeMention = CLAUDE_MENTION_PREFIX_RE.test(rawText);
   const isCodexMention = CODEX_MENTION_PREFIX_RE.test(rawText);
   const sendContext = viewGeneration;
+  const targetRoomId = collabRoomId;
   const effTarget = getEffectiveTarget();
   const routeViaCollabHub =
     mode === "collab" ||
     mode === "claude" ||
     (mode === "bridge" && (isAgMention || isClaudeMention || (effTarget === "antigravity" && !isCodexMention)));
 
+  const restoreDraftIfEmpty = () => {
+    if (!els.promptInput.value.trim() && rawText) {
+      els.promptInput.value = rawText;
+      autoResizeComposer();
+    }
+    if (!pendingImages.length && attachments.length) {
+      pendingImages = [...attachments];
+      renderComposerAttachments();
+    }
+  };
+
   if (routeViaCollabHub) {
+    let target: "antigravity" | "claude" | "codex" = effTarget;
+    let prompt = rawText;
+    if (isAgMention) {
+      target = "antigravity";
+      prompt = rawText.replace(AG_MENTION_STRIP_RE, "").trim() || rawText;
+    } else if (isClaudeMention) {
+      target = "claude";
+      prompt = rawText.replace(CLAUDE_MENTION_STRIP_RE, "").trim() || rawText;
+    } else if (isCodexMention) {
+      target = "codex";
+      prompt = rawText.replace(CODEX_MENTION_STRIP_RE, "").trim() || rawText;
+    }
+    if (!prompt && attachments.length) {
+      prompt = "请查看附带的图片。";
+    }
+    const prefix = target === "claude" ? "@Claude " : target === "codex" ? "@Codex " : "";
+    const optDisplayText =
+      target === "antigravity" || prompt.toLowerCase().startsWith(("@claude", "@codex"))
+        ? prompt
+        : `${prefix}${prompt}`;
+    const optKey = `opt:${Date.now()}:${Math.random().toString(36).slice(2, 6)}`;
+    const sentTsMs = Date.now();
+
+    // Instant 0ms optimistic render + clear composer right away
+    els.promptInput.value = "";
+    pendingImages = [];
+    renderComposerAttachments();
+    autoResizeComposer();
+    addOptimisticUserBubble(targetRoomId, {
+      key: optKey,
+      kind: "user",
+      sender: "panel",
+      senderName: "我",
+      title: "我",
+      meta: "",
+      text: optDisplayText,
+      tsMs: sentTsMs,
+      running: false,
+      optimistic: true,
+      optimisticRaw: prompt,
+      localImages: attachments.length
+        ? attachments.map((a) => ({
+            name: a.name,
+            dataUrl: a.dataUrl,
+            width: a.width,
+            height: a.height,
+            sizeBytes: a.sizeBytes,
+          }))
+        : undefined,
+    });
+    autoScroll = true;
+    renderFeed(true);
+
     els.sendBtn.disabled = true;
     try {
-      let target: "antigravity" | "claude" | "codex" = effTarget;
-      let prompt = rawText;
-      if (isAgMention) {
-        target = "antigravity";
-        prompt = rawText.replace(AG_MENTION_STRIP_RE, "").trim() || rawText;
-      } else if (isClaudeMention) {
-        target = "claude";
-        prompt = rawText.replace(CLAUDE_MENTION_STRIP_RE, "").trim() || rawText;
-      } else if (isCodexMention) {
-        target = "codex";
-        prompt = rawText.replace(CODEX_MENTION_STRIP_RE, "").trim() || rawText;
+      let uploadedPaths: string[] = [];
+      let uploadedMd = "";
+      if (attachments.length) {
+        const uploaded = await uploadPendingImages(attachments, targetRoomId);
+        if (sendContext !== viewGeneration) return;
+        uploadedPaths = uploaded.map((u) => u.path);
+        uploadedMd = uploaded.map((u) => `![${u.name}](${u.posixPath})`).join("\n");
       }
       const assignArgs: Record<string, unknown> = {
         target,
         prompt,
-        roomId: collabRoomId,
+        roomId: targetRoomId,
         wakeClaude: wakeMode !== "manual",
         sender: "panel",
         wait_ms: 0,
       };
+      if (uploadedPaths.length) {
+        assignArgs.images = uploadedPaths;
+      }
       if (target === "codex") {
         if (codexModel) assignArgs.model = codexModel;
         if (codexEffort) assignArgs.effort = codexEffort;
@@ -8267,11 +8652,21 @@ async function handleSend(): Promise<void> {
       const res = await callTool("collab_assign_task", assignArgs);
       if (sendContext !== viewGeneration) return;
       if (res.blocked === true || (res.ok === false && !res.claudeCli)) {
+        removeOptimisticUserBubble(targetRoomId, optKey);
+        restoreDraftIfEmpty();
+        renderFeed(true);
         showTransientHint(String(res.error || "任务未派发"), 4500);
         return;
       }
-      els.promptInput.value = "";
-      autoResizeComposer();
+      const taskObj = res.task && typeof res.task === "object" ? (res.task as Record<string, unknown>) : undefined;
+      const taskId = typeof taskObj?.id === "string" ? taskObj.id : "";
+      updateOptimisticUserBubble(targetRoomId, optKey, {
+        optimistic: false,
+        ...(taskId ? { taskId } : {}),
+        ...(uploadedMd ? { text: `${optDisplayText}\n${uploadedMd}`, localImages: undefined } : {}),
+      });
+      renderFeed(true);
+
       const wake = res.wakeup as Record<string, unknown> | undefined;
       if (target === "antigravity" && res.deliverViaIdeHost === true) {
         const idePrompt = String(res.idePrompt || prompt);
@@ -8279,6 +8674,9 @@ async function handleSend(): Promise<void> {
         const ownerCid = getVerifiedOwnerIdeConvId();
         if (hostCanSendMessage) {
           if (ownerCid && boundCid && ownerCid !== boundCid) {
+            removeOptimisticUserBubble(targetRoomId, optKey);
+            restoreDraftIfEmpty();
+            renderFeed(true);
             showTransientHint(
               `🔒 防串台拦截：本侧栏归属「${getIdeConvTitle(ownerCid)}」，无法直发到「${getIdeConvTitle(boundCid)}」；请切到对应左侧对话或改用「内置 agy CLI」`,
               5500
@@ -8297,6 +8695,9 @@ async function handleSend(): Promise<void> {
             }
           }
         } else {
+          removeOptimisticUserBubble(targetRoomId, optKey);
+          restoreDraftIfEmpty();
+          renderFeed(true);
           showTransientHint("当前宿主未开放直发消息能力，请在左侧 IDE 输入或切至「内置 agy CLI」", 4500);
         }
       } else if (target === "claude" && res.engine === "cli") {
@@ -8314,9 +8715,19 @@ async function handleSend(): Promise<void> {
         showTransientHint(target === "claude" ? "已派给 Claude" : "已派给 Codex", 2500);
       }
       autoScroll = true;
-      await pollCollabOnce(false);
+      void pollCollabOnce(false);
     } catch (err) {
-      if (sendContext === viewGeneration) showTransientHint(`发送失败: ${String(err)}`, 4500);
+      removeOptimisticUserBubble(targetRoomId, optKey);
+      if (sendContext === viewGeneration) {
+        restoreDraftIfEmpty();
+        renderFeed(true);
+        const msg = String(err);
+        if (attachments.length && /save_image|Invalid|Unknown|未返回图片路径/i.test(msg)) {
+          showTransientHint("图片上传需要重载一次多端协同台插件生效（请开关插件重启）", 5500);
+        } else {
+          showTransientHint(`发送失败: ${msg}`, 4500);
+        }
+      }
     } finally {
       els.sendBtn.disabled = false;
     }
@@ -8325,7 +8736,7 @@ async function handleSend(): Promise<void> {
 
   const codexText = isCodexMention
     ? rawText.replace(CODEX_MENTION_STRIP_RE, "").trim() || rawText
-    : rawText;
+    : rawText || (attachments.length ? "请查看附带的图片。" : "");
 
   if (!selectedThreadId) {
     showTransientHint("请先在「设置」中选择或新建一个会话", 3500);
@@ -8336,24 +8747,66 @@ async function handleSend(): Promise<void> {
     setViewMode("bridge");
     updateModeChrome();
   }
+
+  const optBridgeKey = `user:${Date.now()}`;
+  const optBridgeTs = Date.now();
+  els.promptInput.value = "";
+  pendingImages = [];
+  renderComposerAttachments();
+  autoResizeComposer();
+  pendingLocalUsers.push(codexText);
+  upsertItemInStore(
+    bridgeItems,
+    bridgeItemIndex,
+    {
+      key: optBridgeKey,
+      kind: "user",
+      sender: "panel",
+      senderName: "我",
+      title: "我",
+      meta: (activeTurnId || selectedThreadId).slice(0, 8),
+      tsMs: optBridgeTs,
+      running: false,
+      optimistic: true,
+      localImages: attachments.length
+        ? attachments.map((a) => ({
+            name: a.name,
+            dataUrl: a.dataUrl,
+            width: a.width,
+            height: a.height,
+            sizeBytes: a.sizeBytes,
+          }))
+        : undefined,
+    },
+    codexText,
+    true
+  );
+  autoScroll = true;
+  renderFeed(true);
+
   els.sendBtn.disabled = true;
   const codexContext = viewGeneration;
   try {
+    let uploadedPaths: string[] = [];
+    let uploadedMd = "";
+    if (attachments.length) {
+      const uploaded = await uploadPendingImages(attachments, targetRoomId);
+      if (codexContext !== viewGeneration) return;
+      uploadedPaths = uploaded.map((u) => u.path);
+      uploadedMd = uploaded.map((u) => `![${u.name}](${u.posixPath})`).join("\n");
+    }
     if (activeTurnId) {
-      pendingLocalUsers.push(codexText);
-      const expectedTurn = activeTurnId;
-      const response = await callTool("codex_steer_turn", {
+      const steerArgs: Record<string, unknown> = {
         threadId: selectedThreadId,
         expectedTurnId: activeTurnId,
         text: codexText,
         sender: "panel",
-      });
+      };
+      if (uploadedPaths.length) steerArgs.images = uploadedPaths;
+      const response = await callTool("codex_steer_turn", steerArgs);
       if (codexContext !== viewGeneration) return;
       if (response.ok === false) throw new Error(String(response.error || "Codex 当前轮次未接收插话"));
-      upsertBridgeItem(`user:${Date.now()}`, "user", "panel", "我", "我", expectedTurn.slice(0, 8), codexText, true, Date.now(), false);
     } else {
-      pendingLocalUsers.push(codexText);
-      upsertBridgeItem(`user:${Date.now()}`, "user", "panel", "我", "我", selectedThreadId.slice(0, 8), codexText, true, Date.now(), false);
       turnStartedAtMs = Date.now();
       const turnArgs: Record<string, unknown> = {
         threadId: selectedThreadId,
@@ -8361,7 +8814,8 @@ async function handleSend(): Promise<void> {
         sender: "panel",
         wait_ms: 0,
       };
-      if (selectedThreadId === collabCodexThreadId) turnArgs.roomId = collabRoomId;
+      if (uploadedPaths.length) turnArgs.images = uploadedPaths;
+      if (selectedThreadId === collabCodexThreadId) turnArgs.roomId = targetRoomId;
       if (codexModel && selectedThreadId === collabCodexThreadId) turnArgs.model = codexModel;
       if (codexEffort && selectedThreadId === collabCodexThreadId) turnArgs.effort = codexEffort;
       const res = await callTool("codex_send_turn", turnArgs);
@@ -8371,15 +8825,35 @@ async function handleSend(): Promise<void> {
       const turn = (turnObj.turn && typeof turnObj.turn === "object" ? turnObj.turn : {}) as Record<string, unknown>;
       if (typeof turn.id === "string") activeTurnId = turn.id;
     }
-    els.promptInput.value = "";
-    autoResizeComposer();
+    const bIdx = bridgeItemIndex.get(optBridgeKey);
+    if (bIdx !== undefined && bridgeItems[bIdx]) {
+      bridgeItems[bIdx].optimistic = false;
+      if (uploadedMd) {
+        bridgeItems[bIdx].text = `${codexText}\n${uploadedMd}`;
+        bridgeItems[bIdx].localImages = undefined;
+      }
+    }
     autoScroll = true;
     updateTopBadges();
     renderFeed(true);
-    await pollOnce();
+    void pollOnce();
   } catch (err) {
     if (codexContext !== viewGeneration) return;
-    upsertBridgeItem(`err:${Date.now()}`, "error", "codex", "Codex", "发送失败", "", String(err), true, Date.now(), false);
+    const bIdx = bridgeItemIndex.get(optBridgeKey);
+    if (bIdx !== undefined) {
+      bridgeItems.splice(bIdx, 1);
+      bridgeItemIndex.clear();
+      bridgeItems.forEach((it, idx) => bridgeItemIndex.set(it.key, idx));
+    }
+    const pIdx = pendingLocalUsers.indexOf(codexText);
+    if (pIdx !== -1) pendingLocalUsers.splice(pIdx, 1);
+    restoreDraftIfEmpty();
+    const msg = String(err);
+    if (attachments.length && /save_image|Invalid|Unknown|未返回图片路径/i.test(msg)) {
+      showTransientHint("图片上传需要重载一次多端协同台插件生效（请开关插件重启）", 5500);
+    } else {
+      upsertBridgeItem(`err:${Date.now()}`, "error", "codex", "Codex", "发送失败", "", msg, true, Date.now(), false);
+    }
     renderFeed(true);
   } finally {
     els.sendBtn.disabled = false;
@@ -9780,6 +10254,55 @@ els.toggleNewBtn.onclick = () => {
   els.newThreadDrawer.classList.toggle("open");
 };
 els.createThreadBtn.onclick = () => void handleCreateThread();
+
+els.attachImageBtn.onclick = () => {
+  els.imageFileInput.click();
+};
+els.imageFileInput.onchange = () => {
+  const files = els.imageFileInput.files;
+  if (files && files.length) {
+    void addComposerImages(files);
+  }
+  els.imageFileInput.value = "";
+};
+els.composerCard.addEventListener("paste", (ev) => {
+  const dt = ev.clipboardData;
+  if (!dt || !dt.items) return;
+  const imgFiles: File[] = [];
+  for (let i = 0; i < dt.items.length; i++) {
+    const it = dt.items[i];
+    if (it && it.kind === "file" && it.type.startsWith("image/")) {
+      const f = it.getAsFile();
+      if (f) imgFiles.push(f);
+    }
+  }
+  if (!imgFiles.length) return;
+  const hasPlainText = Boolean(dt.getData("text/plain"));
+  if (!hasPlainText) {
+    ev.preventDefault();
+  }
+  void addComposerImages(imgFiles);
+});
+els.composerCard.addEventListener("dragover", (ev) => {
+  if (ev.dataTransfer && Array.from(ev.dataTransfer.types || []).includes("Files")) {
+    ev.preventDefault();
+    els.composerCard.classList.add("drag-over");
+  }
+});
+els.composerCard.addEventListener("dragleave", (ev) => {
+  if (!els.composerCard.contains(ev.relatedTarget as Node | null)) {
+    els.composerCard.classList.remove("drag-over");
+  }
+});
+els.composerCard.addEventListener("drop", (ev) => {
+  els.composerCard.classList.remove("drag-over");
+  const files = ev.dataTransfer?.files;
+  if (!files || !files.length) return;
+  const imgs = Array.from(files).filter((f) => f.type.startsWith("image/"));
+  if (!imgs.length) return;
+  ev.preventDefault();
+  void addComposerImages(imgs);
+});
 
 els.sendBtn.onclick = () => void handleSend();
 els.promptInput.addEventListener("input", autoResizeComposer);

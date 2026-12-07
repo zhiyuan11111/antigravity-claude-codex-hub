@@ -293,13 +293,15 @@
           <div class="ctx-footnote">统计方式：输出 Token ÷ 模型响应时长；会话 TPS 按总时长加权。</div>
         </div>
 
-        <div class="composer-card">
+        <div id="composerCard" class="composer-card">
+          <div id="composerAttachBar" class="composer-attach-bar hidden" aria-label="待发送图片"></div>
           <textarea
             id="promptInput"
             class="composer-input"
             rows="1"
-            placeholder="输入消息（Ctrl+Enter 发送，支持 @ag / @claude / @codex 临时点名）..."
+            placeholder="输入消息（Ctrl+Enter 发送，支持粘贴/拖拽图片与 @ag / @claude / @codex 点名）..."
           ></textarea>
+          <input id="imageFileInput" class="hidden" type="file" accept="image/*" multiple />
           <div class="composer-toolbar">
             <div class="composer-hints">
               <button id="routeSummaryBtn" class="route-chip" type="button" title="点击打开设置调整默认对象、流程与模型" aria-haspopup="dialog">
@@ -337,6 +339,13 @@
             </div>
 
             <div class="composer-btns">
+              <button id="attachImageBtn" class="icon-btn square composer-attach-btn" type="button" title="添加图片（也支持直接 Ctrl+V 粘贴截图或拖拽图片到输入框）" aria-label="添加图片">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <rect x="3" y="3" width="18" height="18" rx="2" ry="2"></rect>
+                  <circle cx="8.5" cy="8.5" r="1.5"></circle>
+                  <polyline points="21 15 16 10 5 21"></polyline>
+                </svg>
+              </button>
               <button id="interruptBtn" class="icon-btn danger hidden" type="button">中断</button>
               <button id="sendBtn" class="icon-btn primary" type="button">
                 <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
@@ -767,7 +776,7 @@
           </div>
         </div>
         <div class="settings-foot">
-          <span id="settingsVersionLabel" class="settings-ver">多端协同台 v2.9.18</span>
+          <span id="settingsVersionLabel" class="settings-ver">多端协同台 v2.9.19</span>
           <button id="forceReloadBtn" class="ghost-link-btn" type="button" title="强制重新拉取完整会话、消息与统计数据">↻ 强制重载数据</button>
         </div>
       </section>

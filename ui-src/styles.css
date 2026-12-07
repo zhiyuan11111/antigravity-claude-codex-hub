@@ -1781,6 +1781,126 @@ body[data-theme="light"] .md-code-head {
   box-shadow: 0 0 0 2px rgba(79, 140, 255, 0.12);
 }
 
+.composer-card.drag-over {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px rgba(79, 140, 255, 0.28);
+  background: rgba(79, 140, 255, 0.06);
+}
+
+.composer-attach-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding-bottom: 7px;
+  margin-bottom: 5px;
+  border-bottom: 1px dashed var(--border-subtle);
+}
+
+.composer-attach-item {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 22px 3px 3px;
+  border-radius: 8px;
+  border: 1px solid var(--border-strong);
+  background: rgba(255, 255, 255, 0.04);
+  max-width: 170px;
+}
+
+html[data-theme="light"] .composer-attach-item {
+  background: rgba(15, 23, 42, 0.04);
+}
+
+.composer-attach-thumb {
+  width: 34px;
+  height: 34px;
+  border-radius: 5px;
+  object-fit: cover;
+  flex-shrink: 0;
+  cursor: zoom-in;
+  background: rgba(0, 0, 0, 0.22);
+}
+
+.composer-attach-meta {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: 1px;
+}
+
+.composer-attach-name {
+  font-size: 11px;
+  color: var(--text-1);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.composer-attach-size {
+  font-size: 10px;
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+}
+
+.composer-attach-rm {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  border: none;
+  background: rgba(0, 0, 0, 0.45);
+  color: #fff;
+  font-size: 11px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  padding: 0;
+  transition: background 0.14s;
+}
+
+.composer-attach-rm:hover {
+  background: var(--err);
+}
+
+.composer-attach-btn {
+  color: var(--text-2);
+}
+
+.composer-attach-btn.has-files {
+  color: var(--accent);
+  border-color: rgba(79, 140, 255, 0.45);
+}
+
+.wx-bubble.panel .md-img-preview,
+.wx-bubble.user .md-img-preview {
+  max-height: 180px;
+  max-width: 280px;
+  width: auto;
+  border-radius: 7px;
+}
+
+.wx-bubble.panel .md-img-card,
+.wx-bubble.user .md-img-card {
+  background: rgba(0, 0, 0, 0.22);
+  border-color: rgba(255, 255, 255, 0.16);
+}
+
+.wx-bubble.is-optimistic {
+  opacity: 0.86;
+}
+
+.wx-optimistic-tag {
+  font-size: 10px;
+  color: rgba(255, 255, 255, 0.72);
+  margin-right: 6px;
+}
+
 .composer-input {
   width: 100%;
   min-height: 32px;

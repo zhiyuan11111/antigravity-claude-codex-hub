@@ -456,16 +456,7 @@ const els = {
   speedLatestTps: document.getElementById("speedLatestTps") as HTMLElement,
   speedTextThink: document.getElementById("speedTextThink") as HTMLElement,
   refreshQuotaBtn: document.getElementById("refreshQuotaBtn") as HTMLButtonElement,
-  popAgGeminiRow: document.getElementById("popAgGeminiRow") as HTMLElement,
-  popAgGeminiVal: document.getElementById("popAgGeminiVal") as HTMLElement,
-  popAg3pRow: document.getElementById("popAg3pRow") as HTMLElement,
-  popAg3pVal: document.getElementById("popAg3pVal") as HTMLElement,
-  popQuotaRow: document.getElementById("popQuotaRow") as HTMLElement,
-  popQuotaLabel: document.getElementById("popQuotaLabel") as HTMLElement,
-  popQuotaVal: document.getElementById("popQuotaVal") as HTMLElement,
-  popClaudeQuotaRow: document.getElementById("popClaudeQuotaRow") as HTMLElement,
-  popClaudeQuotaLabel: document.getElementById("popClaudeQuotaLabel") as HTMLElement,
-  popClaudeQuotaVal: document.getElementById("popClaudeQuotaVal") as HTMLElement,
+  popQuotaCards: document.getElementById("popQuotaCards") as HTMLElement,
   popTotalExact: document.getElementById("popTotalExact") as HTMLElement,
   popCacheHit: document.getElementById("popCacheHit") as HTMLElement,
   popUncachedIn: document.getElementById("popUncachedIn") as HTMLElement,
@@ -2494,53 +2485,46 @@ function renderTelemetry(): void {
     renderContextPopover();
   }
 
-  // Popover: Complete 3-AI Quota Breakdown (AG Gemini + AG 3P + Claude Pro + Codex)
-  const formatDualWin = (
-    fiveRem: number | null | undefined,
-    sevenRem: number | null | undefined
-  ): { text: string; minVal: number | null } => {
-    const parts: string[] = [];
-    let minVal: number | null = null;
-    if (typeof fiveRem === "number" && Number.isFinite(fiveRem)) {
-      parts.push(`5h ${fiveRem.toFixed(0)}%`);
-      minVal = minVal === null ? fiveRem : Math.min(minVal, fiveRem);
-    }
-    if (typeof sevenRem === "number" && Number.isFinite(sevenRem)) {
-      parts.push(`7天 ${sevenRem.toFixed(0)}%`);
-      minVal = minVal === null ? sevenRem : Math.min(minVal, sevenRem);
-    }
-    return { text: parts.join(" · "), minVal };
-  };
-  const setQuotaRowVal = (
-    valEl: HTMLElement,
-    rowEl: HTMLElement,
-    text: string,
-    minVal: number | null,
-    tip: string
-  ) => {
-    valEl.textContent = text;
-    valEl.classList.toggle("low", minVal !== null && minVal < 20);
-    valEl.classList.toggle("muted", minVal === null);
-    rowEl.title = tip;
+  // Popover & Hover Card: Unified Dual-Track Visual Quota Cards (AG Gemini + AG Claude/GPT + Claude + Codex)
+  type QuotaTone = "ok" | "warn" | "danger" | "muted";
+  interface QuotaBarSpec {
+    label: string;
+    pct: number;
+    tone: QuotaTone;
+  }
+  interface QuotaCardSpec {
+    dotClass: "ag" | "claude" | "codex";
+    title: string;
+    resetText: string;
+    bars: QuotaBarSpec[];
+    statusText?: string;
+    statusTone?: QuotaTone;
+    tip?: string;
+  }
+
+  const quotaPctTone = (pct: number | null | undefined): QuotaTone => {
+    if (typeof pct !== "number" || !Number.isFinite(pct)) return "muted";
+    if (pct < 20) return "danger";
+    if (pct < 50) return "warn";
+    return "ok";
   };
 
-  const formatResetBrief = (epochSec?: number | null): string => {
+  const formatResetCompact = (epochSec?: number | null): string => {
     if (!epochSec || !Number.isFinite(epochSec) || epochSec <= 86400) return "";
     const tsMs = epochSec * 1000;
     const p = getClockParts(tsMs);
     if (!p) return "";
     const pad = (n: number) => String(n).padStart(2, "0");
     const diffSec = Math.round((tsMs - Date.now()) / 1000);
-    const hm = `${pad(p.h)}:${pad(p.mi)}`;
-    if (diffSec <= 0) return `${hm}已重置`;
-    if (diffSec < 18 * 3600) {
+    if (diffSec <= 0) return "已重置";
+    if (diffSec < 24 * 3600) {
       const h = Math.floor(diffSec / 3600);
       const m = Math.floor((diffSec % 3600) / 60);
-      const cd = h > 0 ? `${h}h${pad(m)}m` : `${Math.max(1, m)}m`;
-      return `${hm}重置 (${cd})`;
+      return h > 0 ? `${h}h${pad(m)}m 后` : `${Math.max(1, m)}m 后`;
     }
-    return `${pad(p.mo)}/${pad(p.da)} ${hm}重置`;
+    return `${pad(p.mo)}/${pad(p.da)} ${pad(p.h)}:${pad(p.mi)}`;
   };
+
   const formatResetChipTag = (epochSec?: number | null): string => {
     if (!epochSec || !Number.isFinite(epochSec) || epochSec <= 86400) return "";
     const tsMs = epochSec * 1000;
@@ -2548,13 +2532,40 @@ function renderTelemetry(): void {
     if (!p) return "";
     const pad = (n: number) => String(n).padStart(2, "0");
     const diffSec = Math.round((tsMs - Date.now()) / 1000);
-    const hm = `${pad(p.h)}:${pad(p.mi)}`;
     if (diffSec <= 0) return "";
-    if (diffSec < 18 * 3600) return `${hm}重置`;
-    return `${pad(p.mo)}/${pad(p.da)} ${hm}`;
+    if (diffSec < 24 * 3600) {
+      const h = Math.floor(diffSec / 3600);
+      const m = Math.floor((diffSec % 3600) / 60);
+      return h > 0 ? `${h}h${pad(m)}m后` : `${Math.max(1, m)}m后`;
+    }
+    return `${pad(p.mo)}/${pad(p.da)} ${pad(p.h)}:${pad(p.mi)}`;
   };
 
-  // 1) Antigravity Gemini & 3P buckets
+  const pickMinPct = (a: number | null | undefined, b: number | null | undefined): number | null => {
+    const hasA = typeof a === "number" && Number.isFinite(a);
+    const hasB = typeof b === "number" && Number.isFinite(b);
+    if (hasA && hasB) return Math.min(a as number, b as number);
+    if (hasA) return a as number;
+    if (hasB) return b as number;
+    return null;
+  };
+
+  const buildBars = (fiveRem: number | null | undefined, sevenRem: number | null | undefined): QuotaBarSpec[] => {
+    const out: QuotaBarSpec[] = [];
+    if (typeof fiveRem === "number" && Number.isFinite(fiveRem)) {
+      const clamped = Math.max(0, Math.min(100, fiveRem));
+      out.push({ label: "5h", pct: clamped, tone: quotaPctTone(clamped) });
+    }
+    if (typeof sevenRem === "number" && Number.isFinite(sevenRem)) {
+      const clamped = Math.max(0, Math.min(100, sevenRem));
+      out.push({ label: "7天", pct: clamped, tone: quotaPctTone(clamped) });
+    }
+    return out;
+  };
+
+  const quotaCards: QuotaCardSpec[] = [];
+
+  // 1) Antigravity Gemini & Claude/GPT buckets
   const agQ = telemetryData?.agQuota;
   const agGem = agQ?.gemini;
   const ag3p = agQ?.thirdParty;
@@ -2562,53 +2573,59 @@ function renderTelemetry(): void {
   let ag3pMin: number | null = null;
   let agGemResetSec = 0;
   let ag3pResetSec = 0;
+
   if (agGem && (typeof agGem.fiveHourRemainingPct === "number" || typeof agGem.weeklyRemainingPct === "number")) {
-    const fmt = formatDualWin(agGem.fiveHourRemainingPct, agGem.weeklyRemainingPct);
-    agGemMin = fmt.minVal;
+    agGemMin = pickMinPct(agGem.fiveHourRemainingPct, agGem.weeklyRemainingPct);
     agGemResetSec = Number(agGem.fiveHourResetsAt || agGem.weeklyResetsAt || 0);
-    const rBrief = formatResetBrief(agGemResetSec);
-    const r5 = agGem.fiveHourResetsAt ? ` · 5h重置: ${formatFullDateTime(agGem.fiveHourResetsAt * 1000)}` : "";
-    const r7 = agGem.weeklyResetsAt ? ` · 7天重置: ${formatFullDateTime(agGem.weeklyResetsAt * 1000)}` : "";
-    setQuotaRowVal(
-      els.popAgGeminiVal,
-      els.popAgGeminiRow,
-      rBrief ? `${fmt.text} · ${rBrief}` : fmt.text,
-      fmt.minVal,
-      `Antigravity Gemini 组 · ${fmt.text}${r5}${r7}`
-    );
+    const r5 = agGem.fiveHourResetsAt ? `5h 重置：${formatFullDateTime(agGem.fiveHourResetsAt * 1000)}` : "";
+    const r7 = agGem.weeklyResetsAt ? `7天 重置：${formatFullDateTime(agGem.weeklyResetsAt * 1000)}` : "";
+    quotaCards.push({
+      dotClass: "ag",
+      title: "AG · Gemini",
+      resetText: formatResetCompact(agGemResetSec),
+      bars: buildBars(agGem.fiveHourRemainingPct, agGem.weeklyRemainingPct),
+      tip: ["Antigravity Gemini 配额池", r5, r7].filter(Boolean).join("\n"),
+    });
   } else {
-    setQuotaRowVal(els.popAgGeminiVal, els.popAgGeminiRow, "点击 ↻ 刷新", null, "点击右上角 ↻ 刷新拉取 Antigravity 实时额度");
+    quotaCards.push({
+      dotClass: "ag",
+      title: "AG · Gemini",
+      resetText: "",
+      bars: [],
+      statusText: "点击右上角 ↻ 刷新拉取实时额度",
+      statusTone: "muted",
+    });
   }
+
   if (ag3p && (typeof ag3p.fiveHourRemainingPct === "number" || typeof ag3p.weeklyRemainingPct === "number")) {
-    const fmt = formatDualWin(ag3p.fiveHourRemainingPct, ag3p.weeklyRemainingPct);
-    ag3pMin = fmt.minVal;
+    ag3pMin = pickMinPct(ag3p.fiveHourRemainingPct, ag3p.weeklyRemainingPct);
     ag3pResetSec = Number(ag3p.fiveHourResetsAt || ag3p.weeklyResetsAt || 0);
-    const rBrief = formatResetBrief(ag3pResetSec);
-    const r5 = ag3p.fiveHourResetsAt ? ` · 5h重置: ${formatFullDateTime(ag3p.fiveHourResetsAt * 1000)}` : "";
-    const r7 = ag3p.weeklyResetsAt ? ` · 7天重置: ${formatFullDateTime(ag3p.weeklyResetsAt * 1000)}` : "";
-    setQuotaRowVal(
-      els.popAg3pVal,
-      els.popAg3pRow,
-      rBrief ? `${fmt.text} · ${rBrief}` : fmt.text,
-      fmt.minVal,
-      `Antigravity Claude/GPT 组 · ${fmt.text}${r5}${r7}`
-    );
+    const r5 = ag3p.fiveHourResetsAt ? `5h 重置：${formatFullDateTime(ag3p.fiveHourResetsAt * 1000)}` : "";
+    const r7 = ag3p.weeklyResetsAt ? `7天 重置：${formatFullDateTime(ag3p.weeklyResetsAt * 1000)}` : "";
+    quotaCards.push({
+      dotClass: "ag",
+      title: "AG · Claude/GPT",
+      resetText: formatResetCompact(ag3pResetSec),
+      bars: buildBars(ag3p.fiveHourRemainingPct, ag3p.weeklyRemainingPct),
+      tip: ["Antigravity Claude/GPT 配额池", r5, r7].filter(Boolean).join("\n"),
+    });
   } else {
-    setQuotaRowVal(els.popAg3pVal, els.popAg3pRow, "--", null, "Antigravity Claude/GPT 配额池");
+    quotaCards.push({
+      dotClass: "ag",
+      title: "AG · Claude/GPT",
+      resetText: "",
+      bars: [],
+      statusText: "暂无数据",
+      statusTone: "muted",
+    });
   }
 
   // 2) Claude Pro/Max (Fail-Closed OAuth live usage + CLI passive fallback)
   const cq = telemetryData?.claudeQuota;
-  if (cq?.planType && els.popClaudeQuotaLabel) {
-    els.popClaudeQuotaLabel.textContent = "";
-    const dot = document.createElement("span");
-    dot.className = "quota-dot claude";
-    els.popClaudeQuotaLabel.appendChild(dot);
-    els.popClaudeQuotaLabel.appendChild(document.createTextNode(`Claude (${cq.planType})`));
-  }
+  const claudeCardTitle = cq?.planType ? `Claude (${cq.planType})` : "Claude (Pro)";
   let claudeMin: number | null = null;
   let claudeChipText = "--";
-  let claudeChipTone: "ok" | "low" | "muted" = "muted";
+  let claudeChipTone: QuotaTone = "muted";
   const nowSec = Math.floor(Date.now() / 1000);
   const cq5Reset = Number(cq?.fiveHourResetsAt || cq?.resetsAt || 0);
   const cq7Reset = Number(cq?.sevenDayResetsAt || 0);
@@ -2620,7 +2637,6 @@ function renderTelemetry(): void {
     ? cq.fiveHourRemainingPct
     : (typeof cq?.remainingPct === "number" ? cq.remainingPct : null);
   let rawRem7 = typeof cq?.sevenDayRemainingPct === "number" ? cq.sevenDayRemainingPct : null;
-  // Guard against stale low percentages carried over after a 5h/7d window resets back to "allowed" (passive only).
   if (cq5Expired || (!isOauthLive && claudeStatusLow === "allowed" && rawRem5 !== null && rawRem5 <= 20)) {
     rawRem5 = null;
   }
@@ -2630,50 +2646,49 @@ function renderTelemetry(): void {
   const activeCq5Reset = cq5Expired ? 0 : cq5Reset;
   const activeCq7Reset = cq7Expired ? 0 : cq7Reset;
   const claudeResetSec = activeCq5Reset || activeCq7Reset;
+
   if (cq && (rawRem5 !== null || rawRem7 !== null)) {
-    const rem5 = rawRem5;
-    const rem7 = rawRem7;
-    const fmt = formatDualWin(rem5, rem7);
-    claudeMin = fmt.minVal;
-    const displayNum = claudeMin ?? rem5 ?? rem7 ?? 100;
+    claudeMin = pickMinPct(rawRem5, rawRem7);
+    const displayNum = claudeMin ?? rawRem5 ?? rawRem7 ?? 100;
     claudeChipText = `${displayNum.toFixed(0)}%`;
-    claudeChipTone = displayNum < 20 ? "low" : "ok";
-    const rBrief = formatResetBrief(claudeResetSec);
-    const r5 = activeCq5Reset ? ` · 5h重置: ${formatFullDateTime(activeCq5Reset * 1000)}` : "";
-    const r7 = activeCq7Reset ? ` · 7天重置: ${formatFullDateTime(activeCq7Reset * 1000)}` : "";
+    claudeChipTone = quotaPctTone(displayNum);
+    const r5 = activeCq5Reset ? `5h 重置：${formatFullDateTime(activeCq5Reset * 1000)}` : "";
+    const r7 = activeCq7Reset ? `7天 重置：${formatFullDateTime(activeCq7Reset * 1000)}` : "";
     const srcLabel = isOauthLive ? "隔离网关实时 OAuth 采集" : "CLI 被动采集";
-    setQuotaRowVal(
-      els.popClaudeQuotaVal,
-      els.popClaudeQuotaRow,
-      rBrief ? `${fmt.text} · ${rBrief}` : fmt.text,
-      fmt.minVal,
-      `Claude ${cq.planType || "Pro"} (${srcLabel}) · ${fmt.text}${r5}${r7}`
-    );
+    quotaCards.push({
+      dotClass: "claude",
+      title: claudeCardTitle,
+      resetText: formatResetCompact(claudeResetSec),
+      bars: buildBars(rawRem5, rawRem7),
+      tip: [`${claudeCardTitle}（${srcLabel}）`, r5, r7].filter(Boolean).join("\n"),
+    });
   } else if (cq && (cq.status || claudeResetSec > 0)) {
     const stLow = (cq5Expired && cq7Expired) ? "allowed" : claudeStatusLow;
-    const isWarn = stLow.includes("warn") || stLow.includes("reject") || stLow.includes("limit");
-    const statusLabel = stLow.includes("reject") ? "已限额" : stLow.includes("warn") ? "接近限额" : "正常";
+    const isDanger = stLow.includes("reject") || stLow.includes("limit");
+    const isWarn = stLow.includes("warn");
+    const statusLabel = isDanger ? "已限额" : isWarn ? "接近限额" : "正常";
     claudeChipText = statusLabel;
-    claudeChipTone = isWarn ? "low" : "ok";
-    const rBrief = formatResetBrief(claudeResetSec);
-    const rFull = claudeResetSec > 0 ? ` · 5h窗口重置: ${formatFullDateTime(claudeResetSec * 1000)}` : "";
-    const rowTxt = rBrief ? `${statusLabel} · ${rBrief}` : `${statusLabel} (Anthropic 未到阈值不返回%)`;
-    els.popClaudeQuotaVal.textContent = rowTxt;
-    els.popClaudeQuotaVal.classList.toggle("low", isWarn);
-    els.popClaudeQuotaVal.classList.toggle("muted", false);
-    els.popClaudeQuotaRow.title =
-      `Claude Pro (CLI 被动采集) · 状态: ${statusLabel}${rFull}\n说明：Anthropic CLI 在正常未接近限额时仅回传状态与重置时间，接近限额时会自动显示精确百分比。`;
+    claudeChipTone = isDanger ? "danger" : isWarn ? "warn" : "ok";
+    const rFull = claudeResetSec > 0 ? `5h 重置：${formatFullDateTime(claudeResetSec * 1000)}` : "";
+    quotaCards.push({
+      dotClass: "claude",
+      title: claudeCardTitle,
+      resetText: formatResetCompact(claudeResetSec),
+      bars: [],
+      statusText: `${statusLabel}（未到阈值或等待 OAuth 刷新）`,
+      statusTone: claudeChipTone,
+      tip: [`${claudeCardTitle}（CLI 被动采集）`, rFull].filter(Boolean).join("\n"),
+    });
   } else {
     const waitTxt = claudeEngine === "cli" ? "CLI 首轮后自动同步" : "桌面版不开放接口";
-    setQuotaRowVal(
-      els.popClaudeQuotaVal,
-      els.popClaudeQuotaRow,
-      waitTxt,
-      null,
-      claudeEngine === "cli"
-        ? "Claude Code CLI 每次执行时会由 Anthropic 回传 5h/7天 限额状态与重置时间（零额外轮询）。"
-        : "Claude Desktop 桌面端不向本地暴露订阅剩余额度接口；切为「Claude Code CLI (隔离)」后可被动采集。"
-    );
+    quotaCards.push({
+      dotClass: "claude",
+      title: claudeCardTitle,
+      resetText: "",
+      bars: [],
+      statusText: waitTxt,
+      statusTone: "muted",
+    });
   }
 
   // 3) Codex (primary + secondary)
@@ -2684,30 +2699,99 @@ function renderTelemetry(): void {
     const isPrim7d = q.windowMinutes >= 10000;
     const rem5 = isPrim7d ? (typeof q.secondaryRemainingPct === "number" ? q.secondaryRemainingPct : null) : q.remainingPct;
     const rem7 = isPrim7d ? q.remainingPct : (typeof q.secondaryRemainingPct === "number" ? q.secondaryRemainingPct : null);
-    const fmt = formatDualWin(rem5, rem7);
-    codexMin = fmt.minVal ?? q.remainingPct;
+    codexMin = pickMinPct(rem5, rem7) ?? q.remainingPct;
     codexResetSec = Number(q.resetsAt || q.secondaryResetsAt || 0);
-    const rBrief = formatResetBrief(codexResetSec);
-    const resetText = q.resetsAt > 0 ? ` · 主窗口重置: ${formatFullDateTime(q.resetsAt * 1000)}` : "";
-    const secReset = q.secondaryResetsAt && q.secondaryResetsAt > 0 ? ` · 7天重置: ${formatFullDateTime(q.secondaryResetsAt * 1000)}` : "";
+    const resetText = q.resetsAt > 0 ? `主窗口重置：${formatFullDateTime(q.resetsAt * 1000)}` : "";
+    const secReset = q.secondaryResetsAt && q.secondaryResetsAt > 0 ? `7天重置：${formatFullDateTime(q.secondaryResetsAt * 1000)}` : "";
     const planText = q.planType ? `Codex (${q.planType})` : "Codex";
     const credText =
       typeof q.creditsBalance === "number" && Number.isFinite(q.creditsBalance)
-        ? ` · Credits: ${q.creditsBalance.toLocaleString("en-US")}`
+        ? `Credits：${q.creditsBalance.toLocaleString("en-US")}`
         : "";
-    const baseTxt = fmt.text || `${q.remainingPct.toFixed(0)}%`;
-    setQuotaRowVal(
-      els.popQuotaVal,
-      els.popQuotaRow,
-      rBrief ? `${baseTxt} · ${rBrief}` : baseTxt,
-      codexMin,
-      `${planText} · ${baseTxt}${credText}${resetText}${secReset}`
-    );
+    quotaCards.push({
+      dotClass: "codex",
+      title: planText,
+      resetText: formatResetCompact(codexResetSec),
+      bars: buildBars(rem5, rem7),
+      tip: [planText, credText, resetText, secReset].filter(Boolean).join("\n"),
+    });
   } else {
-    setQuotaRowVal(els.popQuotaVal, els.popQuotaRow, "--", null, "暂无 Codex 本地额度记录");
+    quotaCards.push({
+      dotClass: "codex",
+      title: "Codex",
+      resetText: "",
+      bars: [],
+      statusText: "暂无本地额度记录",
+      statusTone: "muted",
+    });
   }
 
-  // Bottom bar role-aware prefixed quota chips (with reset clock in solo modes!)
+  // Render unified dual-track quota cards into both Popover & Hover Preview Card
+  const renderQuotaCardsInto = (container: HTMLElement, cards: QuotaCardSpec[], withTooltips: boolean): void => {
+    container.innerHTML = "";
+    for (const c of cards) {
+      const card = document.createElement("div");
+      card.className = "quota-card";
+      if (withTooltips && c.tip) card.title = c.tip;
+
+      const head = document.createElement("div");
+      head.className = "quota-card-head";
+      const name = document.createElement("span");
+      name.className = "quota-card-name";
+      const dot = document.createElement("span");
+      dot.className = `quota-dot ${c.dotClass}`;
+      name.appendChild(dot);
+      name.appendChild(document.createTextNode(c.title));
+      head.appendChild(name);
+
+      if (c.resetText) {
+        const rst = document.createElement("span");
+        rst.className = "quota-card-reset";
+        rst.textContent = c.resetText;
+        head.appendChild(rst);
+      }
+      card.appendChild(head);
+
+      if (c.bars.length) {
+        const barsWrap = document.createElement("div");
+        barsWrap.className = "quota-bars";
+        for (const b of c.bars) {
+          const row = document.createElement("div");
+          row.className = "quota-bar-row";
+          const lbl = document.createElement("span");
+          lbl.className = "quota-bar-label";
+          lbl.textContent = b.label;
+          const track = document.createElement("div");
+          track.className = "quota-bar-track";
+          const fill = document.createElement("div");
+          fill.className = `quota-bar-fill ${b.tone}`;
+          fill.style.width = `${Math.max(2, Math.round(b.pct))}%`;
+          track.appendChild(fill);
+          const pctEl = document.createElement("span");
+          pctEl.className = `quota-bar-pct ${b.tone}`;
+          pctEl.textContent = `${Math.round(b.pct)}%`;
+          row.appendChild(lbl);
+          row.appendChild(track);
+          row.appendChild(pctEl);
+          barsWrap.appendChild(row);
+        }
+        card.appendChild(barsWrap);
+      } else if (c.statusText) {
+        const st = document.createElement("div");
+        st.className = `quota-card-status ${c.statusTone || "muted"}`;
+        st.textContent = c.statusText;
+        card.appendChild(st);
+      }
+      container.appendChild(card);
+    }
+  };
+
+  renderQuotaCardsInto(els.popQuotaCards, quotaCards, true);
+  if (quotaHoverCardsList) {
+    renderQuotaCardsInto(quotaHoverCardsList, quotaCards, false);
+  }
+
+  // Bottom bar role-aware prefixed quota chips (synced 3-tier green/amber/red coding)
   const activeAgModelLow = ((agEngine === "ide_chat" ? agHealth.model : agModel) || "").toLowerCase();
   const agActiveMin = (activeAgModelLow.includes("claude") || activeAgModelLow.includes("gpt"))
     ? (ag3pMin ?? agGemMin)
@@ -2719,7 +2803,7 @@ function renderTelemetry(): void {
   const bottomChips: Array<{
     prefix: string;
     valueText: string;
-    tone: "ok" | "low" | "muted";
+    tone: QuotaTone;
     resetTag?: string;
     secondary?: boolean;
   }> = [];
@@ -2735,25 +2819,23 @@ function renderTelemetry(): void {
       bottomChips.push({
         prefix: "CX",
         valueText: `${codexMin.toFixed(0)}%`,
-        tone: codexMin < 20 ? "low" : "ok",
+        tone: quotaPctTone(codexMin),
         resetTag: mode === "bridge" ? formatResetChipTag(codexResetSec) : "",
       });
     }
   } else {
-    // Multi-AI collab mode: show all three ends (AG · CL · CX) live in the bottom bar;
-    // primary chip follows active target so ultra-narrow (<440px) panes always keep the active end visible.
     const primaryKey = collabTarget === "claude" ? "CL" : collabTarget === "codex" ? "CX" : "AG";
     const candidates: Array<{
       prefix: string;
       valueText: string;
-      tone: "ok" | "low" | "muted";
+      tone: QuotaTone;
       resetTag?: string;
     }> = [];
     if (agActiveMin !== null) {
       candidates.push({
         prefix: "AG",
         valueText: `${agActiveMin.toFixed(0)}%`,
-        tone: agActiveMin < 20 ? "low" : "ok",
+        tone: quotaPctTone(agActiveMin),
         resetTag: formatResetChipTag(agActiveResetSec),
       });
     }
@@ -2769,7 +2851,7 @@ function renderTelemetry(): void {
       candidates.push({
         prefix: "CX",
         valueText: `${codexMin.toFixed(0)}%`,
-        tone: codexMin < 20 ? "low" : "ok",
+        tone: quotaPctTone(codexMin),
         resetTag: formatResetChipTag(codexResetSec),
       });
     }
@@ -2798,7 +2880,7 @@ function renderTelemetry(): void {
         els.teleQuotaChips.appendChild(sep);
       }
       const sp = document.createElement("span");
-      sp.className = `tele-quota-chip${chip.secondary ? " secondary" : ""}${chip.tone === "muted" ? " muted" : chip.tone === "low" ? " low" : ""}`;
+      sp.className = `tele-quota-chip${chip.secondary ? " secondary" : ""} ${chip.tone}`;
       sp.textContent = `${chip.prefix} `;
       const st = document.createElement("strong");
       st.textContent = chip.valueText;
@@ -2811,14 +2893,12 @@ function renderTelemetry(): void {
       }
       els.teleQuotaChips.appendChild(sp);
     });
-    const tipParts: string[] = [];
-    if (agGemMin !== null) tipParts.push(`AG Gemini: ${els.popAgGeminiVal.textContent}`);
-    if (ag3pMin !== null) tipParts.push(`AG Claude/GPT: ${els.popAg3pVal.textContent}`);
-    tipParts.push(`Claude: ${els.popClaudeQuotaVal.textContent}`);
-    if (codexMin !== null) tipParts.push(`Codex: ${els.popQuotaVal.textContent}`);
-    els.teleQuotaWrap.title = `点击展开三端额度明细\n${tipParts.join("\n")}`;
+    // Ensure plain text tooltip never overrides the rich visual #quotaHoverCard
+    els.teleQuotaWrap.removeAttribute("title");
+    delete els.teleQuotaWrap.dataset.tip;
   } else {
     els.teleQuotaWrap.classList.add("hidden");
+    hideQuotaHoverCard();
   }
 
   els.popTotalExact.textContent = `${formatExactInt(s.totalTokens)} tok`;
@@ -9661,8 +9741,92 @@ function initGlobalTooltips(): void {
   window.addEventListener("blur", hideTip);
 }
 
+let quotaHoverCardEl: HTMLElement | null = null;
+let quotaHoverCardsList: HTMLElement | null = null;
+let quotaHoverTimer: number | null = null;
+
+function hideQuotaHoverCard(): void {
+  if (quotaHoverTimer !== null) {
+    window.clearTimeout(quotaHoverTimer);
+    quotaHoverTimer = null;
+  }
+  if (!quotaHoverCardEl) return;
+  quotaHoverCardEl.classList.remove("visible");
+  quotaHoverCardEl.classList.add("hidden");
+  quotaHoverCardEl.setAttribute("aria-hidden", "true");
+}
+
+function initQuotaHoverCard(): void {
+  const card = document.createElement("div");
+  card.id = "quotaHoverCard";
+  card.className = "quota-hover-card hidden";
+  card.setAttribute("role", "tooltip");
+  card.setAttribute("aria-hidden", "true");
+
+  const head = document.createElement("div");
+  head.className = "quota-hover-head";
+  const title = document.createElement("span");
+  title.className = "quota-hover-title";
+  title.textContent = "三端剩余额度 (5h / 7天)";
+  const hint = document.createElement("span");
+  hint.className = "quota-hover-hint";
+  hint.textContent = "点击展开明细";
+  head.appendChild(title);
+  head.appendChild(hint);
+
+  const list = document.createElement("div");
+  list.className = "quota-card-list";
+
+  card.appendChild(head);
+  card.appendChild(list);
+  document.body.appendChild(card);
+
+  quotaHoverCardEl = card;
+  quotaHoverCardsList = list;
+
+  const showCard = () => {
+    if (!quotaHoverCardEl || !els.telemetryPopover.classList.contains("hidden")) return;
+    if (els.teleQuotaWrap.classList.contains("hidden")) return;
+    if (!quotaHoverCardsList?.childElementCount) renderTelemetry();
+    quotaHoverCardEl.classList.remove("hidden");
+    quotaHoverCardEl.style.left = "0px";
+    quotaHoverCardEl.style.top = "0px";
+    const anchor = els.teleQuotaWrap.getBoundingClientRect();
+    const box = quotaHoverCardEl.getBoundingClientRect();
+    const pad = 8;
+    const left = Math.max(pad, Math.min(window.innerWidth - box.width - pad, anchor.right - box.width));
+    let top = anchor.top - box.height - 8;
+    if (top < pad) top = Math.min(window.innerHeight - box.height - pad, anchor.bottom + 8);
+    quotaHoverCardEl.style.left = `${Math.round(left)}px`;
+    quotaHoverCardEl.style.top = `${Math.round(Math.max(pad, top))}px`;
+    quotaHoverCardEl.setAttribute("aria-hidden", "false");
+    quotaHoverCardEl.classList.add("visible");
+  };
+
+  const scheduleShow = () => {
+    if (!els.telemetryPopover.classList.contains("hidden")) return;
+    if (quotaHoverTimer !== null) window.clearTimeout(quotaHoverTimer);
+    quotaHoverTimer = window.setTimeout(() => {
+      quotaHoverTimer = null;
+      showCard();
+    }, 120);
+  };
+
+  els.teleQuotaWrap.addEventListener("mouseenter", scheduleShow);
+  els.teleQuotaWrap.addEventListener("mouseleave", hideQuotaHoverCard);
+  els.teleQuotaWrap.addEventListener("focusin", showCard);
+  els.teleQuotaWrap.addEventListener("focusout", hideQuotaHoverCard);
+  els.teleQuotaWrap.addEventListener("pointerdown", hideQuotaHoverCard);
+  document.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape") hideQuotaHoverCard();
+  });
+  window.addEventListener("scroll", hideQuotaHoverCard, true);
+  window.addEventListener("blur", hideQuotaHoverCard);
+}
+
 async function boot(): Promise<void> {
   initGlobalTooltips();
+  initQuotaHoverCard();
   initTabStripScroll();
   updateModeChrome();
   await app.connect();

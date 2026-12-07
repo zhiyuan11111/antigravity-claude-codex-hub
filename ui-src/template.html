@@ -140,22 +140,7 @@
               <span class="tele-quotas-title">三端剩余额度 (5h / 7天)</span>
               <button id="refreshQuotaBtn" class="ghost-link-btn" type="button" title="刷新 Antigravity 与本地额度">↻ 刷新</button>
             </div>
-            <div id="popAgGeminiRow" class="tele-pop-row">
-              <span class="tele-row-k"><span class="quota-dot ag"></span>AG · Gemini</span>
-              <span id="popAgGeminiVal" class="tele-row-v tele-quota-val muted">读取中...</span>
-            </div>
-            <div id="popAg3pRow" class="tele-pop-row">
-              <span class="tele-row-k"><span class="quota-dot ag"></span>AG · Claude/GPT</span>
-              <span id="popAg3pVal" class="tele-row-v tele-quota-val muted">读取中...</span>
-            </div>
-            <div id="popClaudeQuotaRow" class="tele-pop-row">
-              <span id="popClaudeQuotaLabel" class="tele-row-k"><span class="quota-dot claude"></span>Claude (Pro)</span>
-              <span id="popClaudeQuotaVal" class="tele-row-v tele-quota-val muted">--</span>
-            </div>
-            <div id="popQuotaRow" class="tele-pop-row">
-              <span id="popQuotaLabel" class="tele-row-k"><span class="quota-dot codex"></span>Codex</span>
-              <span id="popQuotaVal" class="tele-row-v tele-quota-val muted">--</span>
-            </div>
+            <div id="popQuotaCards" class="quota-card-list"></div>
           </div>
 
           <div class="tele-pop-rows">
@@ -317,7 +302,7 @@
                 <span id="teleCtxRing" class="ctx-ring"></span>
                 <span>上下文 <strong id="teleCtxVal">0%</strong></span>
               </button>
-              <button id="teleQuotaWrap" class="tele-quota hidden" type="button" title="点击展开三端剩余额度明细">
+              <button id="teleQuotaWrap" class="tele-quota hidden" type="button" aria-label="查看三端剩余额度明细">
                 <span id="teleQuotaChips" class="tele-quota-chips"></span>
               </button>
             </div>
@@ -753,7 +738,7 @@
           </div>
         </div>
         <div class="settings-foot">
-          <span id="settingsVersionLabel" class="settings-ver">多端协同台 v2.9.14</span>
+          <span id="settingsVersionLabel" class="settings-ver">多端协同台 v2.9.15</span>
           <button id="forceReloadBtn" class="ghost-link-btn" type="button" title="强制重新拉取完整会话、消息与统计数据">↻ 强制重载数据</button>
         </div>
       </section>

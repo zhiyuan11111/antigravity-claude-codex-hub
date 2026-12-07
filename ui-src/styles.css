@@ -2178,9 +2178,16 @@ body[data-theme="light"] .md-code-head {
   font-weight: 600;
 }
 
-.tele-quota-chip.low strong,
-.tele-quota-val.low {
+.tele-quota-chip.warn strong,
+.tele-quota-val.warn {
   color: var(--warn);
+}
+
+.tele-quota-chip.danger strong,
+.tele-quota-chip.low strong,
+.tele-quota-val.danger,
+.tele-quota-val.low {
+  color: var(--danger);
 }
 
 .tele-quota-chip.muted strong,
@@ -2210,29 +2217,210 @@ body[data-theme="light"] .md-code-head {
 .tele-pop-quotas {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 7px;
   padding-bottom: 10px;
   border-bottom: 1px solid var(--border-subtle);
 }
 
-.tele-pop-quotas .tele-pop-row {
-  gap: 10px;
-  font-size: 11.5px;
+/* Visual Dual-Track Quota Cards (Shared between Popover & Hover Preview Card) */
+.quota-card-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
 }
 
-.tele-pop-quotas .tele-row-k {
+.quota-card {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 7px 9px;
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.032);
+  border: 1px solid rgba(255, 255, 255, 0.068);
+}
+
+html[data-theme="light"] .quota-card {
+  background: rgba(15, 23, 42, 0.028);
+  border-color: rgba(15, 23, 42, 0.08);
+}
+
+.quota-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.quota-card-name {
   display: inline-flex;
   align-items: center;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-1);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+
+.quota-card-reset {
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-3);
   white-space: nowrap;
   flex-shrink: 0;
 }
 
-.tele-pop-quotas .tele-row-v {
+.quota-bars {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.quota-bar-row {
+  display: grid;
+  grid-template-columns: 24px 1fr 34px;
+  align-items: center;
+  gap: 7px;
+  font-size: 11px;
+  line-height: 1.2;
+}
+
+.quota-bar-label {
+  color: var(--text-3);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
   white-space: nowrap;
-  text-align: right;
+}
+
+.quota-bar-track {
+  position: relative;
+  height: 5px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.09);
   overflow: hidden;
-  text-overflow: ellipsis;
-  min-width: 0;
+}
+
+html[data-theme="light"] .quota-bar-track {
+  background: rgba(15, 23, 42, 0.095);
+}
+
+.quota-bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  transition: width 0.28s ease;
+}
+
+.quota-bar-fill.ok {
+  background: linear-gradient(90deg, #059669, #34d399);
+}
+
+.quota-bar-fill.warn {
+  background: linear-gradient(90deg, #d97706, #fbbf24);
+}
+
+.quota-bar-fill.danger {
+  background: linear-gradient(90deg, #dc2626, #f87171);
+}
+
+.quota-bar-fill.muted {
+  background: rgba(148, 163, 184, 0.35);
+}
+
+.quota-bar-pct {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.quota-bar-pct.ok {
+  color: var(--ok);
+}
+
+.quota-bar-pct.warn {
+  color: var(--warn);
+}
+
+.quota-bar-pct.danger {
+  color: var(--danger);
+}
+
+.quota-bar-pct.muted {
+  color: var(--text-3);
+  font-weight: 500;
+}
+
+.quota-card-status {
+  font-size: 11px;
+  color: var(--text-3);
+  line-height: 1.35;
+}
+
+.quota-card-status.ok {
+  color: var(--ok);
+}
+
+.quota-card-status.warn {
+  color: var(--warn);
+}
+
+.quota-card-status.danger {
+  color: var(--danger);
+}
+
+/* Hover Preview Card for Bottom Quota Pill */
+.quota-hover-card {
+  position: fixed;
+  z-index: 9998;
+  pointer-events: none;
+  width: min(326px, calc(100vw - 16px));
+  padding: 10px 11px;
+  border-radius: 12px;
+  background: rgba(15, 19, 29, 0.95);
+  border: 1px solid rgba(255, 255, 255, 0.13);
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.52), 0 1px 0 rgba(255, 255, 255, 0.06) inset;
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  opacity: 0;
+  transform: translateY(4px);
+  transition: opacity 0.14s ease, transform 0.14s ease;
+}
+
+.quota-hover-card.visible {
+  opacity: 1;
+  transform: translateY(0);
+}
+
+html[data-theme="light"] .quota-hover-card {
+  background: rgba(255, 255, 255, 0.97);
+  border-color: rgba(15, 23, 42, 0.12);
+  box-shadow: 0 14px 32px rgba(15, 23, 42, 0.16), 0 1px 0 rgba(255, 255, 255, 0.92) inset;
+}
+
+.quota-hover-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.quota-hover-title {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-1);
+}
+
+.quota-hover-hint {
+  font-size: 10.5px;
+  color: var(--text-3);
 }
 
 .tele-quotas-head {

@@ -206,12 +206,40 @@ def handle_tool_call(
     raise ValueError(f"Unknown tool: {name}")
 
 
+def _configure_utf8_stdio() -> None:
+    """Force UTF-8 stdio on Windows so CP936/GBK locales never corrupt Chinese JSON-RPC frames."""
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        reconf = getattr(stream, "reconfigure", None)
+        if callable(reconf):
+            try:
+                reconf(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
 def _write_msg(obj: dict[str, Any]) -> None:
-    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
-    sys.stdout.flush()
+    payload = (json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8")
+    buf = getattr(sys.stdout, "buffer", None)
+    if buf is not None:
+        buf.write(payload)
+        buf.flush()
+    else:
+        sys.stdout.write(payload.decode("utf-8"))
+        sys.stdout.flush()
+
+
+def _iter_stdin_lines():
+    buf = getattr(sys.stdin, "buffer", None)
+    if buf is not None:
+        for raw_bytes in buf:
+            yield raw_bytes.decode("utf-8", errors="replace")
+    else:
+        for raw in sys.stdin:
+            yield raw
 
 
 def main() -> None:
+    _configure_utf8_stdio()
     parser = argparse.ArgumentParser(description="Hub Swarm worker stdio MCP server")
     parser.add_argument("--room", default=DEFAULT_ROOM_ID)
     parser.add_argument("--member", default="worker")
@@ -221,7 +249,7 @@ def main() -> None:
     hub = HubStore(Path(ns.db))
     tools = _build_tools(ns.room, ns.member)
 
-    for raw in sys.stdin:
+    for raw in _iter_stdin_lines():
         line = raw.strip()
         if not line:
             continue

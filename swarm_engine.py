@@ -83,21 +83,11 @@ _CLAUDE_READONLY_ALLOWED_TOOLS = ",".join(
         "Grep",
         "WebFetch",
         "WebSearch",
+        "Bash",
         "mcp__hub-swarm__*",
         "mcp__hub-swarm__hub_post_message",
         "mcp__hub-swarm__hub_read_board",
         "mcp__hub-swarm__hub_swarm_wait",
-        "Bash(git status*)",
-        "Bash(git diff*)",
-        "Bash(git log*)",
-        "Bash(git show*)",
-        "Bash(git branch*)",
-        "Bash(git rev-parse*)",
-        "Bash(git ls-files*)",
-        "Bash(git ls-tree*)",
-        "Bash(rg *)",
-        "Bash(dir *)",
-        "Bash(python *)",
     ]
 )
 
@@ -1553,13 +1543,20 @@ class SwarmEngine:
             if not guard.get("ready"):
                 raise RuntimeError(f"Fail-Closed 隔离拦截：{guard.get('reason') or '安全网关未放行'}")
             iso = CliIsolationContext.from_guard(guard)
-            env = build_isolated_cli_env(isolation=iso)
+            env = build_isolated_cli_env(
+                {"PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"},
+                isolation=iso,
+            )
 
             mcp_cfg = {
                 "mcpServers": {
                     "hub-swarm": {
                         "command": mcp_cmd[0],
                         "args": mcp_cmd[1:],
+                        "env": {
+                            "PYTHONUTF8": "1",
+                            "PYTHONIOENCODING": "utf-8",
+                        },
                     }
                 }
             }

@@ -41,6 +41,8 @@ from hub_store import (  # noqa: E402
     estimate_text_tokens, extract_mentions, ide_wake_marker, room_roles,
 )
 from ide_bridge import IdeConversationBridge  # noqa: E402
+from codex_cli_bridge import CodexCliBridge  # noqa: E402
+from swarm_engine import SwarmEngine  # noqa: E402
 from token_telemetry import TokenTelemetryCollector  # noqa: E402
 
 
@@ -449,6 +451,8 @@ class AppServerBridge:
         self.hub = HubStore()
         self.agy = AgyBridgeManager(self.hub)
         self.claude_cli = ClaudeCliBridgeManager(self.hub)
+        self.codex_cli = CodexCliBridge(self.hub, codex_home=CODEX_HOME)
+        self.swarm = SwarmEngine(self.hub, self.codex_cli)
         self.ide = IdeConversationBridge()
         self.telemetry = TokenTelemetryCollector(CODEX_HOME)
         self._is_ui_host = False
@@ -469,6 +473,10 @@ class AppServerBridge:
         self._is_ui_host = True
         try:
             self.hub.touch_ui_bridge_heartbeat(os.getpid(), ttl_ms=6000)
+        except Exception:
+            pass
+        try:
+            self.swarm.start_background_loop()
         except Exception:
             pass
 
@@ -2987,6 +2995,8 @@ TOOLS: list[dict[str, Any]] = [
                         "new_claude_chat",
                         "new_claude_cli_session",
                         "interrupt_claude",
+                        "reset_codex_cli",
+                        "interrupt_codex_cli",
                         "set_claude_model",
                         "set_codex_permissions",
                         "refresh_quota",
@@ -3032,6 +3042,13 @@ TOOLS: list[dict[str, Any]] = [
                 "claudeEngine": {"type": "string", "enum": ["desktop", "cli"]},
                 "claudePermMode": {"type": "string", "enum": ["readonly_plan", "full_access"]},
                 "claudeCliSessionId": {"type": "string"},
+                "codexEngine": {"type": "string", "enum": ["app_server", "cli"]},
+                "codexCliSessionId": {"type": "string"},
+                "swarmTitle": {"type": "string"},
+                "swarmEnabled": {"type": "boolean"},
+                "swarmMaxWorkers": {"type": "integer", "minimum": 1, "maximum": 32},
+                "swarmAutoMonitor": {"type": "boolean"},
+                "swarmAutoNarrator": {"type": "boolean"},
                 "newAgSession": {"type": "boolean", "default": True},
                 "newCodexThread": {"type": "boolean", "description": "Defaults to false in Claude-only view, true otherwise."},
                 "newClaudeChat": {"type": "boolean", "default": True},
@@ -3089,6 +3106,82 @@ TOOLS: list[dict[str, Any]] = [
             "required": ["roomIds"],
         },
         "_meta": {"ui": {"visibility": ["app"]}},
+    },
+    {
+        "name": "hub_swarm",
+        "description": "Manage the Heterogeneous Multi-Vendor Swarm v3.0 (Antigravity + Claude CLI + Codex CLI) in a room: add/shard workers, switch models, kill members (with git worktree dirty/unmerged protection), create/archive channels, inspect status/models/quotas, or diff/merge worktree branches. Only Coordinator and UI can add/kill/model workers.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["status", "models", "add", "model", "kill", "title", "channel", "merge", "interrupt"],
+                },
+                "roomId": {"type": "string", "default": DEFAULT_ROOM_ID},
+                "name": {"type": "string", "description": "Lowercase worker/group name (e.g. 'codex-map', 'claude-review', 'verifier')."},
+                "vendor": {"type": "string", "enum": ["antigravity", "claude", "codex"], "default": "antigravity"},
+                "role": {"type": "string", "enum": ["worker", "verifier", "narrator", "monitor"], "default": "worker"},
+                "brief": {"type": "string", "description": "Public startup brief posted on the #seq board for this worker."},
+                "model": {"type": "string", "description": "Model ID; Antigravity defaults to gemini-4-neon-high. Codex Fast/Priority strictly forbidden."},
+                "effort": {"type": "string"},
+                "permMode": {"type": "string", "enum": ["readonly_plan", "full_access"], "default": "full_access"},
+                "workspace": {"type": "string", "enum": ["inherit", "share", "branch"], "default": "inherit"},
+                "channels": {"type": "array", "items": {"type": "string"}},
+                "tasks": {"type": "array", "items": {"type": "string"}, "description": "Per-worker slice targets to spawn <name>-1..<name>-k in one call."},
+                "n": {"type": "integer", "minimum": 1, "maximum": 16, "default": 1},
+                "fork": {"type": "string", "description": "Optional existing same-vendor member name to fork context from."},
+                "title": {"type": "string"},
+                "reason": {"type": "string"},
+                "force": {"type": "boolean", "default": False},
+                "op": {"type": "string", "enum": ["list", "create", "subscribe", "unsubscribe", "archive"]},
+                "channel": {"type": "string"},
+                "topic": {"type": "string"},
+                "mergeMode": {"type": "string", "enum": ["diff", "merge", "cherry-pick"], "default": "diff"},
+            },
+            "required": ["action"],
+        },
+    },
+    {
+        "name": "hub_post_message",
+        "description": "Post a message to the room's shared Swarm #seq board. Use @name / @group / @all / @#channel to wake target workers; use `[done]` for completion posts and `Screenshot: <path> | <caption>` for UI progress reels.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "roomId": {"type": "string", "default": DEFAULT_ROOM_ID},
+                "channel": {"type": "string", "default": "main"},
+                "asMember": {"type": "string", "default": "coordinator"},
+                "text": {"type": "string"},
+            },
+            "required": ["text"],
+        },
+    },
+    {
+        "name": "hub_read_board",
+        "description": "Read posts from the shared Swarm #seq board (or pass status=true for full member state/cursor/worktree diagnostics).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "roomId": {"type": "string", "default": DEFAULT_ROOM_ID},
+                "since": {"type": "integer", "minimum": 0, "default": 0},
+                "channel": {"type": "string"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 300, "default": 100},
+                "status": {"type": "boolean", "default": False},
+                "asMember": {"type": "string", "default": "coordinator"},
+            },
+        },
+    },
+    {
+        "name": "hub_swarm_wait",
+        "description": "Register parked board cursor (since + mentions_only) for zero-cost waiting until a matching post wakes you.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "roomId": {"type": "string", "default": DEFAULT_ROOM_ID},
+                "since": {"type": "integer", "minimum": 0, "default": 0},
+                "mentions_only": {"type": "boolean", "default": True},
+                "asMember": {"type": "string", "default": "coordinator"},
+            },
+        },
     },
 ]
 
@@ -3270,6 +3363,14 @@ def _build_collab_room_state(
     active_ide_cid = env_ide_cid or _detect_active_ide_conv_id(
         bridge, ide_convs, only_if_needed=(not pending_wakes)
     )
+    codex_engine = str(room.get("codexEngine") or "app_server")
+    codex_health_obj = (
+        bridge.codex_cli.get_health(room_id)
+        if codex_engine == "cli"
+        else {**bridge.get_codex_health(), "engine": "app_server"}
+    )
+    swarm_status = bridge.swarm.get_status(room_id)
+    swarm_posts = bridge.hub.read_swarm_board(room_id, since=0, channel="*", limit=120) if room.get("swarmEnabled") else {"posts": [], "head": 0, "hasMore": False}
     return {
         "room": room,
         "rooms": bridge.hub.list_rooms(),
@@ -3286,7 +3387,7 @@ def _build_collab_room_state(
         "health": {
             "antigravity": bridge.get_effective_ag_health(room_id),
             "claude": bridge.get_claude_health(room_id),
-            "codex": bridge.get_codex_health(),
+            "codex": codex_health_obj,
         },
         "threadPermissions": bridge.get_thread_permissions(codex_tid, room),
         "telemetry": bridge.get_telemetry_summary(codex_tid, room_id, tz_mode=tz_mode),
@@ -3294,8 +3395,17 @@ def _build_collab_room_state(
         "messages": messages,
         "tasks": tasks,
         "codexEvents": codex_events,
+        "codexCliEvents": {
+            "running": bridge.codex_cli.is_running(room_id, "codex"),
+            "liveItems": bridge.codex_cli.get_live_items(room_id, "codex"),
+        } if codex_engine == "cli" else {"running": False, "liveItems": []},
         "agEvents": bridge.agy.get_live_state(room_id) if ag_engine == "agy_cli" else {"running": False, "liveItems": []},
         "claudeEvents": bridge.claude_cli.get_live_state(room_id) if str(room.get("claudeEngine") or "desktop") == "cli" else {"running": False, "liveItems": []},
+        "swarm": {
+            **swarm_status,
+            "posts": swarm_posts["posts"],
+            "liveItems": bridge.swarm.get_member_live_items(room_id) if room.get("swarmEnabled") else [],
+        },
     }
 
 
@@ -4067,6 +4177,47 @@ def dispatch_tool(
             }
 
         if target == "codex":
+            cx_engine = str(room.get("codexEngine") or "app_server")
+            if cx_engine == "cli":
+                task = bridge.hub.create_task(
+                    room_id=room_id,
+                    target="codex",
+                    kind=kind,
+                    sender=sender,
+                    prompt=prompt,
+                    context_files=context_files,
+                    relay_round=relay_round,
+                )
+                bridge.hub.add_message(
+                    room_id,
+                    sender,
+                    sender_name,
+                    "user",
+                    sender_name,
+                    display_text,
+                    meta=task["id"],
+                    task_id=task["id"],
+                )
+                cli_res = bridge.codex_cli.send_prompt(
+                    room_id=room_id,
+                    prompt=prompt,
+                    task_id=task["id"],
+                    kind=kind,
+                    cwd=cwd or str(room.get("cwd") or DEFAULT_CWD),
+                    model=args.get("model") or room.get("codexModel"),
+                    effort=args.get("effort") or room.get("codexEffort"),
+                    sandbox=room.get("codexSandbox"),
+                    approval=room.get("codexApprovalPolicy"),
+                    images=valid_images,
+                )
+                return {
+                    "ok": bool(cli_res.get("ok")),
+                    "target": "codex",
+                    "engine": "cli",
+                    "room": bridge.hub.get_or_create_room(room_id),
+                    "task": task,
+                    "codexCli": cli_res,
+                }
             room, tid = bridge.ensure_room_codex_thread(room_id, cwd=cwd or room.get("cwd"))
             if not tid:
                 raise RuntimeError("Could not start or resume Codex thread for room")
@@ -4670,6 +4821,31 @@ def dispatch_tool(
                 "rooms": bridge.hub.list_rooms(),
             }
 
+        if action == "reset_codex_cli":
+            bridge.codex_cli.reset_session(room_id)
+            return {
+                "ok": True,
+                "room": bridge.hub.get_or_create_room(room_id),
+                "rooms": bridge.hub.list_rooms(),
+                "health": {
+                    "antigravity": bridge.get_effective_ag_health(room_id),
+                    "claude": bridge.get_claude_health(room_id),
+                    "codex": bridge.codex_cli.get_health(room_id),
+                },
+            }
+
+        if action == "interrupt_codex_cli":
+            interrupted = bridge.codex_cli.interrupt(room_id)
+            return {
+                "ok": True,
+                "interrupted": interrupted,
+                "health": {
+                    "antigravity": bridge.get_effective_ag_health(room_id),
+                    "claude": bridge.get_claude_health(room_id),
+                    "codex": bridge.codex_cli.get_health(room_id),
+                },
+            }
+
         if action == "delete_room":
             next_room_id = bridge.hub.delete_room(room_id)
             state = _build_collab_room_state(bridge, room_id=next_room_id, after_seq=0, codex_cursor=0, msg_limit=80)
@@ -4698,6 +4874,13 @@ def dispatch_tool(
             claudeEngine=args.get("claudeEngine"),
             claudePermMode=args.get("claudePermMode"),
             claudeCliSessionId=args.get("claudeCliSessionId"),
+            codexEngine=args.get("codexEngine"),
+            codexCliSessionId=args.get("codexCliSessionId"),
+            swarmTitle=args.get("swarmTitle"),
+            swarmEnabled=args.get("swarmEnabled"),
+            swarmMaxWorkers=args.get("swarmMaxWorkers"),
+            swarmAutoMonitor=args.get("swarmAutoMonitor"),
+            swarmAutoNarrator=args.get("swarmAutoNarrator"),
             wakeMode=args.get("wakeMode"),
             viewMode=args.get("viewMode"),
             timeZoneMode=args.get("timeZoneMode"),
@@ -4794,6 +4977,99 @@ def dispatch_tool(
             "roomStatuses": bridge.get_rooms_live_status(),
             "codexEvents": codex_events,
             "panes": panes,
+        }
+
+    if name == "hub_swarm":
+        rid = str(args.get("roomId") or DEFAULT_ROOM_ID)
+        act = str(args.get("action") or "status").strip().lower()
+        if act == "status":
+            return bridge.swarm.get_status(rid)
+        if act == "models":
+            return bridge.swarm.list_models(rid, telemetry=bridge.telemetry)
+        if act == "title":
+            return bridge.swarm.set_title(rid, str(args.get("title") or ""))
+        if act == "add":
+            return bridge.swarm.add_workers(
+                room_id=rid,
+                name=str(args.get("name") or ""),
+                brief=str(args.get("brief") or ""),
+                vendor=str(args.get("vendor") or "antigravity"),
+                role=str(args.get("role") or "worker"),
+                model=str(args.get("model") or ""),
+                effort=str(args.get("effort") or ""),
+                perm_mode=str(args.get("permMode") or "full_access"),
+                workspace=str(args.get("workspace") or "inherit"),
+                channels=args.get("channels") if isinstance(args.get("channels"), list) else None,
+                tasks=args.get("tasks") if isinstance(args.get("tasks"), list) else None,
+                n=int(args.get("n") or 1),
+                fork_from=str(args.get("fork") or ""),
+            )
+        if act == "model":
+            return bridge.swarm.switch_member_model(
+                room_id=rid,
+                name=str(args.get("name") or "coordinator"),
+                model=str(args.get("model") or ""),
+                vendor=str(args.get("vendor") or ""),
+                effort=str(args.get("effort") or ""),
+                reason=str(args.get("reason") or ""),
+            )
+        if act == "kill":
+            return bridge.swarm.kill_member(
+                room_id=rid,
+                name=str(args.get("name") or ""),
+                force=bool(args.get("force", False)),
+            )
+        if act == "channel":
+            return bridge.swarm.manage_channel(
+                room_id=rid,
+                op=str(args.get("op") or "list"),
+                channel=str(args.get("channel") or ""),
+                topic=str(args.get("topic") or ""),
+                name=str(args.get("name") or ""),
+            )
+        if act == "merge":
+            return bridge.swarm.merge_member_worktree(
+                room_id=rid,
+                name=str(args.get("name") or ""),
+                mode=str(args.get("mergeMode") or "diff"),
+            )
+        if act == "interrupt":
+            ok_int = bridge.swarm.interrupt_member(rid, str(args.get("name") or ""))
+            return {"ok": True, "interrupted": ok_int, "name": str(args.get("name") or "")}
+        raise ValueError(f"Unknown hub_swarm action: {act!r}")
+
+    if name == "hub_post_message":
+        return bridge.swarm.post_message(
+            room_id=str(args.get("roomId") or DEFAULT_ROOM_ID),
+            text=str(args.get("text") or ""),
+            author=str(args.get("asMember") or "coordinator"),
+            channel=str(args.get("channel") or ""),
+        )
+
+    if name == "hub_read_board":
+        return bridge.swarm.read_board(
+            room_id=str(args.get("roomId") or DEFAULT_ROOM_ID),
+            since=int(args.get("since") or 0),
+            channel=str(args.get("channel") or ""),
+            limit=int(args.get("limit") or 100),
+            status=bool(args.get("status", False)),
+            as_member=str(args.get("asMember") or "coordinator"),
+        )
+
+    if name == "hub_swarm_wait":
+        rid = str(args.get("roomId") or DEFAULT_ROOM_ID)
+        member = str(args.get("asMember") or "coordinator").strip().lower()
+        since_i = max(0, int(args.get("since") or 0))
+        m_only = bool(args.get("mentions_only", True))
+        bridge.hub.update_swarm_member(
+            rid, member, parkedSinceSeq=since_i, parkedMentionsOnly=m_only, lastReadSeq=since_i,
+        )
+        return {
+            "ok": True,
+            "parked": True,
+            "since": since_i,
+            "mentions_only": m_only,
+            "note": "已登记休眠游标；请直接结束本轮，留言板有新消息时宿主会自动唤醒你（0 空耗）。",
         }
 
     raise ValueError(f"Unknown tool: {name}")

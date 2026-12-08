@@ -37,6 +37,12 @@ VALID_AG_ENGINES = {"ide_chat", "agy_cli"}
 VALID_AG_EXECUTORS = {"codex", "claude", "auto"}
 VALID_CLAUDE_ENGINES = {"desktop", "cli"}
 VALID_CLAUDE_PERM_MODES = {"readonly_plan", "full_access"}
+VALID_CODEX_ENGINES = {"app_server", "cli"}
+VALID_SWARM_ROLES = {"coordinator", "worker", "verifier", "narrator", "monitor"}
+VALID_SWARM_STATES = {"waiting", "working", "stopped", "killed"}
+VALID_SWARM_WORKSPACES = {"inherit", "share", "branch"}
+SWARM_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,23}$")
+SWARM_CHANNEL_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 VALID_WAKE_MODES = {"auto", "manual"}
 VALID_VIEW_MODES = {"collab", "bridge", "claude", "rollout"}
 VALID_EFFORTS = {"", "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"}
@@ -315,6 +321,14 @@ class HubStore:
                 ("claude_engine", "TEXT NOT NULL DEFAULT 'desktop'"),
                 ("claude_perm_mode", "TEXT NOT NULL DEFAULT 'readonly_plan'"),
                 ("claude_cli_session_id", "TEXT NOT NULL DEFAULT ''"),
+                ("codex_engine", "TEXT NOT NULL DEFAULT 'app_server'"),
+                ("codex_cli_session_id", "TEXT NOT NULL DEFAULT ''"),
+                ("swarm_title", "TEXT NOT NULL DEFAULT ''"),
+                ("swarm_enabled", "INTEGER NOT NULL DEFAULT 0"),
+                ("swarm_max_workers", "INTEGER NOT NULL DEFAULT 8"),
+                ("swarm_auto_monitor", "INTEGER NOT NULL DEFAULT 1"),
+                ("swarm_auto_narrator", "INTEGER NOT NULL DEFAULT 1"),
+                ("swarm_done", "INTEGER NOT NULL DEFAULT 0"),
                 ("tab_open", "INTEGER NOT NULL DEFAULT 1"),
                 ("auto_mention_ag_on_codex_done", "INTEGER NOT NULL DEFAULT 0"),
                 ("max_relay_hops", "INTEGER NOT NULL DEFAULT 8"),
@@ -342,6 +356,66 @@ class HubStore:
             ):
                 if col_name not in rt_cols:
                     conn.execute(f"ALTER TABLE runtime_state ADD COLUMN {col_name} {col_def}")
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS swarm_members (
+                    room_id TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    role TEXT NOT NULL DEFAULT 'worker',
+                    vendor TEXT NOT NULL DEFAULT 'antigravity',
+                    engine TEXT NOT NULL DEFAULT 'agy_cli',
+                    model TEXT NOT NULL DEFAULT '',
+                    effort TEXT NOT NULL DEFAULT '',
+                    perm_mode TEXT NOT NULL DEFAULT 'full_access',
+                    session_ref TEXT NOT NULL DEFAULT '',
+                    workspace_mode TEXT NOT NULL DEFAULT 'inherit',
+                    workspace_path TEXT NOT NULL DEFAULT '',
+                    workspace_branch TEXT NOT NULL DEFAULT '',
+                    base_commit TEXT NOT NULL DEFAULT '',
+                    state TEXT NOT NULL DEFAULT 'waiting',
+                    brief TEXT NOT NULL DEFAULT '',
+                    group_name TEXT NOT NULL DEFAULT '',
+                    channels_json TEXT NOT NULL DEFAULT '["main"]',
+                    parked_since_seq INTEGER NOT NULL DEFAULT 0,
+                    parked_mentions_only INTEGER NOT NULL DEFAULT 1,
+                    last_read_seq INTEGER NOT NULL DEFAULT 0,
+                    last_post_seq INTEGER NOT NULL DEFAULT 0,
+                    last_post_ms INTEGER NOT NULL DEFAULT 0,
+                    active_started_ms INTEGER NOT NULL DEFAULT 0,
+                    quota_error TEXT NOT NULL DEFAULT '',
+                    created_at_ms INTEGER NOT NULL DEFAULT 0,
+                    updated_at_ms INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (room_id, name)
+                );
+                CREATE INDEX IF NOT EXISTS idx_swarm_members_room_state
+                    ON swarm_members(room_id, state);
+
+                CREATE TABLE IF NOT EXISTS swarm_channels (
+                    room_id TEXT NOT NULL,
+                    channel TEXT NOT NULL,
+                    topic TEXT NOT NULL DEFAULT '',
+                    creator TEXT NOT NULL DEFAULT 'coordinator',
+                    archived INTEGER NOT NULL DEFAULT 0,
+                    created_at_ms INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (room_id, channel)
+                );
+
+                CREATE TABLE IF NOT EXISTS swarm_board_posts (
+                    room_id TEXT NOT NULL,
+                    seq INTEGER NOT NULL,
+                    channel TEXT NOT NULL DEFAULT 'main',
+                    author TEXT NOT NULL,
+                    mentions_json TEXT NOT NULL DEFAULT '[]',
+                    text TEXT NOT NULL,
+                    is_done INTEGER NOT NULL DEFAULT 0,
+                    screenshots_json TEXT NOT NULL DEFAULT '[]',
+                    ts_ms INTEGER NOT NULL,
+                    PRIMARY KEY (room_id, seq)
+                );
+                CREATE INDEX IF NOT EXISTS idx_swarm_posts_room_chan
+                    ON swarm_board_posts(room_id, channel, seq);
+                """
+            )
             ts = now_ms()
             conn.execute(
                 """
@@ -417,6 +491,18 @@ class HubStore:
                 else "readonly_plan"
             ),
             "claudeCliSessionId": row["claude_cli_session_id"] if "claude_cli_session_id" in keys else "",
+            "codexEngine": (
+                row["codex_engine"]
+                if "codex_engine" in keys and row["codex_engine"] in VALID_CODEX_ENGINES
+                else "app_server"
+            ),
+            "codexCliSessionId": row["codex_cli_session_id"] if "codex_cli_session_id" in keys else "",
+            "swarmTitle": row["swarm_title"] if "swarm_title" in keys else "",
+            "swarmEnabled": bool(row["swarm_enabled"]) if "swarm_enabled" in keys else False,
+            "swarmMaxWorkers": int(row["swarm_max_workers"]) if "swarm_max_workers" in keys and row["swarm_max_workers"] else 8,
+            "swarmAutoMonitor": bool(row["swarm_auto_monitor"]) if "swarm_auto_monitor" in keys else True,
+            "swarmAutoNarrator": bool(row["swarm_auto_narrator"]) if "swarm_auto_narrator" in keys else True,
+            "swarmDone": bool(row["swarm_done"]) if "swarm_done" in keys else False,
             "tabOpen": bool(row["tab_open"]) if "tab_open" in keys else True,
             "autoMentionAgOnCodexDone": bool(row["auto_mention_ag_on_codex_done"]) if "auto_mention_ag_on_codex_done" in keys else False,
             "maxRelayHops": int(row["max_relay_hops"]) if "max_relay_hops" in keys else 8,
@@ -609,6 +695,22 @@ class HubStore:
             "claudePermMode": "claude_perm_mode",
             "claude_cli_session_id": "claude_cli_session_id",
             "claudeCliSessionId": "claude_cli_session_id",
+            "codex_engine": "codex_engine",
+            "codexEngine": "codex_engine",
+            "codex_cli_session_id": "codex_cli_session_id",
+            "codexCliSessionId": "codex_cli_session_id",
+            "swarm_title": "swarm_title",
+            "swarmTitle": "swarm_title",
+            "swarm_enabled": "swarm_enabled",
+            "swarmEnabled": "swarm_enabled",
+            "swarm_max_workers": "swarm_max_workers",
+            "swarmMaxWorkers": "swarm_max_workers",
+            "swarm_auto_monitor": "swarm_auto_monitor",
+            "swarmAutoMonitor": "swarm_auto_monitor",
+            "swarm_auto_narrator": "swarm_auto_narrator",
+            "swarmAutoNarrator": "swarm_auto_narrator",
+            "swarm_done": "swarm_done",
+            "swarmDone": "swarm_done",
             "tab_open": "tab_open",
             "tabOpen": "tab_open",
             "auto_mention_ag_on_codex_done": "auto_mention_ag_on_codex_done",
@@ -648,6 +750,8 @@ class HubStore:
                 raise ValueError(f"Invalid claudeEngine: {val!r}")
             if col == "claude_perm_mode" and val not in VALID_CLAUDE_PERM_MODES:
                 raise ValueError(f"Invalid claudePermMode: {val!r}")
+            if col == "codex_engine" and val not in VALID_CODEX_ENGINES:
+                raise ValueError(f"Invalid codexEngine: {val!r}")
             if col == "wake_mode" and val not in VALID_WAKE_MODES:
                 raise ValueError(f"Invalid wakeMode: {val!r}")
             if col == "view_mode" and val not in VALID_VIEW_MODES:
@@ -664,10 +768,12 @@ class HubStore:
                 val = str(val).strip() or DEFAULT_AG_MODEL
             if col == "ag_context_tokens":
                 val = max(0, int(val))
-            if col in ("tab_open", "auto_mention_ag_on_codex_done"):
+            if col in ("tab_open", "auto_mention_ag_on_codex_done", "swarm_enabled", "swarm_auto_monitor", "swarm_auto_narrator", "swarm_done"):
                 val = 1 if bool(val) else 0
             if col in ("max_relay_hops", "relay_hop_count"):
                 val = max(0, int(val))
+            if col == "swarm_max_workers":
+                val = max(1, min(32, int(val)))
             if col in (
                 "codex_model",
                 "claude_model",
@@ -677,6 +783,8 @@ class HubStore:
                 "ag_conversation_id",
                 "ag_ide_conversation_id",
                 "claude_cli_session_id",
+                "codex_cli_session_id",
+                "swarm_title",
             ):
                 val = str(val).strip()
             updates.append(f"{col} = ?")
@@ -2192,3 +2300,562 @@ class HubStore:
             conn.execute("DELETE FROM token_ledger WHERE task_id = ?", (task_id,))
             conn.execute("DELETE FROM messages WHERE task_id = ?", (task_id,))
             conn.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
+
+    # ===== Swarm v3.0 Storage (Dynamic Roster, Channels, #seq Board) =====
+
+    @staticmethod
+    def _row_to_swarm_member(row: sqlite3.Row) -> dict[str, Any]:
+        try:
+            chans = json.loads(row["channels_json"] or '["main"]')
+            if not isinstance(chans, list) or not chans:
+                chans = ["main"]
+        except Exception:
+            chans = ["main"]
+        if "main" not in chans:
+            chans = ["main", *chans]
+        return {
+            "roomId": row["room_id"],
+            "name": row["name"],
+            "role": row["role"],
+            "vendor": row["vendor"],
+            "engine": row["engine"],
+            "model": row["model"],
+            "effort": row["effort"],
+            "permMode": row["perm_mode"],
+            "sessionRef": row["session_ref"],
+            "workspaceMode": row["workspace_mode"],
+            "workspacePath": row["workspace_path"],
+            "workspaceBranch": row["workspace_branch"],
+            "baseCommit": row["base_commit"],
+            "state": row["state"],
+            "brief": row["brief"],
+            "groupName": row["group_name"],
+            "channels": [str(c) for c in chans],
+            "parkedSinceSeq": int(row["parked_since_seq"] or 0),
+            "parkedMentionsOnly": bool(row["parked_mentions_only"]),
+            "lastReadSeq": int(row["last_read_seq"] or 0),
+            "lastPostSeq": int(row["last_post_seq"] or 0),
+            "lastPostMs": int(row["last_post_ms"] or 0),
+            "activeStartedMs": int(row["active_started_ms"] or 0),
+            "quotaError": row["quota_error"] or "",
+            "createdAtMs": int(row["created_at_ms"] or 0),
+            "updatedAtMs": int(row["updated_at_ms"] or 0),
+        }
+
+    @staticmethod
+    def _row_to_swarm_post(row: sqlite3.Row) -> dict[str, Any]:
+        try:
+            mentions = json.loads(row["mentions_json"] or "[]")
+            if not isinstance(mentions, list):
+                mentions = []
+        except Exception:
+            mentions = []
+        try:
+            shots = json.loads(row["screenshots_json"] or "[]")
+            if not isinstance(shots, list):
+                shots = []
+        except Exception:
+            shots = []
+        return {
+            "roomId": row["room_id"],
+            "seq": int(row["seq"]),
+            "channel": row["channel"] or "main",
+            "author": row["author"],
+            "mentions": [str(m) for m in mentions],
+            "text": row["text"],
+            "isDone": bool(row["is_done"]),
+            "screenshots": shots,
+            "tsMs": int(row["ts_ms"] or 0),
+        }
+
+    def ensure_default_swarm_state(self, room_id: str = DEFAULT_ROOM_ID) -> dict[str, Any]:
+        """Ensure `main` channel and default roster members (migrated from room's 3-end config) exist."""
+        room = self.get_or_create_room(room_id)
+        ts = now_ms()
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO swarm_channels (room_id, channel, topic, creator, archived, created_at_ms)
+                VALUES (?, 'main', '主协同频道', 'coordinator', 0, ?)
+                """,
+                (room_id, ts),
+            )
+            existing = {
+                str(r["name"])
+                for r in conn.execute("SELECT name FROM swarm_members WHERE room_id = ?", (room_id,)).fetchall()
+            }
+            if "coordinator" not in existing:
+                ag_eng = str(room.get("agEngine") or "ide_chat")
+                ag_ref = str(room.get("agIdeConversationId") if ag_eng == "ide_chat" else room.get("agConversationId") or "")
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO swarm_members
+                        (room_id, name, role, vendor, engine, model, effort, perm_mode, session_ref,
+                         workspace_mode, workspace_path, state, channels_json, parked_mentions_only,
+                         created_at_ms, updated_at_ms)
+                    VALUES (?, 'coordinator', 'coordinator', 'antigravity', ?, ?, ?, ?, ?, 'inherit', ?, 'waiting', '["main"]', 1, ?, ?)
+                    """,
+                    (
+                        room_id,
+                        ag_eng,
+                        str(room.get("agModel") or DEFAULT_AG_MODEL),
+                        str(room.get("agEffort") or ""),
+                        str(room.get("agPermMode") or "readonly_commander"),
+                        ag_ref,
+                        str(room.get("cwd") or DEFAULT_CWD),
+                        ts,
+                        ts,
+                    ),
+                )
+        return room
+
+    def upsert_swarm_member(
+        self,
+        room_id: str,
+        name: str,
+        *,
+        role: str = "worker",
+        vendor: str = "antigravity",
+        engine: str = "agy_cli",
+        model: str = "",
+        effort: str = "",
+        perm_mode: str = "full_access",
+        session_ref: str = "",
+        workspace_mode: str = "inherit",
+        workspace_path: str = "",
+        workspace_branch: str = "",
+        base_commit: str = "",
+        state: str = "waiting",
+        brief: str = "",
+        group_name: str = "",
+        channels: list[str] | None = None,
+        parked_since_seq: int = 0,
+        parked_mentions_only: bool = True,
+    ) -> dict[str, Any]:
+        clean_name = (name or "").strip().lower()
+        if clean_name != "coordinator" and not SWARM_NAME_RE.match(clean_name):
+            raise ValueError(f"Invalid swarm member name: {name!r} (use lowercase a-z, 0-9, -, _, max 24 chars)")
+        if role not in VALID_SWARM_ROLES:
+            raise ValueError(f"Invalid swarm role: {role!r}")
+        if vendor not in VALID_TARGETS:
+            raise ValueError(f"Invalid swarm vendor: {vendor!r}")
+        if workspace_mode not in VALID_SWARM_WORKSPACES:
+            raise ValueError(f"Invalid workspaceMode: {workspace_mode!r}")
+        if state not in VALID_SWARM_STATES:
+            raise ValueError(f"Invalid swarm state: {state!r}")
+
+        self.ensure_default_swarm_state(room_id)
+        chan_list = ["main"]
+        for ch in (channels or []):
+            c = str(ch).strip().lstrip("#").lower()
+            if c and c not in chan_list:
+                chan_list.append(c)
+        ts = now_ms()
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            for c in chan_list:
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO swarm_channels (room_id, channel, topic, creator, archived, created_at_ms)
+                    VALUES (?, ?, '', 'coordinator', 0, ?)
+                    """,
+                    (room_id, c, ts),
+                )
+            conn.execute(
+                """
+                INSERT INTO swarm_members
+                    (room_id, name, role, vendor, engine, model, effort, perm_mode, session_ref,
+                     workspace_mode, workspace_path, workspace_branch, base_commit, state, brief,
+                     group_name, channels_json, parked_since_seq, parked_mentions_only,
+                     last_read_seq, last_post_seq, last_post_ms, active_started_ms, quota_error,
+                     created_at_ms, updated_at_ms)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, '', ?, ?)
+                ON CONFLICT(room_id, name) DO UPDATE SET
+                    role = excluded.role,
+                    vendor = excluded.vendor,
+                    engine = excluded.engine,
+                    model = excluded.model,
+                    effort = excluded.effort,
+                    perm_mode = excluded.perm_mode,
+                    session_ref = CASE WHEN excluded.session_ref != '' THEN excluded.session_ref ELSE swarm_members.session_ref END,
+                    workspace_mode = excluded.workspace_mode,
+                    workspace_path = excluded.workspace_path,
+                    workspace_branch = excluded.workspace_branch,
+                    base_commit = excluded.base_commit,
+                    state = excluded.state,
+                    brief = CASE WHEN excluded.brief != '' THEN excluded.brief ELSE swarm_members.brief END,
+                    group_name = excluded.group_name,
+                    channels_json = excluded.channels_json,
+                    updated_at_ms = excluded.updated_at_ms
+                """,
+                (
+                    room_id,
+                    clean_name,
+                    role,
+                    vendor,
+                    engine,
+                    model,
+                    effort,
+                    perm_mode,
+                    session_ref,
+                    workspace_mode,
+                    workspace_path,
+                    workspace_branch,
+                    base_commit,
+                    state,
+                    brief,
+                    group_name,
+                    json.dumps(chan_list, ensure_ascii=False),
+                    int(parked_since_seq),
+                    1 if parked_mentions_only else 0,
+                    int(parked_since_seq),
+                    ts if state == "working" else 0,
+                    ts,
+                    ts,
+                ),
+            )
+            row = conn.execute(
+                "SELECT * FROM swarm_members WHERE room_id = ? AND name = ?",
+                (room_id, clean_name),
+            ).fetchone()
+            return self._row_to_swarm_member(row)
+
+    def get_swarm_member(self, room_id: str, name: str) -> dict[str, Any] | None:
+        clean_name = (name or "").strip().lower()
+        if not clean_name:
+            return None
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT * FROM swarm_members WHERE room_id = ? AND name = ?",
+                (room_id, clean_name),
+            ).fetchone()
+            return self._row_to_swarm_member(row) if row else None
+
+    def list_swarm_members(self, room_id: str, *, include_killed: bool = True) -> list[dict[str, Any]]:
+        self.ensure_default_swarm_state(room_id)
+        with closing(self._connect()) as conn:
+            if include_killed:
+                rows = conn.execute(
+                    "SELECT * FROM swarm_members WHERE room_id = ? ORDER BY CASE WHEN name = 'coordinator' THEN 0 ELSE 1 END, created_at_ms ASC, name ASC",
+                    (room_id,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM swarm_members WHERE room_id = ? AND state != 'killed' ORDER BY CASE WHEN name = 'coordinator' THEN 0 ELSE 1 END, created_at_ms ASC, name ASC",
+                    (room_id,),
+                ).fetchall()
+            return [self._row_to_swarm_member(r) for r in rows]
+
+    def update_swarm_member(self, room_id: str, name: str, **fields: Any) -> dict[str, Any] | None:
+        clean_name = (name or "").strip().lower()
+        col_map = {
+            "role": "role",
+            "vendor": "vendor",
+            "engine": "engine",
+            "model": "model",
+            "effort": "effort",
+            "permMode": "perm_mode",
+            "perm_mode": "perm_mode",
+            "sessionRef": "session_ref",
+            "session_ref": "session_ref",
+            "workspaceMode": "workspace_mode",
+            "workspacePath": "workspace_path",
+            "workspaceBranch": "workspace_branch",
+            "baseCommit": "base_commit",
+            "state": "state",
+            "brief": "brief",
+            "groupName": "group_name",
+            "channels": "channels_json",
+            "parkedSinceSeq": "parked_since_seq",
+            "parkedMentionsOnly": "parked_mentions_only",
+            "lastReadSeq": "last_read_seq",
+            "lastPostSeq": "last_post_seq",
+            "lastPostMs": "last_post_ms",
+            "activeStartedMs": "active_started_ms",
+            "quotaError": "quota_error",
+        }
+        updates: list[str] = []
+        values: list[Any] = []
+        for k, v in fields.items():
+            if k not in col_map or v is None:
+                continue
+            col = col_map[k]
+            if col == "state":
+                if v not in VALID_SWARM_STATES:
+                    raise ValueError(f"Invalid swarm state: {v!r}")
+            elif col == "channels_json":
+                cl = ["main"]
+                for ch in (v if isinstance(v, list) else []):
+                    c = str(ch).strip().lstrip("#").lower()
+                    if c and c not in cl:
+                        cl.append(c)
+                v = json.dumps(cl, ensure_ascii=False)
+            elif col == "parked_mentions_only":
+                v = 1 if bool(v) else 0
+            elif col in ("parked_since_seq", "last_read_seq", "last_post_seq", "last_post_ms", "active_started_ms"):
+                v = max(0, int(v))
+            updates.append(f"{col} = ?")
+            values.append(v)
+        if not updates:
+            return self.get_swarm_member(room_id, clean_name)
+        ts = now_ms()
+        updates.append("updated_at_ms = ?")
+        values.append(ts)
+        with closing(self._connect()) as conn, conn:
+            conn.execute(
+                f"UPDATE swarm_members SET {', '.join(updates)} WHERE room_id = ? AND name = ?",
+                (*values, room_id, clean_name),
+            )
+            row = conn.execute(
+                "SELECT * FROM swarm_members WHERE room_id = ? AND name = ?",
+                (room_id, clean_name),
+            ).fetchone()
+            return self._row_to_swarm_member(row) if row else None
+
+    def create_swarm_channel(
+        self, room_id: str, channel: str, *, topic: str = "", creator: str = "coordinator"
+    ) -> dict[str, Any]:
+        clean = (channel or "").strip().lstrip("#").lower()
+        if not clean or not SWARM_CHANNEL_RE.match(clean):
+            raise ValueError(f"Invalid channel name: {channel!r}")
+        self.ensure_default_swarm_state(room_id)
+        ts = now_ms()
+        with closing(self._connect()) as conn, conn:
+            conn.execute(
+                """
+                INSERT INTO swarm_channels (room_id, channel, topic, creator, archived, created_at_ms)
+                VALUES (?, ?, ?, ?, 0, ?)
+                ON CONFLICT(room_id, channel) DO UPDATE SET
+                    topic = CASE WHEN excluded.topic != '' THEN excluded.topic ELSE swarm_channels.topic END,
+                    archived = 0
+                """,
+                (room_id, clean, (topic or "").strip()[:120], (creator or "coordinator").strip(), ts),
+            )
+            row = conn.execute(
+                "SELECT * FROM swarm_channels WHERE room_id = ? AND channel = ?",
+                (room_id, clean),
+            ).fetchone()
+            return {
+                "roomId": row["room_id"],
+                "channel": row["channel"],
+                "topic": row["topic"],
+                "creator": row["creator"],
+                "archived": bool(row["archived"]),
+                "createdAtMs": int(row["created_at_ms"] or 0),
+            }
+
+    def archive_swarm_channel(self, room_id: str, channel: str) -> dict[str, Any]:
+        clean = (channel or "").strip().lstrip("#").lower()
+        if clean == "main":
+            raise ValueError("Cannot archive the 'main' channel")
+        with closing(self._connect()) as conn, conn:
+            conn.execute(
+                "UPDATE swarm_channels SET archived = 1 WHERE room_id = ? AND channel = ?",
+                (room_id, clean),
+            )
+            row = conn.execute(
+                "SELECT * FROM swarm_channels WHERE room_id = ? AND channel = ?",
+                (room_id, clean),
+            ).fetchone()
+            if row is None:
+                raise ValueError(f"Channel not found: #{clean}")
+            return {
+                "roomId": row["room_id"],
+                "channel": row["channel"],
+                "topic": row["topic"],
+                "creator": row["creator"],
+                "archived": bool(row["archived"]),
+                "createdAtMs": int(row["created_at_ms"] or 0),
+            }
+
+    def list_swarm_channels(self, room_id: str) -> list[dict[str, Any]]:
+        self.ensure_default_swarm_state(room_id)
+        members = self.list_swarm_members(room_id, include_killed=False)
+        sub_counts: dict[str, int] = {}
+        for m in members:
+            for ch in m["channels"]:
+                sub_counts[ch] = sub_counts.get(ch, 0) + 1
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                "SELECT * FROM swarm_channels WHERE room_id = ? ORDER BY CASE WHEN channel = 'main' THEN 0 ELSE 1 END, created_at_ms ASC",
+                (room_id,),
+            ).fetchall()
+            return [
+                {
+                    "roomId": r["room_id"],
+                    "channel": r["channel"],
+                    "topic": r["topic"],
+                    "creator": r["creator"],
+                    "archived": bool(r["archived"]),
+                    "subscribers": sub_counts.get(r["channel"], 0),
+                    "createdAtMs": int(r["created_at_ms"] or 0),
+                }
+                for r in rows
+            ]
+
+    def get_swarm_board_head(self, room_id: str) -> int:
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT COALESCE(MAX(seq), 0) AS head FROM swarm_board_posts WHERE room_id = ?",
+                (room_id,),
+            ).fetchone()
+            return int(row["head"] or 0) if row else 0
+
+    def add_swarm_post(
+        self,
+        room_id: str,
+        author: str,
+        text: str,
+        *,
+        channel: str = "main",
+        mentions: list[str] | None = None,
+        is_done: bool = False,
+        screenshots: list[dict[str, str]] | None = None,
+        mirror_to_messages: bool = True,
+        author_vendor: str = "",
+    ) -> dict[str, Any]:
+        self.ensure_default_swarm_state(room_id)
+        clean_author = (author or "coordinator").strip().lower()
+        clean_ch = (channel or "main").strip().lstrip("#").lower() or "main"
+        body = (text or "").strip()
+        if not body:
+            raise ValueError("Board post text cannot be empty")
+        ts = now_ms()
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            ch_row = conn.execute(
+                "SELECT archived FROM swarm_channels WHERE room_id = ? AND channel = ?",
+                (room_id, clean_ch),
+            ).fetchone()
+            if ch_row is not None and bool(ch_row["archived"]):
+                raise ValueError(f"Channel #{clean_ch} is archived and read-only")
+            if ch_row is None:
+                conn.execute(
+                    "INSERT OR IGNORE INTO swarm_channels (room_id, channel, topic, creator, archived, created_at_ms) VALUES (?, ?, '', ?, 0, ?)",
+                    (room_id, clean_ch, clean_author, ts),
+                )
+            head_row = conn.execute(
+                "SELECT COALESCE(MAX(seq), 0) AS head FROM swarm_board_posts WHERE room_id = ?",
+                (room_id,),
+            ).fetchone()
+            next_seq = int(head_row["head"] or 0) + 1
+            conn.execute(
+                """
+                INSERT INTO swarm_board_posts
+                    (room_id, seq, channel, author, mentions_json, text, is_done, screenshots_json, ts_ms)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    room_id,
+                    next_seq,
+                    clean_ch,
+                    clean_author,
+                    json.dumps(mentions or [], ensure_ascii=False),
+                    body,
+                    1 if is_done else 0,
+                    json.dumps(screenshots or [], ensure_ascii=False),
+                    ts,
+                ),
+            )
+            conn.execute(
+                """
+                UPDATE swarm_members
+                SET last_post_seq = ?, last_post_ms = ?, last_read_seq = MAX(last_read_seq, ?), updated_at_ms = ?
+                WHERE room_id = ? AND name = ?
+                """,
+                (next_seq, ts, next_seq, ts, room_id, clean_author),
+            )
+            if mirror_to_messages:
+                m_sender = author_vendor or (
+                    "panel" if clean_author == "user" else "antigravity" if clean_author == "coordinator" else "antigravity"
+                )
+                if not author_vendor:
+                    mem_row = conn.execute(
+                        "SELECT vendor FROM swarm_members WHERE room_id = ? AND name = ?",
+                        (room_id, clean_author),
+                    ).fetchone()
+                    if mem_row is not None and mem_row["vendor"]:
+                        m_sender = str(mem_row["vendor"])
+                m_kind = "user" if clean_author == "user" else "assistant"
+                ch_tag = f" #{clean_ch}" if clean_ch != "main" else ""
+                m_title = f"#{next_seq}{ch_tag} · {clean_author}"
+                conn.execute(
+                    """
+                    INSERT INTO messages (room_id, sender, sender_name, kind, title, meta, text, task_id, ts_ms)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, '', ?)
+                    """,
+                    (
+                        room_id,
+                        m_sender,
+                        "我" if clean_author == "user" else clean_author,
+                        m_kind,
+                        m_title,
+                        f"swarm:#{next_seq}:{clean_ch}",
+                        body,
+                        ts,
+                    ),
+                )
+                conn.execute("UPDATE rooms SET updated_at_ms = ? WHERE id = ?", (ts, room_id))
+            row = conn.execute(
+                "SELECT * FROM swarm_board_posts WHERE room_id = ? AND seq = ?",
+                (room_id, next_seq),
+            ).fetchone()
+            return self._row_to_swarm_post(row)
+
+    def read_swarm_board(
+        self,
+        room_id: str,
+        *,
+        since: int = 0,
+        channel: str = "",
+        member_channels: list[str] | None = None,
+        limit: int = 100,
+    ) -> dict[str, Any]:
+        capped = max(1, min(int(limit or 100), 300))
+        since_i = max(0, int(since or 0))
+        ch = (channel or "").strip().lstrip("#").lower()
+        with closing(self._connect()) as conn:
+            head_row = conn.execute(
+                "SELECT COALESCE(MAX(seq), 0) AS head FROM swarm_board_posts WHERE room_id = ?",
+                (room_id,),
+            ).fetchone()
+            head = int(head_row["head"] or 0) if head_row else 0
+
+            if ch and ch != "*":
+                rows = conn.execute(
+                    """
+                    SELECT * FROM swarm_board_posts
+                    WHERE room_id = ? AND seq > ? AND channel = ?
+                    ORDER BY seq ASC LIMIT ?
+                    """,
+                    (room_id, since_i, ch, capped + 1),
+                ).fetchall()
+            elif member_channels is not None and ch != "*":
+                allowed = ["main"]
+                for mc in member_channels:
+                    c = str(mc).strip().lstrip("#").lower()
+                    if c and c not in allowed:
+                        allowed.append(c)
+                ph = ", ".join("?" for _ in allowed)
+                rows = conn.execute(
+                    f"""
+                    SELECT * FROM swarm_board_posts
+                    WHERE room_id = ? AND seq > ? AND channel IN ({ph})
+                    ORDER BY seq ASC LIMIT ?
+                    """,
+                    (room_id, since_i, *allowed, capped + 1),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM swarm_board_posts
+                    WHERE room_id = ? AND seq > ?
+                    ORDER BY seq ASC LIMIT ?
+                    """,
+                    (room_id, since_i, capped + 1),
+                ).fetchall()
+
+            has_more = len(rows) > capped
+            posts = [self._row_to_swarm_post(r) for r in rows[:capped]]
+            return {"posts": posts, "head": head, "hasMore": has_more}

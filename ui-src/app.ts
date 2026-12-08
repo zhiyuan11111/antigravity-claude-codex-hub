@@ -5,6 +5,7 @@ import {
 } from "@modelcontextprotocol/ext-apps";
 import { version as pluginVersion } from "../plugin.json";
 import { PERSONA_ASSETS, TRIO_BG_IMAGE, type PersonaKey } from "./personas";
+import { SwarmUiController, type SwarmTab } from "./swarm-ui";
 
 type Mode = "collab" | "bridge" | "claude" | "rollout";
 type SenderKind = "panel" | "antigravity" | "claude" | "codex" | "desktop" | "cli" | "exec";
@@ -213,6 +214,8 @@ interface RoomSummary {
   agEffort?: string;
   codexModel?: string;
   codexEffort?: string;
+  codexEngine?: "app_server" | "cli" | string;
+  codexCliSessionId?: string;
   claudeEngine?: "desktop" | "cli" | string;
   claudePermMode?: "readonly_plan" | "full_access" | string;
   claudeCliSessionId?: string;
@@ -545,6 +548,14 @@ const els = {
   claudePermFullBtn: document.getElementById("claudePermFullBtn") as HTMLButtonElement,
   claudePermHint: document.getElementById("claudePermHint") as HTMLElement,
   codexSessionField: document.getElementById("codexSessionField") as HTMLElement,
+  codexEngineAppBtn: document.getElementById("codexEngineAppBtn") as HTMLButtonElement,
+  codexEngineCliBtn: document.getElementById("codexEngineCliBtn") as HTMLButtonElement,
+  codexAppSessionWrap: document.getElementById("codexAppSessionWrap") as HTMLElement,
+  codexCliSessionWrap: document.getElementById("codexCliSessionWrap") as HTMLElement,
+  codexCliDot: document.getElementById("codexCliDot") as HTMLElement,
+  codexCliInfo: document.getElementById("codexCliInfo") as HTMLElement,
+  resetCodexCliBtn: document.getElementById("resetCodexCliBtn") as HTMLButtonElement,
+  codexEngineHint: document.getElementById("codexEngineHint") as HTMLElement,
   threadSelect: document.getElementById("threadSelect") as HTMLSelectElement,
   toggleNewBtn: document.getElementById("toggleNewBtn") as HTMLButtonElement,
   newThreadDrawer: document.getElementById("newThreadDrawer") as HTMLElement,
@@ -652,6 +663,11 @@ let agExecutor: "codex" | "claude" | "auto" = "codex";
 let claudeEngine: "desktop" | "cli" = "desktop";
 let claudePermMode: "readonly_plan" | "full_access" = "readonly_plan";
 let claudeCliSessionId = "";
+let codexEngine: "app_server" | "cli" = "app_server";
+let codexCliSessionId = "";
+let codexCliRunning = false;
+let codexCliStartedAtMs = 0;
+let swarmUi: SwarmUiController | null = null;
 let agIdeConversationId = "";
 let agModel = DEFAULT_AG_MODEL;
 let agEffort = "";
@@ -1534,6 +1550,7 @@ function syncSettingsControls(): void {
   const isAgTarget = !isRollout && effTarget === "antigravity";
   const isAgCli = agEngine === "agy_cli";
   const isClaudeCli = claudeEngine === "cli";
+  const isCodexCli = codexEngine === "cli";
   const showAgCliOpts = isAgTarget && isAgCli;
   const showClaudeControls = isClaudeSolo || (isCollab && (collabTarget === "claude" || collabTarget === "antigravity"));
   const showPipelineField =
@@ -1585,6 +1602,20 @@ function syncSettingsControls(): void {
   els.claudeModelHint.textContent = isClaudeCli
     ? "CLI 模式下将通过 --model 与 --effort 参数传递给隔离后台 claude.exe 进程。"
     : "切换时通过安全 UIA 自动同步到已打开的 Claude 窗口。";
+
+  els.codexEngineAppBtn.classList.toggle("active", !isCodexCli);
+  els.codexEngineCliBtn.classList.toggle("active", isCodexCli);
+  els.codexAppSessionWrap.classList.toggle("hidden", isCodexCli);
+  els.codexCliSessionWrap.classList.toggle("hidden", !isCodexCli);
+  els.codexCliDot.className = `peer-dot ${codexCliRunning ? "running" : "online"}`;
+  els.codexCliInfo.textContent = codexCliRunning
+    ? "Codex CLI 执行中..."
+    : codexCliSessionId
+      ? `Codex CLI 会话 · ${codexCliSessionId.slice(0, 12)}`
+      : "Codex CLI 就绪（--disable fast_mode）";
+  els.codexEngineHint.textContent = isCodexCli
+    ? "Codex CLI 模式：每频道独立运行原生 codex exec --json 子进程，强制 --disable fast_mode --disable ultrafast_mode，适合多频道/Swarm 并发。"
+    : "常驻 App-Server 模式：连接 codex app-server，支持多轮实时插话 (turn/steer) 与历史会话切换。";
   const isClaudeCmdAg =
     effTarget === "claude" && (collabPipelineMode === "plan_then_ag" || collabPipelineMode === "auto_relay_ag");
   const isCodexCmdAg =
@@ -1750,16 +1781,28 @@ function updateRouteChip(): void {
         ? `${claudeTag}${claudePermMode === "full_access" ? "·执行" : ""}`
         : agExecutor === "auto"
           ? "三端自由"
-          : "Codex";
+          : codexEngine === "cli"
+            ? "Codex (CLI)"
+            : "Codex";
     const modeShort = agOrchestrateMode === "confirm_before_dispatch" ? "确认派发" : "全自动";
-    if (AG_MENTION_PREFIX_RE.test(raw)) {
+    const swarmMention = raw.match(/^@([a-z0-9][a-z0-9_-]{0,23}|all|#[a-z0-9_-]+)(?![a-z0-9_-])/i);
+    const swarmNames = new Set((swarmUi?.getLiveMemberNames() || []).map((n) => n.toLowerCase()));
+    const swarmTag = swarmMention ? swarmMention[1].toLowerCase() : "";
+    const isSwarmDirect =
+      Boolean(swarmTag) &&
+      !["ag", "antigravity", "claude", "codex"].includes(swarmTag) &&
+      (swarmTag === "all" || swarmTag.startsWith("#") || swarmNames.has(swarmTag));
+    if (isSwarmDirect) {
+      els.routeSummaryBtn.textContent = `${roomPrefix}Swarm → @${swarmMention![1]}`;
+      els.routeSummaryBtn.classList.add("override-ag");
+    } else if (AG_MENTION_PREFIX_RE.test(raw)) {
       els.routeSummaryBtn.textContent = `${roomPrefix}本次 → @${agModeTag}`;
       els.routeSummaryBtn.classList.add("override-ag");
     } else if (CLAUDE_MENTION_PREFIX_RE.test(raw)) {
       els.routeSummaryBtn.textContent = `${roomPrefix}本次 → @${claudeShortTag} · ${claudeLbl}`;
       els.routeSummaryBtn.classList.add("override-claude");
     } else if (CODEX_MENTION_PREFIX_RE.test(raw)) {
-      els.routeSummaryBtn.textContent = `${roomPrefix}本次 → @Codex · ${effectiveCodexModelLabel()}`;
+      els.routeSummaryBtn.textContent = `${roomPrefix}本次 → @${codexEngine === "cli" ? "Codex (CLI)" : "Codex"} · ${effectiveCodexModelLabel()}`;
       els.routeSummaryBtn.classList.add("override-codex");
     } else if (collabTarget === "antigravity") {
       if (agEngine === "ide_chat") {
@@ -2228,6 +2271,9 @@ function updateModeChrome(): void {
     els.quickViewSelect.value = mode;
   }
   els.tabStrip.classList.toggle("hidden", mode === "rollout");
+  swarmUi?.setVisible(mode === "collab");
+  const showFeed = mode !== "collab" || !swarmUi || swarmUi.getTab() === "board";
+  els.feed.classList.toggle("hidden", !showFeed);
   syncSettingsControls();
   renderTabBar();
   syncSplitLayout();
@@ -2250,17 +2296,18 @@ function formatElapsedDuration(totalSecs: number): string {
 
 function updateProgressStrip(): void {
   const isClaudeRunning = Boolean(hasActiveClaudeTask || claudeHealth.running);
+  const isCodexRunning = Boolean(activeTurnId || codexCliRunning);
   const canInterruptAg = agHealth.running && agEngine !== "ide_chat";
   const canInterrupt =
-    (mode === "collab" && (canInterruptAg || Boolean(activeTurnId) || isClaudeRunning || hasPendingClaudeTask)) ||
+    (mode === "collab" && (canInterruptAg || isCodexRunning || isClaudeRunning || hasPendingClaudeTask)) ||
     (mode === "claude" && (canInterruptAg || isClaudeRunning || hasPendingClaudeTask)) ||
-    (mode === "bridge" && (canInterruptAg || Boolean(activeTurnId)));
+    (mode === "bridge" && (canInterruptAg || isCodexRunning));
   els.interruptBtn.classList.toggle("hidden", !canInterrupt);
   const rawInput = els.promptInput.value.trimStart();
   const isAgOverride = AG_MENTION_PREFIX_RE.test(rawInput);
   const isCodexOverride = CODEX_MENTION_PREFIX_RE.test(rawInput);
   const sendingToCodexInBridge =
-    mode === "bridge" && (isCodexOverride || (getEffectiveTarget() === "codex" && !isAgOverride));
+    mode === "bridge" && codexEngine !== "cli" && (isCodexOverride || (getEffectiveTarget() === "codex" && !isAgOverride));
   els.sendBtnLabel.textContent = sendingToCodexInBridge && activeTurnId ? "插话" : "发送";
 
   if (agHealth.running && agHealth.activeStartedAtMs) {
@@ -2270,8 +2317,9 @@ function updateProgressStrip(): void {
     els.agTimerLabel.textContent = "";
   }
 
-  if (turnStartedAtMs && activeTurnId) {
-    const secs = Math.max(0, Math.floor((Date.now() - turnStartedAtMs) / 1000));
+  const codexStart = activeTurnId ? turnStartedAtMs : codexCliRunning ? codexCliStartedAtMs : null;
+  if (codexStart && isCodexRunning) {
+    const secs = Math.max(0, Math.floor((Date.now() - codexStart) / 1000));
     els.timerLabel.textContent = formatElapsedDuration(secs);
   } else {
     els.timerLabel.textContent = "";
@@ -2444,6 +2492,12 @@ function applyRoomFields(room: Record<string, unknown>, allowViewSwitch: boolean
   }
   if (typeof room.claudeCliSessionId === "string") {
     claudeCliSessionId = room.claudeCliSessionId;
+  }
+  if (room.codexEngine === "app_server" || room.codexEngine === "cli") {
+    codexEngine = room.codexEngine;
+  }
+  if (typeof room.codexCliSessionId === "string") {
+    codexCliSessionId = room.codexCliSessionId;
   }
   if (typeof room.agIdeConversationId === "string") {
     agIdeConversationId = room.agIdeConversationId;
@@ -5083,6 +5137,47 @@ function applyCollabRoomState(
     collabLiveClaudeItems = [];
   }
 
+  const codexCliEv = (data.codexCliEvents && typeof data.codexCliEvents === "object"
+    ? data.codexCliEvents
+    : null) as Record<string, unknown> | null;
+  if (codexCliEv && codexCliEv.running) {
+    codexCliRunning = true;
+    codexCliStartedAtMs =
+      typeof codexCliEv.activeStartedAtMs === "number" && codexCliEv.activeStartedAtMs > 0
+        ? codexCliEv.activeStartedAtMs
+        : codexCliStartedAtMs || Date.now();
+    if (Array.isArray(codexCliEv.liveItems) && codexCliEv.liveItems.length > 0) {
+      for (const raw of codexCliEv.liveItems as Array<Record<string, unknown>>) {
+        const kRaw = String(raw.kind || "assistant");
+        const k: FeedItem["kind"] =
+          kRaw === "tool" || kRaw === "reasoning" || kRaw === "error" ? kRaw : "assistant";
+        upsertItemInStore(
+          collabLiveCodexItems,
+          collabLiveCodexIndex,
+          {
+            key: String(raw.key || `cxcli:${collabLiveCodexItems.length}`),
+            kind: k,
+            sender: "codex",
+            senderName: "Codex (CLI)",
+            title: String(raw.title || "Codex (CLI)"),
+            meta: String(raw.meta || "streaming"),
+            tsMs: normalizeTsMs(raw.tsMs),
+            running: raw.running !== false,
+          },
+          String(raw.text || ""),
+          true
+        );
+      }
+    }
+  } else {
+    codexCliRunning = false;
+    codexCliStartedAtMs = 0;
+  }
+
+  if (data.swarm && typeof data.swarm === "object") {
+    swarmUi?.applyState(data.swarm);
+  }
+
   pendingApprovals = Array.isArray(evBundle.pendingApprovalRequests)
     ? (evBundle.pendingApprovalRequests as PendingApproval[]).filter(
         (request) => request.roomId === collabRoomId && request.threadId === collabCodexThreadId
@@ -5511,16 +5606,17 @@ function computeDigest(items: FeedItem[]): string {
   const clTokSig = clActive
     ? `${claudeLiveTaskId}:${claudeLiveTurnUsage?.totalTokens || 0}:${telemetryData?.session?.totalTokens || 0}:${telemetryData?.currentTokPerSec || 0}`
     : "";
-  const liveSig = `${lt ? `${lt.turnId || ""}:${lt.totalTokens}:${lt.tokPerSec}:${lt.model || ""}:${lt.effort || ""}` : ""}/${alt ? `${alt.turnId || ""}:${alt.totalTokens}:${alt.tokPerSec}` : ""}/${clTokSig}/${activeTurnId ? 1 : 0}/${agHealth.running ? 1 : 0}/${clActive ? 1 : 0}`;
-  const modelSig = `${agEngine}:${agExecutor}:${claudeEngine}:${claudePermMode}:${agIdeConversationId}:${Object.keys(codexTurnModels).length}:${configDefaults.model}:${configDefaults.effort}:${personaStyle}:${personaWatermark ? 1 : 0}`;
+  const liveSig = `${lt ? `${lt.turnId || ""}:${lt.totalTokens}:${lt.tokPerSec}:${lt.model || ""}:${lt.effort || ""}` : ""}/${alt ? `${alt.turnId || ""}:${alt.totalTokens}:${alt.tokPerSec}` : ""}/${clTokSig}/${activeTurnId ? 1 : 0}/${codexCliRunning ? 1 : 0}/${agHealth.running ? 1 : 0}/${clActive ? 1 : 0}`;
+  const modelSig = `${agEngine}:${agExecutor}:${claudeEngine}:${claudePermMode}:${codexEngine}:${agIdeConversationId}:${Object.keys(codexTurnModels).length}:${configDefaults.model}:${configDefaults.effort}:${personaStyle}:${personaWatermark ? 1 : 0}`;
   return `${mode}:${collabRoomId}:${timeZoneMode}:${items.length}:${dispatchedTaskIds.size}:${approvedTaskIds.size}:${Object.keys(taskTokenMap).length}:${liveSig}:${modelSig}:${items
     .map(feedItemDigest)
     .join("|")}`;
 }
 
 function updateScrollButtonUI(): void {
-  if (autoScroll) {
-    hasUnreadBelow = false;
+  const onBoard = mode !== "collab" || !swarmUi || swarmUi.getTab() === "board";
+  if (autoScroll || !onBoard) {
+    if (autoScroll) hasUnreadBelow = false;
     els.scrollBottomBtn.classList.add("hidden");
     els.scrollBottomBtn.classList.remove("has-unread");
     els.scrollBottomBtn.textContent = "↓ 回到底部";
@@ -8592,10 +8688,64 @@ async function handleSend(): Promise<void> {
   const sendContext = viewGeneration;
   const targetRoomId = collabRoomId;
   const effTarget = getEffectiveTarget();
+
+  // Direct Swarm board message when user addresses a named Swarm worker, group, @all, or @#channel
+  const swarmMentionMatch =
+    mode === "collab"
+      ? rawText.match(/^@([a-z0-9][a-z0-9_-]{0,23}|all|#[a-z0-9_-]+)(?![a-zA-Z0-9_-])/i)
+      : null;
+  const swarmNamesLower = new Set((swarmUi?.getLiveMemberNames() || []).map((n) => n.toLowerCase()));
+  const swarmTokenLower = swarmMentionMatch ? swarmMentionMatch[1].toLowerCase() : "";
+  const isSwarmBoardDirect =
+    Boolean(swarmTokenLower) &&
+    !["ag", "antigravity", "claude", "codex"].includes(swarmTokenLower) &&
+    (swarmTokenLower === "all" || swarmTokenLower.startsWith("#") || swarmNamesLower.has(swarmTokenLower));
+
+  if (isSwarmBoardDirect) {
+    els.promptInput.value = "";
+    pendingImages = [];
+    renderComposerAttachments();
+    autoResizeComposer();
+    els.sendBtn.disabled = true;
+    try {
+      let bodyText = rawText;
+      if (attachments.length) {
+        const uploaded = await uploadPendingImages(attachments, targetRoomId);
+        if (sendContext !== viewGeneration) return;
+        const imgMd = uploaded.map((u) => `Screenshot: ${u.posixPath} | ${u.name}`).join("\n");
+        bodyText = bodyText ? `${bodyText}\n${imgMd}` : imgMd;
+      }
+      const selChan = swarmUi?.getSelectedChannel();
+      const postChan = selChan && selChan !== "*" ? selChan : "main";
+      const res = await callTool("hub_post_message", {
+        roomId: targetRoomId,
+        asMember: "user",
+        channel: postChan,
+        text: bodyText,
+      });
+      if (res.ok === false) {
+        showTransientHint(String(res.error || "发送 Swarm 留言失败"), 4000);
+      } else {
+        const woken = Array.isArray(res.woken) ? (res.woken as string[]) : [];
+        showTransientHint(
+          woken.length ? `✓ 已发至 #${postChan}，唤醒 ${woken.join(", ")}` : `✓ 已发至 #${postChan}`,
+          2400
+        );
+      }
+      await pollCollabOnce(false);
+    } catch (err) {
+      showTransientHint(`Swarm 发送失败: ${String(err)}`, 4000);
+    } finally {
+      els.sendBtn.disabled = false;
+    }
+    return;
+  }
+
   const routeViaCollabHub =
     mode === "collab" ||
     mode === "claude" ||
-    (mode === "bridge" && (isAgMention || isClaudeMention || (effTarget === "antigravity" && !isCodexMention)));
+    (mode === "bridge" &&
+      (codexEngine === "cli" || isAgMention || isClaudeMention || (effTarget === "antigravity" && !isCodexMention)));
 
   const restoreDraftIfEmpty = () => {
     if (!els.promptInput.value.trim() && rawText) {
@@ -9805,6 +9955,42 @@ els.claudeEngineCliBtn.onclick = async () => {
   showTransientHint("已切换为「Claude Code CLI (隔离后台)」模式", 2600);
 };
 
+els.codexEngineAppBtn.onclick = async () => {
+  if (codexEngine === "app_server") return;
+  codexEngine = "app_server";
+  await saveRoomSettings({ codexEngine: "app_server" }, true);
+  showTransientHint("已切换为「Codex App-Server (常驻)」模式", 2400);
+};
+
+els.codexEngineCliBtn.onclick = async () => {
+  if (codexEngine === "cli") return;
+  codexEngine = "cli";
+  await saveRoomSettings({ codexEngine: "cli" }, true);
+  showTransientHint("已切换为「Codex CLI (codex exec · 非 Fast)」模式", 2600);
+};
+
+els.resetCodexCliBtn.onclick = async () => {
+  els.resetCodexCliBtn.disabled = true;
+  try {
+    const res = await callTool("collab_set_pipeline", {
+      action: "reset_codex_cli",
+      roomId: collabRoomId,
+    });
+    if (res.room && typeof res.room === "object") {
+      applyRoomFields(res.room as Record<string, unknown>, false);
+    }
+    codexCliSessionId = "";
+    codexCliRunning = false;
+    collabLiveCodexItems = [];
+    updateModeChrome();
+    showTransientHint("✓ 已重置 Codex CLI 上下文会话", 2400);
+  } catch (err) {
+    showTransientHint(`重置 Codex CLI 失败: ${String(err)}`, 4000);
+  } finally {
+    els.resetCodexCliBtn.disabled = false;
+  }
+};
+
 els.claudePermReadonlyBtn.onclick = async () => {
   if (claudePermMode === "readonly_plan") return;
   claudePermMode = "readonly_plan";
@@ -10413,6 +10599,16 @@ els.interruptBtn.onclick = async () => {
       hasPendingClaudeTask = false;
       interruptedAny = true;
     }
+    if (codexCliRunning) {
+      await callTool("collab_set_pipeline", {
+        action: "interrupt_codex_cli",
+        roomId: collabRoomId,
+      });
+      codexCliRunning = false;
+      codexCliStartedAtMs = 0;
+      collabLiveCodexItems = [];
+      interruptedAny = true;
+    }
     const tid = mode === "collab" ? collabCodexThreadId : selectedThreadId;
     if (tid && activeTurnId) {
       await callTool("codex_interrupt_turn", { threadId: tid, turnId: activeTurnId });
@@ -10718,6 +10914,29 @@ async function boot(): Promise<void> {
   initGlobalTooltips();
   initQuotaHoverCard();
   initTabStripScroll();
+  swarmUi = new SwarmUiController({
+    callTool,
+    getRoomId: () => collabRoomId,
+    showHint: showTransientHint,
+    fetchImagePreview,
+    openLightbox: (title, target, info) => openImageLightbox(title, target, info),
+    insertComposerPrefix: (prefix: string) => {
+      const cur = els.promptInput.value.trimStart();
+      if (!cur.toLowerCase().startsWith(prefix.trim().toLowerCase())) {
+        els.promptInput.value = `${prefix}${cur}`;
+      }
+      autoResizeComposer();
+      updateRouteChip();
+      els.promptInput.focus();
+    },
+    refreshRoom: async () => {
+      await pollCollabOnce(false);
+    },
+    onTabChange: (tab: SwarmTab) => {
+      els.feed.classList.toggle("hidden", tab !== "board");
+      updateScrollButtonUI();
+    },
+  });
   updateModeChrome();
   await app.connect();
   const ctx = app.getHostContext();
@@ -10773,6 +10992,7 @@ async function boot(): Promise<void> {
     }
     if (
       (activeTurnId && turnStartedAtMs) ||
+      (codexCliRunning && codexCliStartedAtMs) ||
       ((hasActiveClaudeTask || claudeHealth.running) && (claudeHealth.activeStartedAtMs || claudeTaskStartedAtMs)) ||
       (agHealth.running && agHealth.activeStartedAtMs)
     ) {

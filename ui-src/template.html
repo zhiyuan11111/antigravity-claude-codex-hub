@@ -111,12 +111,23 @@
       </div>
 
       <div id="liveBar" class="live-bar"></div>
+      <div id="swarmSubbar" class="swarm-subbar hidden" role="tablist" aria-label="Swarm 视图切换">
+        <div class="swarm-subtabs">
+          <button id="swarmTabBoard" class="swarm-subtab active" type="button" role="tab">留言板</button>
+          <button id="swarmTabOverview" class="swarm-subtab" type="button" role="tab">总览 <span id="swarmOverviewBadge" class="swarm-badge warn hidden"></span></button>
+          <button id="swarmTabRoster" class="swarm-subtab" type="button" role="tab">成员 <span id="swarmRosterBadge" class="swarm-badge">1</span></button>
+        </div>
+        <div id="swarmChanPills" class="swarm-chan-pills hidden"></div>
+        <button id="swarmQuickAddBtn" class="ghost-link-btn swarm-quick-add" type="button" title="在当前频道扩容添加多端并发 Swarm Worker">+ 招 Worker</button>
+      </div>
       <div id="approvalsArea" class="approvals-area empty"></div>
 
       <div id="feedStage" class="feed-stage">
         <main id="feed" class="feed">
           <div class="empty-state">输入需求即可开始协作，点右上角「设置」管理频道与模型。</div>
         </main>
+        <section id="swarmOverviewPane" class="swarm-pane hidden" aria-label="Swarm 总览看板"></section>
+        <section id="swarmRosterPane" class="swarm-pane hidden" aria-label="Swarm 编队成员"></section>
         <div id="splitGrid" class="split-grid hidden" aria-label="多对话分屏视图"></div>
         <button id="scrollBottomBtn" class="scroll-bottom-btn hidden" type="button">↓ 回到底部</button>
       </div>
@@ -465,41 +476,60 @@
             </div>
 
             <div id="codexSessionField" class="settings-field">
-              <label class="settings-label" for="threadSelect">Codex 会话</label>
-              <div class="thread-row">
-                <div class="select-wrap">
-                  <select id="threadSelect" class="thread-select">
-                    <option value="">加载会话中...</option>
-                  </select>
-                  <svg class="select-caret" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                    <polyline points="6 9 12 15 18 9"></polyline>
-                  </svg>
-                </div>
-                <button id="toggleNewBtn" class="icon-btn" type="button" title="创建并绑定新 Codex 会话">+ 新建</button>
+              <div class="settings-label">Codex 引擎模式</div>
+              <div class="segmented full" style="margin-bottom: 6px;">
+                <button id="codexEngineAppBtn" class="seg-btn active" type="button" title="连接常驻 codex app-server，支持多轮实时插话 (turn/steer) 与交互审批">Codex App-Server (常驻)</button>
+                <button id="codexEngineCliBtn" class="seg-btn" type="button" title="每频道独立运行原生 codex exec --json 子进程，强制禁用 Fast 模式，适合多频道/Swarm 并发">Codex CLI (codex exec)</button>
               </div>
-              <div id="newThreadDrawer" class="new-thread-drawer">
-                <div class="select-wrap">
-                  <select id="newApprovalSelect" class="thread-select">
-                    <option value="on-request">审批: 按需询问</option>
-                    <option value="never">审批: 免审批</option>
-                    <option value="untrusted">审批: 严格审批</option>
-                  </select>
-                  <svg class="select-caret" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                    <polyline points="6 9 12 15 18 9"></polyline>
-                  </svg>
+              <div id="codexAppSessionWrap">
+                <label class="settings-label" for="threadSelect">Codex 会话</label>
+                <div class="thread-row">
+                  <div class="select-wrap">
+                    <select id="threadSelect" class="thread-select">
+                      <option value="">加载会话中...</option>
+                    </select>
+                    <svg class="select-caret" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                      <polyline points="6 9 12 15 18 9"></polyline>
+                    </svg>
+                  </div>
+                  <button id="toggleNewBtn" class="icon-btn" type="button" title="创建并绑定新 Codex 会话">+ 新建</button>
                 </div>
-                <div class="select-wrap">
-                  <select id="newSandboxSelect" class="thread-select">
-                    <option value="workspace-write">沙箱: 工作区可写</option>
-                    <option value="danger-full-access">沙箱: 无沙箱全权限</option>
-                    <option value="read-only">沙箱: 只读</option>
-                  </select>
-                  <svg class="select-caret" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                    <polyline points="6 9 12 15 18 9"></polyline>
-                  </svg>
+                <div id="newThreadDrawer" class="new-thread-drawer">
+                  <div class="select-wrap">
+                    <select id="newApprovalSelect" class="thread-select">
+                      <option value="on-request">审批: 按需询问</option>
+                      <option value="never">审批: 免审批</option>
+                      <option value="untrusted">审批: 严格审批</option>
+                    </select>
+                    <svg class="select-caret" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                      <polyline points="6 9 12 15 18 9"></polyline>
+                    </svg>
+                  </div>
+                  <div class="select-wrap">
+                    <select id="newSandboxSelect" class="thread-select">
+                      <option value="workspace-write">沙箱: 工作区可写</option>
+                      <option value="danger-full-access">沙箱: 无沙箱全权限</option>
+                      <option value="read-only">沙箱: 只读</option>
+                    </select>
+                    <svg class="select-caret" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                      <polyline points="6 9 12 15 18 9"></polyline>
+                    </svg>
+                  </div>
+                  <button id="createThreadBtn" class="icon-btn primary" type="button">创建并绑定</button>
                 </div>
-                <button id="createThreadBtn" class="icon-btn primary" type="button">创建并绑定</button>
               </div>
+              <div id="codexCliSessionWrap" class="hidden">
+                <div class="peer-session-card">
+                  <div class="peer-session-meta">
+                    <span id="codexCliDot" class="peer-dot online"></span>
+                    <span id="codexCliInfo" class="peer-session-text">Codex CLI 就绪（--disable fast_mode）</span>
+                  </div>
+                  <div class="peer-session-actions">
+                    <button id="resetCodexCliBtn" class="icon-btn compact-btn" type="button" title="重置当前频道的 Codex CLI 会话上下文">重置会话</button>
+                  </div>
+                </div>
+              </div>
+              <div id="codexEngineHint" class="settings-desc">常驻 App-Server 模式：支持实时插话与历史会话切换。</div>
             </div>
 
             <div id="codexPermField" class="settings-field">
@@ -776,7 +806,7 @@
           </div>
         </div>
         <div class="settings-foot">
-          <span id="settingsVersionLabel" class="settings-ver">多端协同台 v2.9.21</span>
+          <span id="settingsVersionLabel" class="settings-ver">多端协同台 v3.0.0</span>
           <button id="forceReloadBtn" class="ghost-link-btn" type="button" title="强制重新拉取完整会话、消息与统计数据">↻ 强制重载数据</button>
         </div>
       </section>

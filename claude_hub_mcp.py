@@ -380,6 +380,47 @@ TOOLS: list[dict[str, Any]] = [
             "required": ["text"],
         },
     },
+    {
+        "name": "hub_post_message",
+        "description": "Post a message onto the room's shared Swarm v3.0 #seq board (use @name / @group / @all / @#channel to wake target workers).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "roomId": {"type": "string", "default": DEFAULT_ROOM_ID},
+                "channel": {"type": "string", "default": "main"},
+                "asMember": {"type": "string", "default": "claude"},
+                "text": {"type": "string"},
+            },
+            "required": ["text"],
+        },
+    },
+    {
+        "name": "hub_read_board",
+        "description": "Read posts from the room's shared Swarm v3.0 #seq board or inspect live member status (status=true).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "roomId": {"type": "string", "default": DEFAULT_ROOM_ID},
+                "since": {"type": "integer", "minimum": 0, "default": 0},
+                "channel": {"type": "string"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 300, "default": 100},
+                "status": {"type": "boolean", "default": False},
+            },
+        },
+    },
+    {
+        "name": "hub_swarm_wait",
+        "description": "Park Claude on the Swarm board cursor for zero-cost wakeup.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "roomId": {"type": "string", "default": DEFAULT_ROOM_ID},
+                "since": {"type": "integer", "minimum": 0, "default": 0},
+                "mentions_only": {"type": "boolean", "default": True},
+                "asMember": {"type": "string", "default": "claude"},
+            },
+        },
+    },
 ]
 
 
@@ -724,6 +765,10 @@ def dispatch_tool(store: HubStore, name: str, args: dict[str, Any]) -> Any:
                 dedup_key=f"clmsg_mention:{msg_seq}:{tgt}",
             )
         return {"ok": True, "message": msg}
+
+    if name in ("hub_post_message", "hub_read_board", "hub_swarm_wait"):
+        from hub_swarm_mcp import handle_tool_call as handle_swarm_tool
+        return handle_swarm_tool(store, name, args, default_room=DEFAULT_ROOM_ID, default_member="claude")
 
     raise ValueError(f"Unknown tool: {name}")
 

@@ -5,7 +5,8 @@ import {
 } from "@modelcontextprotocol/ext-apps";
 import { version as pluginVersion } from "../plugin.json";
 import { PERSONA_ASSETS, TRIO_BG_IMAGE, TRIO_BG_LANDSCAPE_IMAGE, type PersonaKey } from "./personas";
-import { SwarmUiController, type SwarmBlueprint, type SwarmBlueprintBundle, type SwarmTab } from "./swarm-ui";
+import { SwarmUiController, type SwarmBlueprint, type SwarmBlueprintBundle, type SwarmMember, type SwarmTab } from "./swarm-ui";
+import { earliestStart, elapsed as swarmElapsed, hasMemberWarning, swarmWorking } from "./swarm-view-data";
 
 type Mode = "collab" | "bridge" | "claude" | "rollout";
 type LayoutMode = "auto" | "portrait" | "landscape";
@@ -210,6 +211,7 @@ interface RoomSummary {
   cwd?: string;
   codexThreadId?: string;
   tabOpen?: boolean;
+  swarmEnabled?: boolean;
   agEngine?: "ide_chat" | "agy_cli" | string;
   agExecutor?: "codex" | "claude" | "auto" | string;
   agIdeConversationId?: string;
@@ -429,8 +431,8 @@ const els = {
   shellDockPortraits: document.getElementById("shellDockPortraits") as HTMLElement,
   shellDockMetrics: document.getElementById("shellDockMetrics") as HTMLElement,
   feedStage: document.getElementById("feedStage") as HTMLElement,
-  swarmOverviewPane: document.getElementById("swarmOverviewPane") as HTMLElement,
-  swarmRosterPane: document.getElementById("swarmRosterPane") as HTMLElement,
+  swarmWorkspace: document.getElementById("swarmWorkspace") as HTMLElement,
+  swarmWideToggle: document.getElementById("swarmWideToggle") as HTMLButtonElement,
   layoutModeStatus: document.getElementById("layoutModeStatus") as HTMLElement,
   quickViewSelect: document.getElementById("quickViewSelect") as HTMLSelectElement,
   tabStrip: document.getElementById("tabStrip") as HTMLElement,
@@ -441,11 +443,11 @@ const els = {
   tabAddPopover: document.getElementById("tabAddPopover") as HTMLElement,
   splitToggleBtn: document.getElementById("splitToggleBtn") as HTMLButtonElement,
   splitToggleLabel: document.getElementById("splitToggleLabel") as HTMLElement,
-  agTopBadge: document.getElementById("agTopBadge") as HTMLElement,
+  agTopBadge: document.getElementById("agTopBadge") as HTMLButtonElement,
   agTopAvatar: document.getElementById("agTopAvatar") as HTMLImageElement,
   agTopText: document.getElementById("agTopText") as HTMLElement,
   agTimerLabel: document.getElementById("agTimerLabel") as HTMLElement,
-  claudeTopBadge: document.getElementById("claudeTopBadge") as HTMLElement,
+  claudeTopBadge: document.getElementById("claudeTopBadge") as HTMLButtonElement,
   claudeTopAvatar: document.getElementById("claudeTopAvatar") as HTMLImageElement,
   claudeTopText: document.getElementById("claudeTopText") as HTMLElement,
   claudeTimerLabel: document.getElementById("claudeTimerLabel") as HTMLElement,
@@ -796,6 +798,9 @@ let configDefaults: { model: string; effort: string } = { model: "", effort: "" 
 
 let rooms: RoomSummary[] = [];
 let roomStatuses: Record<string, RoomLiveStatus> = {};
+const swarmRoomSignals = new Map<string, { working: SwarmMember[]; warnings: SwarmMember[]; start: number }>();
+const swarmRoomPolls = new Map<string, number>();
+let swarmRoomPollInFlight = false;
 let seenRoomSeqs: Record<string, number> = {};
 let seenSeqsInitialized = false;
 let desiredSplitCount: 1 | 2 | 3 = 1;
@@ -1205,7 +1210,94 @@ function updateTopBadges(): void {
     const cxDockTone = activeTurnId || codexCliRunning ? "running" : codexTone;
     setDockAgentStatus("codex", cxDockTone, codexIdleRole, cxIsCmd, codexShort);
   }
+  updateSwarmTopBadges();
   els.liveBar.classList.toggle("active", Boolean(activeTurnId || isClaudeRunning || agHealth.running));
+}
+
+function swarmVendorSignal(key: PersonaKey) {
+  const signal = mode === "rollout" ? undefined : swarmRoomSignals.get(collabRoomId);
+  return {
+    working: signal?.working.filter(m => m.vendor === key) ?? [],
+    warnings: signal?.warnings.filter(m => m.vendor === key) ?? [],
+  };
+}
+
+function updateSwarmTopBadges(): void {
+  const badges = [
+    ["antigravity", "AG", "AG", els.agTopBadge, els.agTopText, els.agTimerLabel],
+    ["claude", "Claude", "CL", els.claudeTopBadge, els.claudeTopText, els.claudeTimerLabel],
+    ["codex", "Codex", "CX", els.codexTopBadge, els.codexTopText, els.timerLabel],
+  ] as const;
+  for (const [vendor, label, short, badge, text, timer] of badges) {
+    const { working, warnings } = swarmVendorSignal(vendor);
+    badge.classList.toggle("sw-service-running", working.length > 0);
+    badge.classList.toggle("sw-service-warning", warnings.length > 0);
+    const mini = badge.querySelector(".service-mini-label");
+    if (mini) mini.textContent = short + (working.length ? " ×" + working.length : "");
+    if (working.length || warnings.length) {
+      const baseTip = badge.title.split("\n点击切换")[0];
+      badge.classList.remove("ready","offline","warn","running");
+      badge.classList.add(working.length ? "running" : "warn","clickable");
+      badge.classList.remove("hidden");
+      badge.disabled = false;
+      const reviewOnly = working.length === 1 && working[0].role === "verifier";
+      text.textContent = label + (reviewOnly ? " 验收中" : working.length ? " 蜂群 ×" + working.length : " 蜂群告警");
+      badge.setAttribute("aria-label", text.textContent + (warnings.length ? "，" + warnings.length + " 项告警" : "") + "，查看蜂群成员");
+      badge.title = [
+        working.length ? "运行中 · " + working.map(m => "@" + m.name).join("、") : "",
+        ...warnings.map(m => "@" + m.name + " · " + (m.quotaError || m.lastError)),
+        "点击查看蜂群成员", baseTip,
+      ].filter(Boolean).join("\n");
+      const dockAgent = dockAgents.get(vendor);
+      if (dockAgent) {
+        setDockAgentStatus(vendor, working.length ? "running" : "warn", dockAgent.role.textContent || "",
+          dockAgent.portrait.classList.contains("is-commander"), badge.title);
+      }
+    }
+    if (working.length) {
+      const start = earliestStart(working);
+      timer.classList.toggle("wx-live-dur", start > 0);
+      timer.classList.toggle("sw-mem-time", start > 0);
+      if (start > 0) timer.dataset.liveStartMs = String(start);
+      else delete timer.dataset.liveStartMs;
+      timer.textContent = start > 0 ? swarmElapsed(Date.now() - start) : "";
+    } else {
+      if (timer.dataset.liveStartMs) timer.textContent = "";
+      delete timer.dataset.liveStartMs;
+      timer.classList.remove("wx-live-dur","sw-mem-time");
+    }
+  }
+}
+
+function cacheSwarmRoomSignal(roomId: string, raw: unknown): void {
+  if (!Array.isArray(raw)) return;
+  const members = raw as SwarmMember[];
+  const working = swarmWorking(members);
+  swarmRoomSignals.set(roomId, { working, warnings: members.filter(hasMemberWarning), start: earliestStart(working) });
+  swarmRoomPolls.set(roomId, Date.now());
+}
+
+async function pollInactiveSwarmRooms(): Promise<void> {
+  if (swarmRoomPollInFlight || mode === "rollout") return;
+  const now = Date.now();
+  const due = getOpenRooms().filter(room => room.id !== collabRoomId &&
+    (room.swarmEnabled || swarmRoomSignals.get(room.id)?.working.length) && now - (swarmRoomPolls.get(room.id) || 0) >= 4200);
+  if (!due.length) return;
+  due.sort((a,b) => (swarmRoomPolls.get(a.id) || 0) - (swarmRoomPolls.get(b.id) || 0));
+  swarmRoomPollInFlight = true;
+  // Active room data already rides on the normal poll. Keep background tab reads bounded.
+  try {
+    await Promise.allSettled(due.slice(0,2).map(async room => {
+      swarmRoomPolls.set(room.id, now);
+      const state = await callTool("hub_swarm", { action:"status", roomId:room.id });
+      if (room.id !== collabRoomId && rooms.some(r => r.id === room.id) && state.roomId === room.id) {
+        cacheSwarmRoomSignal(room.id, state.members);
+      }
+    }));
+    renderTabBar();
+  } finally {
+    swarmRoomPollInFlight = false;
+  }
 }
 
 function applyHealthBundle(health: unknown): void {
@@ -2082,7 +2174,7 @@ function initDockAgents(): void {
     avatar.src = asset.avatar;
     mini.append(avatar, letter.cloneNode(true), dot.cloneNode(true));
     mini.onclick = () => {
-      swarmUi?.setTab("board");
+      swarmUi?.setTab("chat");
       openDockOverlay(mini, portrait);
     };
     els.shellDockMiniAgents.appendChild(mini);
@@ -2519,31 +2611,17 @@ function updateProgressStrip(): void {
     mode === "bridge" && codexEngine !== "cli" && (isCodexOverride || (getEffectiveTarget() === "codex" && !isAgOverride));
   els.sendBtnLabel.textContent = sendingToCodexInBridge && activeTurnId ? "插话" : "发送";
 
-  if (agHealth.running && agHealth.activeStartedAtMs) {
-    const aSecs = Math.max(0, Math.floor((Date.now() - agHealth.activeStartedAtMs) / 1000));
-    els.agTimerLabel.textContent = formatElapsedDuration(aSecs);
-  } else {
-    els.agTimerLabel.textContent = "";
-  }
-
   const codexStart = activeTurnId ? turnStartedAtMs : codexCliRunning ? codexCliStartedAtMs : null;
-  if (codexStart && isCodexRunning) {
-    const secs = Math.max(0, Math.floor((Date.now() - codexStart) / 1000));
-    els.timerLabel.textContent = formatElapsedDuration(secs);
-  } else {
-    els.timerLabel.textContent = "";
-  }
-
   const claudeStart = claudeHealth.activeStartedAtMs || claudeTaskStartedAtMs;
-  if (isClaudeRunning && claudeStart) {
-    const cSecs = Math.max(0, Math.floor((Date.now() - claudeStart) / 1000));
-    els.claudeTimerLabel.textContent = formatElapsedDuration(cSecs);
-  } else {
-    els.claudeTimerLabel.textContent = "";
-  }
-  for (const [key, label] of [
-    ["antigravity", els.agTimerLabel], ["claude", els.claudeTimerLabel], ["codex", els.timerLabel],
+  const now = Date.now();
+  for (const [key, label, start] of [
+    ["antigravity", els.agTimerLabel, agHealth.running ? agHealth.activeStartedAtMs : null],
+    ["claude", els.claudeTimerLabel, isClaudeRunning ? claudeStart : null],
+    ["codex", els.timerLabel, isCodexRunning ? codexStart : null],
   ] as const) {
+    if (!label.dataset.liveStartMs) {
+      label.textContent = start ? formatElapsedDuration(Math.max(0, (now - start) / 1000)) : "";
+    }
     const agent = dockAgents.get(key);
     if (agent) agent.timer.textContent = label.textContent;
   }
@@ -2711,11 +2789,22 @@ function closeDockOverlay(restoreFocus = true): void {
   if (restoreFocus && opener?.isConnected) opener.focus({ preventScroll: true });
 }
 
+function setSwarmWide(open: boolean, focusToggle = true): void {
+  if (open && (shellLayout !== "landscape" || swarmUi?.getTab() === "chat")) return;
+  if ((els.appShell.dataset.swarmWide === "true") === open) return;
+  if (open) els.appShell.dataset.swarmWide = "true";
+  else delete els.appShell.dataset.swarmWide;
+  (open || shellLayout !== "landscape" ? els.feedStage : els.shellDockContent).appendChild(els.swarmWorkspace);
+  swarmUi?.setWide(open);
+  syncSplitLayout(false);
+  updateScrollButtonUI();
+  if (focusToggle) els.swarmWideToggle.focus({ preventScroll: true });
+}
+
 function updateShellLayout(width = paneWidthPx, height = paneHeightPx, previousSplit = getEffectiveSplitCount()): void {
   const previousLayout = shellLayout;
   const active = document.activeElement;
-  const swarmHasFocus = active instanceof HTMLElement &&
-    (els.swarmOverviewPane.contains(active) || els.swarmRosterPane.contains(active));
+  const swarmHasFocus = (active instanceof HTMLElement || active instanceof SVGElement) && els.swarmWorkspace.contains(active);
   paneWidthPx = width;
   paneHeightPx = height;
   automaticShellLayout = getAutomaticShellLayout(width, height, automaticShellLayout);
@@ -2749,8 +2838,11 @@ function updateShellLayout(width = paneWidthPx, height = paneHeightPx, previousS
   if (modeChanged && previousLayout !== shellLayout) {
     const docked = shellLayout === "landscape";
     const destination = docked ? els.shellDockContent : els.feedStage;
-    destination.appendChild(els.swarmOverviewPane);
-    destination.appendChild(els.swarmRosterPane);
+    if (!docked) {
+      delete shell.dataset.swarmWide;
+      swarmUi?.setWide(false);
+    }
+    destination.appendChild(els.swarmWorkspace);
     swarmUi?.setDocked(docked);
   }
   if (modeChanged) syncTrioBackground();
@@ -4365,6 +4457,35 @@ interface MarkdownRenderContext {
   scopeKey: string;
   images: MarkdownImageEntry[];
   onToggleImage: (entry: MarkdownImageEntry) => void;
+  onBoardReference?: (seq: number, opener: HTMLButtonElement) => void;
+}
+
+function appendMarkdownText(parent: HTMLElement, text: string, ctx?: MarkdownRenderContext): void {
+  const jump = ctx?.onBoardReference;
+  if (!jump) {
+    parent.appendChild(document.createTextNode(text));
+    return;
+  }
+  let offset = 0;
+  for (const match of text.matchAll(/\[done\]|(?<![\w/#])#([1-9]\d*)(?![\w])/gi)) {
+    parent.appendChild(document.createTextNode(text.slice(offset, match.index)));
+    if (match[1]) {
+      const ref = document.createElement("button");
+      ref.type = "button";
+      ref.className = "sw-post-ref";
+      ref.textContent = match[0];
+      ref.title = `跳到留言 ${match[0]}`;
+      ref.onclick = () => jump(Number(match[1]), ref);
+      parent.appendChild(ref);
+    } else {
+      const done = document.createElement("span");
+      done.className = "sw-post-done";
+      done.textContent = "[done]";
+      parent.appendChild(done);
+    }
+    offset = match.index + match[0].length;
+  }
+  if (offset < text.length) parent.appendChild(document.createTextNode(text.slice(offset)));
 }
 
 function appendInlineMarkdown(parent: HTMLElement, text: string, ctx?: MarkdownRenderContext): void {
@@ -4374,7 +4495,7 @@ function appendInlineMarkdown(parent: HTMLElement, text: string, ctx?: MarkdownR
 
   while ((match = tokenRe.exec(text)) !== null) {
     if (match.index > lastIndex) {
-      parent.appendChild(document.createTextNode(text.slice(lastIndex, match.index)));
+      appendMarkdownText(parent, text.slice(lastIndex, match.index), ctx);
     }
     const token = match[0];
     if (token.startsWith("`") && token.endsWith("`")) {
@@ -4436,7 +4557,7 @@ function appendInlineMarkdown(parent: HTMLElement, text: string, ctx?: MarkdownR
     lastIndex = tokenRe.lastIndex;
   }
   if (lastIndex < text.length) {
-    parent.appendChild(document.createTextNode(text.slice(lastIndex)));
+    appendMarkdownText(parent, text.slice(lastIndex), ctx);
   }
 }
 
@@ -4558,7 +4679,8 @@ function renderMarkdownList(
 function renderMarkdown(
   text: string,
   scopeKey = "md",
-  autoExpandImages = false
+  autoExpandImages = false,
+  onBoardReference?: MarkdownRenderContext["onBoardReference"],
 ): { root: HTMLElement; bindFooterToggle: (slot: HTMLElement) => void } {
   const root = document.createElement("div");
   root.className = "md-body";
@@ -4701,6 +4823,7 @@ function renderMarkdown(
     scopeKey,
     images: [],
     onToggleImage: (entry) => toggleImage(entry),
+    onBoardReference,
   };
 
   const lines = text.replace(/\r\n/g, "\n").split("\n");
@@ -5700,6 +5823,7 @@ function applyCollabRoomState(
   if (data.swarm && typeof data.swarm === "object") {
     swarmUi?.applyState(data.swarm);
     const swObj = data.swarm as Record<string, unknown>;
+    if (swObj.roomId === collabRoomId) cacheSwarmRoomSignal(collabRoomId, swObj.members);
     if (swObj.blueprint && typeof swObj.blueprint === "object") {
       applySwarmBlueprintBundle(swObj.blueprint as SwarmBlueprintBundle);
     }
@@ -6144,7 +6268,8 @@ function computeDigest(items: FeedItem[]): string {
 }
 
 function updateScrollButtonUI(): void {
-  const onBoard = shellLayout === "landscape" || mode === "rollout" || !swarmUi || swarmUi.getTab() === "board";
+  const onBoard = els.appShell.dataset.swarmWide !== "true" &&
+    (shellLayout === "landscape" || mode === "rollout" || !swarmUi || swarmUi.getTab() === "chat");
   if (autoScroll || !onBoard || getEffectiveSplitCount() >= 2) {
     if (autoScroll) hasUnreadBelow = false;
     els.scrollBottomBtn.classList.add("hidden");
@@ -7666,6 +7791,7 @@ function ensureSplitRoomIds(count: number): void {
 
 function getRoomDotState(rid: string): { cls: string; tip: string } {
   const st = roomStatuses[rid];
+  const swarm = swarmRoomSignals.get(rid);
   const tips: string[] = [];
   if (st?.pendingApproval) tips.push("有待确认审批");
   if (st?.pendingIdeWake) tips.push("有待唤醒的 IDE 对话（防串台保护，点击查看）");
@@ -7673,9 +7799,12 @@ function getRoomDotState(rid: string): { cls: string; tip: string } {
     const who = st.runningAgents.length ? st.runningAgents.join(" / ") : "AI";
     tips.push(`运行中 (${who})`);
   }
+  if (swarm?.working.length) tips.push("蜂群运行中 · " + swarm.working.map(m => "@" + m.name).join("、"));
+  if (swarm?.warnings.length) tips.push("蜂群告警 · " + swarm.warnings.map(m => "@" + m.name).join("、"));
   if (st?.pending) tips.push("有任务排队待领取");
   if (tips.length) {
-    const cls = st?.pendingApproval ? "approval" : st?.pendingIdeWake ? "warn" : st?.running ? "running" : "pending";
+    const cls = st?.pendingApproval ? "approval" : st?.running || swarm?.working.length ? "running"
+      : st?.pendingIdeWake || swarm?.warnings.length ? "warn" : "pending";
     return { cls, tip: tips.join("\n") };
   }
   const visible = getVisibleRoomIds();
@@ -7719,13 +7848,15 @@ function renderTabBar(): void {
   const tabs = openRooms.map((r) => {
     const isActive = r.id === collabRoomId;
     const status = roomStatuses[r.id];
+    const swarm = swarmRoomSignals.get(r.id);
     return {
       id: r.id,
       name: r.name || r.id,
       isActive,
       isInSplit: effSplit >= 2 && visibleSet.has(r.id) && !isActive,
       dotState: getRoomDotState(r.id),
-      startedAtMs: status?.running ? status.activeStartedAtMs : null,
+      swarmRunning: Boolean(swarm?.working.length),
+      startedAtMs: swarm?.start || (status?.running ? status.activeStartedAtMs : null),
     };
   });
   const allowRename = shellLayout !== "landscape" || !isRailCollapsed();
@@ -7747,6 +7878,7 @@ function renderTabBar(): void {
     const tab = document.createElement("div");
     tab.className = `room-tab${isActive ? " active" : ""}${isInSplit ? " in-split" : ""}`;
     tab.dataset.roomId = r.id;
+    tab.classList.toggle("swarm-running", r.swarmRunning);
     const dot = document.createElement("span");
     dot.className = `tab-dot ${dotState.cls}`;
     dot.setAttribute("aria-hidden", "true");
@@ -7840,10 +7972,11 @@ function renderTabBar(): void {
 
     if (startedAtMs && startedAtMs > 0) {
       const tSpan = document.createElement("span");
-      tSpan.className = "tab-timer wx-live-dur";
+      tSpan.className = `tab-timer wx-live-dur${r.swarmRunning ? " sw-mem-time" : ""}`;
       tSpan.dataset.liveStartMs = String(startedAtMs);
-      tSpan.textContent = formatElapsedDuration(Math.max(0, (Date.now() - startedAtMs) / 1000));
-      tSpan.title = `当前对话已运行时间（起始于 ${formatFullDateTime(startedAtMs)}）`;
+      tSpan.textContent = r.swarmRunning ? swarmElapsed(Date.now() - startedAtMs)
+        : formatElapsedDuration(Math.max(0, (Date.now() - startedAtMs) / 1000));
+      tSpan.title = `${r.swarmRunning ? "蜂群" : "对话"}运行时间（起始于 ${formatFullDateTime(startedAtMs)}）`;
       tabContent.appendChild(tSpan);
     }
 
@@ -8626,8 +8759,8 @@ function renderSplitPanes(force = false): void {
 function syncSplitLayout(force = false): void {
   const eff = getEffectiveSplitCount();
   const inSplit = eff >= 2;
-  const onSwarmSubpane = shellLayout !== "landscape" && mode !== "rollout" &&
-    Boolean(swarmUi && swarmUi.getTab() !== "board");
+  const onSwarmSubpane = mode !== "rollout" && (shellLayout !== "landscape" || els.appShell.dataset.swarmWide === "true") &&
+    Boolean(swarmUi && swarmUi.getTab() !== "chat");
   syncShellDock();
   els.appShell.classList.toggle("is-split", inSplit && !onSwarmSubpane);
   els.feed.classList.toggle("hidden", inSplit || onSwarmSubpane);
@@ -9391,6 +9524,7 @@ function schedulePolling(): void {
   const interval = activeTurnId || agHealth.running || pendingApprovals.length ? 450 : 1200;
   pollTimer = window.setTimeout(async () => {
     await pollOnce();
+    void pollInactiveSwarmRooms();
     schedulePolling();
   }, interval);
 }
@@ -10539,6 +10673,8 @@ window.addEventListener("keydown", (ev) => {
       toggleContextPopover(false);
     } else if (!els.speedPopover.classList.contains("hidden")) {
       toggleSpeedPopover(false);
+    } else if (els.appShell.dataset.swarmWide === "true") {
+      setSwarmWide(false);
     } else if (els.appShell.dataset.dockOverlay === "open") {
       closeDockOverlay();
     }
@@ -11130,12 +11266,24 @@ els.targetClaudeBtn.onclick = () => selectCommanderTarget("claude", false);
 els.targetCodexBtn.onclick = () => selectCommanderTarget("codex", false);
 
 els.agTopBadge.onclick = () => {
+  if (els.agTopBadge.matches(".sw-service-running, .sw-service-warning")) {
+    swarmUi?.openVendor("antigravity", els.agTopBadge);
+    return;
+  }
   if (mode !== "rollout") selectCommanderTarget("antigravity", true);
 };
 els.claudeTopBadge.onclick = () => {
+  if (els.claudeTopBadge.matches(".sw-service-running, .sw-service-warning")) {
+    swarmUi?.openVendor("claude", els.claudeTopBadge);
+    return;
+  }
   if (mode === "collab" || mode === "claude") selectCommanderTarget("claude", true);
 };
 els.codexTopBadge.onclick = () => {
+  if (els.codexTopBadge.matches(".sw-service-running, .sw-service-warning")) {
+    swarmUi?.openVendor("codex", els.codexTopBadge);
+    return;
+  }
   if (mode === "collab" || mode === "bridge") selectCommanderTarget("codex", true);
 };
 
@@ -12068,7 +12216,9 @@ async function boot(): Promise<void> {
     getDefaultVendor: () => (mode === "claude" ? "claude" : "codex"),
     showHint: showTransientHint,
     fetchImagePreview,
-    openLightbox: (title, target, info) => openImageLightbox(title, target, info),
+    openLightbox: (title, target, info, opener) => openImageLightbox(title, target, info, opener),
+    renderBoardMarkdown: (text, scope, jump) => renderMarkdown(text, scope, false, jump).root,
+    toggleWide: setSwarmWide,
     insertComposerPrefix: (prefix: string) => {
       const cur = els.promptInput.value.trimStart();
       if (!cur.toLowerCase().startsWith(prefix.trim().toLowerCase())) {
@@ -12082,7 +12232,9 @@ async function boot(): Promise<void> {
       await pollCollabOnce(false);
     },
     onTabChange: (tab: SwarmTab, opener) => {
-      if (opener && (!els.shellDock.contains(opener) || els.shellDockCompact.contains(opener))) {
+      if (tab === "chat") setSwarmWide(false, false);
+      if (opener && els.appShell.dataset.swarmWide !== "true" &&
+          (!els.shellDock.contains(opener) || els.shellDockCompact.contains(opener))) {
         const dockTab = els.shellDock.querySelector<HTMLElement>(`[role="tab"][data-dock-tab="${tab}"]`);
         openDockOverlay(opener, dockTab);
       }
@@ -12149,7 +12301,8 @@ async function boot(): Promise<void> {
       (activeTurnId && turnStartedAtMs) ||
       (codexCliRunning && codexCliStartedAtMs) ||
       ((hasActiveClaudeTask || claudeHealth.running) && (claudeHealth.activeStartedAtMs || claudeTaskStartedAtMs)) ||
-      (agHealth.running && agHealth.activeStartedAtMs)
+      (agHealth.running && agHealth.activeStartedAtMs) ||
+      (mode !== "rollout" && swarmRoomSignals.get(collabRoomId)?.working.length)
     ) {
       updateProgressStrip();
     }

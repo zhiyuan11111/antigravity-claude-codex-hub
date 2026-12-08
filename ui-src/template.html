@@ -38,18 +38,21 @@
           <button id="agTopBadge" class="status-pill ready" type="button" data-persona="antigravity" title="Antigravity 总指挥状态">
             <img id="agTopAvatar" class="pill-avatar" alt="" />
             <span class="status-dot"></span>
+            <span class="service-mini-label" aria-hidden="true">AG</span>
             <span id="agTopText">Antigravity</span>
             <span id="agTimerLabel"></span>
           </button>
           <button id="claudeTopBadge" class="status-pill offline" type="button" data-persona="claude" title="Claude Desktop 状态">
             <img id="claudeTopAvatar" class="pill-avatar" alt="" />
             <span class="status-dot"></span>
+            <span class="service-mini-label" aria-hidden="true">CL</span>
             <span id="claudeTopText">Claude</span>
             <span id="claudeTimerLabel"></span>
           </button>
           <button id="codexTopBadge" class="status-pill ready" type="button" data-persona="codex" title="Codex 状态">
             <img id="codexTopAvatar" class="pill-avatar" alt="" />
             <span class="status-dot"></span>
+            <span class="service-mini-label" aria-hidden="true">CX</span>
             <span id="codexTopText">Codex</span>
             <span id="timerLabel"></span>
           </button>
@@ -121,14 +124,22 @@
       <div id="liveBar" class="live-bar"></div>
       <div id="swarmSubbar" class="swarm-subbar hidden">
         <div class="swarm-subtabs" role="tablist" aria-label="Swarm 视图切换">
-          <button id="swarmTabBoard" class="swarm-subtab active" type="button" role="tab">对话</button>
-          <button id="swarmTabOverview" class="swarm-subtab" type="button" role="tab">总览 <span id="swarmOverviewBadge" class="swarm-badge warn hidden"></span></button>
-          <button id="swarmTabRoster" class="swarm-subtab" type="button" role="tab">编队 <span id="swarmRosterBadge" class="swarm-badge">1</span></button>
+          <button class="swarm-subtab active" type="button" role="tab" data-swarm-tab="chat" aria-controls="feedStage">对话</button>
+          <button class="swarm-subtab" type="button" role="tab" data-swarm-tab="overview" aria-controls="swarmOverviewPane">总览</button>
+          <button class="swarm-subtab" type="button" role="tab" data-swarm-tab="board" aria-controls="swarmBoardPane">留言板 <span class="sw-tab-count" data-swarm-count="board"></span></button>
+          <button class="swarm-subtab" type="button" role="tab" data-swarm-tab="roster" aria-controls="swarmRosterPane">成员 <span class="sw-tab-count" data-swarm-count="roster"></span></button>
+          <button class="swarm-subtab" type="button" role="tab" data-swarm-tab="graph" aria-controls="swarmGraphPane">图谱</button>
         </div>
         <div id="swarmChanPills" class="swarm-chan-pills hidden"></div>
+        <div id="swarmLiveStrip" class="sw-live-strip hidden">
+          <span id="swarmLiveStatus" class="sw-work-status">Live</span>
+          <strong id="swarmLiveTitle" class="sw-live-title"></strong>
+          <span id="swarmLiveMetrics" class="sw-live-metrics"></span>
+        </div>
+        <div id="swarmLiveWorkers" class="sw-live-workers hidden" aria-label="蜂群运行成员"></div>
         <div class="swarm-subbar-actions">
-          <button id="swarmKickoffBtn" class="swarm-kickoff-btn" type="button" title="按当前默认蜂群蓝图，让主脑先开短会或直接拆分开工">✦ 开会派群</button>
-          <button id="swarmQuickAddBtn" class="swarm-quick-add" type="button" title="在当前频道扩容添加多端并发 Swarm Worker">+ 招 Worker</button>
+          <button id="swarmKickoffBtn" class="swarm-kickoff-btn" type="button" title="按当前蓝图派群">✦ 派群</button>
+          <button id="swarmQuickAddBtn" class="swarm-quick-add" type="button" title="在当前频道添加蜂群成员">+ 成员</button>
         </div>
       </div>
       <div id="approvalsArea" class="approvals-area empty"></div>
@@ -137,8 +148,23 @@
         <main id="feed" class="feed">
           <div class="empty-state">输入需求即可开始协作，点右上角「设置」管理频道与模型。</div>
         </main>
-        <section id="swarmOverviewPane" class="swarm-pane hidden" aria-label="Swarm 总览看板"></section>
-        <section id="swarmRosterPane" class="swarm-pane hidden" aria-label="Swarm 编队成员"></section>
+        <section id="swarmWorkspace" class="swarm-pane hidden" aria-labelledby="swarmWorkspaceTitle">
+          <header class="sw-work-head">
+            <h2 id="swarmWorkspaceTitle">Swarm</h2>
+            <span id="swarmWorkspaceStatus" class="sw-work-status">Live</span>
+            <button id="swarmWideToggle" class="sw-control sw-wide-toggle" type="button" aria-pressed="false">宽屏展开</button>
+          </header>
+          <div class="swarm-subtabs sw-wide-tabs" role="tablist" aria-label="宽屏蜂群视图">
+            <button class="swarm-subtab" type="button" role="tab" data-swarm-tab="overview" aria-controls="swarmOverviewPane">总览</button>
+            <button class="swarm-subtab" type="button" role="tab" data-swarm-tab="board" aria-controls="swarmBoardPane">留言板 <span class="sw-tab-count" data-swarm-count="board"></span></button>
+            <button class="swarm-subtab" type="button" role="tab" data-swarm-tab="roster" aria-controls="swarmRosterPane">成员 <span class="sw-tab-count" data-swarm-count="roster"></span></button>
+            <button class="swarm-subtab" type="button" role="tab" data-swarm-tab="graph" aria-controls="swarmGraphPane">图谱</button>
+          </div>
+          <section id="swarmOverviewPane" class="sw-page hidden" role="tabpanel" aria-label="总览"></section>
+          <section id="swarmBoardPane" class="sw-page hidden" role="tabpanel" aria-label="留言板"></section>
+          <section id="swarmRosterPane" class="sw-page hidden" role="tabpanel" aria-label="成员"></section>
+          <section id="swarmGraphPane" class="sw-page hidden" role="tabpanel" aria-label="图谱"></section>
+        </section>
         <div id="splitGrid" class="split-grid hidden" aria-label="多对话分屏视图"></div>
         <button id="scrollBottomBtn" class="scroll-bottom-btn hidden" type="button">↓ 回到底部</button>
       </div>
@@ -386,19 +412,27 @@
         <div id="shellDockCompact" class="shell-dock-compact">
           <div id="shellDockMiniAgents" class="shell-dock-mini-agents"></div>
           <button class="shell-dock-mini-btn" type="button" data-dock-tab="overview" aria-controls="swarmOverviewPane" aria-label="打开总览" title="总览">
-            <span aria-hidden="true">▤</span><span class="swarm-badge warn hidden" data-dock-badge="overview"></span>
+            <span aria-hidden="true">▤</span>
           </button>
-          <button class="shell-dock-mini-btn" type="button" data-dock-tab="roster" aria-controls="swarmRosterPane" aria-label="打开编队" title="编队">
-            <span aria-hidden="true">♟</span><span class="swarm-badge" data-dock-badge="roster">1</span>
+          <button class="shell-dock-mini-btn" type="button" data-dock-tab="board" aria-controls="swarmBoardPane" aria-label="打开留言板" title="留言板">
+            <span aria-hidden="true">≡</span>
+          </button>
+          <button class="shell-dock-mini-btn" type="button" data-dock-tab="roster" aria-controls="swarmRosterPane" aria-label="打开成员" title="成员">
+            <span aria-hidden="true">♙</span>
+          </button>
+          <button class="shell-dock-mini-btn" type="button" data-dock-tab="graph" aria-controls="swarmGraphPane" aria-label="打开图谱" title="图谱">
+            <span aria-hidden="true">⬡</span>
           </button>
           <button id="shellDockExpandBtn" class="shell-dock-mini-btn shell-dock-expand-btn" type="button" aria-controls="shellDockPanel" aria-label="展开右侧状态栏" title="展开右侧状态栏">‹</button>
         </div>
         <div id="shellDockPanel" class="shell-dock-panel">
           <div class="shell-dock-head">
             <div class="shell-dock-tabs" role="tablist" aria-label="协同侧栏">
-              <button id="dockTabStatus" class="swarm-subtab active" type="button" data-dock-tab="board" role="tab" aria-selected="true" aria-controls="shellDockStatus">状态</button>
-              <button id="dockTabOverview" class="swarm-subtab" type="button" data-dock-tab="overview" role="tab" aria-selected="false" aria-controls="swarmOverviewPane">总览 <span class="swarm-badge warn hidden" data-dock-badge="overview"></span></button>
-              <button id="dockTabRoster" class="swarm-subtab" type="button" data-dock-tab="roster" role="tab" aria-selected="false" aria-controls="swarmRosterPane">编队 <span class="swarm-badge" data-dock-badge="roster">1</span></button>
+              <button id="dockTabStatus" class="swarm-subtab active" type="button" data-dock-tab="chat" role="tab" aria-selected="true" aria-controls="shellDockStatus">状态</button>
+              <button id="dockTabOverview" class="swarm-subtab" type="button" data-dock-tab="overview" role="tab" aria-selected="false" aria-controls="swarmOverviewPane">总览</button>
+              <button id="dockTabBoard" class="swarm-subtab" type="button" data-dock-tab="board" role="tab" aria-selected="false" aria-controls="swarmBoardPane">留言板 <span class="sw-tab-count" data-swarm-count="board"></span></button>
+              <button id="dockTabRoster" class="swarm-subtab" type="button" data-dock-tab="roster" role="tab" aria-selected="false" aria-controls="swarmRosterPane">成员 <span class="sw-tab-count" data-swarm-count="roster"></span></button>
+              <button id="dockTabGraph" class="swarm-subtab" type="button" data-dock-tab="graph" role="tab" aria-selected="false" aria-controls="swarmGraphPane">图谱</button>
             </div>
             <button id="shellDockToggle" class="tab-action-btn shell-dock-toggle" type="button" aria-controls="shellDockPanel">›</button>
             <button id="shellDockClose" class="tab-action-btn hidden" type="button" aria-label="关闭右栏浮层" title="关闭右栏浮层 (Esc)">×</button>
@@ -1028,7 +1062,7 @@
           </div>
         </div>
         <div class="settings-foot">
-          <span id="settingsVersionLabel" class="settings-ver">多端协同台 v3.4.1</span>
+          <span id="settingsVersionLabel" class="settings-ver">多端协同台 v3.5.0</span>
           <button id="forceReloadBtn" class="ghost-link-btn" type="button" title="强制重新拉取完整会话、消息与统计数据">↻ 强制重载数据</button>
         </div>
       </section>

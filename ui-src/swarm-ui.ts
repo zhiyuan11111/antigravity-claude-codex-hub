@@ -80,6 +80,7 @@ export type SwarmTab = "board" | "overview" | "roster";
 export interface SwarmUiHost {
   callTool: (name: string, args: Record<string, unknown>) => Promise<Record<string, unknown>>;
   getRoomId: () => string;
+  getDefaultVendor?: () => "codex" | "claude" | "antigravity";
   showHint: (text: string, ttlMs?: number) => void;
   fetchImagePreview: (path: string, maxWidth?: number) => Promise<{ dataUrl: string; width?: number; height?: number; sizeBytes?: number; name?: string }>;
   openLightbox: (title: string, target: string, info: { dataUrl: string; width?: number; height?: number; sizeBytes?: number; name?: string }) => void;
@@ -815,6 +816,11 @@ export class SwarmUiController {
         <button id="swAddSubmitBtn" class="icon-btn compact-btn primary" type="button">加入编队并启动</button>
       </div>
     `;
+    const vendorSel = box.querySelector("#swAddVendor") as HTMLSelectElement;
+    const defVendor = this.host.getDefaultVendor?.();
+    if (defVendor && ["codex", "claude", "antigravity"].includes(defVendor)) {
+      vendorSel.value = defVendor;
+    }
     const submitBtn = box.querySelector("#swAddSubmitBtn") as HTMLButtonElement;
     submitBtn.onclick = async () => {
       const name = (box.querySelector("#swAddName") as HTMLInputElement).value.trim().toLowerCase();

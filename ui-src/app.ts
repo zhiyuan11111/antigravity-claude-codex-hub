@@ -1764,6 +1764,18 @@ const AG_MENTION_STRIP_RE = /^@(?:ag|antigravity)(?![a-zA-Z_])[:：\s]*/i;
 const CLAUDE_MENTION_STRIP_RE = /^@claude(?![a-zA-Z_])[:：\s]*/i;
 const CODEX_MENTION_STRIP_RE = /^@codex(?![a-zA-Z_])[:：\s]*/i;
 
+function matchDirectSwarmMention(rawText: string): string {
+  const m = rawText.trimStart().match(/^@([a-z0-9][a-z0-9_-]{0,23}|all|#[a-z0-9_-]+)(?![a-zA-Z0-9_-])/i);
+  if (!m) return "";
+  const tok = m[1].toLowerCase();
+  if (["ag", "antigravity", "claude", "codex"].includes(tok)) return "";
+  const swarmNames = new Set((swarmUi?.getLiveMemberNames() || []).map((n) => n.toLowerCase()));
+  if (tok === "all" || tok.startsWith("#") || swarmNames.has(tok)) {
+    return m[1];
+  }
+  return "";
+}
+
 function updateRouteChip(): void {
   els.routeSummaryBtn.classList.remove("override-ag", "override-claude", "override-codex");
   const raw = els.promptInput.value.trimStart().toLowerCase();
@@ -1785,15 +1797,9 @@ function updateRouteChip(): void {
             ? "Codex (CLI)"
             : "Codex";
     const modeShort = agOrchestrateMode === "confirm_before_dispatch" ? "确认派发" : "全自动";
-    const swarmMention = raw.match(/^@([a-z0-9][a-z0-9_-]{0,23}|all|#[a-z0-9_-]+)(?![a-z0-9_-])/i);
-    const swarmNames = new Set((swarmUi?.getLiveMemberNames() || []).map((n) => n.toLowerCase()));
-    const swarmTag = swarmMention ? swarmMention[1].toLowerCase() : "";
-    const isSwarmDirect =
-      Boolean(swarmTag) &&
-      !["ag", "antigravity", "claude", "codex"].includes(swarmTag) &&
-      (swarmTag === "all" || swarmTag.startsWith("#") || swarmNames.has(swarmTag));
-    if (isSwarmDirect) {
-      els.routeSummaryBtn.textContent = `${roomPrefix}Swarm → @${swarmMention![1]}`;
+    const swarmTarget = matchDirectSwarmMention(raw);
+    if (swarmTarget) {
+      els.routeSummaryBtn.textContent = `${roomPrefix}Swarm → @${swarmTarget}`;
       els.routeSummaryBtn.classList.add("override-ag");
     } else if (AG_MENTION_PREFIX_RE.test(raw)) {
       els.routeSummaryBtn.textContent = `${roomPrefix}本次 → @${agModeTag}`;
@@ -1834,7 +1840,11 @@ function updateRouteChip(): void {
     const effTag = effRaw ? ` (${effRaw})` : "";
     const permTag = claudePermMode === "full_access" ? "全权限" : "只读";
     const modeShort = agOrchestrateMode === "confirm_before_dispatch" ? "确认派发" : "全自动";
-    if (AG_MENTION_PREFIX_RE.test(raw)) {
+    const swarmTargetCl = matchDirectSwarmMention(raw);
+    if (swarmTargetCl) {
+      els.routeSummaryBtn.textContent = `${roomPrefix}Swarm → @${swarmTargetCl}`;
+      els.routeSummaryBtn.classList.add("override-claude");
+    } else if (AG_MENTION_PREFIX_RE.test(raw)) {
       els.routeSummaryBtn.textContent = `${roomPrefix}本次 → @${agModeTag}`;
       els.routeSummaryBtn.classList.add("override-ag");
     } else if (CLAUDE_MENTION_PREFIX_RE.test(raw)) {
@@ -1873,21 +1883,26 @@ function updateRouteChip(): void {
         : threadPermissions.sandbox === "read-only"
           ? "只读"
           : "工作区可写";
-    if (AG_MENTION_PREFIX_RE.test(raw)) {
+    const codexLbl = codexEngine === "cli" ? "Codex (CLI)" : "Codex";
+    const swarmTargetCx = matchDirectSwarmMention(raw);
+    if (swarmTargetCx) {
+      els.routeSummaryBtn.textContent = `${roomPrefix}Swarm → @${swarmTargetCx}`;
+      els.routeSummaryBtn.classList.add("override-codex");
+    } else if (AG_MENTION_PREFIX_RE.test(raw)) {
       els.routeSummaryBtn.textContent = `${roomPrefix}本次 → @${agModeTag}`;
       els.routeSummaryBtn.classList.add("override-ag");
     } else if (CODEX_MENTION_PREFIX_RE.test(raw)) {
-      els.routeSummaryBtn.textContent = `${roomPrefix}本次 → @Codex · ${effectiveCodexModelLabel()}${effTag}`;
+      els.routeSummaryBtn.textContent = `${roomPrefix}本次 → @${codexLbl} · ${effectiveCodexModelLabel()}${effTag}`;
       els.routeSummaryBtn.classList.add("override-codex");
     } else if (effTarget === "antigravity") {
       const agHead = agEngine === "ide_chat" ? "AG (IDE)" : `AG · ${agLbl}`;
-      els.routeSummaryBtn.textContent = `${roomPrefix}${agHead} → Codex · ${effectiveCodexModelLabel()}${effTag} · ${modeShort}`;
+      els.routeSummaryBtn.textContent = `${roomPrefix}${agHead} → ${codexLbl} · ${effectiveCodexModelLabel()}${effTag} · ${modeShort}`;
     } else if (collabPipelineMode === "auto_relay_ag") {
-      els.routeSummaryBtn.textContent = `${roomPrefix}Codex · ${effectiveCodexModelLabel()}${effTag} → 自动交 AG`;
+      els.routeSummaryBtn.textContent = `${roomPrefix}${codexLbl} · ${effectiveCodexModelLabel()}${effTag} → 自动交 AG`;
     } else if (collabPipelineMode === "plan_then_ag") {
-      els.routeSummaryBtn.textContent = `${roomPrefix}Codex · ${effectiveCodexModelLabel()}${effTag} → 确认交 AG`;
+      els.routeSummaryBtn.textContent = `${roomPrefix}${codexLbl} · ${effectiveCodexModelLabel()}${effTag} → 确认交 AG`;
     } else {
-      els.routeSummaryBtn.textContent = `${roomPrefix}Codex · ${effectiveCodexModelLabel()}${effTag} · ${apprShort}/${sbShort}`;
+      els.routeSummaryBtn.textContent = `${roomPrefix}${codexLbl} · ${effectiveCodexModelLabel()}${effTag} · ${apprShort}/${sbShort}`;
     }
     const targetName = effTarget === "antigravity" ? "Antigravity" : "Codex";
     const altMention = effTarget === "antigravity" ? "@codex" : "@ag";
@@ -2270,9 +2285,10 @@ function updateModeChrome(): void {
   if (els.quickViewSelect.value !== mode) {
     els.quickViewSelect.value = mode;
   }
-  els.tabStrip.classList.toggle("hidden", mode === "rollout");
-  swarmUi?.setVisible(mode === "collab");
-  const showFeed = mode !== "collab" || !swarmUi || swarmUi.getTab() === "board";
+  const supportsSwarm = mode !== "rollout";
+  els.tabStrip.classList.toggle("hidden", !supportsSwarm);
+  swarmUi?.setVisible(supportsSwarm);
+  const showFeed = !supportsSwarm || !swarmUi || swarmUi.getTab() === "board";
   els.feed.classList.toggle("hidden", !showFeed);
   syncSettingsControls();
   renderTabBar();
@@ -5507,6 +5523,7 @@ function buildMergedCollabItems(
 }
 
 function isVisibleInClaudeSolo(item: FeedItem): boolean {
+  if (item.meta && item.meta.startsWith("swarm:")) return true;
   if (item.sender === "codex") return false;
   if (
     item.kind === "user" &&
@@ -5523,6 +5540,7 @@ function isVisibleInClaudeSolo(item: FeedItem): boolean {
 }
 
 function isVisibleInCodexSolo(item: FeedItem): boolean {
+  if (item.meta && item.meta.startsWith("swarm:")) return true;
   if (item.sender === "claude") return false;
   if (
     item.kind === "user" &&
@@ -5614,7 +5632,7 @@ function computeDigest(items: FeedItem[]): string {
 }
 
 function updateScrollButtonUI(): void {
-  const onBoard = mode !== "collab" || !swarmUi || swarmUi.getTab() === "board";
+  const onBoard = mode === "rollout" || !swarmUi || swarmUi.getTab() === "board";
   if (autoScroll || !onBoard) {
     if (autoScroll) hasUnreadBelow = false;
     els.scrollBottomBtn.classList.add("hidden");
@@ -8690,16 +8708,8 @@ async function handleSend(): Promise<void> {
   const effTarget = getEffectiveTarget();
 
   // Direct Swarm board message when user addresses a named Swarm worker, group, @all, or @#channel
-  const swarmMentionMatch =
-    mode === "collab"
-      ? rawText.match(/^@([a-z0-9][a-z0-9_-]{0,23}|all|#[a-z0-9_-]+)(?![a-zA-Z0-9_-])/i)
-      : null;
-  const swarmNamesLower = new Set((swarmUi?.getLiveMemberNames() || []).map((n) => n.toLowerCase()));
-  const swarmTokenLower = swarmMentionMatch ? swarmMentionMatch[1].toLowerCase() : "";
-  const isSwarmBoardDirect =
-    Boolean(swarmTokenLower) &&
-    !["ag", "antigravity", "claude", "codex"].includes(swarmTokenLower) &&
-    (swarmTokenLower === "all" || swarmTokenLower.startsWith("#") || swarmNamesLower.has(swarmTokenLower));
+  // Works in collab (3-end), bridge (Codex solo), and claude (Claude solo) modes!
+  const isSwarmBoardDirect = mode !== "rollout" && Boolean(matchDirectSwarmMention(rawText));
 
   if (isSwarmBoardDirect) {
     els.promptInput.value = "";
@@ -10917,6 +10927,7 @@ async function boot(): Promise<void> {
   swarmUi = new SwarmUiController({
     callTool,
     getRoomId: () => collabRoomId,
+    getDefaultVendor: () => (mode === "claude" ? "claude" : "codex"),
     showHint: showTransientHint,
     fetchImagePreview,
     openLightbox: (title, target, info) => openImageLightbox(title, target, info),

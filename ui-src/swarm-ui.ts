@@ -168,6 +168,7 @@ export class SwarmUiController {
   private liveDigest = "";
   private channelDigest = "";
   private boardLimit = 80;
+  private boardStickToBottom = true;
   private highlighted = 0;
   private readonly nav = [...document.querySelectorAll<HTMLButtonElement>("[data-swarm-tab], [data-dock-tab]")];
   private readonly subbar = document.getElementById("swarmSubbar")!;
@@ -297,6 +298,7 @@ export class SwarmUiController {
   public setTab(tab: SwarmTab, opener?: HTMLButtonElement): void {
     const changed = tab !== this.activeTab;
     this.activeTab = tab;
+    if (changed && tab === "board" && !this.highlighted) this.boardStickToBottom = true;
     this.syncTabs();
     this.host.onTabChange(tab, opener);
     if (changed) this.renderActive(true);
@@ -384,6 +386,7 @@ export class SwarmUiController {
     this.summaryOpen = false;
     this.retiredOpen = false;
     this.boardLimit = 80;
+    this.boardStickToBottom = true;
     this.channelDigest = "";
     this.boardSearch.value = "";
     this.memberSearch.value = "";
@@ -639,27 +642,46 @@ export class SwarmUiController {
     this.pages.graph.setAttribute("aria-busy", String(Boolean(this.historyFlight)));
   }
 
-  private renderBoard() {
+  private renderBoard(preserveScroll = false) {
     const channelNames = new Set([...(this.state?.channels || []).map(c => c.channel), ...this.posts.map(p => p.channel)]);
     const authorNames = new Set([...this.members.keys(), ...this.posts.map(p => p.author)]);
     this.setOptions(this.boardChannel, [["*","全部频道"], ...[...channelNames].filter(Boolean).map((name): [string,string] => [name,"#" + name])], this.selectedChannel);
     this.setOptions(this.boardAuthor, [["*","全部成员"], ...[...authorNames].sort().map((name): [string,string] => [name,"@" + name])], this.boardAuthor.value);
     this.renderHistoryStatus();
+    const scroller = this.pages.board;
+    const wasNearBottom = scroller.scrollHeight <= scroller.clientHeight + 48 ||
+      (scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight) <= 48;
+    const shouldScrollBottom = !preserveScroll && !this.highlighted && (this.boardStickToBottom || wasNearBottom);
     const query = this.boardSearch.value.trim().toLowerCase();
     const matching = this.posts.filter(p =>
       (this.boardChannel.value === "*" || p.channel === this.boardChannel.value) &&
       (this.boardAuthor.value === "*" || p.author === this.boardAuthor.value) && (!this.boardDone.checked || p.isDone) &&
       (!query || ["#" + p.seq, "@" + p.author, "#" + p.channel, p.text, ...p.mentions.map(n => "@" + n)]
-        .some(part => part.toLowerCase().includes(query)))).reverse();
+        .some(part => part.toLowerCase().includes(query))));
     const oldFocus = this.boardList.contains(document.activeElement) ? document.activeElement?.closest<HTMLElement>("[data-post-seq]")?.dataset.postSeq : undefined;
-    const items = matching.slice(0,this.boardLimit).map(p => this.buildPost(p));
-    if (matching.length > items.length) {
+    const shown = matching.slice(-this.boardLimit);
+    const items: HTMLElement[] = [];
+    if (matching.length > shown.length) {
       const more = button("显示更早的留言", "sw-control sw-board-more");
-      more.onclick = () => { this.boardLimit += 80; this.renderBoard(); };
+      more.onclick = () => {
+        const prevHeight = scroller.scrollHeight;
+        this.boardStickToBottom = false;
+        this.boardLimit += 80;
+        this.renderBoard(true);
+        scroller.scrollTop += Math.max(0, scroller.scrollHeight - prevHeight);
+      };
       items.push(more);
     }
+    for (const p of shown) items.push(this.buildPost(p));
     if (!matching.length) items.push(el("p","sw-empty",this.posts.length ? "没有符合条件的留言。" : "留言板还没有帖子。"));
     this.boardList.replaceChildren(...items);
+    if (shouldScrollBottom) {
+      this.boardStickToBottom = false;
+      scroller.scrollTop = scroller.scrollHeight;
+      requestAnimationFrame(() => {
+        if (!this.highlighted && this.activeTab === "board") scroller.scrollTop = scroller.scrollHeight;
+      });
+    }
     if (oldFocus && !this.highlighted) this.boardList.querySelector<HTMLElement>('[data-post-seq="' + oldFocus + '"]')?.focus({ preventScroll:true });
   }
 
@@ -692,6 +714,7 @@ export class SwarmUiController {
 
   private async jumpToPost(seq: number) {
     this.highlighted = seq;
+    this.boardStickToBottom = false;
     if (!this.postsBySeq.has(seq) && seq <= this.boardHead()) await this.loadHistory(true);
     if (seq !== this.highlighted || this.activeTab !== "board") return;
     if (!this.postsBySeq.has(seq)) {

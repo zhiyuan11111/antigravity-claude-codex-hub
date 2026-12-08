@@ -54,6 +54,26 @@ export interface SwarmBoardPost {
   tsMs: number;
 }
 
+export interface SwarmBlueprint {
+  preset: string;
+  label?: string;
+  desc?: string;
+  kickoffMode: "meeting_then_spawn" | "direct_spawn" | string;
+  planner: { enabled: boolean; vendor: string; model: string; workspace: string };
+  implementer: { vendor: string; model: string; count: number; workspace: string; permMode?: string };
+  verifier: { enabled: boolean; vendor: string; model: string; workspace: string };
+  helpers: { autoNarrator: boolean; autoMonitor: boolean; vendor: string; model: string };
+}
+
+export interface SwarmBlueprintBundle {
+  useGlobal: boolean;
+  effective: SwarmBlueprint;
+  global?: SwarmBlueprint;
+  roomOverride?: SwarmBlueprint | null;
+  presets?: Array<{ id: string; label: string; desc: string }>;
+  summary?: string;
+}
+
 export interface SwarmStateBundle {
   roomId: string;
   title?: string;
@@ -62,6 +82,7 @@ export interface SwarmStateBundle {
   maxWorkers: number;
   autoMonitor: boolean;
   autoNarrator: boolean;
+  blueprint?: SwarmBlueprintBundle;
   boardHead: number;
   channels: SwarmChannel[];
   members: SwarmMember[];
@@ -136,6 +157,7 @@ export class SwarmUiController {
   private overviewBadgeEl: HTMLElement;
   private rosterBadgeEl: HTMLElement;
   private chanBarEl: HTMLElement;
+  private kickoffBtn: HTMLButtonElement | null;
   private quickAddBtn: HTMLButtonElement;
   private overviewPane: HTMLElement;
   private rosterPane: HTMLElement;
@@ -149,6 +171,7 @@ export class SwarmUiController {
     this.overviewBadgeEl = document.getElementById("swarmOverviewBadge") as HTMLElement;
     this.rosterBadgeEl = document.getElementById("swarmRosterBadge") as HTMLElement;
     this.chanBarEl = document.getElementById("swarmChanPills") as HTMLElement;
+    this.kickoffBtn = document.getElementById("swarmKickoffBtn") as HTMLButtonElement | null;
     this.quickAddBtn = document.getElementById("swarmQuickAddBtn") as HTMLButtonElement;
     this.overviewPane = document.getElementById("swarmOverviewPane") as HTMLElement;
     this.rosterPane = document.getElementById("swarmRosterPane") as HTMLElement;
@@ -156,11 +179,26 @@ export class SwarmUiController {
     this.tabOverviewBtn.onclick = () => this.setTab("overview");
     this.tabBoardBtn.onclick = () => this.setTab("board");
     this.tabRosterBtn.onclick = () => this.setTab("roster");
+    if (this.kickoffBtn) {
+      this.kickoffBtn.onclick = () => {
+        const bp = this.state?.blueprint?.effective;
+        const lbl = bp?.label || "默认蓝图";
+        const pace = bp?.kickoffMode === "direct_spawn" ? "直接拆分开工" : "先开短会再派人";
+        const prefix = `请按当前默认蜂群蓝图（${lbl} · ${pace}）开会并派群推进以下目标：\n`;
+        this.setTab("board");
+        this.host.insertComposerPrefix(prefix);
+        this.host.showHint(`已载入「${lbl}」开会派群指令，补全目标后 Ctrl+Enter 即可发给主脑`, 3000);
+      };
+    }
     this.quickAddBtn.onclick = () => {
       this.addDrawerOpen = true;
       this.setTab("roster");
       this.renderRoster(true);
     };
+  }
+
+  public getBlueprintBundle(): SwarmBlueprintBundle | null {
+    return this.state?.blueprint || null;
   }
 
   public getTab(): SwarmTab {
@@ -921,15 +959,16 @@ export class SwarmUiController {
     const chInput = box.querySelector("#swAddChannel") as HTMLInputElement;
     const briefInput = box.querySelector("#swAddBrief") as HTMLTextAreaElement;
 
-    const defVendor = this.host.getDefaultVendor?.();
+    const bpImpl = this.state?.blueprint?.effective?.implementer;
+    const defVendor = bpImpl?.vendor || this.host.getDefaultVendor?.();
     const initialVendor =
       this.addDraft.vendor ||
       (defVendor && ["codex", "claude", "antigravity"].includes(defVendor) ? defVendor : "codex");
     nameInput.value = this.addDraft.name;
     vendorSel.value = initialVendor;
     roleSel.value = this.addDraft.role || "worker";
-    wsSel.value = this.addDraft.workspace || "inherit";
-    modelInput.value = this.addDraft.model;
+    wsSel.value = this.addDraft.workspace || bpImpl?.workspace || "share";
+    modelInput.value = this.addDraft.model || (bpImpl?.model && initialVendor === bpImpl.vendor ? bpImpl.model : "");
     chInput.value = this.addDraft.channel;
     briefInput.value = this.addDraft.brief;
 

@@ -118,7 +118,10 @@
           <button id="swarmTabRoster" class="swarm-subtab" type="button" role="tab">编队 <span id="swarmRosterBadge" class="swarm-badge">1</span></button>
         </div>
         <div id="swarmChanPills" class="swarm-chan-pills hidden"></div>
-        <button id="swarmQuickAddBtn" class="swarm-quick-add" type="button" title="在当前频道扩容添加多端并发 Swarm Worker">+ 招 Worker</button>
+        <div class="swarm-subbar-actions">
+          <button id="swarmKickoffBtn" class="swarm-kickoff-btn" type="button" title="按当前默认蜂群蓝图，让主脑先开短会或直接拆分开工">✦ 开会派群</button>
+          <button id="swarmQuickAddBtn" class="swarm-quick-add" type="button" title="在当前频道扩容添加多端并发 Swarm Worker">+ 招 Worker</button>
+        </div>
       </div>
       <div id="approvalsArea" class="approvals-area empty"></div>
 
@@ -671,7 +674,7 @@
             </div>
 
             <div id="swarmRelayField" class="settings-section">
-              <div class="settings-section-title">自动接力与 Swarm 蜂群</div>
+              <div class="settings-section-title">自动接力</div>
               <div class="settings-row-inline">
                 <div>
                   <div class="settings-label">执行端完成后自动 @AG 验收</div>
@@ -698,6 +701,123 @@
                   </svg>
                 </div>
               </div>
+            </div>
+
+            <div id="swarmBlueprintSection" class="settings-section">
+              <div class="bp-scope-bar">
+                <span class="settings-section-title" style="margin: 0;">蜂群默认蓝图</span>
+                <div class="bp-scope-actions">
+                  <span id="bpScopeBadge" class="bp-scope-badge">跟随全局</span>
+                  <button id="bpSaveGlobalBtn" class="ghost-link-btn" type="button" title="将当前蓝图保存为所有新频道的全局默认">存为全局</button>
+                  <button id="bpResetGlobalBtn" class="ghost-link-btn hidden" type="button" title="取消本频道自定义覆盖，恢复跟随全局默认">恢复全局</button>
+                </div>
+              </div>
+
+              <div class="bp-presets" role="group" aria-label="快捷蜂群预设">
+                <button class="bp-preset-chip active" data-bp-preset="trio_classic" type="button">三端经典</button>
+                <button class="bp-preset-chip" data-bp-preset="codex_parallel" type="button">Codex 集群</button>
+                <button class="bp-preset-chip" data-bp-preset="claude_review_heavy" type="button">深度双审</button>
+                <button class="bp-preset-chip" data-bp-preset="ag_native_swarm" type="button">纯 AG 蜂群</button>
+              </div>
+              <div id="bpPresetDesc" class="settings-desc">Claude 会前规划 + 2×Codex 独立 worktree 并发实施 + Claude 只读验收 + AG 辅助</div>
+
+              <div class="settings-field">
+                <div class="settings-label">主脑开工节奏</div>
+                <div class="segmented full">
+                  <button id="bpKickoffMeetingBtn" class="seg-btn active" type="button" title="主脑先拉规划端在 #main 对齐 1 轮拆分与边界，再批量派单">先开短会再派人</button>
+                  <button id="bpKickoffDirectBtn" class="seg-btn" type="button" title="主脑直接按蓝图拆分派发实施与验收 Worker">直接拆分开工</button>
+                </div>
+              </div>
+
+              <div class="bp-slot">
+                <div class="bp-slot-head">
+                  <span class="settings-label">会前规划 / 调研端</span>
+                  <button id="bpPlannerEnabledBtn" class="pill-toggle active" type="button">开启</button>
+                </div>
+                <div id="bpPlannerFields" class="bp-slot-grid">
+                  <div class="select-wrap">
+                    <select id="bpPlannerVendor" class="thread-select">
+                      <option value="claude">Claude CLI</option>
+                      <option value="antigravity">Antigravity</option>
+                      <option value="codex">Codex CLI</option>
+                    </select>
+                    <svg class="select-caret" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"></polyline></svg>
+                  </div>
+                  <input id="bpPlannerModel" class="input-sm" type="text" placeholder="模型（如 claude-opus-5-5）" />
+                </div>
+              </div>
+
+              <div class="bp-slot">
+                <div class="bp-slot-head">
+                  <span class="settings-label">主实施 Worker</span>
+                  <span class="settings-desc">默认并发数与隔离方式</span>
+                </div>
+                <div class="bp-slot-grid">
+                  <div class="select-wrap">
+                    <select id="bpImplVendor" class="thread-select">
+                      <option value="codex">Codex CLI</option>
+                      <option value="claude">Claude CLI</option>
+                      <option value="antigravity">Antigravity</option>
+                    </select>
+                    <svg class="select-caret" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"></polyline></svg>
+                  </div>
+                  <input id="bpImplModel" class="input-sm" type="text" placeholder="模型（如 gpt-6.2-sol）" />
+                  <div class="select-wrap">
+                    <select id="bpImplCount" class="thread-select" title="默认并发实施人数">
+                      <option value="1">1 人并发</option>
+                      <option value="2" selected>2 人并发</option>
+                      <option value="3">3 人并发</option>
+                      <option value="4">4 人并发</option>
+                      <option value="6">6 人并发</option>
+                    </select>
+                    <svg class="select-caret" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"></polyline></svg>
+                  </div>
+                  <div class="select-wrap">
+                    <select id="bpImplWs" class="thread-select" title="默认工作区模式">
+                      <option value="share" selected>独立 git worktree</option>
+                      <option value="inherit">共享主工作区</option>
+                    </select>
+                    <svg class="select-caret" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"></polyline></svg>
+                  </div>
+                </div>
+              </div>
+
+              <div class="bp-slot">
+                <div class="bp-slot-head">
+                  <span class="settings-label">独立验收员 (Verifier · 只读)</span>
+                  <button id="bpVerifierEnabledBtn" class="pill-toggle active" type="button">开启</button>
+                </div>
+                <div id="bpVerifierFields" class="bp-slot-grid">
+                  <div class="select-wrap">
+                    <select id="bpVerifierVendor" class="thread-select">
+                      <option value="claude">Claude CLI</option>
+                      <option value="codex">Codex CLI</option>
+                      <option value="antigravity">Antigravity</option>
+                    </select>
+                    <svg class="select-caret" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"></polyline></svg>
+                  </div>
+                  <input id="bpVerifierModel" class="input-sm" type="text" placeholder="模型（如 claude-opus-5-5）" />
+                </div>
+              </div>
+
+              <div class="bp-slot">
+                <div class="bp-slot-head">
+                  <span class="settings-label">辅助员 (Narrator / Monitor)</span>
+                  <span class="settings-desc">默认 AG Neon High</span>
+                </div>
+                <div class="bp-slot-grid">
+                  <div class="select-wrap">
+                    <select id="bpHelperVendor" class="thread-select">
+                      <option value="antigravity" selected>Antigravity</option>
+                      <option value="claude">Claude CLI</option>
+                      <option value="codex">Codex CLI</option>
+                    </select>
+                    <svg class="select-caret" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"></polyline></svg>
+                  </div>
+                  <input id="bpHelperModel" class="input-sm" type="text" placeholder="gemini-4-neon-high" />
+                </div>
+              </div>
+
               <div class="settings-divider"></div>
               <div class="settings-row-inline">
                 <label class="settings-label" for="swarmMaxWorkersSelect">单频道 Swarm 活跃上限</label>
@@ -717,14 +837,14 @@
               <div class="settings-row-inline">
                 <div>
                   <div class="settings-label">自动挂载总览叙事员 (Narrator)</div>
-                  <div class="settings-desc">首次招 Worker 时用 AG Neon High 维护总览看板</div>
+                  <div class="settings-desc">首次招人时自动维护总览看板</div>
                 </div>
                 <button id="swarmAutoNarratorBtn" class="pill-toggle active" type="button">开启</button>
               </div>
               <div class="settings-row-inline">
                 <div>
                   <div class="settings-label">自动挂载防卡死巡检 (Monitor)</div>
-                  <div class="settings-desc">每 3 分钟巡检卡死与接力断档，完结自动休眠</div>
+                  <div class="settings-desc">每 3 分钟巡检卡死与断档，完结自动休眠</div>
                 </div>
                 <button id="swarmAutoMonitorBtn" class="pill-toggle active" type="button">开启</button>
               </div>
@@ -860,7 +980,7 @@
           </div>
         </div>
         <div class="settings-foot">
-          <span id="settingsVersionLabel" class="settings-ver">多端协同台 v3.1.0</span>
+          <span id="settingsVersionLabel" class="settings-ver">多端协同台 v3.2.0</span>
           <button id="forceReloadBtn" class="ghost-link-btn" type="button" title="强制重新拉取完整会话、消息与统计数据">↻ 强制重载数据</button>
         </div>
       </section>

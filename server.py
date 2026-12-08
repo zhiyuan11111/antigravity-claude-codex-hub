@@ -2636,6 +2636,30 @@ def _build_ag_room_context_prefix(
             except Exception:
                 pass
 
+    want_swarm_ctx = any(
+        kw in (user_prompt or "").lower()
+        for kw in ("swarm", "蜂群", "开会", "派群", "编队", "招人", "kickoff", "蓝图")
+    )
+    swarm_ctx_block = ""
+    if want_swarm_ctx:
+        try:
+            bp_info = bridge.hub.resolve_room_swarm_blueprint(room_id)
+            orch_mode = str(room.get("agOrchestrateMode") or "auto_orchestrate")
+            swarm_ctx_block = (
+                f"[当前频道默认蜂群蓝图 · roomId={room_id}]\n"
+                f"{bp_info.get('summary') or ''}\n"
+                "提示：如需按默认蓝图启动会前短会或直接拆分开工，可调用 "
+                f"`hub_swarm(action=\"kickoff\", roomId=\"{room_id}\", goal=\"...\")`；"
+                + (
+                    "当前为【确认后派发】模式，开完短会或拟好分片名单后请先向用户确认，不要直接招实施 Worker。"
+                    if orch_mode == "confirm_before_dispatch"
+                    else "当前为【全自动总包】模式，可直接按蓝图调用 `hub_swarm` 开会/派人并结束本轮休眠等唤醒。"
+                )
+                + "\n[/当前频道默认蜂群蓝图]\n\n"
+            )
+        except Exception:
+            swarm_ctx_block = ""
+
     unread_peer = [
         m for m in dialogue
         if str(m.get("sender") or "") in ("claude", "codex")
@@ -2643,7 +2667,7 @@ def _build_ag_room_context_prefix(
         and int(m.get("tsMs") or 0) > last_ag_ts
     ]
     if not unread_peer:
-        return ""
+        return swarm_ctx_block
 
     # Include up to the latest 4 unread Claude/Codex turns (giving the most recent turn generous space so plans/paths aren't cut off)
     recent_peer = unread_peer[-4:]
@@ -2664,7 +2688,8 @@ def _build_ag_room_context_prefix(
     snippets.reverse()
 
     header = (
-        f"[多端协同台上下文 · 频道「{room_name}」(`{room_id}`)]\n"
+        swarm_ctx_block
+        + f"[多端协同台上下文 · 频道「{room_name}」(`{room_id}`)]\n"
         f"以下是你上一轮之后本频道中 Claude / Codex 的最新发言"
         f"（如需更早或完整记录，请调用 `collab_read_room(roomId=\"{room_id}\")` 或 `director_get_team_state(roomId=\"{room_id}\")`）：\n\n"
     )
@@ -3056,6 +3081,9 @@ TOOLS: list[dict[str, Any]] = [
                         "interrupt_claude",
                         "reset_codex_cli",
                         "interrupt_codex_cli",
+                        "save_swarm_blueprint",
+                        "reset_swarm_blueprint",
+                        "apply_swarm_preset",
                         "set_claude_model",
                         "set_codex_permissions",
                         "refresh_quota",
@@ -3108,6 +3136,9 @@ TOOLS: list[dict[str, Any]] = [
                 "swarmMaxWorkers": {"type": "integer", "minimum": 1, "maximum": 32},
                 "swarmAutoMonitor": {"type": "boolean"},
                 "swarmAutoNarrator": {"type": "boolean"},
+                "swarmBlueprint": {"type": "object"},
+                "swarmPreset": {"type": "string"},
+                "saveAsGlobal": {"type": "boolean"},
                 "newAgSession": {"type": "boolean", "default": True},
                 "newCodexThread": {"type": "boolean", "description": "Defaults to false in Claude-only view, true otherwise."},
                 "newClaudeChat": {"type": "boolean", "default": True},
@@ -3174,17 +3205,23 @@ TOOLS: list[dict[str, Any]] = [
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["status", "models", "add", "model", "kill", "title", "channel", "merge", "interrupt"],
+                    "enum": ["status", "models", "add", "model", "kill", "title", "channel", "merge", "interrupt", "blueprint", "kickoff"],
                 },
                 "roomId": {"type": "string", "default": DEFAULT_ROOM_ID},
                 "name": {"type": "string", "description": "Lowercase worker/group name (e.g. 'codex-map', 'claude-review', 'verifier')."},
-                "vendor": {"type": "string", "enum": ["antigravity", "claude", "codex"], "default": "antigravity"},
+                "vendor": {"type": "string", "enum": ["antigravity", "claude", "codex"]},
                 "role": {"type": "string", "enum": ["worker", "verifier", "narrator", "monitor"], "default": "worker"},
                 "brief": {"type": "string", "description": "Public startup brief posted on the #seq board for this worker."},
-                "model": {"type": "string", "description": "Model ID; Antigravity defaults to gemini-4-neon-high. Codex Fast/Priority strictly forbidden."},
+                "goal": {"type": "string", "description": "Goal description for action='kickoff'."},
+                "forceDirect": {"type": "boolean", "default": False, "description": "Skip pre-meeting and directly spawn implementers + verifier on action='kickoff'."},
+                "preset": {"type": "string", "description": "Preset id for action='blueprint' (trio_classic | codex_parallel | claude_review_heavy | ag_native_swarm)."},
+                "blueprint": {"type": "object", "description": "Custom blueprint payload for action='blueprint'."},
+                "saveAsGlobal": {"type": "boolean", "default": False},
+                "resetToGlobal": {"type": "boolean", "default": False},
+                "model": {"type": "string", "description": "Model ID; omitted inherits from room Swarm blueprint (Antigravity defaults to gemini-4-neon-high). Codex Fast/Priority strictly forbidden."},
                 "effort": {"type": "string"},
-                "permMode": {"type": "string", "enum": ["readonly_plan", "full_access"], "default": "full_access"},
-                "workspace": {"type": "string", "enum": ["inherit", "share", "branch"], "default": "inherit"},
+                "permMode": {"type": "string", "enum": ["readonly_plan", "full_access"]},
+                "workspace": {"type": "string", "enum": ["inherit", "share", "branch"]},
                 "channels": {"type": "array", "items": {"type": "string"}},
                 "tasks": {"type": "array", "items": {"type": "string"}, "description": "Per-worker slice targets to spawn <name>-1..<name>-k in one call."},
                 "n": {"type": "integer", "minimum": 1, "maximum": 16, "default": 1},
@@ -4390,6 +4427,7 @@ def dispatch_tool(
             },
             "recentTasks": bridge.hub.list_recent_tasks(room_id, limit=12),
             "recentMessages": clean_recent,
+            "swarmBlueprint": bridge.hub.resolve_room_swarm_blueprint(room_id),
         }
 
     if name == "director_dispatch_task":
@@ -4908,6 +4946,40 @@ def dispatch_tool(
                 },
             }
 
+        if action == "save_swarm_blueprint":
+            bp_raw = args.get("swarmBlueprint") if isinstance(args.get("swarmBlueprint"), dict) else {}
+            bp_bundle = bridge.hub.set_room_swarm_blueprint(
+                room_id,
+                bp_raw,
+                save_as_global=bool(args.get("saveAsGlobal", False)),
+            )
+            return {
+                "ok": True,
+                "room": bridge.hub.get_or_create_room(room_id),
+                "swarmBlueprint": bp_bundle,
+            }
+
+        if action == "reset_swarm_blueprint":
+            bp_bundle = bridge.hub.set_room_swarm_blueprint(room_id, reset_to_global=True)
+            return {
+                "ok": True,
+                "room": bridge.hub.get_or_create_room(room_id),
+                "swarmBlueprint": bp_bundle,
+            }
+
+        if action == "apply_swarm_preset":
+            preset_id = str(args.get("swarmPreset") or "trio_classic").strip().lower()
+            bp_bundle = bridge.hub.set_room_swarm_blueprint(
+                room_id,
+                {"preset": preset_id},
+                save_as_global=bool(args.get("saveAsGlobal", False)),
+            )
+            return {
+                "ok": True,
+                "room": bridge.hub.get_or_create_room(room_id),
+                "swarmBlueprint": bp_bundle,
+            }
+
         if action == "delete_room":
             next_room_id = bridge.hub.delete_room(room_id)
             state = _build_collab_room_state(bridge, room_id=next_room_id, after_seq=0, codex_cursor=0, msg_limit=80)
@@ -5055,16 +5127,44 @@ def dispatch_tool(
                 room_id=rid,
                 name=str(args.get("name") or ""),
                 brief=str(args.get("brief") or ""),
-                vendor=str(args.get("vendor") or "antigravity"),
+                vendor=str(args.get("vendor") or ""),
                 role=str(args.get("role") or "worker"),
                 model=str(args.get("model") or ""),
                 effort=str(args.get("effort") or ""),
-                perm_mode=str(args.get("permMode") or "full_access"),
-                workspace=str(args.get("workspace") or "inherit"),
+                perm_mode=str(args.get("permMode") or ""),
+                workspace=str(args.get("workspace") or ""),
                 channels=args.get("channels") if isinstance(args.get("channels"), list) else None,
                 tasks=args.get("tasks") if isinstance(args.get("tasks"), list) else None,
                 n=int(args.get("n") or 1),
                 fork_from=str(args.get("fork") or ""),
+            )
+        if act == "blueprint":
+            if bool(args.get("resetToGlobal", False)):
+                return {"ok": True, **bridge.hub.set_room_swarm_blueprint(rid, reset_to_global=True)}
+            if isinstance(args.get("blueprint"), dict):
+                return {
+                    "ok": True,
+                    **bridge.hub.set_room_swarm_blueprint(
+                        rid, args["blueprint"], save_as_global=bool(args.get("saveAsGlobal", False))
+                    ),
+                }
+            if str(args.get("preset") or "").strip():
+                return {
+                    "ok": True,
+                    **bridge.hub.set_room_swarm_blueprint(
+                        rid,
+                        {"preset": str(args["preset"]).strip().lower()},
+                        save_as_global=bool(args.get("saveAsGlobal", False)),
+                    ),
+                }
+            return {"ok": True, **bridge.hub.resolve_room_swarm_blueprint(rid)}
+        if act == "kickoff":
+            return bridge.swarm.kickoff_default_swarm(
+                room_id=rid,
+                goal=str(args.get("goal") or args.get("brief") or ""),
+                title=str(args.get("title") or ""),
+                tasks=args.get("tasks") if isinstance(args.get("tasks"), list) else None,
+                force_direct=bool(args.get("forceDirect", False)),
             )
         if act == "model":
             return bridge.swarm.switch_member_model(

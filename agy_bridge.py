@@ -278,7 +278,12 @@ def _build_session_settings_json(perm_mode: str) -> tuple[str, bool]:
     return json.dumps(settings_obj, ensure_ascii=False), False
 
 
-def _build_commander_prompt(user_prompt: str, room: dict[str, Any], claude_online: bool) -> str:
+def _build_commander_prompt(
+    user_prompt: str,
+    room: dict[str, Any],
+    claude_online: bool,
+    blueprint_summary: str = "",
+) -> str:
     room_id = str(room.get("id") or "default")
     cwd = str(room.get("cwd") or DEFAULT_CWD)
     orch_mode = str(room.get("agOrchestrateMode") or "auto_orchestrate")
@@ -324,7 +329,13 @@ def _build_commander_prompt(user_prompt: str, room: dict[str, Any], claude_onlin
         "- 编排工具：查询团队动态用 `director_get_team_state(roomId)`；指挥 Claude 或 Codex 干活一律用 "
         "`director_dispatch_task(roomId, target=\"claude\"|\"codex\", prompt, kind, contextFiles, wait)`"
         "（不要绕过队列直接调底层 `codex_send_turn`）。\n"
-        f"{orch_rule}\n"
+        + (
+            f"- 蜂群默认蓝图（当用户要求「开会派群 / 用默认蜂群开工」时可直接调用 `hub_swarm(action=\"kickoff\", roomId=\"{room_id}\", goal=...)`）：\n"
+            f"  {blueprint_summary}\n"
+            if blueprint_summary
+            else ""
+        )
+        + f"{orch_rule}\n"
         f"{perm_rule}\n"
         "[/多端协同台 · 总指挥上下文]\n\n"
         f"{user_prompt}"
@@ -635,6 +646,11 @@ class AgyRoomRunner:
                 self._hub.fail_task(task_id, error)
                 raise ValueError(error)
             commander, _ = room_roles(room)
+            bp_sum = ""
+            try:
+                bp_sum = str(self._hub.resolve_room_swarm_blueprint(self._room_id).get("summary") or "")
+            except Exception:
+                bp_sum = ""
             if kind == "implement":
                 perm_mode = "full_access"
                 wrapped = (
@@ -643,12 +659,12 @@ class AgyRoomRunner:
                 )
             elif commander == "antigravity" and kind not in ("plan", "review"):
                 perm_mode = str(room.get("agPermMode") or "readonly_commander")
-                wrapped = _build_commander_prompt(prompt, room, claude_online=claude_online)
+                wrapped = _build_commander_prompt(prompt, room, claude_online=claude_online, blueprint_summary=bp_sum)
             else:
                 perm_mode = "readonly_commander"
                 wrapped = "请以只读权限完成本次方案或复核，保持工作区原样。\n\n" + prompt
                 if commander == "antigravity" and kind == "review":
-                    wrapped = _build_commander_prompt(prompt, {**room, "agPermMode": perm_mode}, claude_online=claude_online)
+                    wrapped = _build_commander_prompt(prompt, {**room, "agPermMode": perm_mode}, claude_online=claude_online, blueprint_summary=bp_sum)
             model = str(room.get("agModel") or DEFAULT_AG_MODEL).strip() or DEFAULT_AG_MODEL
             cwd = str(room.get("cwd") or DEFAULT_CWD).strip() or DEFAULT_CWD
             self._run_gen += 1

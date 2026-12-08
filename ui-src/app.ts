@@ -5,7 +5,7 @@ import {
 } from "@modelcontextprotocol/ext-apps";
 import { version as pluginVersion } from "../plugin.json";
 import { PERSONA_ASSETS, TRIO_BG_IMAGE, type PersonaKey } from "./personas";
-import { SwarmUiController, type SwarmTab } from "./swarm-ui";
+import { SwarmUiController, type SwarmBlueprint, type SwarmBlueprintBundle, type SwarmTab } from "./swarm-ui";
 
 type Mode = "collab" | "bridge" | "claude" | "rollout";
 type SenderKind = "panel" | "antigravity" | "claude" | "codex" | "desktop" | "cli" | "exec";
@@ -599,6 +599,26 @@ const els = {
   swarmMaxWorkersSelect: document.getElementById("swarmMaxWorkersSelect") as HTMLSelectElement,
   swarmAutoNarratorBtn: document.getElementById("swarmAutoNarratorBtn") as HTMLButtonElement,
   swarmAutoMonitorBtn: document.getElementById("swarmAutoMonitorBtn") as HTMLButtonElement,
+  bpScopeBadge: document.getElementById("bpScopeBadge") as HTMLElement,
+  bpSaveGlobalBtn: document.getElementById("bpSaveGlobalBtn") as HTMLButtonElement,
+  bpResetGlobalBtn: document.getElementById("bpResetGlobalBtn") as HTMLButtonElement,
+  bpPresetDesc: document.getElementById("bpPresetDesc") as HTMLElement,
+  bpKickoffMeetingBtn: document.getElementById("bpKickoffMeetingBtn") as HTMLButtonElement,
+  bpKickoffDirectBtn: document.getElementById("bpKickoffDirectBtn") as HTMLButtonElement,
+  bpPlannerEnabledBtn: document.getElementById("bpPlannerEnabledBtn") as HTMLButtonElement,
+  bpPlannerFields: document.getElementById("bpPlannerFields") as HTMLElement,
+  bpPlannerVendor: document.getElementById("bpPlannerVendor") as HTMLSelectElement,
+  bpPlannerModel: document.getElementById("bpPlannerModel") as HTMLInputElement,
+  bpImplVendor: document.getElementById("bpImplVendor") as HTMLSelectElement,
+  bpImplModel: document.getElementById("bpImplModel") as HTMLInputElement,
+  bpImplCount: document.getElementById("bpImplCount") as HTMLSelectElement,
+  bpImplWs: document.getElementById("bpImplWs") as HTMLSelectElement,
+  bpVerifierEnabledBtn: document.getElementById("bpVerifierEnabledBtn") as HTMLButtonElement,
+  bpVerifierFields: document.getElementById("bpVerifierFields") as HTMLElement,
+  bpVerifierVendor: document.getElementById("bpVerifierVendor") as HTMLSelectElement,
+  bpVerifierModel: document.getElementById("bpVerifierModel") as HTMLInputElement,
+  bpHelperVendor: document.getElementById("bpHelperVendor") as HTMLSelectElement,
+  bpHelperModel: document.getElementById("bpHelperModel") as HTMLInputElement,
   tzUtc8Btn: document.getElementById("tzUtc8Btn") as HTMLButtonElement,
   tzLocalBtn: document.getElementById("tzLocalBtn") as HTMLButtonElement,
   agModelField: document.getElementById("agModelField") as HTMLElement,
@@ -673,6 +693,7 @@ let codexCliStartedAtMs = 0;
 let swarmMaxWorkers = 8;
 let swarmAutoMonitor = true;
 let swarmAutoNarrator = true;
+let swarmBlueprintBundle: SwarmBlueprintBundle | null = null;
 let swarmUi: SwarmUiController | null = null;
 let agIdeConversationId = "";
 let agModel = DEFAULT_AG_MODEL;
@@ -5220,6 +5241,10 @@ function applyCollabRoomState(
 
   if (data.swarm && typeof data.swarm === "object") {
     swarmUi?.applyState(data.swarm);
+    const swObj = data.swarm as Record<string, unknown>;
+    if (swObj.blueprint && typeof swObj.blueprint === "object") {
+      applySwarmBlueprintBundle(swObj.blueprint as SwarmBlueprintBundle);
+    }
   }
 
   pendingApprovals = Array.isArray(evBundle.pendingApprovalRequests)
@@ -10815,6 +10840,192 @@ els.swarmAutoMonitorBtn.onclick = () => {
   void saveRoomSettings({ swarmAutoMonitor });
   showTransientHint(swarmAutoMonitor ? "已开启自动挂载 Monitor" : "已关闭自动挂载 Monitor", 2000);
 };
+
+function defaultModelForVendor(v: string): string {
+  if (v === "antigravity") return DEFAULT_AG_MODEL;
+  if (v === "claude") return "claude-opus-5-5";
+  return "gpt-6.2-sol";
+}
+
+function applySwarmBlueprintBundle(bundle: SwarmBlueprintBundle): void {
+  swarmBlueprintBundle = bundle;
+  const bp = bundle.effective;
+  if (!bp) return;
+  const activeEl = document.activeElement;
+  const editingBlueprintInput =
+    activeEl === els.bpPlannerModel ||
+    activeEl === els.bpImplModel ||
+    activeEl === els.bpVerifierModel ||
+    activeEl === els.bpHelperModel;
+
+  els.bpScopeBadge.textContent = bundle.useGlobal ? "跟随全局" : "本频道自定义";
+  els.bpScopeBadge.classList.toggle("custom", !bundle.useGlobal);
+  els.bpResetGlobalBtn.classList.toggle("hidden", bundle.useGlobal);
+
+  document.querySelectorAll<HTMLButtonElement>(".bp-preset-chip[data-bp-preset]").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.bpPreset === bp.preset);
+  });
+  els.bpPresetDesc.textContent =
+    bp.desc || `${bp.implementer.count}× ${bp.implementer.vendor}/${bp.implementer.model} (${bp.implementer.workspace})`;
+
+  const isMeeting = bp.kickoffMode !== "direct_spawn";
+  els.bpKickoffMeetingBtn.classList.toggle("active", isMeeting);
+  els.bpKickoffDirectBtn.classList.toggle("active", !isMeeting);
+
+  els.bpPlannerEnabledBtn.classList.toggle("active", Boolean(bp.planner?.enabled));
+  els.bpPlannerEnabledBtn.textContent = bp.planner?.enabled ? "开启" : "关闭";
+  els.bpPlannerFields.classList.toggle("hidden", !bp.planner?.enabled);
+  els.bpPlannerVendor.value = bp.planner?.vendor || "claude";
+  if (!editingBlueprintInput) els.bpPlannerModel.value = bp.planner?.model || "";
+
+  els.bpImplVendor.value = bp.implementer?.vendor || "codex";
+  if (!editingBlueprintInput) els.bpImplModel.value = bp.implementer?.model || "";
+  els.bpImplCount.value = String(bp.implementer?.count || 2);
+  els.bpImplWs.value = bp.implementer?.workspace || "share";
+
+  els.bpVerifierEnabledBtn.classList.toggle("active", Boolean(bp.verifier?.enabled));
+  els.bpVerifierEnabledBtn.textContent = bp.verifier?.enabled ? "开启" : "关闭";
+  els.bpVerifierFields.classList.toggle("hidden", !bp.verifier?.enabled);
+  els.bpVerifierVendor.value = bp.verifier?.vendor || "claude";
+  if (!editingBlueprintInput) els.bpVerifierModel.value = bp.verifier?.model || "";
+
+  els.bpHelperVendor.value = bp.helpers?.vendor || "antigravity";
+  if (!editingBlueprintInput) els.bpHelperModel.value = bp.helpers?.model || DEFAULT_AG_MODEL;
+}
+
+function collectBlueprintFromForm(presetOverride?: string): SwarmBlueprint {
+  const cur = swarmBlueprintBundle?.effective;
+  return {
+    preset: presetOverride || "custom",
+    kickoffMode: els.bpKickoffDirectBtn.classList.contains("active") ? "direct_spawn" : "meeting_then_spawn",
+    planner: {
+      enabled: els.bpPlannerEnabledBtn.classList.contains("active"),
+      vendor: els.bpPlannerVendor.value,
+      model: els.bpPlannerModel.value.trim() || defaultModelForVendor(els.bpPlannerVendor.value),
+      workspace: cur?.planner?.workspace || "inherit",
+    },
+    implementer: {
+      vendor: els.bpImplVendor.value,
+      model: els.bpImplModel.value.trim() || defaultModelForVendor(els.bpImplVendor.value),
+      count: Number(els.bpImplCount.value) || 2,
+      workspace: els.bpImplWs.value || "share",
+      permMode: "full_access",
+    },
+    verifier: {
+      enabled: els.bpVerifierEnabledBtn.classList.contains("active"),
+      vendor: els.bpVerifierVendor.value,
+      model: els.bpVerifierModel.value.trim() || defaultModelForVendor(els.bpVerifierVendor.value),
+      workspace: "inherit",
+    },
+    helpers: {
+      autoNarrator: swarmAutoNarrator,
+      autoMonitor: swarmAutoMonitor,
+      vendor: els.bpHelperVendor.value,
+      model: els.bpHelperModel.value.trim() || defaultModelForVendor(els.bpHelperVendor.value),
+    },
+  };
+}
+
+async function saveSwarmBlueprint(saveAsGlobal = false, toastMsg = "✓ 已更新本频道蜂群蓝图"): Promise<void> {
+  try {
+    const bp = collectBlueprintFromForm();
+    const res = await callTool("collab_set_pipeline", {
+      action: "save_swarm_blueprint",
+      roomId: collabRoomId,
+      swarmBlueprint: bp,
+      saveAsGlobal,
+    });
+    if (res.swarmBlueprint && typeof res.swarmBlueprint === "object") {
+      applySwarmBlueprintBundle(res.swarmBlueprint as SwarmBlueprintBundle);
+    }
+    showTransientHint(toastMsg, 2200);
+  } catch (err) {
+    showTransientHint(`保存蜂群蓝图失败: ${String(err)}`, 4000);
+  }
+}
+
+document.querySelectorAll<HTMLButtonElement>(".bp-preset-chip[data-bp-preset]").forEach((btn) => {
+  btn.onclick = async () => {
+    const pid = btn.dataset.bpPreset || "trio_classic";
+    try {
+      const res = await callTool("collab_set_pipeline", {
+        action: "apply_swarm_preset",
+        roomId: collabRoomId,
+        swarmPreset: pid,
+        saveAsGlobal: false,
+      });
+      if (res.swarmBlueprint && typeof res.swarmBlueprint === "object") {
+        applySwarmBlueprintBundle(res.swarmBlueprint as SwarmBlueprintBundle);
+      }
+      showTransientHint(`✓ 已切换为「${btn.textContent}」蜂群蓝图`, 2200);
+    } catch (err) {
+      showTransientHint(`应用预设失败: ${String(err)}`, 4000);
+    }
+  };
+});
+
+els.bpSaveGlobalBtn.onclick = () => void saveSwarmBlueprint(true, "✓ 已保存为全局默认蜂群蓝图（所有新频道自动继承）");
+els.bpResetGlobalBtn.onclick = async () => {
+  try {
+    const res = await callTool("collab_set_pipeline", {
+      action: "reset_swarm_blueprint",
+      roomId: collabRoomId,
+    });
+    if (res.swarmBlueprint && typeof res.swarmBlueprint === "object") {
+      applySwarmBlueprintBundle(res.swarmBlueprint as SwarmBlueprintBundle);
+    }
+    showTransientHint("✓ 已恢复跟随全局默认蜂群蓝图", 2200);
+  } catch (err) {
+    showTransientHint(`恢复失败: ${String(err)}`, 4000);
+  }
+};
+
+els.bpKickoffMeetingBtn.onclick = () => {
+  els.bpKickoffMeetingBtn.classList.add("active");
+  els.bpKickoffDirectBtn.classList.remove("active");
+  void saveSwarmBlueprint(false, "✓ 开工节奏：先开短会再派人");
+};
+els.bpKickoffDirectBtn.onclick = () => {
+  els.bpKickoffDirectBtn.classList.add("active");
+  els.bpKickoffMeetingBtn.classList.remove("active");
+  void saveSwarmBlueprint(false, "✓ 开工节奏：直接拆分开工");
+};
+els.bpPlannerEnabledBtn.onclick = () => {
+  const next = !els.bpPlannerEnabledBtn.classList.contains("active");
+  els.bpPlannerEnabledBtn.classList.toggle("active", next);
+  els.bpPlannerEnabledBtn.textContent = next ? "开启" : "关闭";
+  els.bpPlannerFields.classList.toggle("hidden", !next);
+  void saveSwarmBlueprint(false, next ? "✓ 已开启会前规划端" : "✓ 已关闭会前规划端");
+};
+els.bpVerifierEnabledBtn.onclick = () => {
+  const next = !els.bpVerifierEnabledBtn.classList.contains("active");
+  els.bpVerifierEnabledBtn.classList.toggle("active", next);
+  els.bpVerifierEnabledBtn.textContent = next ? "开启" : "关闭";
+  els.bpVerifierFields.classList.toggle("hidden", !next);
+  void saveSwarmBlueprint(false, next ? "✓ 已开启独立验收员" : "✓ 已关闭独立验收员");
+};
+els.bpPlannerVendor.onchange = () => {
+  els.bpPlannerModel.value = defaultModelForVendor(els.bpPlannerVendor.value);
+  void saveSwarmBlueprint(false);
+};
+els.bpImplVendor.onchange = () => {
+  els.bpImplModel.value = defaultModelForVendor(els.bpImplVendor.value);
+  void saveSwarmBlueprint(false);
+};
+els.bpVerifierVendor.onchange = () => {
+  els.bpVerifierModel.value = defaultModelForVendor(els.bpVerifierVendor.value);
+  void saveSwarmBlueprint(false);
+};
+els.bpHelperVendor.onchange = () => {
+  els.bpHelperModel.value = defaultModelForVendor(els.bpHelperVendor.value);
+  void saveSwarmBlueprint(false);
+};
+els.bpImplCount.onchange = () => void saveSwarmBlueprint(false);
+els.bpImplWs.onchange = () => void saveSwarmBlueprint(false);
+els.bpPlannerModel.onchange = () => void saveSwarmBlueprint(false);
+els.bpImplModel.onchange = () => void saveSwarmBlueprint(false);
+els.bpVerifierModel.onchange = () => void saveSwarmBlueprint(false);
+els.bpHelperModel.onchange = () => void saveSwarmBlueprint(false);
 
 const SETTINGS_TAB_KEY = "codex_hub_settings_tab_v1";
 function initSettingsTabs(): void {

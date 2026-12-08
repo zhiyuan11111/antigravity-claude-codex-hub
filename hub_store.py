@@ -42,6 +42,242 @@ VALID_SWARM_ROLES = {"coordinator", "worker", "verifier", "narrator", "monitor"}
 VALID_SWARM_STATES = {"waiting", "working", "stopped", "killed"}
 VALID_SWARM_WORKSPACES = {"inherit", "share", "branch"}
 SWARM_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,23}$")
+
+SWARM_BLUEPRINT_PRESETS: dict[str, dict[str, Any]] = {
+    "trio_classic": {
+        "preset": "trio_classic",
+        "label": "三端经典",
+        "desc": "Claude 会前规划 + 2×Codex 独立 worktree 并发实施 + Claude 只读验收 + AG 辅助",
+        "kickoffMode": "meeting_then_spawn",
+        "planner": {
+            "enabled": True,
+            "vendor": "claude",
+            "model": "claude-opus-5-5",
+            "workspace": "inherit",
+        },
+        "implementer": {
+            "vendor": "codex",
+            "model": "gpt-6.2-sol",
+            "count": 2,
+            "workspace": "share",
+            "permMode": "full_access",
+        },
+        "verifier": {
+            "enabled": True,
+            "vendor": "claude",
+            "model": "claude-opus-5-5",
+            "workspace": "inherit",
+        },
+        "helpers": {
+            "autoNarrator": True,
+            "autoMonitor": True,
+            "vendor": "antigravity",
+            "model": DEFAULT_AG_MODEL,
+        },
+    },
+    "codex_parallel": {
+        "preset": "codex_parallel",
+        "label": "Codex 集群",
+        "desc": "直接拆分开工 · 3×Codex 独立 worktree 并发 + Codex 验收 + AG 辅助",
+        "kickoffMode": "direct_spawn",
+        "planner": {
+            "enabled": False,
+            "vendor": "claude",
+            "model": "claude-opus-5-5",
+            "workspace": "inherit",
+        },
+        "implementer": {
+            "vendor": "codex",
+            "model": "gpt-6.2-sol",
+            "count": 3,
+            "workspace": "share",
+            "permMode": "full_access",
+        },
+        "verifier": {
+            "enabled": True,
+            "vendor": "codex",
+            "model": "gpt-6.2-sol",
+            "workspace": "inherit",
+        },
+        "helpers": {
+            "autoNarrator": True,
+            "autoMonitor": True,
+            "vendor": "antigravity",
+            "model": DEFAULT_AG_MODEL,
+        },
+    },
+    "claude_review_heavy": {
+        "preset": "claude_review_heavy",
+        "label": "深度双审",
+        "desc": "Claude 深度架构会前对齐 + Codex 单线精工 + Claude 严格验收",
+        "kickoffMode": "meeting_then_spawn",
+        "planner": {
+            "enabled": True,
+            "vendor": "claude",
+            "model": "claude-opus-5-5",
+            "workspace": "inherit",
+        },
+        "implementer": {
+            "vendor": "codex",
+            "model": "gpt-6.2-sol",
+            "count": 1,
+            "workspace": "share",
+            "permMode": "full_access",
+        },
+        "verifier": {
+            "enabled": True,
+            "vendor": "claude",
+            "model": "claude-opus-5-5",
+            "workspace": "inherit",
+        },
+        "helpers": {
+            "autoNarrator": True,
+            "autoMonitor": True,
+            "vendor": "antigravity",
+            "model": DEFAULT_AG_MODEL,
+        },
+    },
+    "ag_native_swarm": {
+        "preset": "ag_native_swarm",
+        "label": "纯 AG 蜂群",
+        "desc": "全员 Antigravity Gemini 4 Neon (High) 编队（规划 + 双 worktree 实施 + 验收）",
+        "kickoffMode": "meeting_then_spawn",
+        "planner": {
+            "enabled": True,
+            "vendor": "antigravity",
+            "model": DEFAULT_AG_MODEL,
+            "workspace": "inherit",
+        },
+        "implementer": {
+            "vendor": "antigravity",
+            "model": DEFAULT_AG_MODEL,
+            "count": 2,
+            "workspace": "share",
+            "permMode": "full_access",
+        },
+        "verifier": {
+            "enabled": True,
+            "vendor": "antigravity",
+            "model": DEFAULT_AG_MODEL,
+            "workspace": "inherit",
+        },
+        "helpers": {
+            "autoNarrator": True,
+            "autoMonitor": True,
+            "vendor": "antigravity",
+            "model": DEFAULT_AG_MODEL,
+        },
+    },
+}
+
+
+def _default_vendor_model(vendor: str) -> str:
+    if vendor == "antigravity":
+        return DEFAULT_AG_MODEL
+    if vendor == "claude":
+        return "claude-opus-5-5"
+    return "gpt-6.2-sol"
+
+
+def sanitize_swarm_blueprint(raw: Any, fallback: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Normalize and validate a role-based Swarm default blueprint."""
+    base = json.loads(json.dumps(fallback or SWARM_BLUEPRINT_PRESETS["trio_classic"]))
+    if not isinstance(raw, dict):
+        return base
+
+    preset_raw = str(raw.get("preset") or "").strip().lower()
+    if preset_raw in SWARM_BLUEPRINT_PRESETS and len(raw.keys()) <= 2:
+        return json.loads(json.dumps(SWARM_BLUEPRINT_PRESETS[preset_raw]))
+    if preset_raw in SWARM_BLUEPRINT_PRESETS:
+        base["preset"] = preset_raw
+    elif preset_raw == "custom":
+        base["preset"] = "custom"
+
+    km = str(raw.get("kickoffMode") or base.get("kickoffMode") or "meeting_then_spawn").strip().lower()
+    base["kickoffMode"] = km if km in ("meeting_then_spawn", "direct_spawn") else "meeting_then_spawn"
+
+    def _clean_vendor(v: Any, default_v: str) -> str:
+        s = str(v or "").strip().lower()
+        return s if s in ("antigravity", "claude", "codex") else default_v
+
+    def _clean_ws(w: Any, default_w: str) -> str:
+        s = str(w or "").strip().lower()
+        return s if s in ("inherit", "share") else default_w
+
+    if isinstance(raw.get("planner"), dict):
+        p = raw["planner"]
+        pv = _clean_vendor(p.get("vendor"), base["planner"]["vendor"])
+        pm = str(p.get("model") or "").strip() or _default_vendor_model(pv)
+        base["planner"] = {
+            "enabled": bool(p.get("enabled", base["planner"]["enabled"])),
+            "vendor": pv,
+            "model": pm,
+            "workspace": _clean_ws(p.get("workspace"), "inherit"),
+        }
+
+    if isinstance(raw.get("implementer"), dict):
+        im = raw["implementer"]
+        iv = _clean_vendor(im.get("vendor"), base["implementer"]["vendor"])
+        imod = str(im.get("model") or "").strip() or _default_vendor_model(iv)
+        try:
+            cnt = max(1, min(6, int(im.get("count", base["implementer"]["count"]))))
+        except (TypeError, ValueError):
+            cnt = int(base["implementer"]["count"])
+        base["implementer"] = {
+            "vendor": iv,
+            "model": imod,
+            "count": cnt,
+            "workspace": _clean_ws(im.get("workspace"), "share"),
+            "permMode": "readonly_plan" if str(im.get("permMode") or "") == "readonly_plan" else "full_access",
+        }
+
+    if isinstance(raw.get("verifier"), dict):
+        vr = raw["verifier"]
+        vv = _clean_vendor(vr.get("vendor"), base["verifier"]["vendor"])
+        vm = str(vr.get("model") or "").strip() or _default_vendor_model(vv)
+        base["verifier"] = {
+            "enabled": bool(vr.get("enabled", base["verifier"]["enabled"])),
+            "vendor": vv,
+            "model": vm,
+            "workspace": _clean_ws(vr.get("workspace"), "inherit"),
+        }
+
+    if isinstance(raw.get("helpers"), dict):
+        hp = raw["helpers"]
+        hv = _clean_vendor(hp.get("vendor"), base["helpers"]["vendor"])
+        hm = str(hp.get("model") or "").strip() or _default_vendor_model(hv)
+        base["helpers"] = {
+            "autoNarrator": bool(hp.get("autoNarrator", base["helpers"]["autoNarrator"])),
+            "autoMonitor": bool(hp.get("autoMonitor", base["helpers"]["autoMonitor"])),
+            "vendor": hv,
+            "model": hm,
+        }
+
+    base["label"] = SWARM_BLUEPRINT_PRESETS.get(base["preset"], {}).get("label", "自定义蓝图")
+    base["desc"] = SWARM_BLUEPRINT_PRESETS.get(base["preset"], {}).get("desc", "")
+    return base
+
+
+def format_swarm_blueprint_summary(bp: dict[str, Any], orchestrate_mode: str = "auto_orchestrate") -> str:
+    """Compact human/LLM-readable summary of a room's effective Swarm default blueprint."""
+    km = "先开短会再派人（#main 对齐 1 轮边界后派单）" if bp.get("kickoffMode") == "meeting_then_spawn" else "直接拆分开工（跳过会前评审）"
+    orch = "全自动总包（开会对齐后直接 hub_swarm 招人开跑）" if orchestrate_mode != "confirm_before_dispatch" else "确认后派发（列出拟派名单等用户确认再招人）"
+    pl = bp.get("planner") or {}
+    im = bp.get("implementer") or {}
+    vr = bp.get("verifier") or {}
+    hp = bp.get("helpers") or {}
+    pl_s = f"{pl.get('vendor')}/{pl.get('model')} ({pl.get('workspace')})" if pl.get("enabled") else "关闭"
+    im_s = f"{im.get('count', 2)}× {im.get('vendor')}/{im.get('model')} (workspace={im.get('workspace', 'share')})"
+    vr_s = f"{vr.get('vendor')}/{vr.get('model')} (只读验收)" if vr.get("enabled") else "关闭"
+    hp_flags = [k for k, on in (("Narrator", hp.get("autoNarrator", True)), ("Monitor", hp.get("autoMonitor", True))) if on]
+    hp_s = f"{'+'.join(hp_flags)} ({hp.get('vendor', 'antigravity')}/{hp.get('model', DEFAULT_AG_MODEL)})" if hp_flags else "关闭"
+    return (
+        f"预设={bp.get('label') or bp.get('preset', 'custom')} | 节奏={km} | 确认策略={orch}\n"
+        f"  - 会前规划/调研端: {pl_s}\n"
+        f"  - 主实施 Worker: {im_s}\n"
+        f"  - 独立验收 Verifier: {vr_s}\n"
+        f"  - 辅助员: {hp_s}"
+    )
 SWARM_CHANNEL_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 VALID_WAKE_MODES = {"auto", "manual"}
 VALID_VIEW_MODES = {"collab", "bridge", "claude", "rollout"}
@@ -329,6 +565,7 @@ class HubStore:
                 ("swarm_auto_monitor", "INTEGER NOT NULL DEFAULT 1"),
                 ("swarm_auto_narrator", "INTEGER NOT NULL DEFAULT 1"),
                 ("swarm_done", "INTEGER NOT NULL DEFAULT 0"),
+                ("swarm_blueprint_json", "TEXT NOT NULL DEFAULT ''"),
                 ("tab_open", "INTEGER NOT NULL DEFAULT 1"),
                 ("auto_mention_ag_on_codex_done", "INTEGER NOT NULL DEFAULT 0"),
                 ("max_relay_hops", "INTEGER NOT NULL DEFAULT 8"),
@@ -353,6 +590,7 @@ class HubStore:
                 ("persona_style", "TEXT NOT NULL DEFAULT 'anime'"),
                 ("persona_watermark", "INTEGER NOT NULL DEFAULT 1"),
                 ("plan_expiry_json", "TEXT NOT NULL DEFAULT '{}'"),
+                ("swarm_global_blueprint_json", "TEXT NOT NULL DEFAULT ''"),
             ):
                 if col_name not in rt_cols:
                     conn.execute(f"ALTER TABLE runtime_state ADD COLUMN {col_name} {col_def}")
@@ -503,6 +741,7 @@ class HubStore:
             "swarmAutoMonitor": bool(row["swarm_auto_monitor"]) if "swarm_auto_monitor" in keys else True,
             "swarmAutoNarrator": bool(row["swarm_auto_narrator"]) if "swarm_auto_narrator" in keys else True,
             "swarmDone": bool(row["swarm_done"]) if "swarm_done" in keys else False,
+            "swarmBlueprintJson": row["swarm_blueprint_json"] if "swarm_blueprint_json" in keys else "",
             "tabOpen": bool(row["tab_open"]) if "tab_open" in keys else True,
             "autoMentionAgOnCodexDone": bool(row["auto_mention_ag_on_codex_done"]) if "auto_mention_ag_on_codex_done" in keys else False,
             "maxRelayHops": int(row["max_relay_hops"]) if "max_relay_hops" in keys else 8,
@@ -1113,6 +1352,144 @@ class HubStore:
             except Exception:
                 plan_exp = {}
             return {"personaStyle": st, "personaWatermark": wm, "planExpiry": plan_exp}
+
+    def get_global_swarm_blueprint(self) -> dict[str, Any]:
+        with closing(self._connect()) as conn, conn:
+            row = conn.execute(
+                "SELECT swarm_global_blueprint_json FROM runtime_state WHERE id = 1"
+            ).fetchone()
+            raw_str = str(row["swarm_global_blueprint_json"] or "") if row is not None and "swarm_global_blueprint_json" in row.keys() else ""
+            if not raw_str.strip():
+                return sanitize_swarm_blueprint(None)
+            try:
+                parsed = json.loads(raw_str)
+            except Exception:
+                parsed = None
+            return sanitize_swarm_blueprint(parsed)
+
+    def set_global_swarm_blueprint(self, raw: dict[str, Any]) -> dict[str, Any]:
+        cur = self.get_global_swarm_blueprint()
+        cleaned = sanitize_swarm_blueprint(raw, fallback=cur)
+        payload = json.dumps(cleaned, ensure_ascii=False)
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                "UPDATE runtime_state SET swarm_global_blueprint_json = ? WHERE id = 1",
+                (payload,),
+            )
+        return cleaned
+
+    def resolve_room_swarm_blueprint(self, room_id: str = DEFAULT_ROOM_ID) -> dict[str, Any]:
+        room = self.get_or_create_room(room_id)
+        global_bp = self.get_global_swarm_blueprint()
+        raw_room = str(room.get("swarmBlueprintJson") or "").strip()
+        use_global = not bool(raw_room)
+        room_override: dict[str, Any] | None = None
+        if raw_room:
+            try:
+                room_override = sanitize_swarm_blueprint(json.loads(raw_room), fallback=global_bp)
+            except Exception:
+                room_override = None
+                use_global = True
+        effective = json.loads(json.dumps(global_bp if use_global or room_override is None else room_override))
+        # Respect room-level autoMonitor/autoNarrator overrides cleanly
+        if "helpers" in effective and isinstance(effective["helpers"], dict):
+            if not use_global:
+                effective["helpers"]["autoMonitor"] = bool(effective["helpers"].get("autoMonitor", room.get("swarmAutoMonitor", True)))
+                effective["helpers"]["autoNarrator"] = bool(effective["helpers"].get("autoNarrator", room.get("swarmAutoNarrator", True)))
+        presets_meta = [
+            {"id": k, "label": v["label"], "desc": v["desc"]}
+            for k, v in SWARM_BLUEPRINT_PRESETS.items()
+        ]
+        return {
+            "useGlobal": use_global,
+            "effective": effective,
+            "global": global_bp,
+            "roomOverride": room_override,
+            "presets": presets_meta,
+            "summary": format_swarm_blueprint_summary(effective, str(room.get("agOrchestrateMode") or "auto_orchestrate")),
+        }
+
+    def set_room_swarm_blueprint(
+        self,
+        room_id: str,
+        raw: dict[str, Any] | None = None,
+        *,
+        save_as_global: bool = False,
+        reset_to_global: bool = False,
+    ) -> dict[str, Any]:
+        self.get_or_create_room(room_id)
+        ts = now_ms()
+        if reset_to_global:
+            global_bp = self.get_global_swarm_blueprint()
+            hp = global_bp.get("helpers") or {}
+            with closing(self._connect()) as conn, conn:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute(
+                    """
+                    UPDATE rooms
+                    SET swarm_blueprint_json = '',
+                        swarm_auto_monitor = ?,
+                        swarm_auto_narrator = ?,
+                        updated_at_ms = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        1 if hp.get("autoMonitor", True) else 0,
+                        1 if hp.get("autoNarrator", True) else 0,
+                        ts,
+                        room_id,
+                    ),
+                )
+            return self.resolve_room_swarm_blueprint(room_id)
+
+        resolved_now = self.resolve_room_swarm_blueprint(room_id)
+        cleaned = sanitize_swarm_blueprint(raw, fallback=resolved_now["effective"])
+        hp = cleaned.get("helpers") or {}
+        if save_as_global:
+            self.set_global_swarm_blueprint(cleaned)
+            # Clear room override so room stays synced to the newly saved global default
+            with closing(self._connect()) as conn, conn:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute(
+                    """
+                    UPDATE rooms
+                    SET swarm_blueprint_json = '',
+                        swarm_auto_monitor = ?,
+                        swarm_auto_narrator = ?,
+                        updated_at_ms = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        1 if hp.get("autoMonitor", True) else 0,
+                        1 if hp.get("autoNarrator", True) else 0,
+                        ts,
+                        room_id,
+                    ),
+                )
+            return self.resolve_room_swarm_blueprint(room_id)
+
+        payload = json.dumps(cleaned, ensure_ascii=False)
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                """
+                UPDATE rooms
+                SET swarm_blueprint_json = ?,
+                    swarm_auto_monitor = ?,
+                    swarm_auto_narrator = ?,
+                    updated_at_ms = ?
+                WHERE id = ?
+                """,
+                (
+                    payload,
+                    1 if hp.get("autoMonitor", True) else 0,
+                    1 if hp.get("autoNarrator", True) else 0,
+                    ts,
+                    room_id,
+                ),
+            )
+        return self.resolve_room_swarm_blueprint(room_id)
 
     def set_ui_prefs(
         self,

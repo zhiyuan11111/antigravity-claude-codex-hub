@@ -203,6 +203,7 @@ class SwarmEngine:
                 except Exception:
                     item["worktreeStatus"] = None
             enriched.append(item)
+        bp_bundle = self._hub.resolve_room_swarm_blueprint(room_id)
         return {
             "ok": True,
             "roomId": room_id,
@@ -212,6 +213,7 @@ class SwarmEngine:
             "maxWorkers": int(room.get("swarmMaxWorkers") or 8),
             "autoMonitor": bool(room.get("swarmAutoMonitor", True)),
             "autoNarrator": bool(room.get("swarmAutoNarrator", True)),
+            "blueprint": bp_bundle,
             "boardHead": head,
             "channels": channels,
             "members": enriched,
@@ -225,12 +227,12 @@ class SwarmEngine:
         room_id: str,
         name: str,
         brief: str,
-        vendor: str = "antigravity",
+        vendor: str = "",
         role: str = "worker",
         model: str = "",
         effort: str = "",
-        perm_mode: str = "full_access",
-        workspace: str = "inherit",
+        perm_mode: str = "",
+        workspace: str = "",
         channels: list[str] | None = None,
         tasks: list[str] | None = None,
         n: int = 1,
@@ -238,20 +240,32 @@ class SwarmEngine:
         auto_spawn_helpers: bool = True,
     ) -> dict[str, Any]:
         room = self._hub.ensure_default_swarm_state(room_id)
+        bp = self._hub.resolve_room_swarm_blueprint(room_id)["effective"]
         base_name = (name or "").strip().lower()
         if not base_name or base_name in _RESERVED_NAMES or base_name.startswith("coordinator-"):
             raise ValueError(f"Invalid worker name: {name!r} (reserved or empty)")
         if not SWARM_NAME_RE.match(base_name):
             raise ValueError(f"Invalid worker name: {name!r} (must match ^[a-z0-9][a-z0-9_-]{{0,23}}$)")
-        clean_vendor = (vendor or "antigravity").strip().lower()
-        if clean_vendor not in ("antigravity", "claude", "codex"):
-            raise ValueError(f"Invalid vendor: {vendor!r} (use antigravity, claude, or codex)")
         clean_role = (role or "worker").strip().lower()
         if clean_role not in ("worker", "verifier", "narrator", "monitor"):
             raise ValueError(f"Invalid role: {role!r}")
-        clean_ws = (workspace or "inherit").strip().lower()
+
+        slot_cfg = (
+            bp.get("verifier")
+            if clean_role == "verifier"
+            else bp.get("helpers")
+            if clean_role in ("narrator", "monitor")
+            else bp.get("implementer")
+        ) or {}
+        clean_vendor = (vendor or str(slot_cfg.get("vendor") or "antigravity")).strip().lower()
+        if clean_vendor not in ("antigravity", "claude", "codex"):
+            raise ValueError(f"Invalid vendor: {vendor!r} (use antigravity, claude, or codex)")
+        default_ws = str(slot_cfg.get("workspace") or ("inherit" if clean_role != "worker" else "inherit"))
+        clean_ws = (workspace or default_ws).strip().lower()
         if clean_ws not in ("inherit", "share", "branch"):
             raise ValueError(f"Invalid workspace: {workspace!r}")
+        if not perm_mode:
+            perm_mode = "readonly_plan" if clean_role == "verifier" else str(slot_cfg.get("permMode") or "full_access")
         clean_brief = (brief or "").strip()
         if not clean_brief and clean_role not in ("narrator", "monitor"):
             raise ValueError("brief cannot be empty")
@@ -296,6 +310,8 @@ class SwarmEngine:
 
         # Enforce default model lock & Codex non-Fast guard
         eff_model = (model or "").strip()
+        if not eff_model and str(slot_cfg.get("vendor") or "").lower() == clean_vendor:
+            eff_model = str(slot_cfg.get("model") or "").strip()
         if clean_vendor == "antigravity":
             eff_model = eff_model or DEFAULT_AG_MODEL
             eff_engine = "agy_cli"
@@ -383,21 +399,31 @@ class SwarmEngine:
                     fork_from_session=fork_sid,
                 )
 
-        # Auto-attach authentic LLM narrator & monitor on first Swarm worker expansion (per room toggles)
+        # Auto-attach authentic LLM narrator & monitor on first Swarm worker expansion (per blueprint/room toggles)
         auto_attached: list[str] = []
         if auto_spawn_helpers and clean_role in ("worker", "verifier"):
+            hp_cfg = bp.get("helpers") or {}
+            hp_vendor = str(hp_cfg.get("vendor") or "antigravity").strip().lower()
+            if hp_vendor not in ("antigravity", "claude", "codex"):
+                hp_vendor = "antigravity"
+            hp_engine = "agy_cli" if hp_vendor == "antigravity" else "cli"
+            hp_model = str(hp_cfg.get("model") or "").strip() or (
+                DEFAULT_AG_MODEL if hp_vendor == "antigravity" else ("claude-opus-5-5" if hp_vendor == "claude" else "gpt-6.2-sol")
+            )
+            want_narr = bool(hp_cfg.get("autoNarrator", room.get("swarmAutoNarrator", True)))
+            want_mon = bool(hp_cfg.get("autoMonitor", room.get("swarmAutoMonitor", True)))
             live_names = {m["name"] for m in self._hub.list_swarm_members(room_id, include_killed=False)}
             has_narr = any(nm == "narrator" or nm.startswith("narrator-") for nm in live_names)
             has_mon = any(nm == "monitor" or nm.startswith("monitor-") for nm in live_names)
-            if bool(room.get("swarmAutoNarrator", True)) and not has_narr:
+            if want_narr and not has_narr:
                 n_name = self._next_helper_name(room_id, "narrator")
                 self._hub.upsert_swarm_member(
                     room_id,
                     n_name,
                     role="narrator",
-                    vendor="antigravity",
-                    engine="agy_cli",
-                    model=DEFAULT_AG_MODEL,
+                    vendor=hp_vendor,
+                    engine=hp_engine,
+                    model=hp_model,
                     perm_mode="full_access",
                     workspace_mode="inherit",
                     workspace_path=str(self._swarm_view_dir(room_id)),
@@ -409,16 +435,16 @@ class SwarmEngine:
                 )
                 auto_attached.append(n_name)
                 self._wake_narrator_async(room_id, n_name)
-            if bool(room.get("swarmAutoMonitor", True)) and not has_mon:
+            if want_mon and not has_mon:
                 m_name = self._next_helper_name(room_id, "monitor")
                 cur_head = self._hub.get_swarm_board_head(room_id)
                 self._hub.upsert_swarm_member(
                     room_id,
                     m_name,
                     role="monitor",
-                    vendor="antigravity",
-                    engine="agy_cli",
-                    model=DEFAULT_AG_MODEL,
+                    vendor=hp_vendor,
+                    engine=hp_engine,
+                    model=hp_model,
                     perm_mode="readonly_plan",
                     workspace_mode="inherit",
                     workspace_path=repo_cwd,
@@ -443,6 +469,136 @@ class SwarmEngine:
             "autoAttachedHelpers": auto_attached,
             "posts": posts_created,
             "boardHead": self._hub.get_swarm_board_head(room_id),
+        }
+
+    def kickoff_default_swarm(
+        self,
+        *,
+        room_id: str,
+        goal: str,
+        title: str = "",
+        tasks: list[str] | None = None,
+        force_direct: bool = False,
+    ) -> dict[str, Any]:
+        """Kick off a Swarm following the room's effective default blueprint (meeting_then_spawn or direct_spawn)."""
+        room = self._hub.ensure_default_swarm_state(room_id)
+        resolved = self._hub.resolve_room_swarm_blueprint(room_id)
+        bp = resolved["effective"]
+        clean_goal = (goal or "").strip()
+        if not clean_goal:
+            raise ValueError("kickoff 需要提供 goal（本轮目标说明）")
+        if title:
+            self.set_title(room_id, title)
+
+        pl = bp.get("planner") or {}
+        im = bp.get("implementer") or {}
+        vr = bp.get("verifier") or {}
+        has_explicit_tasks = isinstance(tasks, list) and len([t for t in tasks if str(t).strip()]) > 0
+
+        # Phase 1: Short kickoff meeting with Planner when configured and no explicit task slices passed yet
+        if bp.get("kickoffMode") == "meeting_then_spawn" and not force_direct and not has_explicit_tasks and pl.get("enabled"):
+            existing_live = {m["name"]: m for m in self._hub.list_swarm_members(room_id, include_killed=False)}
+            planner_name = next((nm for nm in existing_live if nm == "planner" or nm.startswith("planner-")), "")
+            meeting_brief = (
+                f"【会前短会 · 方案与边界对齐】\n"
+                f"目标：{clean_goal}\n"
+                f"拟派实施编队：{im.get('count', 2)}× {im.get('vendor')}/{im.get('model')} (workspace={im.get('workspace')})\n"
+                "请只读核查相关代码，给出 1 份精简的任务拆分方案（每片负责哪些文件、禁改边界、验收标准），"
+                "完成后在 #main 回复 `@coordinator [done] ...` 供总指挥按默认蓝图批量派单。"
+            )
+            if planner_name:
+                post_res = self.post_message(
+                    room_id=room_id,
+                    author="coordinator",
+                    channel="main",
+                    text=f"@{planner_name} {meeting_brief}",
+                )
+                return {
+                    "ok": True,
+                    "phase": "meeting",
+                    "planner": planner_name,
+                    "reusedPlanner": True,
+                    "post": post_res.get("post"),
+                    "blueprint": bp,
+                    "summary": resolved["summary"],
+                }
+            new_pl_name = self._next_helper_name(room_id, "planner")
+            add_res = self.add_workers(
+                room_id=room_id,
+                name=new_pl_name,
+                role="worker",
+                vendor=str(pl.get("vendor") or "claude"),
+                model=str(pl.get("model") or ""),
+                perm_mode="readonly_plan",
+                workspace=str(pl.get("workspace") or "inherit"),
+                brief=meeting_brief,
+                auto_spawn_helpers=True,
+            )
+            return {
+                "ok": True,
+                "phase": "meeting",
+                "planner": new_pl_name,
+                "reusedPlanner": False,
+                "added": add_res.get("added"),
+                "autoAttachedHelpers": add_res.get("autoAttachedHelpers"),
+                "blueprint": bp,
+                "summary": resolved["summary"],
+            }
+
+        # Phase 2: Direct dispatch of default blueprint Implementer(s) + optional Verifier
+        existing_all = {m["name"] for m in self._hub.list_swarm_members(room_id, include_killed=True)}
+        impl_base = "impl"
+        if impl_base in existing_all or f"{impl_base}-1" in existing_all:
+            seq = 2
+            while f"impl{seq}" in existing_all or f"impl{seq}-1" in existing_all:
+                seq += 1
+            impl_base = f"impl{seq}"
+
+        clean_tasks = [str(t).strip() for t in (tasks or []) if str(t).strip()]
+        impl_count = len(clean_tasks) if clean_tasks else max(1, min(6, int(im.get("count") or 2)))
+        impl_res = self.add_workers(
+            room_id=room_id,
+            name=impl_base,
+            role="worker",
+            vendor=str(im.get("vendor") or "codex"),
+            model=str(im.get("model") or ""),
+            perm_mode=str(im.get("permMode") or "full_access"),
+            workspace=str(im.get("workspace") or "share"),
+            brief=clean_goal,
+            tasks=clean_tasks if clean_tasks else None,
+            n=impl_count if not clean_tasks else 1,
+            auto_spawn_helpers=True,
+        )
+
+        ver_added: list[dict[str, Any]] = []
+        if vr.get("enabled"):
+            live_members = self._hub.list_swarm_members(room_id, include_killed=False)
+            has_ver = any(m["role"] == "verifier" for m in live_members)
+            if not has_ver:
+                v_name = self._next_helper_name(room_id, "verifier")
+                ver_res = self.add_workers(
+                    room_id=room_id,
+                    name=v_name,
+                    role="verifier",
+                    vendor=str(vr.get("vendor") or "claude"),
+                    model=str(vr.get("model") or ""),
+                    perm_mode="readonly_plan",
+                    workspace=str(vr.get("workspace") or "inherit"),
+                    brief=(
+                        f"独立只读验收员（目标：{clean_goal[:240]}）。"
+                        "先待命；当实施成员在 #main 发 `@verifier [done]` 交单后，按要求只读复核代码/构建/测试并向 @coordinator 汇报结果。"
+                    ),
+                    auto_spawn_helpers=False,
+                )
+                ver_added = list(ver_res.get("added") or [])
+
+        return {
+            "ok": True,
+            "phase": "dispatched",
+            "added": list(impl_res.get("added") or []) + ver_added,
+            "autoAttachedHelpers": impl_res.get("autoAttachedHelpers"),
+            "blueprint": bp,
+            "summary": resolved["summary"],
         }
 
     def _next_helper_name(self, room_id: str, prefix: str) -> str:

@@ -460,11 +460,12 @@ class CodexCliBridge:
             }
             if os.name == "nt":
                 kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-            proc = subprocess.Popen(cmd, **kwargs)
             with st.lock:
                 if not st.owns(run):
-                    proc.terminate()
                     return
+                if run.interrupted:
+                    raise InterruptedError("Codex CLI worker interrupted before launch")
+                proc = subprocess.Popen(cmd, **kwargs)
                 run.proc = proc
 
             def _drain_stderr() -> None:
@@ -703,7 +704,7 @@ class CodexCliBridge:
                         self._hub.complete_task(run.task_id, out_body)
                     except Exception:
                         pass
-                self._hub.add_message(
+                posted = self._hub.add_message(
                     room_id, "codex", sender_name, "assistant", sender_name, out_body,
                     meta=run.task_id, task_id=run.task_id,
                 )
@@ -724,7 +725,7 @@ class CodexCliBridge:
                             dedup_key=f"cxcli:{run.task_id}",
                             task_id=run.task_id,
                             summary_text=out_body[:1600],
-                            target_ide_conversation_id=str(room_now.get("agIdeConversationId") or ""),
+                            msg_seq=int(posted["seq"]),
                         )
                 except Exception as exc:
                     _log(f"post-complete wake error: {exc}")

@@ -17,6 +17,8 @@ Synthesizes Antigravity native `/swarm` (`native_swarm`, `swarm_pane`, `swarm_mo
 
 from __future__ import annotations
 
+from collections import deque
+from collections.abc import Callable
 import json
 import os
 from pathlib import Path
@@ -28,7 +30,14 @@ import threading
 import time
 from typing import Any
 
-from agy_bridge import FALLBACK_AG_MODELS, get_agy_quota_cached, resolve_agy_binary
+from agy_bridge import (
+    FALLBACK_AG_MODELS,
+    build_agy_stream_command,
+    encode_agy_user_prompt,
+    format_agy_tool_step,
+    get_agy_quota_cached,
+    resolve_agy_binary,
+)
 from claude_cli_guard import (
     CliIsolationContext,
     build_isolated_cli_env,
@@ -62,11 +71,27 @@ _QUOTA_ERR_RE = re.compile(
 )
 _MONITOR_TICK_INTERVAL_SEC = 180.0
 _MONITOR_MAX_IDLE_TICKS = 5
+_SWARM_POLL_SEC = 1.0
+_HELPER_FAILURE_BACKOFF_MS = 45_000
 
 
 def _log(msg: str) -> None:
     sys.stderr.write(f"[swarm-engine] {msg}\n")
     sys.stderr.flush()
+
+
+def _terminate_worker_process(proc: subprocess.Popen[str]) -> None:
+    if proc.poll() is not None:
+        return
+    try:
+        proc.terminate()
+        proc.wait(timeout=2.5)
+    except (OSError, subprocess.TimeoutExpired):
+        try:
+            proc.kill()
+            proc.wait(timeout=2.5)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
 
 
 class _WorkerProcHandle:
@@ -84,13 +109,23 @@ class _WorkerProcHandle:
 class SwarmEngine:
     """Thread-safe coordinator & background scheduler for multi-vendor Swarm v3.0."""
 
-    def __init__(self, hub: HubStore, codex_cli: CodexCliBridge) -> None:
+    def __init__(
+        self,
+        hub: HubStore,
+        codex_cli: CodexCliBridge,
+        *,
+        is_ui_host_fn: Callable[[], bool] | None = None,
+    ) -> None:
         self._hub = hub
         self._codex_cli = codex_cli
         self._base_dir = hub.db_path.parent
+        self._pid = os.getpid()
+        self._is_ui_host_fn = is_ui_host_fn or (lambda: False)
+        self._command_lock = threading.RLock()
+        self._draining_commands = False
         self._lock = threading.RLock()
         self._procs: dict[tuple[str, str], _WorkerProcHandle] = {}
-        # Track last board seq already scanned by the background doorbell loop
+        # The durable board commands hold delivery state across process restarts.
         self._dispatched_seq: dict[str, int] = {}
         # Track monitor timer state per room: (last_tick_mono, last_seen_head, idle_ticks)
         self._monitor_state: dict[str, list[Any]] = {}
@@ -114,9 +149,7 @@ class SwarmEngine:
 
     def _swarm_view_dir(self, room_id: str) -> Path:
         safe = re.sub(r"[^a-zA-Z0-9_-]+", "_", room_id or DEFAULT_ROOM_ID)[:40]
-        d = self._base_dir / "swarm_views" / safe
-        d.mkdir(parents=True, exist_ok=True)
-        return d
+        return self._base_dir / "swarm_views" / safe
 
     def _default_narrator_prefs_path(self) -> Path:
         d = self._base_dir / "swarm_narrator"
@@ -310,7 +343,7 @@ class SwarmEngine:
 
         # Enforce default model lock & Codex non-Fast guard
         eff_model = (model or "").strip()
-        if not eff_model and str(slot_cfg.get("vendor") or "").lower() == clean_vendor:
+        if not eff_model and clean_vendor != "antigravity" and str(slot_cfg.get("vendor") or "").lower() == clean_vendor:
             eff_model = str(slot_cfg.get("model") or "").strip()
         if clean_vendor == "antigravity":
             eff_model = eff_model or DEFAULT_AG_MODEL
@@ -345,15 +378,7 @@ class SwarmEngine:
         head_before = self._hub.get_swarm_board_head(room_id)
 
         for wname, wbrief in slices:
-            ws_path = repo_cwd
-            ws_branch = ""
-            base_commit = ""
-            if clean_ws in ("share", "branch") and clean_role in ("worker", "verifier"):
-                wt = ensure_worktree(repo_cwd, room_id, wname, self._base_dir)
-                ws_path = wt["workspacePath"]
-                ws_branch = wt["workspaceBranch"]
-                base_commit = wt["baseCommit"]
-
+            separate_workspace = clean_ws in ("share", "branch") and clean_role in ("worker", "verifier")
             mem = self._hub.upsert_swarm_member(
                 room_id,
                 wname,
@@ -363,16 +388,17 @@ class SwarmEngine:
                 model=eff_model,
                 effort=(effort or "").strip(),
                 perm_mode="readonly_plan" if clean_role in ("verifier", "monitor") else perm_mode,
-                workspace_mode="share" if clean_ws in ("share", "branch") else "inherit",
-                workspace_path=ws_path,
-                workspace_branch=ws_branch,
-                base_commit=base_commit,
+                workspace_mode="share" if separate_workspace else "inherit",
+                workspace_path="" if separate_workspace else (
+                    str(self._swarm_view_dir(room_id)) if clean_role == "narrator" else repo_cwd
+                ),
                 state="waiting",
                 brief=wbrief,
                 group_name=group_name,
                 channels=chan_list,
                 parked_since_seq=head_before,
                 parked_mentions_only=(clean_role != "narrator"),
+                wake_narrator=clean_role == "narrator",
             )
             created_members.append(mem)
 
@@ -386,18 +412,11 @@ class SwarmEngine:
                     is_done=False,
                     mirror_to_messages=True,
                     author_vendor="antigravity",
-                )
-                posts_created.append(post)
-                # Update cursor past startup brief & launch worker immediately
-                self._hub.update_swarm_member(
-                    room_id, wname, parkedSinceSeq=post["seq"], lastReadSeq=post["seq"],
-                )
-                self._launch_member_turn(
-                    room_id,
-                    wname,
-                    startup=True,
+                    startup_member=wname,
                     fork_from_session=fork_sid,
                 )
+                post.pop("commandId")
+                posts_created.append(post)
 
         # Auto-attach authentic LLM narrator & monitor on first Swarm worker expansion (per blueprint/room toggles)
         auto_attached: list[str] = []
@@ -432,9 +451,9 @@ class SwarmEngine:
                     channels=["main"],
                     parked_since_seq=0,
                     parked_mentions_only=False,
+                    wake_narrator=True,
                 )
                 auto_attached.append(n_name)
-                self._wake_narrator_async(room_id, n_name)
             if want_mon and not has_mon:
                 m_name = self._next_helper_name(room_id, "monitor")
                 cur_head = self._hub.get_swarm_board_head(room_id)
@@ -455,17 +474,12 @@ class SwarmEngine:
                     parked_mentions_only=True,
                 )
                 auto_attached.append(m_name)
-                self._monitor_state[room_id] = [time.monotonic(), cur_head, 0]
-
-        if clean_role == "narrator":
-            self._wake_narrator_async(room_id, base_name)
-        elif clean_role == "monitor":
-            self._monitor_state[room_id] = [time.monotonic(), self._hub.get_swarm_board_head(room_id), 0]
+        self._drain_swarm_commands(room_id=room_id)
 
         return {
             "ok": True,
             "roomId": room_id,
-            "added": created_members,
+            "added": [self._hub.get_swarm_member(room_id, member["name"]) or member for member in created_members],
             "autoAttachedHelpers": auto_attached,
             "posts": posts_created,
             "boardHead": self._hub.get_swarm_board_head(room_id),
@@ -634,27 +648,21 @@ class SwarmEngine:
         mentions = parse_board_mentions(text)
         shots = parse_board_screenshots(text)
         is_done = bool(re.search(r"\[done\]", text, re.IGNORECASE))
-        post = self._hub.add_swarm_post(
-            room_id,
-            clean_author,
-            text,
-            channel=clean_ch,
-            mentions=mentions,
-            is_done=is_done,
-            screenshots=shots,
-            mirror_to_messages=True,
-            author_vendor=str(mem["vendor"]) if mem else ("panel" if clean_author == "user" else "antigravity"),
-        )
-        # Coordinator posting `[done]` with no `@mention` marks the Swarm finished (monitor goes dormant!)
-        if clean_author == "coordinator" and is_done and not mentions:
-            self._hub.update_room(room_id, swarmDone=True)
-        elif clean_author in ("coordinator", "user") and mentions:
-            self._hub.update_room(room_id, swarmDone=False)
-
-        woken = self._dispatch_wakes_for_post(room_id, post)
-        with self._lock:
-            self._dispatched_seq[room_id] = max(self._dispatched_seq.get(room_id, 0), post["seq"])
-        return {"ok": True, "post": post, "woken": woken}
+        with self._command_lock:
+            post = self._hub.add_swarm_post(
+                room_id,
+                clean_author,
+                text,
+                channel=clean_ch,
+                mentions=mentions,
+                is_done=is_done,
+                screenshots=shots,
+                mirror_to_messages=True,
+                author_vendor=str(mem["vendor"]) if mem else ("panel" if clean_author == "user" else "antigravity"),
+            )
+            command_id = post.pop("commandId")
+            result = self._drain_swarm_commands(room_id=room_id, through=command_id)
+        return {"ok": True, "post": post, "woken": (result or {}).get("woken", []), "queued": result is None}
 
     def read_board(
         self,
@@ -694,6 +702,13 @@ class SwarmEngine:
         reason: str = "",
     ) -> dict[str, Any]:
         clean_name = (name or "coordinator").strip().lower()
+        return self._request_swarm_command(
+            room_id, "model", clean_name, model=model, vendor=vendor, effort=effort, reason=reason,
+        )
+
+    def _switch_member_model(
+        self, room_id: str, clean_name: str, model: str, vendor: str, effort: str, reason: str,
+    ) -> dict[str, Any]:
         mem = self._hub.get_swarm_member(room_id, clean_name)
         if mem is None:
             raise ValueError(f"Swarm member not found: {clean_name}")
@@ -715,6 +730,8 @@ class SwarmEngine:
             "engine": next_engine if clean_name != "coordinator" else mem["engine"],
             "model": next_model,
             "quotaError": "",
+            "lastError": "",
+            "retryAfterMs": 0,
         }
         if effort:
             patch["effort"] = effort.strip()
@@ -742,12 +759,14 @@ class SwarmEngine:
         name: str,
         force: bool = False,
     ) -> dict[str, Any]:
-        room = self._hub.get_or_create_room(room_id)
-        repo_cwd = str(room.get("cwd") or DEFAULT_CWD)
         clean = (name or "").strip().lower()
         if not clean or clean == "coordinator":
             raise ValueError("Cannot kill coordinator")
+        return self._request_swarm_command(room_id, "kill", clean, force=force)
 
+    def _kill_member(self, room_id: str, clean: str, force: bool) -> dict[str, Any]:
+        room = self._hub.get_or_create_room(room_id)
+        repo_cwd = str(room.get("cwd") or DEFAULT_CWD)
         all_live = self._hub.list_swarm_members(room_id, include_killed=False)
         targets = [m for m in all_live if m["name"] == clean or m["groupName"] == clean]
         if not targets:
@@ -765,7 +784,7 @@ class SwarmEngine:
 
         killed: list[str] = []
         for m in targets:
-            self.interrupt_member(room_id, m["name"])
+            self._interrupt_member(room_id, m["name"])
             if m["workspaceMode"] == "share" and m["workspacePath"]:
                 remove_worktree(
                     repo_cwd,
@@ -842,6 +861,12 @@ class SwarmEngine:
 
     def interrupt_member(self, room_id: str, name: str) -> bool:
         clean = (name or "").strip().lower()
+        if not clean or self._hub.get_swarm_member(room_id, clean) is None:
+            return False
+        result = self._request_swarm_command(room_id, "interrupt", clean)
+        return bool(result.get("interrupted") or result.get("queued"))
+
+    def _interrupt_member(self, room_id: str, clean: str) -> bool:
         interrupted = self._codex_cli.interrupt(room_id, clean)
         key = (room_id, clean)
         with self._lock:
@@ -850,18 +875,11 @@ class SwarmEngine:
             with handle.lock:
                 handle.interrupted = True
                 proc = handle.proc
-            if proc is not None and proc.poll() is None:
-                try:
-                    proc.terminate()
-                    proc.wait(timeout=2.5)
-                except Exception:
-                    try:
-                        proc.kill()
-                    except Exception:
-                        pass
+            if proc is not None:
+                _terminate_worker_process(proc)
             interrupted = True
         mem = self._hub.get_swarm_member(room_id, clean)
-        if mem and mem["state"] == "working":
+        if handle is None and mem and mem["state"] == "working":
             self._hub.update_swarm_member(room_id, clean, state="waiting", activeStartedMs=0)
         return interrupted
 
@@ -1009,13 +1027,84 @@ class SwarmEngine:
         }
         return {"source": "fallback", "view": fallback, "hasCustomHtml": has_custom_html, "customHtml": ""}
 
-    # ===== Doorbell Routing & Background Scheduler =====
+    # ===== Durable dispatch and board routing =====
+
+    def _has_remote_ui_host(self) -> bool:
+        return self._hub.is_ui_bridge_alive(exclude_pid=self._pid)
+
+    def _request_swarm_command(self, room_id: str, action: str, name: str, **payload: Any) -> dict[str, Any]:
+        with self._command_lock:
+            if not self._hub.get_room(room_id):
+                raise ValueError(f"Swarm room not found: {room_id}")
+            command_id = self._hub.enqueue_swarm_command(room_id, action, name, **payload)
+            result = self._drain_swarm_commands(room_id=room_id, through=command_id)
+        return result if result is not None else {"ok": True, "queued": True, "commandId": command_id}
+
+    def _drain_swarm_commands(self, room_id: str | None = None, through: int = 0) -> dict[str, Any] | None:
+        if self._has_remote_ui_host():
+            return None
+        pid = self._pid
+        with self._command_lock:
+            if self._draining_commands:
+                return None
+            self._draining_commands = True
+            try:
+                for _ in range(32):
+                    command = self._hub.claim_swarm_command(pid, room_id)
+                    if command is None:
+                        break
+                    command_id = command["id"]
+                    try:
+                        result = self._execute_swarm_command(command)
+                    except Exception as exc:
+                        error = str(exc) or type(exc).__name__
+                        self._hub.finish_swarm_command(command_id, pid, error)
+                        _log(f"Swarm command {command_id} ({command['action']}, {command['roomId']}) failed: {error}")
+                        if command_id == through:
+                            if command["action"] == "board_post":
+                                return {"woken": []}
+                            raise
+                    else:
+                        self._hub.finish_swarm_command(command_id, pid)
+                        if command_id == through:
+                            return result
+            finally:
+                self._draining_commands = False
+        return None
+
+    def _execute_swarm_command(self, command: dict[str, Any]) -> dict[str, Any]:
+        room_id, name, action, payload = (command[k] for k in ("roomId", "name", "action", "payload"))
+        if action == "board_post":
+            seq = int(payload["seq"])
+            try:
+                posts = self._hub.read_swarm_board(room_id, since=seq - 1, channel="*", limit=1)["posts"]
+                if not posts or posts[0]["seq"] != seq:
+                    raise ValueError(f"Swarm board post #{seq} not found")
+                return {"woken": self._dispatch_wakes_for_post(room_id, posts[0])}
+            finally:
+                # A malformed post or a failed wake must not replay on the next tick.
+                self._dispatched_seq[room_id] = max(self._dispatched_seq.get(room_id, 0), seq)
+        if action == "launch":
+            self._launch_member_turn(room_id, name, startup=True, fork_from_session=payload["forkFromSession"])
+        elif action == "wake_narrator":
+            self._wake_narrator_async(room_id, name, startup=True)
+        elif action == "wake_monitor":
+            self._wake_monitor_async(room_id, name)
+        elif action == "interrupt":
+            return {"ok": True, "interrupted": self._interrupt_member(room_id, name)}
+        elif action == "kill":
+            return self._kill_member(room_id, name, bool(payload["force"]))
+        elif action == "model":
+            return self._switch_member_model(room_id, name, **payload)
+        else:
+            raise ValueError(f"Unknown Swarm command: {action!r}")
+        return {"ok": True}
 
     def _resolve_wake_targets(self, room_id: str, post: dict[str, Any]) -> list[dict[str, Any]]:
         author = str(post.get("author") or "").lower()
         channel = str(post.get("channel") or "main").lower()
         mentions = [str(m).lower() for m in (post.get("mentions") or [])]
-        live = self._hub.list_swarm_members(room_id, include_killed=False)
+        live = self._hub.list_swarm_members(room_id, include_killed=False, ensure=False)
         targets: list[dict[str, Any]] = []
         seen: set[str] = set()
 
@@ -1052,67 +1141,74 @@ class SwarmEngine:
     def _dispatch_wakes_for_post(self, room_id: str, post: dict[str, Any]) -> list[str]:
         targets = self._resolve_wake_targets(room_id, post)
         woken: list[str] = []
-        room = self._hub.get_or_create_room(room_id)
         for m in targets:
             nm = m["name"]
             if nm == "coordinator":
                 # Wake Antigravity IDE coordinator via existing wake_events pipeline!
-                self._hub.enqueue_wake_event(
+                wake = self._hub.enqueue_wake_event(
                     room_id=room_id,
                     source_agent=str(post["author"]),
                     target_agent="antigravity",
                     reason="swarm_board_mention",
                     dedup_key=f"swarm:{room_id}:{post['seq']}:coord",
                     summary_text=f"[Swarm 留言板 #{post['seq']} · {post['author']}]\n{post['text'][:1800]}",
-                    target_ide_conversation_id=str(room.get("agIdeConversationId") or ""),
+                    msg_seq=int(post["seq"]),
                 )
-                woken.append(nm)
+                if wake:
+                    woken.append(nm)
                 continue
             if m["role"] == "narrator":
-                if m["state"] != "working":
-                    self._wake_narrator_async(room_id, nm)
+                if self._wake_narrator_async(room_id, nm):
                     woken.append(nm)
                 continue
             if m["role"] == "monitor":
-                if m["state"] != "working":
-                    self._wake_monitor_async(room_id, nm)
+                if self._wake_monitor_async(room_id, nm):
                     woken.append(nm)
                 continue
-            if m["state"] in ("waiting", "stopped"):
-                self._launch_member_turn(room_id, nm, startup=False)
+            if m["state"] in ("waiting", "stopped") and int(post["seq"]) > int(m["parkedSinceSeq"]):
+                if not self._launch_member_turn(room_id, nm, startup=False):
+                    continue
                 woken.append(nm)
         return woken
 
     def _scheduler_loop(self) -> None:
-        while not self._stop.wait(1.5):
+        orphan_since: float | None = None
+        while not self._stop.wait(_SWARM_POLL_SEC):
             try:
-                rooms = self._hub.list_rooms()
-                for rm in rooms:
-                    if not rm.get("swarmEnabled"):
+                if self._has_remote_ui_host():
+                    orphan_since = None
+                    continue
+                if not self._is_ui_host_fn():
+                    now_m = time.monotonic()
+                    if orphan_since is None:
+                        orphan_since = now_m
+                    if now_m - orphan_since < 2:
                         continue
-                    rid = rm["id"]
-                    # 1) Catch any board posts written externally via hub_swarm_mcp.py (Claude/Codex CLI workers)
-                    head = self._hub.get_swarm_board_head(rid)
-                    last_disp = self._dispatched_seq.get(rid)
-                    if last_disp is None:
-                        self._dispatched_seq[rid] = head
-                    elif head > last_disp:
-                        delta = self._hub.read_swarm_board(rid, since=last_disp, channel="*", limit=50)
-                        for p in delta["posts"]:
-                            self._dispatch_wakes_for_post(rid, p)
-                            last_disp = max(last_disp, int(p["seq"]))
-                        self._dispatched_seq[rid] = last_disp
-
-                    # 2) Drive Monitor 3-minute timer tick (with auto-dormancy on [done] or 5 idle ticks)
-                    self._maybe_tick_monitor(rm, head)
+                self._scheduler_tick()
             except Exception as exc:
                 _log(f"scheduler tick error: {exc}")
 
-    def _maybe_tick_monitor(self, room: dict[str, Any], head: int) -> None:
+    def _scheduler_tick(self) -> None:
+        with self._command_lock:
+            if self._has_remote_ui_host():
+                return
+            self._drain_swarm_commands()
+            for room in self._hub.list_rooms():
+                if not room.get("swarmEnabled"):
+                    continue
+                rid = room["id"]
+                head = self._hub.get_swarm_board_head(rid)
+                members = self._hub.list_swarm_members(rid, include_killed=False, ensure=False)
+                for member in members:
+                    # Catch new posts accumulated while Narrator was busy or cooling down.
+                    if member["role"] == "narrator" and head > int(member["lastReadSeq"]):
+                        self._wake_narrator_async(rid, member["name"], member=member)
+                self._maybe_tick_monitor(room, head, members)
+
+    def _maybe_tick_monitor(self, room: dict[str, Any], head: int, members: list[dict[str, Any]]) -> None:
         rid = room["id"]
         if room.get("swarmDone") or not room.get("swarmAutoMonitor", True):
             return
-        members = self._hub.list_swarm_members(rid, include_killed=False)
         monitors = [m for m in members if m["role"] == "monitor"]
         if not monitors:
             return
@@ -1144,7 +1240,7 @@ class SwarmEngine:
             # Dormant — 0 token burn until board moves again
             return
         st[2] = idle_ticks + 1
-        self._wake_monitor_async(rid, mon["name"])
+        self._request_swarm_command(rid, "wake_monitor", mon["name"])
 
     # ===== Multi-Vendor Subprocess Launchers =====
 
@@ -1156,11 +1252,28 @@ class SwarmEngine:
         startup: bool,
         fork_from_session: str = "",
         custom_prompt: str = "",
-    ) -> None:
+        read_seq: int = 0,
+    ) -> bool:
+        key = (room_id, member_name)
+        with self._lock:
+            if key in self._procs:
+                return False
         room = self._hub.get_or_create_room(room_id)
         mem = self._hub.get_swarm_member(room_id, member_name)
-        if mem is None or mem["state"] in ("killed", "working"):
-            return
+        if mem is None or mem["state"] in ("killed", "working") or mem["retryAfterMs"] > now_ms():
+            return False
+        if mem["workspaceMode"] == "share" and not mem["workspaceBranch"]:
+            try:
+                workspace = ensure_worktree(str(room.get("cwd") or DEFAULT_CWD), room_id, member_name, self._base_dir)
+            except Exception as exc:
+                self._hub.update_swarm_member(room_id, member_name, lastError=str(exc)[:2000])
+                raise
+            mem = self._hub.update_swarm_member(
+                room_id, member_name, workspacePath=workspace["workspacePath"],
+                workspaceBranch=workspace["workspaceBranch"], baseCommit=workspace["baseCommit"],
+            )
+            if mem is None:
+                return False
 
         primary_ch = next((c for c in mem["channels"] if c != "main"), "main")
         head_before = self._hub.get_swarm_board_head(room_id)
@@ -1190,9 +1303,8 @@ class SwarmEngine:
             )
             posts = delta["posts"]
             if not posts:
-                return
-            mx = max(int(p["seq"]) for p in posts)
-            self._hub.update_swarm_member(room_id, member_name, lastReadSeq=mx)
+                return False
+            read_seq = max(int(p["seq"]) for p in posts)
             prompt = build_worker_wake_prompt(
                 room_id=room_id,
                 member_name=mem["name"],
@@ -1200,30 +1312,50 @@ class SwarmEngine:
                 posts=posts,
             )
 
-        self._hub.update_swarm_member(room_id, member_name, state="working", activeStartedMs=now_ms(), quotaError="")
+        vendor = mem["vendor"]
+        handle = _WorkerProcHandle(member_name, vendor)
+        if not self._hub.start_swarm_member_turn(room_id, member_name, handle.started_ms, read_seq):
+            return False
+        with self._lock:
+            self._procs[key] = handle
         last_post_before = int(mem["lastPostSeq"] or 0)
 
         def _finish(res: dict[str, Any]) -> None:
-            cur = self._hub.get_swarm_member(room_id, member_name)
-            if cur is None or cur["state"] == "killed":
-                return
-            new_sid = str(res.get("sessionId") or cur.get("sessionRef") or "").strip()
             is_quota = bool(res.get("isQuotaError"))
             err_msg = str(res.get("error") or "").strip()
             final_txt = str(res.get("text") or "").strip()
+            with self._command_lock:
+                with self._lock:
+                    if self._procs.get(key) is not handle:
+                        return
+                    self._procs.pop(key)
+                cur = self._hub.get_swarm_member(room_id, member_name)
+                if cur is None or cur["state"] != "working" or cur["activeStartedMs"] != handle.started_ms:
+                    return
+                interrupted = bool(res.get("interrupted") or handle.interrupted)
+                failure = ""
+                if not interrupted:
+                    failure = err_msg
+                    if not failure and not res.get("ok"):
+                        failure = "Worker exited without a successful result"
+                helper = cur["role"] in ("narrator", "monitor")
+                patch: dict[str, Any] = {
+                    "state": "waiting",
+                    "activeStartedMs": 0,
+                    "lastError": failure[:2000],
+                    "retryAfterMs": now_ms() + _HELPER_FAILURE_BACKOFF_MS if helper and failure else 0,
+                }
+                if not helper:
+                    patch["lastReadSeq"] = max(int(cur["lastReadSeq"]), self._hub.get_swarm_board_head(room_id))
+                if res.get("sessionId"):
+                    patch["sessionRef"] = str(res["sessionId"]).strip()
+                if is_quota and not interrupted:
+                    patch["quotaError"] = err_msg or "Model quota exhausted"
+                self._hub.update_swarm_member(room_id, member_name, **patch)
+                if failure:
+                    _log(f"[{room_id}/{member_name}] Worker failed: {failure[:1000]}")
 
-            patch: dict[str, Any] = {
-                "state": "waiting",
-                "activeStartedMs": 0,
-                "lastReadSeq": max(int(cur["lastReadSeq"]), self._hub.get_swarm_board_head(room_id)),
-            }
-            if new_sid:
-                patch["sessionRef"] = new_sid
-            if is_quota:
-                patch["quotaError"] = err_msg or "Model quota exhausted"
-            self._hub.update_swarm_member(room_id, member_name, **patch)
-
-            if is_quota and cur["role"] != "narrator":
+            if is_quota and not interrupted and cur["role"] != "narrator":
                 # Zero silent downgrade: explicitly report quota exhaustion to coordinator!
                 self.post_message(
                     room_id=room_id,
@@ -1238,100 +1370,113 @@ class SwarmEngine:
             did_post = bool(cur_after and int(cur_after["lastPostSeq"] or 0) > last_post_before)
             if (
                 not did_post
-                and not res.get("interrupted")
+                and not interrupted
                 and cur["role"] in ("worker", "verifier")
-                and (final_txt or err_msg)
+                and (final_txt or failure)
             ):
-                body = final_txt if final_txt else f"@coordinator [error] 执行异常：{err_msg[:600]}"
+                body = f"@coordinator [error] 执行异常：{failure[:600]}" if failure else final_txt
                 if not parse_board_mentions(body):
                     body = f"@coordinator {body}"
                 self.post_message(room_id=room_id, author=member_name, channel=primary_ch, text=body)
 
-        vendor = mem["vendor"]
         cwd = mem["workspacePath"] or str(room.get("cwd") or DEFAULT_CWD)
         mcp_cmd = self._mcp_cmd_for_member(room_id, member_name)
 
-        if vendor == "codex":
-            res = self._codex_cli.send_prompt(
-                room_id=room_id,
-                prompt=prompt,
-                kind="review" if mem["role"] in ("verifier", "monitor") else "implement",
-                member_name=member_name,
-                session_id=mem["sessionRef"] or "",
-                fork_from_session=fork_from_session,
-                cwd=cwd,
-                model=mem["model"] or "gpt-6.2-sol",
-                effort=mem["effort"] or str(room.get("codexEffort") or ""),
-                sandbox="read-only" if mem["role"] in ("verifier", "monitor") else (str(room.get("codexSandbox") or "danger-full-access")),
-                approval="never",
-                mcp_server_cmd=mcp_cmd,
-                swarm_mode=True,
-                on_complete=_finish,
-            )
-            if not res.get("ok"):
-                _finish({"ok": False, "error": res.get("error") or "Codex CLI launch failed", "isQuotaError": False})
-            return
+        try:
+            if vendor == "codex":
+                res = self._codex_cli.send_prompt(
+                    room_id=room_id,
+                    prompt=prompt,
+                    kind="review" if mem["role"] in ("verifier", "monitor") else "implement",
+                    member_name=member_name,
+                    session_id=mem["sessionRef"] or "",
+                    fork_from_session=fork_from_session,
+                    cwd=cwd,
+                    model=mem["model"] or "gpt-6.2-sol",
+                    effort=mem["effort"] or str(room.get("codexEffort") or ""),
+                    sandbox="read-only" if mem["role"] in ("verifier", "monitor") else (str(room.get("codexSandbox") or "danger-full-access")),
+                    approval="never",
+                    mcp_server_cmd=mcp_cmd,
+                    swarm_mode=True,
+                    on_complete=_finish,
+                )
+                if not res.get("ok"):
+                    raise RuntimeError(res.get("error") or "Codex CLI launch failed")
+            elif vendor == "claude":
+                threading.Thread(
+                    target=self._run_claude_worker,
+                    args=(mem, cwd, prompt, mcp_cmd, handle, _finish),
+                    daemon=True,
+                    name=f"swarm-cl-{room_id}-{member_name}",
+                ).start()
+            else:
+                threading.Thread(
+                    target=self._run_agy_worker,
+                    args=(mem, cwd, prompt, handle, _finish),
+                    daemon=True,
+                    name=f"swarm-ag-{room_id}-{member_name}",
+                ).start()
+        except Exception as exc:
+            err = str(exc) or type(exc).__name__
+            _finish({"ok": False, "error": err, "isQuotaError": bool(_QUOTA_ERR_RE.search(err))})
+            raise
+        return True
 
-        if vendor == "claude":
-            threading.Thread(
-                target=self._run_claude_worker,
-                args=(room_id, mem, cwd, prompt, mcp_cmd, _finish),
-                daemon=True,
-                name=f"swarm-cl-{room_id}-{member_name}",
-            ).start()
-            return
-
-        # Default: Antigravity (`agy.exe` CLI)
-        threading.Thread(
-            target=self._run_agy_worker,
-            args=(room_id, mem, cwd, prompt, _finish),
-            daemon=True,
-            name=f"swarm-ag-{room_id}-{member_name}",
-        ).start()
-
-    def _wake_narrator_async(self, room_id: str, narrator_name: str) -> None:
+    def _wake_narrator_async(
+        self, room_id: str, narrator_name: str, *, startup: bool = False, member: dict[str, Any] | None = None,
+    ) -> bool:
+        mem = member or self._hub.get_swarm_member(room_id, narrator_name)
+        if not mem or mem["state"] not in ("waiting", "stopped") or mem["retryAfterMs"] > now_ms():
+            return False
+        head = self._hub.get_swarm_board_head(room_id)
+        if (not startup or mem["lastReadSeq"] > 0) and head <= mem["lastReadSeq"]:
+            return False
         room = self._hub.get_or_create_room(room_id)
-        board = self._hub.read_swarm_board(room_id, since=0, channel="*", limit=100)
+        board = self._hub.read_swarm_board(room_id, since=max(0, head - 100), channel="*", limit=100)
+        view_dir = self._swarm_view_dir(room_id)
+        view_dir.mkdir(parents=True, exist_ok=True)
         prompt = build_narrator_startup_prompt(
             room_id=room_id,
             room_name=str(room.get("name") or room_id),
-            swarm_view_dir=self._swarm_view_dir(room_id),
+            swarm_view_dir=view_dir,
             default_prefs_path=self._default_narrator_prefs_path(),
             posts=board["posts"],
             members_summary=_format_status_table(self._hub, room_id),
         )
-        self._launch_member_turn(room_id, narrator_name, startup=False, custom_prompt=prompt)
+        read_seq = board["posts"][-1]["seq"] if board["posts"] else head
+        return self._launch_member_turn(room_id, narrator_name, startup=False, custom_prompt=prompt, read_seq=read_seq)
 
-    def _wake_monitor_async(self, room_id: str, monitor_name: str) -> None:
+    def _wake_monitor_async(self, room_id: str, monitor_name: str) -> bool:
+        mem = self._hub.get_swarm_member(room_id, monitor_name)
+        if not mem or mem["state"] not in ("waiting", "stopped") or mem["retryAfterMs"] > now_ms():
+            return False
         room = self._hub.get_or_create_room(room_id)
-        board = self._hub.read_swarm_board(room_id, since=0, channel="*", limit=40)
+        head = self._hub.get_swarm_board_head(room_id)
+        board = self._hub.read_swarm_board(room_id, since=max(0, head - 40), channel="*", limit=40)
         prompt = build_monitor_tick_prompt(
             room_id=room_id,
             room_name=str(room.get("name") or room_id),
             status_table=_format_status_table(self._hub, room_id),
             recent_posts=board["posts"],
         )
-        self._launch_member_turn(room_id, monitor_name, startup=False, custom_prompt=prompt)
+        return self._launch_member_turn(room_id, monitor_name, startup=False, custom_prompt=prompt)
 
     def _run_claude_worker(
         self,
-        room_id: str,
         mem: dict[str, Any],
         cwd: str,
         prompt: str,
         mcp_cmd: list[str],
+        handle: _WorkerProcHandle,
         on_done: Any,
     ) -> None:
-        key = (room_id, mem["name"])
-        handle = _WorkerProcHandle(mem["name"], "claude")
-        with self._lock:
-            self._procs[key] = handle
-
+        proc: subprocess.Popen[str] | None = None
         mcp_tmp: Path | None = None
         final_parts: list[str] = []
-        stderr_lines: list[str] = []
+        stderr_lines: deque[str] = deque(maxlen=8)
         err_text = ""
         sid = mem.get("sessionRef") or ""
+        saw_result = False
 
         try:
             binary = resolve_claude_cli_binary()
@@ -1341,7 +1486,7 @@ class SwarmEngine:
             if not guard.get("ready"):
                 raise RuntimeError(f"Fail-Closed 隔离拦截：{guard.get('reason') or '安全网关未放行'}")
             iso = CliIsolationContext.from_guard(guard)
-            env = build_isolated_cli_env(iso)
+            env = build_isolated_cli_env(isolation=iso)
 
             mcp_cfg = {
                 "mcpServers": {
@@ -1387,11 +1532,14 @@ class SwarmEngine:
             }
             if os.name == "nt":
                 kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-            proc = subprocess.Popen(cmd, **kwargs)
             with handle.lock:
+                if handle.interrupted:
+                    raise InterruptedError("Claude worker interrupted before launch")
+                proc = subprocess.Popen(cmd, **kwargs)
                 handle.proc = proc
 
             def _drain() -> None:
+                assert proc is not None
                 assert proc.stderr is not None
                 for ln in proc.stderr:
                     s = ln.strip()
@@ -1441,6 +1589,7 @@ class SwarmEngine:
                                     }
                                 ]
                 elif etype == "result":
+                    saw_result = True
                     if ev.get("is_error"):
                         err_text = str(ev.get("result") or "Claude CLI error")
                     elif ev.get("result"):
@@ -1448,24 +1597,22 @@ class SwarmEngine:
 
             rc = proc.wait()
             et.join(timeout=1.5)
-            if rc != 0 and not err_text and not handle.interrupted:
-                err_text = "\n".join(stderr_lines[-8:]) or f"claude exited with code {rc}"
+            if (rc != 0 or not saw_result) and not err_text and not handle.interrupted:
+                err_text = "\n".join(stderr_lines) or f"Claude exited without a successful result (exit={rc})"
         except Exception as exc:
             err_text = str(exc)
         finally:
+            if proc is not None:
+                _terminate_worker_process(proc)
             if mcp_tmp is not None:
                 try:
                     mcp_tmp.unlink(missing_ok=True)
                 except OSError:
                     pass
-            with self._lock:
-                if self._procs.get(key) is handle:
-                    self._procs.pop(key, None)
-
         final_txt = "\n\n".join(p.strip() for p in final_parts if p.strip()).strip()
         on_done(
             {
-                "ok": (not handle.interrupted) and (not err_text or bool(final_txt)),
+                "ok": not handle.interrupted and not err_text,
                 "interrupted": handle.interrupted,
                 "isQuotaError": bool(err_text and _QUOTA_ERR_RE.search(err_text)),
                 "error": err_text,
@@ -1476,41 +1623,49 @@ class SwarmEngine:
 
     def _run_agy_worker(
         self,
-        room_id: str,
         mem: dict[str, Any],
         cwd: str,
         prompt: str,
+        handle: _WorkerProcHandle,
         on_done: Any,
     ) -> None:
-        key = (room_id, mem["name"])
-        handle = _WorkerProcHandle(mem["name"], "antigravity")
-        with self._lock:
-            self._procs[key] = handle
-
-        final_parts: list[str] = []
-        stderr_lines: list[str] = []
+        proc: subprocess.Popen[str] | None = None
+        stderr_lines: deque[str] = deque(maxlen=8)
+        responses: dict[int, str] = {}
+        result_text = ""
         err_text = ""
+        saw_result = False
         cid = mem.get("sessionRef") or ""
 
-        try:
-            binary = resolve_agy_binary()
-            model = (mem.get("model") or DEFAULT_AG_MODEL).strip() or DEFAULT_AG_MODEL
-            mode_arg = "plan" if mem["role"] in ("verifier", "monitor") else "auto"
-            cmd = [
-                binary,
-                "-p",
-                "--output-format",
-                "stream-json",
-                "--model",
-                model,
-                "--mode",
-                mode_arg,
-            ]
-            if cid:
-                cmd.extend(["--conversation", cid])
-            if mem.get("effort"):
-                cmd.extend(["--effort", str(mem["effort"])])
+        def publish_step(index: int, kind: str, title: str, text: str, running: bool) -> None:
+            key = f"swag:{mem['name']}:{index}:{kind}"
+            with handle.lock:
+                pos = handle.live_index.get(key)
+                item = {
+                    "key": key,
+                    "kind": kind,
+                    "sender": "antigravity",
+                    "senderName": mem["name"],
+                    "title": title,
+                    "memberName": mem["name"],
+                    "text": text,
+                    "tsMs": now_ms(),
+                    "running": running,
+                }
+                if pos is None:
+                    handle.live_index[key] = len(handle.live_items)
+                    handle.live_items.append(item)
+                else:
+                    handle.live_items[pos] = item
 
+        try:
+            cmd = build_agy_stream_command(
+                resolve_agy_binary(),
+                (mem.get("model") or DEFAULT_AG_MODEL).strip() or DEFAULT_AG_MODEL,
+                mode="plan" if mem["role"] in ("verifier", "monitor") else "auto",
+                conversation_id=cid,
+                effort=str(mem.get("effort") or "").strip().lower(),
+            )
             kwargs: dict[str, Any] = {
                 "stdin": subprocess.PIPE,
                 "stdout": subprocess.PIPE,
@@ -1523,84 +1678,88 @@ class SwarmEngine:
             }
             if os.name == "nt":
                 kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-            proc = subprocess.Popen(cmd, **kwargs)
             with handle.lock:
+                if handle.interrupted:
+                    raise InterruptedError("Antigravity worker interrupted before launch")
+                proc = subprocess.Popen(cmd, **kwargs)
                 handle.proc = proc
 
-            def _drain() -> None:
-                assert proc.stderr is not None
-                for ln in proc.stderr:
-                    s = ln.strip()
-                    if s:
-                        stderr_lines.append(s)
+            def drain_stderr() -> None:
+                assert proc is not None and proc.stderr is not None
+                for line in proc.stderr:
+                    if line.strip():
+                        stderr_lines.append(line.strip())
 
-            et = threading.Thread(target=_drain, daemon=True)
-            et.start()
+            stderr_thread = threading.Thread(target=drain_stderr, daemon=True)
+            stderr_thread.start()
 
-            assert proc.stdin is not None
-            proc.stdin.write(prompt)
-            proc.stdin.close()
-
-            assert proc.stdout is not None
+            assert proc.stdin is not None and proc.stdout is not None
+            proc.stdin.write(encode_agy_user_prompt(prompt))
+            proc.stdin.flush()
+            # Keep stdin open through the terminal result, as the commander runner does.
             for raw in proc.stdout:
-                line = raw.strip()
-                if not line:
-                    continue
                 try:
-                    ev = json.loads(line)
+                    event = json.loads(raw)
                 except json.JSONDecodeError:
                     continue
-                if not isinstance(ev, dict):
+                if not isinstance(event, dict):
                     continue
-                ev_cid = ev.get("conversation_id") or ev.get("conversationId")
-                if ev_cid:
-                    cid = str(ev_cid).strip()
-                etype = str(ev.get("type") or "")
-                if etype in ("assistant", "message", "delta", "text"):
-                    txt = str(ev.get("text") or ev.get("content") or "")
-                    if txt:
-                        final_parts.append(txt)
-                        with handle.lock:
-                            handle.live_items = [
-                                {
-                                    "key": f"swag:{mem['name']}:msg",
-                                    "kind": "assistant",
-                                    "sender": "antigravity",
-                                    "senderName": mem["name"],
-                                    "title": mem["name"],
-                                    "memberName": mem["name"],
-                                    "text": "".join(final_parts)[-4000:],
-                                    "tsMs": now_ms(),
-                                    "running": True,
-                                }
-                            ]
-                elif etype == "result":
-                    if ev.get("is_error") or ev.get("error"):
-                        err_text = str(ev.get("error") or ev.get("result") or "agy error")
-                    elif ev.get("result") and not final_parts:
-                        final_parts.append(str(ev["result"]))
-                elif etype == "error":
-                    err_text = str(ev.get("message") or ev.get("error") or "agy error")
+                event_type = event.get("event")
+                if event_type == "init":
+                    cid = str(event.get("conversation_id") or cid).strip()
+                elif event_type == "step_update":
+                    step = event.get("step_update")
+                    if not isinstance(step, dict):
+                        continue
+                    index = step.get("step_index", 0)
+                    if not isinstance(index, int):
+                        continue
+                    running = step.get("state") != "DONE"
+                    step_type = step.get("step_type")
+                    if step_type == "agent_response":
+                        delta = step.get("text_delta")
+                        if isinstance(delta, str):
+                            responses[index] = responses.get(index, "") + delta
+                        if responses.get(index):
+                            publish_step(index, "assistant", mem["name"], responses[index][-4000:], running)
+                    elif step_type == "tool":
+                        title, body = format_agy_tool_step(str(step.get("tool_name") or ""), step.get("tool_info"))
+                        publish_step(index, "tool", title, body, running)
+                elif event_type == "result":
+                    result = event.get("result")
+                    if not isinstance(result, dict):
+                        err_text = "agy returned a malformed result"
+                        break
+                    saw_result = True
+                    cid = str(result.get("conversation_id") or cid).strip()
+                    status = str(result.get("status") or "ERROR").upper()
+                    if status == "SUCCESS":
+                        result_text = str(result.get("response") or "").strip()
+                    else:
+                        err_text = str(result.get("error") or f"agy status={status}")
+                    break
+                elif event_type == "error":
+                    err_text = str(event.get("message") or event.get("error") or "agy error")
+                    break
 
-            rc = proc.wait()
-            et.join(timeout=1.5)
-            if rc != 0 and not err_text and not handle.interrupted:
-                err_text = "\n".join(stderr_lines[-8:]) or f"agy exited with code {rc}"
+            proc.stdin.close()
+            rc = proc.wait(timeout=3)
+            stderr_thread.join(timeout=1.5)
+            if (rc != 0 or not saw_result) and not err_text and not handle.interrupted:
+                err_text = "\n".join(stderr_lines) or f"agy exited without a successful result (exit={rc})"
         except Exception as exc:
-            err_text = str(exc)
+            err_text = err_text or str(exc) or type(exc).__name__
         finally:
-            with self._lock:
-                if self._procs.get(key) is handle:
-                    self._procs.pop(key, None)
+            if proc is not None:
+                _terminate_worker_process(proc)
 
-        final_txt = "".join(final_parts).strip()
         on_done(
             {
-                "ok": (not handle.interrupted) and (not err_text or bool(final_txt)),
+                "ok": not handle.interrupted and not err_text,
                 "interrupted": handle.interrupted,
                 "isQuotaError": bool(err_text and _QUOTA_ERR_RE.search(err_text)),
                 "error": err_text,
-                "text": final_txt,
+                "text": result_text or "\n\n".join(responses[i] for i in sorted(responses)).strip(),
                 "sessionId": cid,
             }
         )

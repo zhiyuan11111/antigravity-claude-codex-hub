@@ -452,10 +452,10 @@ class AppServerBridge:
         self.agy = AgyBridgeManager(self.hub)
         self.claude_cli = ClaudeCliBridgeManager(self.hub)
         self.codex_cli = CodexCliBridge(self.hub, codex_home=CODEX_HOME)
-        self.swarm = SwarmEngine(self.hub, self.codex_cli)
+        self._is_ui_host = False
+        self.swarm = SwarmEngine(self.hub, self.codex_cli, is_ui_host_fn=lambda: self._is_ui_host)
         self.ide = IdeConversationBridge()
         self.telemetry = TokenTelemetryCollector(CODEX_HOME)
-        self._is_ui_host = False
         self._codex_turn_to_task: dict[str, str] = {}
         self._codex_turn_rooms: dict[str, str] = {}
         self._pending_turn_starts: dict[str, dict[str, Any]] = {}
@@ -1166,6 +1166,10 @@ class AppServerBridge:
         max_hops = int(item.get("maxRelayHops") or 0)
         hop_tag = f"第 {hop_num}/{max_hops} 跳" if max_hops > 0 else f"第 {hop_num} 跳 · 无上限"
         reason = str(ev.get("reason") or "task_completed")
+        swarm_wake = reason == "swarm_board_mention" and tgt == "antigravity"
+        if swarm_wake and item["room"].get("agEngine") != room.get("agEngine"):
+            return
+        agy_cli_wake = swarm_wake and room.get("agEngine") == "agy_cli"
         commander, executor = room_roles(room)
         implementation = reason in ("claude_command_ag", "codex_command_ag")
         if implementation and (tgt != "antigravity" or (commander, executor) != (ev["sourceAgent"], "antigravity")):
@@ -1193,6 +1197,8 @@ class AppServerBridge:
             if reason == "auto_review"
             else "回复中提及"
         )
+        if swarm_wake:
+            action_verb = f"在 Swarm 留言板 #{int(ev.get('msgSeq') or 0)} 提及指挥者"
 
         if item.get("hopLimitReached"):
             self.hub.add_message(
@@ -1207,23 +1213,34 @@ class AppServerBridge:
             )
             return
 
-        # Record a sleek Swarm-style @mention routing notice on the room board
-        self.hub.add_message(
-            room_id,
-            ev["sourceAgent"] if ev["sourceAgent"] in ("antigravity", "claude", "codex") else "antigravity",
-            src_lbl,
-            "relay_notice",
-            f"{src_lbl} {action_verb} → 已自动 @{tgt_lbl} 唤醒",
-            "",
-            meta=hop_tag,
-            task_id=ev["id"],
-        )
+        def record_notice() -> None:
+            title = f"{src_lbl} {action_verb} → 已唤醒 @{tgt_lbl}" if swarm_wake else (
+                f"{src_lbl} {action_verb} → 已自动 @{tgt_lbl} 唤醒"
+            )
+            self.hub.add_message(
+                room_id,
+                ev["sourceAgent"] if ev["sourceAgent"] in ("antigravity", "claude", "codex") else "antigravity",
+                src_lbl, "relay_notice", title, "", meta=hop_tag, task_id=ev["id"],
+            )
+
+        if not swarm_wake:
+            record_notice()
 
         summary = str(ev.get("summaryText") or "").strip()
         dispatched_task_id = ""
         try:
             if tgt == "antigravity":
-                if reason in ("claude_command_ag", "codex_command_ag"):
+                if agy_cli_wake and self.agy.get_health(room_id).get("running"):
+                    self.hub.defer_swarm_ag_wake(ev["id"])
+                    return
+                if swarm_wake:
+                    wake_prompt = (
+                        f"[Swarm 留言板 @coordinator 唤醒 · 来源：{src_lbl} · {hop_tag}]\n"
+                        f"{summary}\n\n"
+                        "请查看对应留言板帖子，按当前频道的角色分工处理进展、交接或异常。"
+                        "需要继续调度时请引用留言板序号，完成后结束本轮。"
+                    )
+                elif reason in ("claude_command_ag", "codex_command_ag"):
                     cmd_src = "claude" if reason == "claude_command_ag" else "codex"
                     wake_prompt = (
                         f"[Swarm 指挥派单唤醒 · 指挥端: {src_lbl} · {hop_tag}]\n"
@@ -1244,22 +1261,36 @@ class AppServerBridge:
                     if not self.hub.mark_wake_awaiting_ide_host(ev["id"], wake_prompt):
                         return
                 else:
-                    task = self.hub.create_task(
-                        room_id=room_id,
-                        target="antigravity",
-                        kind=kind,
-                        sender=f"wake:{ev['sourceAgent']}",
-                        prompt=wake_prompt,
-                        relay_round=relay_round,
-                    )
-                    dispatched_task_id = task["id"]
-                    cl_h = self.get_claude_health(room_id)
-                    self.agy.send_prompt(
-                        room_id=room_id,
-                        prompt=wake_prompt,
-                        task_id=task["id"],
-                        claude_online=bool(cl_h.get("online")),
-                    )
+                    def create_wake_task() -> str:
+                        nonlocal dispatched_task_id
+                        task = self.hub.create_task(
+                            room_id=room_id,
+                            target="antigravity",
+                            kind=kind,
+                            sender=f"wake:{ev['sourceAgent']}",
+                            prompt=wake_prompt,
+                            relay_round=relay_round,
+                        )
+                        dispatched_task_id = task["id"]
+                        return dispatched_task_id
+
+                    if agy_cli_wake:
+                        claude_online = bool(self.get_claude_health(room_id).get("online"))
+                        # The runner also checks under its room lock, closing the race with a user send.
+                        launched = self.agy.try_send_wake_prompt(room_id, wake_prompt, create_wake_task, claude_online)
+                        if launched is None:
+                            self.hub.defer_swarm_ag_wake(ev["id"])
+                            return
+                    else:
+                        task_id = create_wake_task()
+                        cl_h = self.get_claude_health(room_id)
+                        self.agy.send_prompt(
+                            room_id=room_id, prompt=wake_prompt, task_id=task_id,
+                            claude_online=bool(cl_h.get("online")),
+                        )
+                if swarm_wake:
+                    dispatched_task_id = ""
+                    record_notice()
             elif tgt == "claude":
                 cl_eng = str(room.get("claudeEngine") or "desktop")
                 wake_prompt_cl = f"[{src_lbl} @Claude 唤醒 · {hop_tag}]\n\n{summary}"
@@ -1343,7 +1374,8 @@ class AppServerBridge:
         while not self._handoff_stop.wait(0.6):
             try:
                 if self._is_ui_host:
-                    self.hub.touch_ui_bridge_heartbeat(my_pid, ttl_ms=6000)
+                    if not self.hub.touch_ui_bridge_heartbeat(my_pid, ttl_ms=6000):
+                        continue
                 else:
                     # Non-UI child MCP server (e.g. spawned by agy.exe): yield to live UI bridge
                     # so Codex turns execute and stream live in the user's panel!
@@ -1356,6 +1388,7 @@ class AppServerBridge:
                         continue
                     if now_m - self._handoff_orphan_since < 2.0:
                         continue
+                    self.swarm.start_background_loop()
                 queued = self.hub.pop_queued_codex_handoffs()
                 for item in queued:
                     self._dispatch_handoff_item(item)
@@ -1500,6 +1533,7 @@ class AppServerBridge:
     def close(self) -> None:
         """Terminate managed subprocesses."""
         self.stop_waits()
+        self.swarm.stop_background_loop()
         try:
             self.agy.close_all()
         except Exception:
@@ -3425,7 +3459,6 @@ def _build_collab_room_state(
     codex_cursor: int = 0,
     msg_limit: int = 80,
 ) -> dict[str, Any]:
-    bridge.mark_ui_host()
     room = bridge.hub.get_or_create_room(room_id)
     standing_by = bridge.hub.is_claude_standing_by(room_id)
     messages = bridge.hub.read_messages(room_id, after_seq=after_seq, limit=msg_limit)

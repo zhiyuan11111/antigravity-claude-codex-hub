@@ -977,15 +977,16 @@ async function callTool(name: string, args: Record<string, unknown>): Promise<Re
 
 function showTransientHint(text: string, ttlMs = 3000): void {
   els.footerInfo.textContent = text;
+  const isWarning = /失败|拦截|异常|报错|无权|请先|未继承|正忙|正在执行|⚠️|🔒/.test(text);
   const anyModalOpen =
     !els.settingsModal.classList.contains("hidden") ||
     !els.personaModal.classList.contains("hidden") ||
     !els.fileViewerModal.classList.contains("hidden");
-  if (text && anyModalOpen) {
+  if (text && (anyModalOpen || isWarning)) {
     els.uiToast.textContent = text;
-    els.uiToast.classList.toggle("warn", /失败|拦截|无权|请先|未继承|⚠️|🔒/.test(text));
+    els.uiToast.classList.toggle("warn", isWarning);
     els.uiToast.classList.remove("hidden");
-  } else if (!text) {
+  } else {
     els.uiToast.classList.add("hidden");
     els.uiToast.textContent = "";
   }

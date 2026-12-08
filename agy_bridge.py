@@ -17,6 +17,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Callable
 from typing import Any
 
 from hub_store import DEFAULT_AG_MODEL, DEFAULT_CWD, HubStore, dispatch_role_error, extract_mentions, now_ms, room_roles
@@ -189,6 +190,28 @@ def resolve_agy_binary() -> str:
     )
 
 
+def build_agy_stream_command(
+    binary: str,
+    model: str,
+    *,
+    conversation_id: str = "",
+    effort: str = "",
+    mode: str = "",
+) -> list[str]:
+    cmd = [binary, "--input-format", "stream-json", "--output-format", "stream-json", "--model", model]
+    if mode:
+        cmd.extend(["--mode", mode])
+    if effort in ("low", "medium", "high", "xhigh", "max"):
+        cmd.extend(["--effort", effort])
+    if conversation_id:
+        cmd.extend(["--conversation", conversation_id])
+    return cmd
+
+
+def encode_agy_user_prompt(prompt: str) -> str:
+    return json.dumps({"event": "user", "message": {"content": prompt}}, ensure_ascii=False) + "\n"
+
+
 def list_agy_models(force_refresh: bool = False) -> list[dict[str, Any]]:
     global _CACHED_AG_MODELS
     with _MODELS_LOCK:
@@ -343,7 +366,7 @@ def _build_commander_prompt(
     return header
 
 
-def _format_tool_step(tool_name: str, tool_info: dict[str, Any] | None) -> tuple[str, str]:
+def format_agy_tool_step(tool_name: str, tool_info: dict[str, Any] | None) -> tuple[str, str]:
     info = tool_info if isinstance(tool_info, dict) else {}
     raw_name = str(info.get("name") or tool_name or "tool")
     params = info.get("parameters") if isinstance(info.get("parameters"), dict) else {}
@@ -528,21 +551,8 @@ class AgyRoomRunner:
 
         binary = resolve_agy_binary()
         settings_json, skip_perms = _build_session_settings_json(perm_mode)
-        cmd: list[str] = [
-            binary,
-            "--settings",
-            settings_json,
-            "--input-format",
-            "stream-json",
-            "--output-format",
-            "stream-json",
-            "--model",
-            model,
-        ]
-        if effort in ("low", "medium", "high", "xhigh", "max"):
-            cmd.extend(["--effort", effort])
-        if conv_id:
-            cmd.extend(["--conversation", conv_id])
+        cmd = build_agy_stream_command(binary, model, conversation_id=conv_id, effort=effort)
+        cmd[1:1] = ["--settings", settings_json]
         if skip_perms:
             cmd.append("--dangerously-skip-permissions")
 
@@ -695,9 +705,8 @@ class AgyRoomRunner:
             self._flushed_steps = set()
             self._live_items = {}
 
-            line = json.dumps({"event": "user", "message": {"content": wrapped}}, ensure_ascii=False) + "\n"
             try:
-                proc.stdin.write(line)
+                proc.stdin.write(encode_agy_user_prompt(wrapped))
                 proc.stdin.flush()
             except Exception as exc:
                 self._running = False
@@ -714,6 +723,14 @@ class AgyRoomRunner:
                 "model": model,
                 "startedAtMs": self._started_wall_ms,
             }
+
+    def try_send_wake_prompt(
+        self, prompt: str, create_task: Callable[[], str], claude_online: bool = False,
+    ) -> dict[str, Any] | None:
+        with self._lock:
+            if self._running:
+                return None
+            return self.send_prompt(prompt, create_task(), claude_online=claude_online)
 
     def _flush_earlier_agent_steps_unlocked(self, before_step_idx: int) -> None:
         task_id = self._active_task_id
@@ -895,7 +912,7 @@ class AgyRoomRunner:
                 self._flush_earlier_agent_steps_unlocked(s_idx)
                 tool_name = str(su.get("tool_name") or "")
                 tool_info = su.get("tool_info") if isinstance(su.get("tool_info"), dict) else {}
-                title, body = _format_tool_step(tool_name, tool_info)
+                title, body = format_agy_tool_step(tool_name, tool_info)
                 live_key = f"aglive:tool:{task_id}:{s_idx}"
 
                 if state != "DONE":
@@ -1225,6 +1242,11 @@ class AgyBridgeManager:
 
     def send_prompt(self, room_id: str, prompt: str, task_id: str, claude_online: bool = False) -> dict[str, Any]:
         return self._get_runner(room_id).send_prompt(prompt=prompt, task_id=task_id, claude_online=claude_online)
+
+    def try_send_wake_prompt(
+        self, room_id: str, prompt: str, create_task: Callable[[], str], claude_online: bool = False,
+    ) -> dict[str, Any] | None:
+        return self._get_runner(room_id).try_send_wake_prompt(prompt, create_task, claude_online=claude_online)
 
     def interrupt(self, room_id: str) -> dict[str, Any]:
         return self._get_runner(room_id).interrupt()

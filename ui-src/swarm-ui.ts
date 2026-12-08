@@ -116,6 +116,16 @@ export class SwarmUiController {
   private focusedMember = "";
   private showCustomHtml = false;
   private addDrawerOpen = false;
+  private addDraft = {
+    name: "",
+    vendor: "",
+    role: "worker",
+    workspace: "inherit",
+    model: "",
+    channel: "",
+    brief: "",
+  };
+  private feedbackDraft = "";
   private lastDigest = "";
   private state: SwarmStateBundle | null = null;
 
@@ -217,7 +227,9 @@ export class SwarmUiController {
       m: liveMembers.map((x) => `${x.name}:${x.state}:${x.model}:${x.quotaError || ""}:${x.worktreeStatus?.dirtyCount || 0}:${x.worktreeStatus?.unmergedCount || 0}`),
       ov: next.overview?.source,
       as: viewObj.as_of_seq,
-      up: viewObj.updated_at,
+      hl: viewObj.headline || "",
+      att: attArr.length,
+      ws: Array.isArray(viewObj.workstreams) ? viewObj.workstreams.length : 0,
       ch: this.selectedChannel,
       fm: this.focusedMember,
       ad: this.addDrawerOpen,
@@ -225,7 +237,12 @@ export class SwarmUiController {
     if (digest === this.lastDigest) return;
     this.lastDigest = digest;
 
-    if (this.activeTab === "overview") this.renderOverview(false);
+    if (this.activeTab === "overview") {
+      // Never blow away the Narrator feedback input while the user is actively typing in it
+      if (!this.overviewPane.contains(document.activeElement)) {
+        this.renderOverview(false);
+      }
+    }
     if (this.activeTab === "roster") this.renderRoster(false);
   }
 
@@ -520,6 +537,7 @@ export class SwarmUiController {
           text: `${prefix}${txt}`,
         });
         fbInput.value = "";
+        this.feedbackDraft = "";
         this.host.showHint("✓ 已向 Narrator 发送总览反馈", 2600);
         await this.host.refreshRoom();
       } catch (err) {
@@ -527,6 +545,10 @@ export class SwarmUiController {
       } finally {
         fbBtn.disabled = false;
       }
+    };
+    fbInput.value = this.feedbackDraft;
+    fbInput.oninput = () => {
+      this.feedbackDraft = fbInput.value;
     };
     fbRow.appendChild(fbInput);
     fbRow.appendChild(fbDefaultLbl);
@@ -540,6 +562,24 @@ export class SwarmUiController {
   private renderRoster(force: boolean): void {
     if (!this.state) return;
     if (force) this.lastDigest = "";
+
+    const liveWorkers = (this.state.members || []).filter((m) => m.state !== "killed" && (m.role === "worker" || m.role === "verifier"));
+    const summaryText = `活跃 Worker：${liveWorkers.length} / ${this.state.maxWorkers} · 留言板 #${this.state.boardHead}`;
+
+    // If this is a background poll refresh while the Add Worker drawer is open,
+    // update ONLY the summary + member grid in-place so typing / IME / presets are never wiped!
+    if (!force && this.addDrawerOpen) {
+      const existingSummary = this.rosterPane.querySelector(".sw-roster-summary");
+      const existingGrid = this.rosterPane.querySelector(".sw-member-grid");
+      const existingDrawer = this.rosterPane.querySelector(".sw-add-drawer");
+      if (existingSummary && existingGrid && existingDrawer) {
+        existingSummary.textContent = summaryText;
+        const freshGrid = this.buildMemberGrid();
+        existingGrid.replaceWith(freshGrid);
+        return;
+      }
+    }
+
     this.rosterPane.innerHTML = "";
 
     const wrap = document.createElement("div");
@@ -548,10 +588,9 @@ export class SwarmUiController {
     // Toolbar
     const bar = document.createElement("div");
     bar.className = "sw-roster-toolbar";
-    const liveWorkers = (this.state.members || []).filter((m) => m.state !== "killed" && (m.role === "worker" || m.role === "verifier"));
     const info = document.createElement("span");
     info.className = "sw-roster-summary";
-    info.textContent = `活跃 Worker：${liveWorkers.length} / ${this.state.maxWorkers} · 留言板 #${this.state.boardHead}`;
+    info.textContent = summaryText;
     bar.appendChild(info);
 
     const actions = document.createElement("div");
@@ -573,10 +612,15 @@ export class SwarmUiController {
       wrap.appendChild(this.buildAddWorkerDrawer());
     }
 
+    wrap.appendChild(this.buildMemberGrid());
+    this.rosterPane.appendChild(wrap);
+  }
+
+  private buildMemberGrid(): HTMLElement {
     // Member Cards
     const grid = document.createElement("div");
     grid.className = "sw-member-grid";
-    for (const m of this.state.members || []) {
+    for (const m of this.state?.members || []) {
       const card = document.createElement("div");
       card.className = `sw-member-card state-${m.state}${this.focusedMember === m.name ? " focused" : ""}`;
 
@@ -782,8 +826,7 @@ export class SwarmUiController {
 
       grid.appendChild(card);
     }
-    wrap.appendChild(grid);
-    this.rosterPane.appendChild(wrap);
+    return grid;
   }
 
   private buildAddWorkerDrawer(): HTMLElement {
@@ -858,30 +901,62 @@ export class SwarmUiController {
     const vendorSel = box.querySelector("#swAddVendor") as HTMLSelectElement;
     const roleSel = box.querySelector("#swAddRole") as HTMLSelectElement;
     const wsSel = box.querySelector("#swAddWs") as HTMLSelectElement;
+    const modelInput = box.querySelector("#swAddModel") as HTMLInputElement;
+    const chInput = box.querySelector("#swAddChannel") as HTMLInputElement;
+    const briefInput = box.querySelector("#swAddBrief") as HTMLTextAreaElement;
+
     const defVendor = this.host.getDefaultVendor?.();
-    if (defVendor && ["codex", "claude", "antigravity"].includes(defVendor)) {
-      vendorSel.value = defVendor;
-    }
+    const initialVendor =
+      this.addDraft.vendor ||
+      (defVendor && ["codex", "claude", "antigravity"].includes(defVendor) ? defVendor : "codex");
+    nameInput.value = this.addDraft.name;
+    vendorSel.value = initialVendor;
+    roleSel.value = this.addDraft.role || "worker";
+    wsSel.value = this.addDraft.workspace || "inherit";
+    modelInput.value = this.addDraft.model;
+    chInput.value = this.addDraft.channel;
+    briefInput.value = this.addDraft.brief;
+
+    const syncDraft = () => {
+      this.addDraft = {
+        name: nameInput.value,
+        vendor: vendorSel.value,
+        role: roleSel.value,
+        workspace: wsSel.value,
+        model: modelInput.value,
+        channel: chInput.value,
+        brief: briefInput.value,
+      };
+    };
+    nameInput.oninput = syncDraft;
+    vendorSel.onchange = syncDraft;
+    roleSel.onchange = syncDraft;
+    wsSel.onchange = syncDraft;
+    modelInput.oninput = syncDraft;
+    chInput.oninput = syncDraft;
+    briefInput.oninput = syncDraft;
+
     box.querySelectorAll<HTMLButtonElement>(".sw-preset-btn").forEach((btn) => {
       btn.onclick = () => {
         const p = btn.dataset.preset;
         if (p === "codex-dev") {
-          if (!nameInput.value.trim()) nameInput.value = "codex-dev";
+          nameInput.value = "codex-dev";
           vendorSel.value = "codex";
           roleSel.value = "worker";
           wsSel.value = "share";
         } else if (p === "claude-ver") {
-          if (!nameInput.value.trim()) nameInput.value = "verifier";
+          nameInput.value = "verifier";
           vendorSel.value = "claude";
           roleSel.value = "verifier";
           wsSel.value = "inherit";
         } else if (p === "ag-res") {
-          if (!nameInput.value.trim()) nameInput.value = "researcher";
+          nameInput.value = "researcher";
           vendorSel.value = "antigravity";
           roleSel.value = "worker";
           wsSel.value = "inherit";
         }
-        nameInput.focus();
+        syncDraft();
+        briefInput.focus();
       };
     });
     const submitBtn = box.querySelector("#swAddSubmitBtn") as HTMLButtonElement;
@@ -918,6 +993,7 @@ export class SwarmUiController {
           ? `（已自动挂载 ${res.autoAttachedHelpers.join(" + ")}）`
           : "";
         this.addDrawerOpen = false;
+        this.addDraft = { name: "", vendor: "", role: "worker", workspace: "inherit", model: "", channel: "", brief: "" };
         this.host.showHint(`✓ 已加入成员 @${name}${helpers}`, 3000);
         await this.host.refreshRoom();
       } catch (err) {

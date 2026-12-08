@@ -75,6 +75,7 @@ body {
   margin: 0;
   padding: 0;
   height: 100%;
+  overflow: hidden;
   background: var(--surface-0);
   color: var(--text-1);
   font-family: var(--font-sans);
@@ -3168,13 +3169,13 @@ html[data-theme="light"] .ui-toast.warn {
 .settings-sheet {
   position: relative;
   z-index: 1;
-  width: min(372px, 94vw);
+  width: min(412px, 95vw);
   height: 100%;
   display: flex;
   flex-direction: column;
   background: var(--surface-1);
   border-left: 1px solid var(--border-strong);
-  box-shadow: -8px 0 28px rgba(0, 0, 0, 0.28);
+  box-shadow: -8px 0 28px rgba(0, 0, 0, 0.36);
 }
 
 .settings-head {
@@ -3185,6 +3186,70 @@ html[data-theme="light"] .ui-toast.warn {
   padding: 8px 14px;
   border-bottom: 1px solid var(--border-subtle);
   flex-shrink: 0;
+}
+
+.settings-tabs {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 4px;
+  padding: 7px 12px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--surface-0);
+  flex-shrink: 0;
+}
+
+.settings-tab {
+  appearance: none;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-2);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  padding: 5px 6px;
+  border-radius: 7px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.14s, color 0.14s, border-color 0.14s;
+}
+
+.settings-tab:hover {
+  color: var(--text-1);
+  background: var(--surface-2);
+}
+
+.settings-tab.active {
+  color: var(--text-1);
+  background: var(--surface-1);
+  border-color: var(--border-strong);
+  font-weight: 600;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.16);
+}
+
+.settings-tab-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.vendor-dot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  margin-right: 6px;
+  vertical-align: middle;
+}
+
+.vendor-dot.ag { background: var(--ag-tint); }
+.vendor-dot.claude { background: var(--claude-tint); }
+.vendor-dot.codex { background: var(--codex-tint); }
+
+.model-pair-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.45fr) minmax(0, 0.85fr);
+  gap: 8px;
+  align-items: end;
 }
 
 .settings-title {
@@ -5499,33 +5564,37 @@ html[data-theme="light"] .ui-tooltip {
 
 /* ===== Swarm v3.0 3-Tab Overview / Board / Roster UI ===== */
 .swarm-subbar {
+  position: relative;
+  z-index: 12;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 5px 12px;
+  min-height: 34px;
+  padding: 4px 12px;
   border-bottom: 1px solid var(--border-subtle);
-  background: rgba(15, 20, 32, 0.42);
+  background: var(--header-bg);
+  backdrop-filter: blur(12px);
   flex-shrink: 0;
   flex-wrap: wrap;
-}
-
-html[data-theme="light"] .swarm-subbar {
-  background: rgba(241, 245, 249, 0.72);
 }
 
 .swarm-subtabs {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 8px;
+  background: var(--surface-2);
+  border: 1px solid var(--border-subtle);
 }
 
 .swarm-subtab {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  padding: 3px 9px;
-  border-radius: 7px;
+  padding: 3px 10px;
+  border-radius: 6px;
   border: 1px solid transparent;
   background: transparent;
   color: var(--text-2);
@@ -5536,15 +5605,45 @@ html[data-theme="light"] .swarm-subbar {
 }
 
 .swarm-subtab:hover {
-  background: var(--surface-hover);
   color: var(--text-1);
 }
 
 .swarm-subtab.active {
-  background: var(--surface-2);
+  background: var(--surface-1);
   border-color: var(--border-strong);
   color: var(--text-1);
   font-weight: 600;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.22);
+}
+
+.swarm-quick-add {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 10px;
+  border-radius: 7px;
+  border: 1px solid rgba(79, 140, 255, 0.35);
+  background: rgba(79, 140, 255, 0.14);
+  color: #93c5fd;
+  font-size: 11.5px;
+  font-weight: 500;
+  font-family: inherit;
+  cursor: pointer;
+  transition: background 0.14s, border-color 0.14s;
+}
+
+.swarm-quick-add:hover {
+  background: rgba(79, 140, 255, 0.24);
+  border-color: rgba(79, 140, 255, 0.55);
+  color: #dbeafe;
+}
+
+:root[data-theme="light"] .swarm-quick-add,
+body[data-theme="light"] .swarm-quick-add {
+  color: var(--accent);
+  background: rgba(37, 99, 235, 0.08);
+  border-color: rgba(37, 99, 235, 0.25);
 }
 
 .swarm-badge {
@@ -5598,9 +5697,15 @@ html[data-theme="light"] .swarm-subbar {
   position: absolute;
   inset: 0;
   overflow-y: auto;
-  padding: 12px 14px 20px;
-  background: var(--bg);
-  z-index: 6;
+  padding: 14px 16px 24px;
+  background: rgba(14, 15, 22, 0.96);
+  backdrop-filter: blur(16px);
+  z-index: 8;
+}
+
+:root[data-theme="light"] .swarm-pane,
+body[data-theme="light"] .swarm-pane {
+  background: rgba(248, 249, 252, 0.97);
 }
 
 .sw-ov-wrap,
@@ -5951,19 +6056,73 @@ html[data-theme="light"] .swarm-subbar {
 }
 
 .sw-add-drawer {
-  padding: 10px 11px;
-  border-radius: 10px;
+  padding: 12px 13px;
+  border-radius: 11px;
   border: 1px solid var(--border-strong);
   background: var(--surface-1);
   display: flex;
   flex-direction: column;
+  gap: 10px;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.24);
+}
+
+.sw-add-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
   gap: 8px;
+  flex-wrap: wrap;
+}
+
+.sw-add-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-1);
+}
+
+.sw-presets {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.sw-preset-btn {
+  appearance: none;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface-2);
+  color: var(--text-2);
+  font-size: 11px;
+  font-family: inherit;
+  cursor: pointer;
+  transition: background 0.14s, color 0.14s, border-color 0.14s;
+}
+
+.sw-preset-btn:hover {
+  border-color: var(--accent);
+  color: var(--text-1);
+  background: rgba(79, 140, 255, 0.14);
 }
 
 .sw-add-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 6px;
+  gap: 8px;
+}
+
+.sw-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.sw-field-lbl {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-2);
 }
 
 .sw-add-brief {

@@ -113,12 +113,12 @@
       <div id="liveBar" class="live-bar"></div>
       <div id="swarmSubbar" class="swarm-subbar hidden" role="tablist" aria-label="Swarm 视图切换">
         <div class="swarm-subtabs">
-          <button id="swarmTabBoard" class="swarm-subtab active" type="button" role="tab">留言板</button>
+          <button id="swarmTabBoard" class="swarm-subtab active" type="button" role="tab">对话</button>
           <button id="swarmTabOverview" class="swarm-subtab" type="button" role="tab">总览 <span id="swarmOverviewBadge" class="swarm-badge warn hidden"></span></button>
-          <button id="swarmTabRoster" class="swarm-subtab" type="button" role="tab">成员 <span id="swarmRosterBadge" class="swarm-badge">1</span></button>
+          <button id="swarmTabRoster" class="swarm-subtab" type="button" role="tab">编队 <span id="swarmRosterBadge" class="swarm-badge">1</span></button>
         </div>
         <div id="swarmChanPills" class="swarm-chan-pills hidden"></div>
-        <button id="swarmQuickAddBtn" class="ghost-link-btn swarm-quick-add" type="button" title="在当前频道扩容添加多端并发 Swarm Worker">+ 招 Worker</button>
+        <button id="swarmQuickAddBtn" class="swarm-quick-add" type="button" title="在当前频道扩容添加多端并发 Swarm Worker">+ 招 Worker</button>
       </div>
       <div id="approvalsArea" class="approvals-area empty"></div>
 
@@ -384,121 +384,214 @@
           </button>
         </div>
 
+        <nav class="settings-tabs" role="tablist" aria-label="设置分类">
+          <button id="settingsTabSession" class="settings-tab active" data-settings-tab="session" type="button" role="tab" aria-selected="true">会话</button>
+          <button id="settingsTabEngine" class="settings-tab" data-settings-tab="engine" type="button" role="tab" aria-selected="false">引擎</button>
+          <button id="settingsTabCollab" class="settings-tab" data-settings-tab="collab" type="button" role="tab" aria-selected="false">协作</button>
+          <button id="settingsTabModel" class="settings-tab" data-settings-tab="model" type="button" role="tab" aria-selected="false">模型与外观</button>
+        </nav>
+
         <div class="settings-body">
-          <div class="settings-section">
-            <div class="settings-section-title">会话与工作区</div>
-
-            <div id="collabChannelField" class="settings-field">
-              <label id="collabChannelLabel" class="settings-label" for="roomSelect">当前协同频道</label>
-              <div class="thread-row">
-                <div class="select-wrap">
-                  <select id="roomSelect" class="thread-select">
-                    <option value="default">默认协同频道</option>
-                  </select>
-                  <svg class="select-caret" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                    <polyline points="6 9 12 15 18 9"></polyline>
-                  </svg>
-                </div>
-                <button id="toggleNewRoomBtn" class="icon-btn" type="button" title="开启新的三端协同频道">+ 新建频道</button>
-              </div>
-              <div class="channel-actions-row">
-                <button id="toggleRenameRoomBtn" class="icon-btn compact-btn" type="button" title="重命名当前频道">改名</button>
-                <button id="clearRoomMsgsBtn" class="icon-btn compact-btn" type="button" title="清空当前频道的协同消息记录（保留用量统计）">清空消息</button>
-                <button id="deleteRoomBtn" class="icon-btn compact-btn danger" type="button" title="删除当前自定义频道并切回默认频道">删除频道</button>
-              </div>
-              <div id="renameRoomDrawer" class="new-thread-drawer">
-                <div class="thread-row">
-                  <input id="renameRoomInput" class="input-sm" type="text" placeholder="输入新的频道名称" />
-                  <button id="saveRenameRoomBtn" class="icon-btn primary" type="button">保存</button>
-                </div>
-              </div>
-              <div id="newRoomDrawer" class="new-thread-drawer">
-                <input id="newRoomNameInput" class="input-sm" type="text" placeholder="新频道名称（可留空自动按时间命名）" />
-                <label class="chk-row">
-                  <input id="chkNewAgSession" type="checkbox" checked />
-                  <span>同步新建 Antigravity 会话</span>
-                </label>
-                <label class="chk-row">
-                  <input id="chkNewCodexThread" type="checkbox" checked />
-                  <span>同步新建 Codex 会话</span>
-                </label>
-                <label class="chk-row">
-                  <input id="chkNewClaudeChat" type="checkbox" checked />
-                  <span>同步在 Claude 窗口触发 Ctrl+N 新开对话</span>
-                </label>
-                <button id="createRoomBtn" class="icon-btn primary" type="button">创建并切换</button>
-              </div>
-            </div>
-
-            <div id="agSessionField" class="settings-field">
-              <div class="settings-label">Antigravity 引擎模式</div>
-              <div class="segmented full" style="margin-bottom: 6px;">
-                <button id="agEngineIdeBtn" class="seg-btn active" type="button" title="实时同步左侧 Antigravity IDE 本地对话上下文，并通过宿主安全唤醒">联动 IDE 主对话</button>
-                <button id="agEngineCliBtn" class="seg-btn" type="button" title="后台独立运行 agy CLI 子进程，适合多标签完全后台并发">内置 agy CLI</button>
-              </div>
-              <label id="agSessionLabel" class="settings-label" for="agSessionSelect">绑定左侧 IDE 本地对话</label>
-              <div class="thread-row">
-                <div class="select-wrap">
-                  <select id="agSessionSelect" class="thread-select">
-                    <option value="">（未绑定 · 选择左侧 IDE 对话）</option>
-                  </select>
-                  <svg class="select-caret" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                    <polyline points="6 9 12 15 18 9"></polyline>
-                  </svg>
-                </div>
-                <button id="newAgSessionBtn" class="icon-btn" type="button" title="新建 Antigravity 对话">+ 新建</button>
-              </div>
-              <div id="agIdeHint" class="settings-desc"></div>
-            </div>
-
-            <div id="claudeSessionField" class="settings-field">
-              <div class="settings-label">Claude 引擎模式</div>
-              <div class="segmented full" style="margin-bottom: 6px;">
-                <button id="claudeEngineDesktopBtn" class="seg-btn active" type="button" title="联动已打开的 Claude Desktop 桌面窗口（保留视觉 UI 与本地安全联网隔离）">Claude Desktop (App)</button>
-                <button id="claudeEngineCliBtn" class="seg-btn" type="button" title="后台静默运行原生 Claude Code CLI，强制走本地 127.0.0.1:27894 Fail-Closed 隔离网关">Claude Code CLI (隔离)</button>
-              </div>
-              <div class="peer-session-card">
-                <div class="peer-session-meta">
-                  <span id="claudeSessionDot" class="peer-dot offline"></span>
-                  <span id="claudeSessionInfo" class="peer-session-text">未启动</span>
-                </div>
-                <div class="peer-session-actions">
-                  <button id="focusClaudeBtn" class="icon-btn compact-btn" type="button" title="恢复并前置 Claude 窗口">唤起窗口</button>
-                  <button id="newClaudeChatBtn" class="icon-btn compact-btn" type="button" title="在 Claude 中新开空白对话或重置 CLI 上下文">+ 新开对话</button>
-                </div>
-              </div>
-              <div class="settings-label" style="margin-top: 6px;">Claude 权限模式</div>
-              <div class="segmented full">
-                <button id="claudePermReadonlyBtn" class="seg-btn active" type="button" title="仅只读审阅与规划，不直接写文件或跑命令">仅只读规划</button>
-                <button id="claudePermFullBtn" class="seg-btn" type="button" title="允许 Claude 直接修改文件、写代码并执行终端命令（无目录限制）">全权限执行 (改代码+跑命令)</button>
-              </div>
-              <div id="claudePermHint" class="settings-desc">仅只读规划模式：Claude 可读代码并提交方案，不会修改文件或执行命令。</div>
-            </div>
-
-            <div id="codexSessionField" class="settings-field">
-              <div class="settings-label">Codex 引擎模式</div>
-              <div class="segmented full" style="margin-bottom: 6px;">
-                <button id="codexEngineAppBtn" class="seg-btn active" type="button" title="连接常驻 codex app-server，支持多轮实时插话 (turn/steer) 与交互审批">Codex App-Server (常驻)</button>
-                <button id="codexEngineCliBtn" class="seg-btn" type="button" title="每频道独立运行原生 codex exec --json 子进程，强制禁用 Fast 模式，适合多频道/Swarm 并发">Codex CLI (codex exec)</button>
-              </div>
-              <div id="codexAppSessionWrap">
-                <label class="settings-label" for="threadSelect">Codex 会话</label>
+          <!-- TAB 1: 会话与工作区 -->
+          <div class="settings-tab-panel" data-settings-panel="session">
+            <div class="settings-section">
+              <div class="settings-section-title">频道管理</div>
+              <div id="collabChannelField" class="settings-field">
+                <label id="collabChannelLabel" class="settings-label" for="roomSelect">当前协同频道</label>
                 <div class="thread-row">
                   <div class="select-wrap">
-                    <select id="threadSelect" class="thread-select">
-                      <option value="">加载会话中...</option>
+                    <select id="roomSelect" class="thread-select">
+                      <option value="default">默认协同频道</option>
                     </select>
                     <svg class="select-caret" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                       <polyline points="6 9 12 15 18 9"></polyline>
                     </svg>
                   </div>
-                  <button id="toggleNewBtn" class="icon-btn" type="button" title="创建并绑定新 Codex 会话">+ 新建</button>
+                  <button id="toggleNewRoomBtn" class="icon-btn" type="button" title="开启新的三端协同频道">+ 新建</button>
                 </div>
-                <div id="newThreadDrawer" class="new-thread-drawer">
+                <div class="channel-actions-row">
+                  <button id="toggleRenameRoomBtn" class="icon-btn compact-btn" type="button" title="重命名当前频道">改名</button>
+                  <button id="clearRoomMsgsBtn" class="icon-btn compact-btn" type="button" title="清空当前频道的协同消息记录（保留用量统计）">清空消息</button>
+                  <button id="deleteRoomBtn" class="icon-btn compact-btn danger" type="button" title="删除当前自定义频道并切回默认频道">删除频道</button>
+                </div>
+                <div id="renameRoomDrawer" class="new-thread-drawer">
+                  <div class="thread-row">
+                    <input id="renameRoomInput" class="input-sm" type="text" placeholder="输入新的频道名称" />
+                    <button id="saveRenameRoomBtn" class="icon-btn primary" type="button">保存</button>
+                  </div>
+                </div>
+                <div id="newRoomDrawer" class="new-thread-drawer">
+                  <input id="newRoomNameInput" class="input-sm" type="text" placeholder="新频道名称（可留空自动按时间命名）" />
+                  <label class="chk-row">
+                    <input id="chkNewAgSession" type="checkbox" checked />
+                    <span>同步新建 Antigravity 会话</span>
+                  </label>
+                  <label class="chk-row">
+                    <input id="chkNewCodexThread" type="checkbox" checked />
+                    <span>同步新建 Codex 会话</span>
+                  </label>
+                  <label class="chk-row">
+                    <input id="chkNewClaudeChat" type="checkbox" checked />
+                    <span>同步在 Claude 窗口触发 Ctrl+N 新开对话</span>
+                  </label>
+                  <button id="createRoomBtn" class="icon-btn primary" type="button">创建并切换</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="settings-section">
+              <div class="settings-section-title">工作目录与视图</div>
+              <div class="settings-field">
+                <div class="settings-row-inline">
+                  <label class="settings-label" for="cwdInput">项目工作目录</label>
+                  <span id="cwdSavedHint" class="inline-save-ok hidden">✓ 已保存</span>
+                </div>
+                <div class="thread-row">
+                  <input id="cwdInput" class="input-sm" type="text" placeholder="例如 D:\Projects\my-app" />
+                  <button id="saveCwdBtn" class="icon-btn" type="button">保存</button>
+                </div>
+              </div>
+              <div class="settings-field">
+                <div class="settings-label">工作视图</div>
+                <div class="segmented full" role="tablist">
+                  <button id="modeCollabBtn" class="seg-btn active" type="button">多端协同</button>
+                  <button id="modeBridgeBtn" class="seg-btn" type="button">Codex 单端</button>
+                  <button id="modeClaudeBtn" class="seg-btn" type="button">Claude 单端</button>
+                  <button id="modeRolloutBtn" class="seg-btn" type="button">桌面日志</button>
+                </div>
+              </div>
+              <div id="autoFollowRow" class="settings-row-inline">
+                <div>
+                  <div class="settings-label">单端模式自动跟随</div>
+                  <div class="settings-desc">自动切换到 Antigravity 当前活跃的 Codex 会话</div>
+                </div>
+                <button id="autoFollowBtn" class="pill-toggle active" type="button">开启</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- TAB 2: 三端引擎与权限 -->
+          <div class="settings-tab-panel hidden" data-settings-panel="engine">
+            <div id="agSessionField" class="settings-section">
+              <div class="settings-section-title"><span class="vendor-dot ag"></span>Antigravity 引擎</div>
+              <div class="settings-field">
+                <div class="segmented full">
+                  <button id="agEngineIdeBtn" class="seg-btn active" type="button" title="实时同步左侧 Antigravity IDE 本地对话上下文，并通过宿主安全唤醒">联动 IDE 主对话</button>
+                  <button id="agEngineCliBtn" class="seg-btn" type="button" title="后台独立运行 agy CLI 子进程，适合多标签完全后台并发">内置 agy CLI</button>
+                </div>
+                <label id="agSessionLabel" class="settings-label" for="agSessionSelect" style="margin-top: 4px;">绑定左侧 IDE 本地对话</label>
+                <div class="thread-row">
                   <div class="select-wrap">
-                    <select id="newApprovalSelect" class="thread-select">
-                      <option value="on-request">审批: 按需询问</option>
+                    <select id="agSessionSelect" class="thread-select">
+                      <option value="">（未绑定 · 选择左侧 IDE 对话）</option>
+                    </select>
+                    <svg class="select-caret" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                      <polyline points="6 9 12 15 18 9"></polyline>
+                    </svg>
+                  </div>
+                  <button id="newAgSessionBtn" class="icon-btn" type="button" title="新建 Antigravity 对话">+ 新建</button>
+                </div>
+                <div id="agIdeHint" class="settings-desc"></div>
+              </div>
+            </div>
+
+            <div id="claudeSessionField" class="settings-section">
+              <div class="settings-section-title"><span class="vendor-dot claude"></span>Claude 引擎与权限</div>
+              <div class="settings-field">
+                <div class="segmented full">
+                  <button id="claudeEngineDesktopBtn" class="seg-btn active" type="button" title="联动已打开的 Claude Desktop 桌面窗口（保留视觉 UI 与本地安全联网隔离）">Claude Desktop</button>
+                  <button id="claudeEngineCliBtn" class="seg-btn" type="button" title="后台静默运行原生 Claude Code CLI，强制走本地 127.0.0.1:27894 Fail-Closed 隔离网关">Claude CLI (隔离)</button>
+                </div>
+                <div class="peer-session-card" style="margin-top: 4px;">
+                  <div class="peer-session-meta">
+                    <span id="claudeSessionDot" class="peer-dot offline"></span>
+                    <span id="claudeSessionInfo" class="peer-session-text">未启动</span>
+                  </div>
+                  <div class="peer-session-actions">
+                    <button id="focusClaudeBtn" class="icon-btn compact-btn" type="button" title="恢复并前置 Claude 窗口">唤起窗口</button>
+                    <button id="newClaudeChatBtn" class="icon-btn compact-btn" type="button" title="在 Claude 中新开空白对话或重置 CLI 上下文">+ 新开对话</button>
+                  </div>
+                </div>
+                <div class="segmented full" style="margin-top: 4px;">
+                  <button id="claudePermReadonlyBtn" class="seg-btn active" type="button" title="仅只读审阅与规划，不直接写文件或跑命令">仅只读规划</button>
+                  <button id="claudePermFullBtn" class="seg-btn" type="button" title="允许 Claude 直接修改文件、写代码并执行终端命令（无目录限制）">全权限执行</button>
+                </div>
+                <div id="claudePermHint" class="settings-desc">仅只读规划模式：Claude 可读代码并提交方案，不会修改文件或执行命令。</div>
+              </div>
+              <div id="claudeWakeField" class="settings-field">
+                <div class="settings-row-inline">
+                  <span class="settings-label">派单自动唤醒 Claude 窗口</span>
+                  <button id="wakeModeToggleBtn" class="pill-toggle active" type="button">开启</button>
+                </div>
+                <div class="settings-row-inline subtle-row">
+                  <span class="settings-desc">Free 推荐随叫随到；Pro/Max 可选循环待命。</span>
+                  <button id="copyStandbyBtn" class="ghost-link-btn" type="button">复制待命口令</button>
+                </div>
+              </div>
+            </div>
+
+            <div id="codexSessionField" class="settings-section">
+              <div class="settings-section-title"><span class="vendor-dot codex"></span>Codex 引擎与权限</div>
+              <div class="settings-field">
+                <div class="segmented full">
+                  <button id="codexEngineAppBtn" class="seg-btn active" type="button" title="连接常驻 codex app-server，支持多轮实时插话 (turn/steer) 与交互审批">App-Server (常驻)</button>
+                  <button id="codexEngineCliBtn" class="seg-btn" type="button" title="每频道独立运行原生 codex exec --json 子进程，强制禁用 Fast 模式，适合多频道/Swarm 并发">Codex CLI (exec)</button>
+                </div>
+                <div id="codexAppSessionWrap" style="margin-top: 4px;">
+                  <div class="thread-row">
+                    <div class="select-wrap">
+                      <select id="threadSelect" class="thread-select">
+                        <option value="">加载会话中...</option>
+                      </select>
+                      <svg class="select-caret" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                        <polyline points="6 9 12 15 18 9"></polyline>
+                      </svg>
+                    </div>
+                    <button id="toggleNewBtn" class="icon-btn" type="button" title="创建并绑定新 Codex 会话">+ 新建</button>
+                  </div>
+                  <div id="newThreadDrawer" class="new-thread-drawer">
+                    <div class="select-wrap">
+                      <select id="newApprovalSelect" class="thread-select">
+                        <option value="on-request">审批: 按需询问</option>
+                        <option value="never">审批: 免审批</option>
+                        <option value="untrusted">审批: 严格审批</option>
+                      </select>
+                      <svg class="select-caret" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                        <polyline points="6 9 12 15 18 9"></polyline>
+                      </svg>
+                    </div>
+                    <div class="select-wrap">
+                      <select id="newSandboxSelect" class="thread-select">
+                        <option value="workspace-write">沙箱: 工作区可写</option>
+                        <option value="danger-full-access">沙箱: 无沙箱全权限</option>
+                        <option value="read-only">沙箱: 只读</option>
+                      </select>
+                      <svg class="select-caret" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                        <polyline points="6 9 12 15 18 9"></polyline>
+                      </svg>
+                    </div>
+                    <button id="createThreadBtn" class="icon-btn primary" type="button">创建并绑定</button>
+                  </div>
+                </div>
+                <div id="codexCliSessionWrap" class="hidden" style="margin-top: 4px;">
+                  <div class="peer-session-card">
+                    <div class="peer-session-meta">
+                      <span id="codexCliDot" class="peer-dot online"></span>
+                      <span id="codexCliInfo" class="peer-session-text">Codex CLI 就绪（--disable fast_mode）</span>
+                    </div>
+                    <div class="peer-session-actions">
+                      <button id="resetCodexCliBtn" class="icon-btn compact-btn" type="button" title="重置当前频道的 Codex CLI 会话上下文">重置会话</button>
+                    </div>
+                  </div>
+                </div>
+                <div id="codexEngineHint" class="settings-desc">常驻 App-Server 模式：支持实时插话与历史会话切换。</div>
+              </div>
+              <div id="codexPermField" class="settings-field">
+                <div class="perm-grid">
+                  <div class="select-wrap">
+                    <select id="liveApprovalSelect" class="thread-select" title="审批策略（切换后实时生效，不丢上下文）">
                       <option value="never">审批: 免审批</option>
+                      <option value="on-request">审批: 按需询问</option>
                       <option value="untrusted">审批: 严格审批</option>
                     </select>
                     <svg class="select-caret" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -506,158 +599,93 @@
                     </svg>
                   </div>
                   <div class="select-wrap">
-                    <select id="newSandboxSelect" class="thread-select">
-                      <option value="workspace-write">沙箱: 工作区可写</option>
+                    <select id="liveSandboxSelect" class="thread-select" title="沙箱权限（切换后实时生效）">
                       <option value="danger-full-access">沙箱: 无沙箱全权限</option>
+                      <option value="workspace-write">沙箱: 工作区可写</option>
                       <option value="read-only">沙箱: 只读</option>
                     </select>
                     <svg class="select-caret" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                       <polyline points="6 9 12 15 18 9"></polyline>
                     </svg>
                   </div>
-                  <button id="createThreadBtn" class="icon-btn primary" type="button">创建并绑定</button>
                 </div>
               </div>
-              <div id="codexCliSessionWrap" class="hidden">
-                <div class="peer-session-card">
-                  <div class="peer-session-meta">
-                    <span id="codexCliDot" class="peer-dot online"></span>
-                    <span id="codexCliInfo" class="peer-session-text">Codex CLI 就绪（--disable fast_mode）</span>
-                  </div>
-                  <div class="peer-session-actions">
-                    <button id="resetCodexCliBtn" class="icon-btn compact-btn" type="button" title="重置当前频道的 Codex CLI 会话上下文">重置会话</button>
-                  </div>
-                </div>
-              </div>
-              <div id="codexEngineHint" class="settings-desc">常驻 App-Server 模式：支持实时插话与历史会话切换。</div>
-            </div>
-
-            <div id="codexPermField" class="settings-field">
-              <div class="settings-label">当前 Codex 会话权限</div>
-              <div class="perm-grid">
-                <div class="select-wrap">
-                  <select id="liveApprovalSelect" class="thread-select" title="审批策略（切换后实时生效，不丢上下文）">
-                    <option value="never">审批: 免审批</option>
-                    <option value="on-request">审批: 按需询问</option>
-                    <option value="untrusted">审批: 严格审批</option>
-                  </select>
-                  <svg class="select-caret" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                    <polyline points="6 9 12 15 18 9"></polyline>
-                  </svg>
-                </div>
-                <div class="select-wrap">
-                  <select id="liveSandboxSelect" class="thread-select" title="沙箱权限（切换后实时生效）">
-                    <option value="danger-full-access">沙箱: 无沙箱全权限</option>
-                    <option value="workspace-write">沙箱: 工作区可写</option>
-                    <option value="read-only">沙箱: 只读</option>
-                  </select>
-                  <svg class="select-caret" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                    <polyline points="6 9 12 15 18 9"></polyline>
-                  </svg>
-                </div>
-              </div>
-            </div>
-
-            <div class="settings-field">
-              <div class="settings-row-inline">
-                <label class="settings-label" for="cwdInput">工作目录</label>
-                <span id="cwdSavedHint" class="inline-save-ok hidden">✓ 已保存</span>
-              </div>
-              <div class="thread-row">
-                <input id="cwdInput" class="input-sm" type="text" placeholder="例如 D:\Projects\my-app" />
-                <button id="saveCwdBtn" class="icon-btn" type="button">保存</button>
-              </div>
-            </div>
-
-            <div id="autoFollowRow" class="settings-row-inline">
-              <div>
-                <div class="settings-label">单端模式自动跟随</div>
-                <div class="settings-desc">自动切换到 Antigravity 当前活跃的 Codex 会话</div>
-              </div>
-              <button id="autoFollowBtn" class="pill-toggle active" type="button">开启</button>
             </div>
           </div>
 
-          <div class="settings-section">
-            <div class="settings-section-title">角色分工与流程</div>
+          <!-- TAB 3: 协作分工与蜂群 -->
+          <div class="settings-tab-panel hidden" data-settings-panel="collab">
+            <div class="settings-section">
+              <div class="settings-section-title">角色分工与流转</div>
 
-            <div class="settings-field">
-              <div class="settings-label">工作视图</div>
-              <div class="segmented full" role="tablist">
-                <button id="modeCollabBtn" class="seg-btn active" type="button">多端协同</button>
-                <button id="modeBridgeBtn" class="seg-btn" type="button">Codex 单端</button>
-                <button id="modeClaudeBtn" class="seg-btn" type="button">Claude 单端</button>
-                <button id="modeRolloutBtn" class="seg-btn" type="button">桌面日志</button>
-              </div>
-            </div>
-
-            <div id="defaultTargetField" class="settings-field">
-              <div class="settings-label">默认发送对象</div>
-              <div class="segmented full">
-                <button id="targetAgBtn" class="seg-btn active" type="button" title="Antigravity · 总指挥">AG · 指挥</button>
-                <button id="targetClaudeBtn" class="seg-btn" type="button" title="Claude · 规划">Claude · 规划</button>
-                <button id="targetCodexBtn" class="seg-btn" type="button" title="Codex · 实施">Codex · 实施</button>
-              </div>
-              <div class="settings-desc">聊天框输入 @ag、@claude 或 @codex 开头可单次临时覆盖。</div>
-            </div>
-
-            <div id="agExecutorField" class="settings-field">
-              <div class="settings-label">Antigravity 默认执行端</div>
-              <div class="segmented full">
-                <button id="agExecCodexBtn" class="seg-btn active" type="button" title="Antigravity 派单默认交由 Codex 编码实施">Codex 执行</button>
-                <button id="agExecClaudeBtn" class="seg-btn" type="button" title="Antigravity 派单默认交由 Claude（Desktop 或 CLI）执行">Claude 执行</button>
-                <button id="agExecAutoBtn" class="seg-btn" type="button" title="由 Antigravity 按任务性质在 Claude 与 Codex 间自由调度">三端自由编排</button>
-              </div>
-              <div id="agExecHint" class="settings-desc">决定 Antigravity 派发任务时的默认下游执行端；Claude 执行完成后同样会自动唤醒 @Antigravity 验收。</div>
-            </div>
-
-            <div id="agOrchestrateField" class="settings-field">
-              <div class="settings-label">总指挥编排方式</div>
-              <div class="segmented full">
-                <button id="agOrchAutoBtn" class="seg-btn active" type="button">全自动总包</button>
-                <button id="agOrchConfirmBtn" class="seg-btn" type="button">确认后派发</button>
-              </div>
-              <div id="agCliPermWrap">
-                <div class="settings-label" style="margin-top: 6px;">总指挥自身权限</div>
+              <div id="defaultTargetField" class="settings-field">
+                <div class="settings-label">默认发送对象</div>
                 <div class="segmented full">
-                  <button id="agPermReadonlyBtn" class="seg-btn active" type="button">只读审阅 + 专职指挥</button>
-                  <button id="agPermFullBtn" class="seg-btn" type="button">全权限可改代码</button>
+                  <button id="targetAgBtn" class="seg-btn active" type="button" title="Antigravity · 总指挥">AG · 指挥</button>
+                  <button id="targetClaudeBtn" class="seg-btn" type="button" title="Claude · 规划">Claude · 规划</button>
+                  <button id="targetCodexBtn" class="seg-btn" type="button" title="Codex · 实施">Codex · 实施</button>
                 </div>
-                <div class="settings-desc">默认只读指挥可在底层禁止写文件，避免与执行端并发改代码冲突。</div>
+                <div class="settings-desc">输入框以 @ag / @claude / @codex 或 @成员名 开头可单次覆盖。</div>
+              </div>
+
+              <div id="agExecutorField" class="settings-field">
+                <div class="settings-label">Antigravity 默认下游执行端</div>
+                <div class="segmented full">
+                  <button id="agExecCodexBtn" class="seg-btn active" type="button">Codex 执行</button>
+                  <button id="agExecClaudeBtn" class="seg-btn" type="button">Claude 执行</button>
+                  <button id="agExecAutoBtn" class="seg-btn" type="button">三端自由</button>
+                </div>
+                <div id="agExecHint" class="settings-desc">决定 Antigravity 派单时的默认执行端。</div>
+              </div>
+
+              <div id="agOrchestrateField" class="settings-field">
+                <div class="settings-label">总指挥编排方式</div>
+                <div class="segmented full">
+                  <button id="agOrchAutoBtn" class="seg-btn active" type="button">全自动总包</button>
+                  <button id="agOrchConfirmBtn" class="seg-btn" type="button">确认后派发</button>
+                </div>
+                <div id="agCliPermWrap">
+                  <div class="settings-label" style="margin-top: 6px;">总指挥自身权限 (agy CLI)</div>
+                  <div class="segmented full">
+                    <button id="agPermReadonlyBtn" class="seg-btn active" type="button">只读指挥</button>
+                    <button id="agPermFullBtn" class="seg-btn" type="button">全权限改代码</button>
+                  </div>
+                </div>
+              </div>
+
+              <div id="pipelineField" class="settings-field">
+                <label class="settings-label" for="pipelineSelect">协同流转方式</label>
+                <div class="select-wrap">
+                  <select id="pipelineSelect" class="thread-select">
+                    <option value="plan_then_exec">Claude 出计划 → 确认后交 Codex 实施</option>
+                    <option value="auto_relay">Claude 出计划 → 自动交 Codex 实施</option>
+                    <option value="plan_then_ag">Claude 指挥 → 确认后交 Antigravity 实施</option>
+                    <option value="auto_relay_ag">Claude 指挥 → 自动交 Antigravity 实施</option>
+                    <option value="free">自由单发（不自动转交下一步）</option>
+                  </select>
+                  <svg class="select-caret" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <polyline points="6 9 12 15 18 9"></polyline>
+                  </svg>
+                </div>
               </div>
             </div>
 
-            <div id="pipelineField" class="settings-field">
-              <label class="settings-label" for="pipelineSelect">协同流转方式</label>
-              <div class="select-wrap">
-                <select id="pipelineSelect" class="thread-select">
-                  <option value="plan_then_exec">Claude 出计划 → 确认后交 Codex 实施</option>
-                  <option value="auto_relay">Claude 出计划 → 自动交 Codex 实施</option>
-                  <option value="plan_then_ag">Claude 指挥 → 确认后交 Antigravity 实施</option>
-                  <option value="auto_relay_ag">Claude 指挥 → 自动交 Antigravity 实施</option>
-                  <option value="free">自由单发（不自动转交下一步）</option>
-                </select>
-                <svg class="select-caret" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                  <polyline points="6 9 12 15 18 9"></polyline>
-                </svg>
-              </div>
-            </div>
-
-            <div id="swarmRelayField" class="settings-field">
+            <div id="swarmRelayField" class="settings-section">
+              <div class="settings-section-title">自动接力与 Swarm 蜂群</div>
               <div class="settings-row-inline">
                 <div>
                   <div class="settings-label">执行端完成后自动 @AG 验收</div>
-                  <div class="settings-desc">开启后用户直发或桌面端 Codex / Claude 跑完也会自动唤醒总指挥</div>
+                  <div class="settings-desc">直发或桌面端执行完也自动唤醒总指挥</div>
                 </div>
                 <button id="autoMentionAgToggleBtn" class="pill-toggle" type="button">关闭</button>
               </div>
-              <div id="relayHopsWrap">
-                <div class="settings-row-inline" style="margin-top: 4px;">
-                  <label class="settings-label" for="maxRelayHopsSelect">AI 互相 @ 自动接力上限</label>
+              <div id="relayHopsWrap" class="settings-field">
+                <div class="settings-row-inline">
+                  <label class="settings-label" for="maxRelayHopsSelect">AI 互相 @ 接力上限</label>
                   <span id="relayHopStatus" class="settings-desc">当前 0 / 8 次</span>
                 </div>
                 <div class="select-wrap">
-                  <select id="maxRelayHopsSelect" class="thread-select" title="单轮用户指令内 AI 自动互相唤醒的最大跳数，0 为无上限">
+                  <select id="maxRelayHopsSelect" class="thread-select">
                     <option value="3">最多 3 次</option>
                     <option value="5">最多 5 次</option>
                     <option value="8">最多 8 次（推荐）</option>
@@ -669,144 +697,170 @@
                     <polyline points="6 9 12 15 18 9"></polyline>
                   </svg>
                 </div>
-                <div class="settings-desc">空闲 AI 零额度休眠；派单完成或回复写 @ag / @claude / @codex 时宿主自动唤醒，无需轮询。</div>
               </div>
-            </div>
-            <div class="settings-field">
-              <div class="settings-label">界面视觉与角色立绘</div>
-              <div class="segmented full">
-                <button id="personaStyleAnimeBtn" class="seg-btn active" type="button">角色立绘</button>
-                <button id="personaStyleMinimalBtn" class="seg-btn" type="button">极简字母</button>
-              </div>
-              <div id="personaWatermarkRow" class="settings-row-inline" style="margin-top: 6px;">
-                <div>
-                  <div class="settings-label">全员合影背景 &amp; 气泡角色水印</div>
-                  <div class="settings-desc">整体聊天区展示三角色合影背景，各 AI 气泡右下角叠加对应发言者极淡立绘</div>
+              <div class="settings-divider"></div>
+              <div class="settings-row-inline">
+                <label class="settings-label" for="swarmMaxWorkersSelect">单频道 Swarm 活跃上限</label>
+                <div class="select-wrap" style="width: 112px; flex: 0 0 auto;">
+                  <select id="swarmMaxWorkersSelect" class="thread-select">
+                    <option value="4">4 人</option>
+                    <option value="6">6 人</option>
+                    <option value="8" selected>8 人 (默认)</option>
+                    <option value="12">12 人</option>
+                    <option value="16">16 人</option>
+                  </select>
+                  <svg class="select-caret" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <polyline points="6 9 12 15 18 9"></polyline>
+                  </svg>
                 </div>
-                <button id="personaWatermarkToggleBtn" class="pill-toggle active" type="button">开启</button>
               </div>
-              <div id="personaGalleryStrip" class="persona-gallery-strip"></div>
-            </div>
-            <div class="settings-field">
-              <div class="settings-label">时间显示时区</div>
-              <div class="segmented full">
-                <button id="tzUtc8Btn" class="seg-btn active" type="button">北京时间 (UTC+8)</button>
-                <button id="tzLocalBtn" class="seg-btn" type="button">系统本地</button>
+              <div class="settings-row-inline">
+                <div>
+                  <div class="settings-label">自动挂载总览叙事员 (Narrator)</div>
+                  <div class="settings-desc">首次招 Worker 时用 AG Neon High 维护总览看板</div>
+                </div>
+                <button id="swarmAutoNarratorBtn" class="pill-toggle active" type="button">开启</button>
+              </div>
+              <div class="settings-row-inline">
+                <div>
+                  <div class="settings-label">自动挂载防卡死巡检 (Monitor)</div>
+                  <div class="settings-desc">每 3 分钟巡检卡死与接力断档，完结自动休眠</div>
+                </div>
+                <button id="swarmAutoMonitorBtn" class="pill-toggle active" type="button">开启</button>
               </div>
             </div>
           </div>
 
-          <div class="settings-section">
-            <div class="settings-section-title">模型与客户端</div>
+          <!-- TAB 4: 模型与外观 -->
+          <div class="settings-tab-panel hidden" data-settings-panel="model">
+            <div class="settings-section">
+              <div class="settings-section-title">三端模型与推理强度</div>
 
-            <div id="agModelField" class="settings-field">
-              <label class="settings-label" for="agModelSelect">Antigravity 模型</label>
-              <div class="select-wrap">
-                <select id="agModelSelect" class="thread-select">
-                  <option value="gemini-4-neon-high">Gemini 4 Neon (High)</option>
-                </select>
-                <svg class="select-caret" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                  <polyline points="6 9 12 15 18 9"></polyline>
-                </svg>
+              <div id="agModelDivider" class="hidden"></div>
+              <div class="model-pair-grid">
+                <div id="agModelField" class="settings-field">
+                  <label class="settings-label" for="agModelSelect">Antigravity 模型</label>
+                  <div class="select-wrap">
+                    <select id="agModelSelect" class="thread-select">
+                      <option value="gemini-4-neon-high">Gemini 4 Neon (High)</option>
+                    </select>
+                    <svg class="select-caret" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                      <polyline points="6 9 12 15 18 9"></polyline>
+                    </svg>
+                  </div>
+                </div>
+                <div id="agEffortField" class="settings-field">
+                  <label class="settings-label" for="agEffortSelect">推理强度</label>
+                  <div class="select-wrap">
+                    <select id="agEffortSelect" class="thread-select">
+                      <option value="">默认</option>
+                      <option value="low">low</option>
+                      <option value="medium">medium</option>
+                      <option value="high">high</option>
+                      <option value="xhigh">xhigh</option>
+                      <option value="max">max</option>
+                    </select>
+                    <svg class="select-caret" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                      <polyline points="6 9 12 15 18 9"></polyline>
+                    </svg>
+                  </div>
+                </div>
+              </div>
+
+              <div id="claudeFoldedHint" class="settings-desc folded-hint hidden">
+                当前默认直发 Codex，已自动收起 Claude 模型项。
+              </div>
+
+              <div class="model-pair-grid">
+                <div id="claudeModelField" class="settings-field">
+                  <label class="settings-label" for="claudeModelSelect">Claude 模型</label>
+                  <div class="select-wrap">
+                    <select id="claudeModelSelect" class="thread-select">
+                      <option value="">跟随窗口当前</option>
+                      <option value="Sonnet 5.5">Claude Sonnet 5.5</option>
+                      <option value="Opus 5.5">Claude Opus 5.5</option>
+                      <option value="Haiku 4.5">Claude Haiku 4.5</option>
+                    </select>
+                    <svg class="select-caret" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                      <polyline points="6 9 12 15 18 9"></polyline>
+                    </svg>
+                  </div>
+                </div>
+                <div id="claudeEffortField" class="settings-field">
+                  <label class="settings-label" for="claudeEffortSelect">思考强度</label>
+                  <div class="select-wrap">
+                    <select id="claudeEffortSelect" class="thread-select">
+                      <option value="">默认</option>
+                      <option value="Off">Off</option>
+                      <option value="Low">Low</option>
+                      <option value="Medium">Medium</option>
+                      <option value="High">High</option>
+                    </select>
+                    <svg class="select-caret" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                      <polyline points="6 9 12 15 18 9"></polyline>
+                    </svg>
+                  </div>
+                </div>
+              </div>
+              <div id="claudeModelHint" class="settings-desc">切换时自动同步到 Claude 窗口或 CLI。</div>
+
+              <div id="claudeModelDivider" class="settings-divider"></div>
+
+              <div class="model-pair-grid">
+                <div id="codexModelField" class="settings-field">
+                  <label class="settings-label" for="codexModelSelect">Codex 模型</label>
+                  <div class="select-wrap">
+                    <select id="codexModelSelect" class="thread-select">
+                      <option value="">跟随默认配置</option>
+                    </select>
+                    <svg class="select-caret" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                      <polyline points="6 9 12 15 18 9"></polyline>
+                    </svg>
+                  </div>
+                </div>
+                <div id="codexEffortField" class="settings-field">
+                  <label class="settings-label" for="codexEffortSelect">推理强度</label>
+                  <div class="select-wrap">
+                    <select id="codexEffortSelect" class="thread-select">
+                      <option value="">默认</option>
+                    </select>
+                    <svg class="select-caret" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                      <polyline points="6 9 12 15 18 9"></polyline>
+                    </svg>
+                  </div>
+                </div>
               </div>
             </div>
 
-            <div id="agEffortField" class="settings-field">
-              <label class="settings-label" for="agEffortSelect">Antigravity 推理强度</label>
-              <div class="select-wrap">
-                <select id="agEffortSelect" class="thread-select">
-                  <option value="">跟随模型默认</option>
-                  <option value="low">low · 轻量</option>
-                  <option value="medium">medium · 均衡</option>
-                  <option value="high">high · 深度</option>
-                  <option value="xhigh">xhigh · 超高</option>
-                  <option value="max">max · 极限</option>
-                </select>
-                <svg class="select-caret" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                  <polyline points="6 9 12 15 18 9"></polyline>
-                </svg>
+            <div class="settings-section">
+              <div class="settings-section-title">外观与偏好</div>
+              <div class="settings-field">
+                <div class="settings-label">界面视觉风格</div>
+                <div class="segmented full">
+                  <button id="personaStyleAnimeBtn" class="seg-btn active" type="button">角色立绘</button>
+                  <button id="personaStyleMinimalBtn" class="seg-btn" type="button">极简字母</button>
+                </div>
+                <div id="personaWatermarkRow" class="settings-row-inline" style="margin-top: 6px;">
+                  <div>
+                    <div class="settings-label">合影背景 &amp; 气泡水印</div>
+                    <div class="settings-desc">聊天区展示三角色合影背景与右下角微弱立绘</div>
+                  </div>
+                  <button id="personaWatermarkToggleBtn" class="pill-toggle active" type="button">开启</button>
+                </div>
+                <div id="personaGalleryStrip" class="persona-gallery-strip"></div>
               </div>
-              <div class="settings-desc">默认锁定 Gemini 4 Neon (High)；额度耗尽绝不静默降级，将提示你手动切换。</div>
-            </div>
-
-            <div id="agModelDivider" class="settings-divider"></div>
-
-            <div id="claudeFoldedHint" class="settings-desc folded-hint hidden">
-              当前默认直发 Codex，已自动收起总指挥与 Claude 设置（切换默认发送对象即可展开）。
-            </div>
-
-            <div id="claudeModelField" class="settings-field">
-              <label class="settings-label" for="claudeModelSelect">Claude 模型</label>
-              <div class="select-wrap">
-                <select id="claudeModelSelect" class="thread-select">
-                  <option value="">跟随窗口当前</option>
-                  <option value="Sonnet 5.5">Claude Sonnet 5.5</option>
-                  <option value="Opus 5.5">Claude Opus 5.5</option>
-                  <option value="Haiku 4.5">Claude Haiku 4.5</option>
-                </select>
-                <svg class="select-caret" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                  <polyline points="6 9 12 15 18 9"></polyline>
-                </svg>
-              </div>
-            </div>
-
-            <div id="claudeEffortField" class="settings-field">
-              <label class="settings-label" for="claudeEffortSelect">Claude 思考强度</label>
-              <div class="select-wrap">
-                <select id="claudeEffortSelect" class="thread-select">
-                  <option value="">跟随窗口当前</option>
-                  <option value="Off">Off · 关闭</option>
-                  <option value="Low">Low · 轻量</option>
-                  <option value="Medium">Medium · 均衡</option>
-                  <option value="High">High · 深度</option>
-                </select>
-                <svg class="select-caret" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                  <polyline points="6 9 12 15 18 9"></polyline>
-                </svg>
-              </div>
-              <div id="claudeModelHint" class="settings-desc">切换时通过安全 UIA 自动同步到已打开的 Claude 窗口。</div>
-            </div>
-
-            <div id="claudeModelDivider" class="settings-divider"></div>
-
-            <div id="codexModelField" class="settings-field">
-              <label class="settings-label" for="codexModelSelect">Codex 模型</label>
-              <div class="select-wrap">
-                <select id="codexModelSelect" class="thread-select">
-                  <option value="">跟随默认配置</option>
-                </select>
-                <svg class="select-caret" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                  <polyline points="6 9 12 15 18 9"></polyline>
-                </svg>
-              </div>
-            </div>
-
-            <div id="codexEffortField" class="settings-field">
-              <label class="settings-label" for="codexEffortSelect">Codex 推理强度</label>
-              <div class="select-wrap">
-                <select id="codexEffortSelect" class="thread-select">
-                  <option value="">跟随默认配置</option>
-                </select>
-                <svg class="select-caret" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                  <polyline points="6 9 12 15 18 9"></polyline>
-                </svg>
-              </div>
-            </div>
-
-            <div id="claudeWakeField" class="settings-field">
-              <div class="settings-row-inline">
-                <span class="settings-label">派单自动唤醒 Claude 窗口</span>
-                <button id="wakeModeToggleBtn" class="pill-toggle active" type="button">开启</button>
-              </div>
-              <div class="settings-row-inline subtle-row">
-                <span class="settings-desc">Free 计划推荐保持随叫随到（0 空耗）；Pro/Max 可选循环待命。</span>
-                <button id="copyStandbyBtn" class="ghost-link-btn" type="button">复制待命口令</button>
+              <div class="settings-field">
+                <div class="settings-label">时间显示时区</div>
+                <div class="segmented full">
+                  <button id="tzUtc8Btn" class="seg-btn active" type="button">北京时间 (UTC+8)</button>
+                  <button id="tzLocalBtn" class="seg-btn" type="button">系统本地</button>
+                </div>
               </div>
             </div>
           </div>
         </div>
         <div class="settings-foot">
-          <span id="settingsVersionLabel" class="settings-ver">多端协同台 v3.0.1</span>
+          <span id="settingsVersionLabel" class="settings-ver">多端协同台 v3.0.2</span>
           <button id="forceReloadBtn" class="ghost-link-btn" type="button" title="强制重新拉取完整会话、消息与统计数据">↻ 强制重载数据</button>
         </div>
       </section>

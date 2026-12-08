@@ -596,6 +596,9 @@ const els = {
   autoMentionAgToggleBtn: document.getElementById("autoMentionAgToggleBtn") as HTMLButtonElement,
   maxRelayHopsSelect: document.getElementById("maxRelayHopsSelect") as HTMLSelectElement,
   relayHopStatus: document.getElementById("relayHopStatus") as HTMLElement,
+  swarmMaxWorkersSelect: document.getElementById("swarmMaxWorkersSelect") as HTMLSelectElement,
+  swarmAutoNarratorBtn: document.getElementById("swarmAutoNarratorBtn") as HTMLButtonElement,
+  swarmAutoMonitorBtn: document.getElementById("swarmAutoMonitorBtn") as HTMLButtonElement,
   tzUtc8Btn: document.getElementById("tzUtc8Btn") as HTMLButtonElement,
   tzLocalBtn: document.getElementById("tzLocalBtn") as HTMLButtonElement,
   agModelField: document.getElementById("agModelField") as HTMLElement,
@@ -667,6 +670,9 @@ let codexEngine: "app_server" | "cli" = "app_server";
 let codexCliSessionId = "";
 let codexCliRunning = false;
 let codexCliStartedAtMs = 0;
+let swarmMaxWorkers = 8;
+let swarmAutoMonitor = true;
+let swarmAutoNarrator = true;
 let swarmUi: SwarmUiController | null = null;
 let agIdeConversationId = "";
 let agModel = DEFAULT_AG_MODEL;
@@ -1742,6 +1748,19 @@ function syncSettingsControls(): void {
   els.relayHopStatus.textContent =
     maxRelayHops === 0 ? `当前已接力 ${relayHopCount} 次 · 无上限` : `当前 ${relayHopCount} / ${maxRelayHops} 次`;
 
+  const mwStr = String(swarmMaxWorkers);
+  if (!Array.from(els.swarmMaxWorkersSelect.options).some((o) => o.value === mwStr)) {
+    const opt = document.createElement("option");
+    opt.value = mwStr;
+    opt.textContent = `${swarmMaxWorkers} 人`;
+    els.swarmMaxWorkersSelect.appendChild(opt);
+  }
+  els.swarmMaxWorkersSelect.value = mwStr;
+  els.swarmAutoNarratorBtn.classList.toggle("active", swarmAutoNarrator);
+  els.swarmAutoNarratorBtn.textContent = swarmAutoNarrator ? "开启" : "关闭";
+  els.swarmAutoMonitorBtn.classList.toggle("active", swarmAutoMonitor);
+  els.swarmAutoMonitorBtn.textContent = swarmAutoMonitor ? "开启" : "关闭";
+
   populateRoomSelect();
   populateAgSessionSelect();
   populateAgModelSelect();
@@ -2514,6 +2533,15 @@ function applyRoomFields(room: Record<string, unknown>, allowViewSwitch: boolean
   }
   if (typeof room.codexCliSessionId === "string") {
     codexCliSessionId = room.codexCliSessionId;
+  }
+  if (typeof room.swarmMaxWorkers === "number" && Number.isFinite(room.swarmMaxWorkers)) {
+    swarmMaxWorkers = Math.max(1, Math.min(32, Math.floor(room.swarmMaxWorkers)));
+  }
+  if (typeof room.swarmAutoMonitor === "boolean") {
+    swarmAutoMonitor = room.swarmAutoMonitor;
+  }
+  if (typeof room.swarmAutoNarrator === "boolean") {
+    swarmAutoNarrator = room.swarmAutoNarrator;
   }
   if (typeof room.agIdeConversationId === "string") {
     agIdeConversationId = room.agIdeConversationId;
@@ -7743,8 +7771,13 @@ function renderSplitPanes(force = false): void {
 function syncSplitLayout(force = false): void {
   const eff = getEffectiveSplitCount();
   const inSplit = eff >= 2;
-  els.feed.classList.toggle("hidden", inSplit);
-  els.splitGrid.classList.toggle("hidden", !inSplit);
+  const onSwarmSubpane = mode !== "rollout" && Boolean(swarmUi && swarmUi.getTab() !== "board");
+  els.feed.classList.toggle("hidden", inSplit || onSwarmSubpane);
+  els.splitGrid.classList.toggle("hidden", !inSplit || onSwarmSubpane);
+  if (onSwarmSubpane) {
+    els.scrollBottomBtn.classList.add("hidden");
+    return;
+  }
   if (inSplit) {
     els.scrollBottomBtn.classList.add("hidden");
     renderSplitPanes(force);
@@ -10414,6 +10447,62 @@ els.wakeModeToggleBtn.onclick = () => {
   void saveRoomSettings({ wakeMode });
 };
 
+els.swarmMaxWorkersSelect.onchange = () => {
+  const v = Number(els.swarmMaxWorkersSelect.value);
+  if (Number.isFinite(v) && v >= 1) {
+    swarmMaxWorkers = Math.floor(v);
+    void saveRoomSettings({ swarmMaxWorkers });
+    showTransientHint(`单频道 Swarm 上限已设为 ${swarmMaxWorkers} 人`, 2000);
+  }
+};
+
+els.swarmAutoNarratorBtn.onclick = () => {
+  swarmAutoNarrator = !swarmAutoNarrator;
+  void saveRoomSettings({ swarmAutoNarrator });
+  showTransientHint(swarmAutoNarrator ? "已开启自动挂载 Narrator" : "已关闭自动挂载 Narrator", 2000);
+};
+
+els.swarmAutoMonitorBtn.onclick = () => {
+  swarmAutoMonitor = !swarmAutoMonitor;
+  void saveRoomSettings({ swarmAutoMonitor });
+  showTransientHint(swarmAutoMonitor ? "已开启自动挂载 Monitor" : "已关闭自动挂载 Monitor", 2000);
+};
+
+const SETTINGS_TAB_KEY = "codex_hub_settings_tab_v1";
+function initSettingsTabs(): void {
+  const tabBtns = Array.from(document.querySelectorAll<HTMLButtonElement>(".settings-tab[data-settings-tab]"));
+  const panels = Array.from(document.querySelectorAll<HTMLElement>(".settings-tab-panel[data-settings-panel]"));
+  if (!tabBtns.length || !panels.length) return;
+  const activate = (id: string, persist = true) => {
+    const valid = tabBtns.some((b) => b.dataset.settingsTab === id) ? id : "session";
+    for (const b of tabBtns) {
+      const on = b.dataset.settingsTab === valid;
+      b.classList.toggle("active", on);
+      b.setAttribute("aria-selected", on ? "true" : "false");
+    }
+    for (const p of panels) {
+      p.classList.toggle("hidden", p.dataset.settingsPanel !== valid);
+    }
+    if (persist) {
+      try {
+        localStorage.setItem(SETTINGS_TAB_KEY, valid);
+      } catch {
+        // ignore storage errors
+      }
+    }
+  };
+  let saved = "session";
+  try {
+    saved = localStorage.getItem(SETTINGS_TAB_KEY) || "session";
+  } catch {
+    saved = "session";
+  }
+  activate(saved, false);
+  for (const b of tabBtns) {
+    b.onclick = () => activate(b.dataset.settingsTab || "session", true);
+  }
+}
+
 els.copyStandbyBtn.onclick = () => {
   void copyTextToClipboard(claudeStandbyPrompt(collabRoomId)).then((ok) => {
     if (!ok) {
@@ -10924,6 +11013,7 @@ async function boot(): Promise<void> {
   initGlobalTooltips();
   initQuotaHoverCard();
   initTabStripScroll();
+  initSettingsTabs();
   swarmUi = new SwarmUiController({
     callTool,
     getRoomId: () => collabRoomId,
@@ -10943,8 +11033,8 @@ async function boot(): Promise<void> {
     refreshRoom: async () => {
       await pollCollabOnce(false);
     },
-    onTabChange: (tab: SwarmTab) => {
-      els.feed.classList.toggle("hidden", tab !== "board");
+    onTabChange: (_tab: SwarmTab) => {
+      syncSplitLayout(false);
       updateScrollButtonUI();
     },
   });

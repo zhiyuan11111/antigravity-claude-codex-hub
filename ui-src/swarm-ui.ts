@@ -790,37 +790,100 @@ export class SwarmUiController {
     const box = document.createElement("div");
     box.className = "sw-add-drawer";
     box.innerHTML = `
-      <div class="sw-add-grid">
-        <input id="swAddName" class="input-sm" type="text" placeholder="成员名（小写，如 codex-map / verifier）" />
-        <select id="swAddVendor" class="thread-select">
-          <option value="codex">Codex CLI (独立子进程)</option>
-          <option value="claude">Claude Code CLI (隔离网关)</option>
-          <option value="antigravity">Antigravity (agy CLI · Neon High)</option>
-        </select>
-        <select id="swAddRole" class="thread-select">
-          <option value="worker">执行作者 (Worker)</option>
-          <option value="verifier">独立验收员 (Verifier · 只读)</option>
-          <option value="narrator">总览叙事员 (Narrator)</option>
-          <option value="monitor">防卡死巡检 (Monitor)</option>
-        </select>
-        <select id="swAddWs" class="thread-select">
-          <option value="inherit">共享主工作区 (inherit)</option>
-          <option value="share">独立 git worktree (share)</option>
-        </select>
-        <input id="swAddModel" class="input-sm" type="text" placeholder="模型（留空走默认锁定模型）" />
-        <input id="swAddChannel" class="input-sm" type="text" placeholder="频道（留空 main，如 map）" />
+      <div class="sw-add-head">
+        <span class="sw-add-title">添加并发成员</span>
+        <div class="sw-presets">
+          <button type="button" class="sw-preset-btn" data-preset="codex-dev">+ Codex 实施</button>
+          <button type="button" class="sw-preset-btn" data-preset="claude-ver">+ Claude 验收</button>
+          <button type="button" class="sw-preset-btn" data-preset="ag-res">+ AG 调研</button>
+        </div>
       </div>
-      <textarea id="swAddBrief" class="sw-add-brief" rows="3" placeholder="输入公开任务简报 (Brief)：负责哪些文件、禁改边界、完成验收标准..."></textarea>
+      <div class="sw-add-grid">
+        <label class="sw-field">
+          <span class="sw-field-lbl">成员代号</span>
+          <input id="swAddName" class="input-sm" type="text" placeholder="如 codex-map / verifier" />
+        </label>
+        <label class="sw-field">
+          <span class="sw-field-lbl">执行引擎</span>
+          <div class="select-wrap">
+            <select id="swAddVendor" class="thread-select">
+              <option value="codex">Codex CLI (exec)</option>
+              <option value="claude">Claude Code CLI</option>
+              <option value="antigravity">Antigravity (Neon High)</option>
+            </select>
+            <svg class="select-caret" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"></polyline></svg>
+          </div>
+        </label>
+        <label class="sw-field">
+          <span class="sw-field-lbl">角色定位</span>
+          <div class="select-wrap">
+            <select id="swAddRole" class="thread-select">
+              <option value="worker">执行作者 (Worker)</option>
+              <option value="verifier">独立验收 (Verifier · 只读)</option>
+              <option value="narrator">总览叙事 (Narrator)</option>
+              <option value="monitor">防卡死巡检 (Monitor)</option>
+            </select>
+            <svg class="select-caret" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"></polyline></svg>
+          </div>
+        </label>
+        <label class="sw-field">
+          <span class="sw-field-lbl">工作区隔离</span>
+          <div class="select-wrap">
+            <select id="swAddWs" class="thread-select">
+              <option value="inherit">共享主目录 (inherit)</option>
+              <option value="share">独立 git worktree (share)</option>
+            </select>
+            <svg class="select-caret" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"></polyline></svg>
+          </div>
+        </label>
+        <label class="sw-field">
+          <span class="sw-field-lbl">指定模型（可选）</span>
+          <input id="swAddModel" class="input-sm" type="text" placeholder="留空走默认锁定模型" />
+        </label>
+        <label class="sw-field">
+          <span class="sw-field-lbl">子频道（可选）</span>
+          <input id="swAddChannel" class="input-sm" type="text" placeholder="留空为 main" />
+        </label>
+      </div>
+      <label class="sw-field">
+        <span class="sw-field-lbl">公开任务简报 (Brief)</span>
+        <textarea id="swAddBrief" class="sw-add-brief" rows="3" placeholder="写明负责文件、禁改边界与验收标准..."></textarea>
+      </label>
       <div class="sw-add-foot">
-        <span class="settings-desc">首次添加 Worker 时将按频道设置自动挂载 Narrator 与 Monitor。</span>
-        <button id="swAddSubmitBtn" class="icon-btn compact-btn primary" type="button">加入编队并启动</button>
+        <span class="settings-desc">首次添人将按设置自动挂载 Narrator + Monitor</span>
+        <button id="swAddSubmitBtn" class="icon-btn compact-btn primary" type="button">加入并启动</button>
       </div>
     `;
+    const nameInput = box.querySelector("#swAddName") as HTMLInputElement;
     const vendorSel = box.querySelector("#swAddVendor") as HTMLSelectElement;
+    const roleSel = box.querySelector("#swAddRole") as HTMLSelectElement;
+    const wsSel = box.querySelector("#swAddWs") as HTMLSelectElement;
     const defVendor = this.host.getDefaultVendor?.();
     if (defVendor && ["codex", "claude", "antigravity"].includes(defVendor)) {
       vendorSel.value = defVendor;
     }
+    box.querySelectorAll<HTMLButtonElement>(".sw-preset-btn").forEach((btn) => {
+      btn.onclick = () => {
+        const p = btn.dataset.preset;
+        if (p === "codex-dev") {
+          if (!nameInput.value.trim()) nameInput.value = "codex-dev";
+          vendorSel.value = "codex";
+          roleSel.value = "worker";
+          wsSel.value = "share";
+        } else if (p === "claude-ver") {
+          if (!nameInput.value.trim()) nameInput.value = "verifier";
+          vendorSel.value = "claude";
+          roleSel.value = "verifier";
+          wsSel.value = "inherit";
+        } else if (p === "ag-res") {
+          if (!nameInput.value.trim()) nameInput.value = "researcher";
+          vendorSel.value = "antigravity";
+          roleSel.value = "worker";
+          wsSel.value = "inherit";
+        }
+        nameInput.focus();
+      };
+    });
     const submitBtn = box.querySelector("#swAddSubmitBtn") as HTMLButtonElement;
     submitBtn.onclick = async () => {
       const name = (box.querySelector("#swAddName") as HTMLInputElement).value.trim().toLowerCase();

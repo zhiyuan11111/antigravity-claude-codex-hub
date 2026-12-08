@@ -1,6 +1,6 @@
 import { SwarmGraph } from "./swarm-graph";
 import {
-  avatar, button, el, elapsed, hasMemberWarning, personaFor, postTime, record, records, stateLabels,
+  avatar, button, el, elapsed, hasMemberWarning, personaFor, postTime, record, records, roleLabels, stateLabels,
   summaryText, svg, swarmWorking, threadsFrom, workTotals, type SwarmThread, type WorkState, type Workstream,
 } from "./swarm-view-data";
 
@@ -363,9 +363,9 @@ export class SwarmUiController {
     this.members = new Map((next.members || []).map(m => [m.name, m]));
     this.mergePosts(next.posts || []);
     this.threads = threadsFrom(record(next.overview?.view), next.members || [], this.posts);
-    this.workspaceTitle.textContent = next.title || "Swarm";
+    this.workspaceTitle.textContent = next.title || "蜂群";
     this.workspaceTitle.title = this.workspaceTitle.textContent;
-    this.workspaceStatus.textContent = next.swarmDone ? "Done" : "Live";
+    this.workspaceStatus.textContent = next.swarmDone ? "已结项" : "运行中";
     this.workspaceStatus.dataset.tone = (next.members || []).some(hasMemberWarning) ? "warning" : next.swarmDone ? "done" : "live";
     for (const badge of document.querySelectorAll<HTMLElement>("[data-swarm-count]")) {
       badge.textContent = String(badge.dataset.swarmCount === "board" ? this.boardHead() : this.activeMembers().length);
@@ -520,10 +520,10 @@ export class SwarmUiController {
     this.liveStrip.classList.toggle("hidden", !enabled);
     this.liveWorkers.classList.toggle("hidden", !enabled || !working.length);
     this.subbar.classList.toggle("has-swarm-live", enabled);
-    this.liveStatus.textContent = this.state?.swarmDone ? "Done" : "Live";
+    this.liveStatus.textContent = this.state?.swarmDone ? "已结项" : "运行中";
     this.liveStatus.dataset.tone = warnings.length ? "warning" : this.state?.swarmDone ? "done" : "live";
     this.liveStatus.title = warnings.map(m => m.name + " · " + (m.quotaError || m.lastError)).join("\n");
-    this.liveTitle.textContent = this.state?.title || "Swarm";
+    this.liveTitle.textContent = this.state?.title || "蜂群";
     this.liveTitle.title = this.liveTitle.textContent;
     const metrics = [
       working.length + " 运行中", progress.total ? progress.done + "/" + progress.total : "",
@@ -760,7 +760,7 @@ export class SwarmUiController {
     this.overviewBody.replaceChildren();
     const custom = this.state?.overview;
     if (custom?.hasCustomHtml && custom.customHtml) {
-      const toggle = button(this.showCustomHtml ? "返回标准总览" : "打开 Narrator 定制视图", "sw-control sw-custom-toggle");
+      const toggle = button(this.showCustomHtml ? "返回标准总览" : "打开叙事员视图", "sw-control sw-custom-toggle");
       toggle.dataset.focusKey = "custom";
       toggle.onclick = () => {
         this.showCustomHtml = !this.showCustomHtml;
@@ -769,7 +769,7 @@ export class SwarmUiController {
       this.overviewBody.append(toggle);
       if (this.showCustomHtml) {
         const frame = el("iframe", "sw-custom-frame");
-        frame.title = "Narrator 定制视图";
+        frame.title = "叙事员定制视图";
         frame.setAttribute("sandbox", "allow-scripts");
         frame.srcdoc = custom.customHtml;
         this.overviewBody.append(frame);
@@ -783,7 +783,7 @@ export class SwarmUiController {
     const title = el("h3","",String(goal.title || this.state?.title || "当前蜂群目标"));
     const line = el("p","",String(goal.line || view.headline || view.running_summary || "暂无目标说明。"));
     line.title = line.textContent || "";
-    goalCard.append(el("div","sw-kicker","GOAL"),title,line);
+    goalCard.append(el("div","sw-kicker","当前目标"),title,line);
     this.overviewBody.append(goalCard);
 
     const allWork = this.threads.flatMap(thread => thread.work);
@@ -795,7 +795,7 @@ export class SwarmUiController {
     overallHeader.dataset.focusKey = "overall";
     const phase = el("span","sw-progress-glyph",progress.state === "done" ? "✓" : "◔");
     phase.dataset.state = progress.state;
-    overallHeader.append(phase, el("strong","",progress.done + " of " + progress.total + " tasks done"),
+    overallHeader.append(phase, el("strong","","已完成 " + progress.done + " / " + progress.total + " 项任务"),
       this.progress(progress.done,progress.total,progress.state),el("span","sw-chevron","⌄"));
     overall.append(overallHeader);
     if (allWork.length) {
@@ -810,7 +810,7 @@ export class SwarmUiController {
     const side = el("div","sw-page-stack");
     if (this.threads.length) {
       const section = el("section", "sw-page-stack sw-threads");
-      section.append(el("h3","sw-section-title","Threads"));
+      section.append(el("h3","sw-section-title","任务线程"));
       for (const thread of this.threads) {
         const info = workTotals(thread.work);
         const card = el("details", "sw-thread");
@@ -902,13 +902,13 @@ export class SwarmUiController {
     const coord = members.find(m => m.role === "coordinator");
     const teamMembers = [coord, ...swarmWorking(members).slice(0,4)].filter((m): m is SwarmMember => m !== undefined);
     if (teamMembers.length) {
-      team.append(el("h3","sw-section-title","The team"));
+      team.append(el("h3","sw-section-title","协作团队"));
       const now = record(view.now);
       for (const m of teamMembers) {
         const item = button("", "sw-team-person");
         item.dataset.focusKey = "team:" + m.name;
         const text = el("span","sw-team-person-text");
-        const name = m.role === "coordinator" ? "Coordinator" : "@" + m.name;
+        const name = m.role === "coordinator" ? roleLabels.coordinator : "@" + m.name;
         const line = String(now[m.name] || m.brief || (m.state === "working" ? "运行中" : "待命"));
         text.append(el("strong","",name), el("span","",line));
         item.append(avatar(m.name,m.vendor), text);
@@ -951,7 +951,7 @@ export class SwarmUiController {
     const line = el("div","sw-feedback-row");
     const input = el("input","input-sm");
     input.type = "text";
-    input.placeholder = "向 Narrator 提建议...";
+    input.placeholder = "向叙事员提建议…";
     input.setAttribute("aria-label",input.placeholder);
     input.oninput = () => { this.feedbackDraft = input.value; };
     const send = button("发送", "sw-control sw-primary");
@@ -974,7 +974,7 @@ export class SwarmUiController {
         });
         if (response.ok === false) throw new Error(String(response.error || "发送失败"));
         if (this.host.getRoomId() === roomId && this.feedbackDraft.trim() === draft) input.value = this.feedbackDraft = "";
-        this.host.showHint("已向 Narrator 发送总览反馈", 2600);
+        this.host.showHint("总览反馈已发送给叙事员", 2600);
         if (this.host.getRoomId() === roomId) await this.host.refreshRoom();
       } catch (err) {
         this.host.showHint("发送反馈失败 · " + String(err), 4000);
@@ -1034,7 +1034,7 @@ export class SwarmUiController {
     const visibleLive = live.filter(matches);
     if (visibleLive.length) {
       const section = el("section","sw-roster-section");
-      section.append(el("h3","sw-kicker","TEAM " + live.length));
+      section.append(el("h3","sw-kicker","活跃成员 " + live.length));
       for (const m of visibleLive) section.append(this.buildMember(m,latest.get(m.name)));
       this.memberList.append(section);
     }
@@ -1044,7 +1044,7 @@ export class SwarmUiController {
       section.open = this.retiredOpen || Boolean(query);
       section.ontoggle = () => { if (section.isConnected && !query) this.retiredOpen = section.open; };
       const summary = el("summary","sw-kicker sw-retired-toggle");
-      summary.append(el("span","","RETIRED " + retired.length),el("span","sw-chevron","⌄"));
+      summary.append(el("span","","已退场 " + retired.length),el("span","sw-chevron","⌄"));
       section.append(summary);
       for (const m of visibleRetired) section.append(this.buildMember(m,latest.get(m.name)));
       this.memberList.append(section);
@@ -1078,7 +1078,7 @@ export class SwarmUiController {
     const identity = el("span","sw-member-identity");
     const name = el("strong","","@" + member.name);
     name.title = member.name;
-    const role = isCoordinator ? "Coordinator" : member.brief || member.role;
+    const role = isCoordinator ? roleLabels.coordinator : member.brief || roleLabels[member.role] || member.role;
     const brief = el("span","sw-member-brief",role);
     brief.title = role;
     identity.append(name,brief);
@@ -1205,7 +1205,7 @@ export class SwarmUiController {
         actions.append(stop);
       }
       if (!isCoordinator) {
-        const kill = button("退场 Kill","sw-control sw-danger");
+        const kill = button("退场","sw-control sw-danger");
         kill.dataset.rosterControl = "kill";
         kill.onclick = () => void this.runMemberAction(m,kill,{action:"kill",force:false},() => "已回收 " + m.name,"退场拦截");
         actions.append(kill);
@@ -1264,10 +1264,10 @@ export class SwarmUiController {
           <span class="sw-field-lbl">角色定位</span>
           <div class="select-wrap">
             <select id="swAddRole" class="thread-select">
-              <option value="worker">执行作者 (Worker)</option>
-              <option value="verifier">独立验收 (Verifier · 只读)</option>
-              <option value="narrator">总览叙事 (Narrator)</option>
-              <option value="monitor">防卡死巡检 (Monitor)</option>
+              <option value="worker">执行成员</option>
+              <option value="verifier">独立验收（只读）</option>
+              <option value="narrator">总览叙事员</option>
+              <option value="monitor">巡检员</option>
             </select>
             <svg class="select-caret" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"></polyline></svg>
           </div>
@@ -1276,8 +1276,8 @@ export class SwarmUiController {
           <span class="sw-field-lbl">工作区隔离</span>
           <div class="select-wrap">
             <select id="swAddWs" class="thread-select">
-              <option value="inherit">共享主目录 (inherit)</option>
-              <option value="share">独立 git worktree (share)</option>
+              <option value="inherit">共享主目录</option>
+              <option value="share">独立 Git 工作树</option>
             </select>
             <svg class="select-caret" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"></polyline></svg>
           </div>
@@ -1292,11 +1292,11 @@ export class SwarmUiController {
         </label>
       </div>
       <label class="sw-field">
-        <span class="sw-field-lbl">公开任务简报 (Brief)</span>
+        <span class="sw-field-lbl">公开任务简报</span>
         <textarea id="swAddBrief" class="sw-add-brief" rows="3" placeholder="写明负责文件、禁改边界与验收标准..."></textarea>
       </label>
       <div class="sw-add-foot">
-        <span class="settings-desc">首次添人将按设置自动挂载 Narrator + Monitor</span>
+        <span class="settings-desc">首次添加成员时，按设置自动挂载叙事员和巡检员</span>
         <button id="swAddSubmitBtn" class="icon-btn compact-btn primary" type="button">加入并启动</button>
       </div>
     `;
@@ -1381,7 +1381,7 @@ export class SwarmUiController {
         return;
       }
       if (!brief && role !== "narrator" && role !== "monitor") {
-        this.host.showHint("请输入该成员的任务简报 (Brief)", 3000);
+        this.host.showHint("请输入该成员的任务简报", 3000);
         return;
       }
       submitBtn.disabled = true;

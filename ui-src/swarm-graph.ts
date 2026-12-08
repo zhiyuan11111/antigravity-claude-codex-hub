@@ -3,6 +3,12 @@ import { button, el, graphAvatar, svg, workTotals, type SwarmThread, type Workst
 
 type GraphMode = "hive" | "mentions";
 type Point = { x: number; y: number };
+type GraphLayout = { narrow: boolean; width: number };
+
+const narrowWidth = 540;
+const resizeStep = 6;
+const narrowNameSize = 12;
+const narrowOwnerSize = 12;
 
 interface GraphData {
   members: SwarmMember[];
@@ -28,11 +34,10 @@ function check(label: string, name: string) {
 }
 
 function timelineSpan(posts: SwarmBoardPost[]): string {
-  if (!posts.length) return "0 posts";
+  if (!posts.length) return "共 0 条";
   const minutes = Math.floor(Math.max(0, posts[posts.length - 1].tsMs - posts[0].tsMs) / 60_000);
   const hours = Math.floor(minutes / 60);
-  return posts.length + (posts.length === 1 ? " post over " : " posts over ") +
-    (hours ? hours + "h " : "") + (minutes % 60) + "m";
+  return "共 " + posts.length + " 条 · " + (hours ? hours + "小时" : "") + (minutes % 60) + "分";
 }
 
 function shorten(value: string, maxWidth: number): string {
@@ -51,14 +56,17 @@ function textWidth(value: string, context: CanvasRenderingContext2D | null, fall
   return metrics ? Math.max(metrics.width, metrics.actualBoundingBoxRight) : [...value].length * fallbackSize;
 }
 
-function fitLabel(value: string, maxWidth: number, context: CanvasRenderingContext2D | null, fallbackSize: number): string {
+function fitLabel(value: string, maxWidth: number, context: CanvasRenderingContext2D | null, fallbackSize: number, fromEnd = false): string {
   if (textWidth(value, context, fallbackSize) <= maxWidth) return value;
-  let prefix = "";
-  for (const char of value) {
-    if (textWidth(prefix + char + "…", context, fallbackSize) > maxWidth) break;
-    prefix += char;
+  const characters = [...value];
+  if (fromEnd) characters.reverse();
+  let fitted = "";
+  for (const char of characters) {
+    const next = fromEnd ? char + fitted : fitted + char;
+    if (textWidth(fromEnd ? "…" + next : next + "…", context, fallbackSize) > maxWidth) break;
+    fitted = next;
   }
-  return prefix + "…";
+  return fromEnd ? "…" + fitted : fitted + "…";
 }
 
 function label(text: string, x: number, y: number, className: string, anchor = "middle"): SVGTextElement {
@@ -130,6 +138,15 @@ function hivePositions(count: number, pitch: number): Point[] {
   return centers;
 }
 
+function stackedHivePositions(count: number, pitch: number): Point[] {
+  const rowHeight = Math.sqrt(3) * pitch;
+  if (count < 2) return Array.from({ length: count + 1 }, (_, index) => ({ x: 0, y: index * rowHeight }));
+  return Array.from({ length: count + 1 }, (_, index) => ({
+    x: index % 2 ? 0.75 * pitch : -0.75 * pitch,
+    y: index * rowHeight / 2,
+  }));
+}
+
 function progressAt(item: Workstream, posts: SwarmBoardPost[], live: boolean): number {
   if (live) return item.done;
   const refs = new Set(item.refs);
@@ -139,17 +156,20 @@ function progressAt(item: Workstream, posts: SwarmBoardPost[], live: boolean): n
 
 function drawHive(
   data: GraphData, posts: SwarmBoardPost[], frame: number, focusMember: (name: string) => void,
-  context: CanvasRenderingContext2D | null,
+  context: CanvasRenderingContext2D | null, layout: GraphLayout,
 ) {
   const radius = 93;
   const apothem = Math.sqrt(3) * radius / 2;
-  const centers = hivePositions(data.threads.length, radius + 4);
+  const countThreads = data.threads.length;
+  const centers = layout.narrow ? stackedHivePositions(countThreads, radius + 4) : hivePositions(countThreads, radius + 4);
   const margin = 15;
-  const left = Math.min(...centers.map(p => p.x)) - radius - margin;
+  const singleColumn = layout.narrow && countThreads < 2;
+  const left = singleColumn ? -120 : Math.min(...centers.map(p => p.x)) - radius - margin;
   const top = Math.min(...centers.map(p => p.y)) - apothem - margin;
-  const right = Math.max(...centers.map(p => p.x)) + radius + margin;
+  const right = singleColumn ? 120 : Math.max(...centers.map(p => p.x)) + radius + margin;
   const bottom = Math.max(...centers.map(p => p.y)) + apothem + margin;
   const diagram = canvas([left, top, right - left, bottom - top].join(" "), "蜂巢工作流图");
+  if (singleColumn) diagram.classList.add("sw-hive-single-column");
   const members = new Map(data.members.map(m => [m.name, m]));
   const live = frame >= data.head;
   const points = Array.from({ length: 6 }, (_, index) =>
@@ -168,7 +188,7 @@ function drawHive(
     const touched = posts.some(p => owners.includes(p.author) || refs.has(p.seq));
     const fresh = posts.some(p => p.seq === frame && (owners.includes(p.author) || refs.has(p.seq)));
     const state = count > 0 && done === count ? "done" : fresh ? "fresh"
-      : touched || (live && thread.work.some(w => w.state === "active" || w.state === "blocked")) ? "wait" : "idle";
+      : touched || (live && thread.work.some(w => w.state !== "done" && w.state !== "queued")) ? "wait" : "idle";
     group.setAttribute("data-state", state);
     group.setAttribute("data-progress", done + "/" + count);
     group.append(svgTitle(thread.title + " · " + done + "/" + count), svg("polygon", { points, class: "sw-hive-face" }));
@@ -190,7 +210,8 @@ function drawHive(
       const member = members.get(name);
       const avatarGroup = graphAvatar(name, member?.vendor, x - 12, 4, 24);
       if (member?.state === "killed") avatarGroup.classList.add("is-retired");
-      const caption = label(fitLabel(name, captionWidth, context, 9), x, 42, "sw-graph-note sw-hive-owner-caption");
+      const caption = label(fitLabel(name, captionWidth, context, layout.narrow ? narrowOwnerSize : 9, layout.narrow),
+        x, 42, "sw-graph-note sw-hive-owner-caption");
       caption.append(svgTitle(name));
       group.append(avatarGroup, caption);
     });
@@ -211,8 +232,8 @@ function drawHive(
   const center = svg("g", { class: "sw-hive-cell sw-hive-core", "data-state": total > 0 && finished === total ? "done" : "core",
     "data-progress": finished + "/" + total, transform: "translate(" + corePosition.x + " " + corePosition.y + ")" });
   center.append(svg("polygon", { points, class: "sw-hive-face" }), graphAvatar("coordinator", "antigravity", -23, -43, 46),
-    label("Coordinator", 0, 26, "sw-hive-label"), label(finished + " of " + total + " done", 0, 45, "sw-graph-note"));
-  if (members.has("coordinator")) interact(center, "查看 Coordinator", () => focusMember("coordinator"));
+    label("总指挥", 0, 26, "sw-hive-label"), label("已完成 " + finished + " / " + total, 0, 45, "sw-graph-note"));
+  if (members.has("coordinator")) interact(center, "查看 @coordinator", () => focusMember("coordinator"));
   diagram.append(center);
   return diagram;
 }
@@ -233,11 +254,16 @@ const mentionTextOffset = 36;
 const mentionRightInset = 16;
 const mentionMinWidth = 110;
 const mentionMaxWidth = 204;
+const narrowTextOffset = 31;
+const narrowRightInset = 10;
+const narrowMentionHeight = 34;
+const narrowAvatarSize = 20;
 
-function sizeMentionCapsule(name: string, context: CanvasRenderingContext2D | null): MentionCapsule {
-  const maxTextWidth = mentionMaxWidth - mentionTextOffset - mentionRightInset;
-  const displayName = fitLabel(name, maxTextWidth, context, 15);
-  const width = Math.max(mentionMinWidth, Math.ceil(textWidth(displayName, context, 15)) + mentionTextOffset + mentionRightInset);
+function sizeMentionCapsule(name: string, context: CanvasRenderingContext2D | null, columnWidth?: number): MentionCapsule {
+  const fontSize = columnWidth === undefined ? 15 : narrowNameSize;
+  const inset = columnWidth === undefined ? mentionTextOffset + mentionRightInset : narrowTextOffset + narrowRightInset;
+  const displayName = fitLabel(name, (columnWidth ?? mentionMaxWidth) - inset, context, fontSize);
+  const width = columnWidth ?? Math.max(mentionMinWidth, Math.ceil(textWidth(displayName, context, fontSize)) + inset);
   return { name, displayName, width };
 }
 
@@ -296,50 +322,100 @@ function collectMentions(data: GraphData, posts: SwarmBoardPost[], expandAll: bo
   return { roster, names, authored, interacting, edges: [...edges.values()], broadcasts };
 }
 
-function nodeBoundary(node: GraphNode, dx: number, dy: number): Point {
-  const scale = Math.min((node.width / 2 + 4) / Math.abs(dx), 21 / Math.abs(dy));
+function nodeBoundary(node: GraphNode, dx: number, dy: number, halfHeight: number): Point {
+  const scale = Math.min((node.width / 2 + 4) / Math.abs(dx), (halfHeight + 3) / Math.abs(dy));
   return { x: node.x + scale * dx, y: node.y + scale * dy };
+}
+
+type Bezier = [Point, Point, Point, Point];
+
+function curvePoint([start, first, second, end]: Bezier, t: number): Point {
+  const u = 1 - t;
+  const a = u ** 3, b = 3 * u * u * t, c = 3 * u * t * t, d = t ** 3;
+  return {
+    x: a * start.x + b * first.x + c * second.x + d * end.x,
+    y: a * start.y + b * first.y + c * second.y + d * end.y,
+  };
+}
+
+function narrowCurve(makeCurve: (bend: number) => Bezier, bend: number, obstacles: GraphNode[], width: number): Bezier {
+  let chosen = makeCurve(bend);
+  let smallest = Infinity;
+  // Prefer the usual bow, then try wider curves when another row lies in its path.
+  for (const offset of [bend, bend / 2, bend + 18, bend + 40, -bend, -bend - 25]) {
+    const curve = makeCurve(offset);
+    let crossings = 0;
+    for (let step = 1; step < 12; step++) {
+      const p = curvePoint(curve, step / 12);
+      if (p.x < 4 || p.x > width - 4) crossings += 2;
+      if (obstacles.some(node => Math.abs(node.x - p.x) < node.width / 2 + 3 &&
+        Math.abs(node.y - p.y) < narrowMentionHeight / 2 + 4)) crossings++;
+    }
+    if (crossings < smallest) {
+      smallest = crossings;
+      chosen = curve;
+    }
+    if (crossings === 0) break;
+  }
+  return chosen;
 }
 
 function drawMentions(
   data: GraphData, posts: SwarmBoardPost[], hideInactive: boolean, expandAll: boolean, focusMember: (name: string) => void,
-  context: CanvasRenderingContext2D | null,
+  context: CanvasRenderingContext2D | null, layout: GraphLayout,
 ) {
   const { roster, names, authored, interacting, edges, broadcasts } = collectMentions(data, posts, expandAll);
-  const others = [...names]
-    .filter(name => name !== "coordinator" && (!hideInactive || authored.has(name) || interacting.has(name)))
-    .map(name => sizeMentionCapsule(name, context));
-  const width = Math.max(710, Math.min(1040, others.length * 114));
-  const padding = 24;
-  const gap = 20;
-  const widest = Math.max(mentionMinWidth, ...others.map(capsule => capsule.width));
-  const rowCapacity = Math.floor((width - 2 * padding + gap) / (widest + gap));
-  const bands = Math.max(1, Math.ceil(others.length / rowCapacity));
-  const height = 109 + bands * 132;
-  const diagram = canvas("0 0 " + width + " " + height, "成员提及流向图");
+  const others = [...names].filter(name => name !== "coordinator" && (!hideInactive || authored.has(name) || interacting.has(name)));
+  const width = layout.narrow ? Math.max(140, Math.min(460, layout.width)) : Math.max(710, Math.min(1040, others.length * 114));
+  const padding = layout.narrow ? 9 : 24;
+  const gap = layout.narrow ? 18 : 20;
+  const capsuleHeight = layout.narrow ? narrowMentionHeight : 36;
+  const halfHeight = capsuleHeight / 2;
   const nodes = new Map<string, GraphNode>();
   const addNode = (capsule: MentionCapsule, x: number, y: number) => {
     const { name } = capsule;
     nodes.set(name, { ...capsule, vendor: roster.get(name)?.vendor, x, y,
       retired: roster.get(name)?.state === "killed", noMention: authored.has(name) && !interacting.has(name) });
   };
-  if (!hideInactive || authored.has("coordinator") || interacting.has("coordinator")) {
-    addNode(sizeMentionCapsule("coordinator", context), width / 2, 42);
-  }
-  let offset = 0;
-  for (let band = 0; band < bands; band++) {
-    const size = Math.ceil((others.length - offset) / (bands - band));
-    const row = others.slice(offset, offset + size);
-    const occupied = row.reduce((sum, capsule) => sum + capsule.width, 0);
-    const spacing = size > 1 ? (width - 2 * padding - occupied) / (size - 1) : 0;
-    let left = size === 1 ? (width - occupied) / 2 : padding;
-    row.forEach((capsule, i) => {
-      const curve = size > 1 ? Math.sin(Math.PI * i / (size - 1)) : 1;
-      addNode(capsule, left + capsule.width / 2, 143 + band * 132 + 27 * curve);
-      left += capsule.width + spacing;
+  const showCoordinator = !hideInactive || authored.has("coordinator") || interacting.has("coordinator");
+  let height: number;
+  if (layout.narrow) {
+    const columns = width >= 250 ? 2 : 1;
+    const columnWidth = Math.floor((width - 2 * padding - (columns - 1) * gap) / columns);
+    if (showCoordinator) addNode(sizeMentionCapsule("coordinator", context, columnWidth), width / 2, 34);
+    const startY = showCoordinator ? 120 : 34;
+    const rowGap = width >= 350 ? 92 : 100;
+    others.forEach((name, index) => {
+      const row = Math.floor(index / columns);
+      const right = index % columns === 1;
+      const alone = columns === 1 || (!right && index === others.length - 1);
+      const x = alone ? width / 2 : right ? width - padding - columnWidth / 2 : padding + columnWidth / 2;
+      addNode(sizeMentionCapsule(name, context, columnWidth), x, startY + row * rowGap + (right ? 18 : 0));
     });
-    offset += size;
+    height = Math.max(220, ...[...nodes.values()].map(node => node.y + halfHeight + 18));
+  } else {
+    if (showCoordinator) addNode(sizeMentionCapsule("coordinator", context), width / 2, 42);
+    const capsules = others.map(name => sizeMentionCapsule(name, context));
+    const widest = Math.max(mentionMinWidth, ...capsules.map(capsule => capsule.width));
+    const rowCapacity = Math.floor((width - 2 * padding + gap) / (widest + gap));
+    const bands = Math.max(1, Math.ceil(capsules.length / rowCapacity));
+    height = 109 + bands * 132;
+    let offset = 0;
+    for (let band = 0; band < bands; band++) {
+      const size = Math.ceil((capsules.length - offset) / (bands - band));
+      const row = capsules.slice(offset, offset + size);
+      const occupied = row.reduce((sum, capsule) => sum + capsule.width, 0);
+      const spacing = size > 1 ? (width - 2 * padding - occupied) / (size - 1) : 0;
+      let left = size === 1 ? (width - occupied) / 2 : padding;
+      row.forEach((capsule, i) => {
+        const curve = size > 1 ? Math.sin(Math.PI * i / (size - 1)) : 1;
+        addNode(capsule, left + capsule.width / 2, 143 + band * 132 + 27 * curve);
+        left += capsule.width + spacing;
+      });
+      offset += size;
+    }
   }
+  const diagram = canvas("0 0 " + width + " " + height, "成员提及流向图");
   const defs = svg("defs");
   for (const kind of ["direct", "broadcast"]) {
     const marker = svg("marker", { id: "sw-arrow-" + kind, viewBox: "0 0 9 9", refX: 8,
@@ -359,37 +435,50 @@ function drawMentions(
     const dy = to.y - from.y;
     const length = Math.hypot(dx, dy);
     if (!length) return;
-    const a = nodeBoundary(from, dx, dy);
-    const b = nodeBoundary(to, -dx, -dy);
-    const bend = edge.broadcast ? 48 : Math.min(34, length * 0.18);
-    const normal = { x: -dy / length * bend, y: dx / length * bend };
-    const c1 = { x: a.x + (b.x - a.x) * 0.26 + normal.x, y: a.y + (b.y - a.y) * 0.26 + normal.y };
-    const c2 = { x: a.x + (b.x - a.x) * 0.74 + normal.x, y: a.y + (b.y - a.y) * 0.74 + normal.y };
+    const start = nodeBoundary(from, dx, dy, halfHeight);
+    const end = nodeBoundary(to, -dx, -dy, halfHeight);
+    const bend = layout.narrow ? (edge.broadcast ? 34 : Math.min(28, length * 0.17))
+      : edge.broadcast ? 48 : Math.min(34, length * 0.18);
+    const makeCurve = (offset: number): Bezier => {
+      const nx = -dy / length * offset, ny = dx / length * offset;
+      const between = (t: number) => ({ x: start.x + (end.x - start.x) * t + nx, y: start.y + (end.y - start.y) * t + ny });
+      return [start, between(0.26), between(0.74), end];
+    };
+    const curve = layout.narrow ? narrowCurve(makeCurve, bend, placedNodes.filter(node => node !== from && node !== to), width)
+      : makeCurve(bend);
+    const [a, c1, c2, b] = curve;
     const kind = edge.broadcast ? "broadcast" : "direct";
+    const strokeWidth = layout.narrow ? Math.min(3.5, 0.95 + 0.74 * Math.log1p(edge.count))
+      : Math.min(5.3, 1 + 1.07 * Math.log1p(edge.count));
     const path = svg("path", { d: "M" + a.x + " " + a.y + " C" + c1.x + " " + c1.y + " " + c2.x + " " + c2.y + " " + b.x + " " + b.y,
-      class: "sw-mention-edge is-" + kind, "stroke-width": Math.min(5.3, 1 + 1.07 * Math.log1p(edge.count)),
+      class: "sw-mention-edge is-" + kind, "stroke-width": strokeWidth,
       "marker-end": "url(#sw-arrow-" + kind + ")", "data-from": edge.from, "data-to": edge.to, "data-count": edge.count });
     path.append(svgTitle(edge.from + " → " + edge.to + " · " + edge.count + (edge.broadcast ? " via @all" : "")));
     diagram.append(path);
     const value = String(edge.count);
     const box = 10 + value.length * 8;
-    const placements = [0.5, 0.58, 0.42, 0.66, 0.34, 0.74, 0.26].map(t => {
-      const u = 1 - t;
-      const x = u ** 3 * a.x + 3 * u * u * t * c1.x + 3 * u * t * t * c2.x + t ** 3 * b.x;
-      const y = u ** 3 * a.y + 3 * u * u * t * c1.y + 3 * u * t * t * c2.y + t ** 3 * b.y;
-      return { x, y };
-    });
+    const placements = [0.5, 0.58, 0.42, 0.66, 0.34, 0.74, 0.26].map(t => curvePoint(curve, t));
     const fits = ({ x, y }: Point) =>
       x > box / 2 + 5 && x < width - box / 2 - 5 && y > 10 && y < height - 10 &&
       !numberSlots.some(slot => Math.abs(slot.x - x) < (slot.width + box) / 2 + 3 && Math.abs(slot.y - y) < 18) &&
-      !placedNodes.some(node => Math.abs(node.x - x) < (node.width + box) / 2 + 4 && Math.abs(node.y - y) < 28);
-    const placement = placements.find(fits) ?? [13, -13, 23, -23, 34, -34].flatMap(distance =>
+      !placedNodes.some(node => Math.abs(node.x - x) < (node.width + box) / 2 + (layout.narrow ? 6 : 4) &&
+        Math.abs(node.y - y) < (layout.narrow ? 31 : 28));
+    const offsets = layout.narrow ? [13, -13, 23, -23, 34, -34, 46, -46] : [13, -13, 23, -23, 34, -34];
+    let placement: (Point & { anchor?: Point }) | undefined = placements.find(fits) ?? offsets.flatMap(distance =>
       placements.map(anchor => ({ x:anchor.x - dy / length * distance, y:anchor.y + dx / length * distance, anchor }))).find(fits);
+    if (!placement && layout.narrow) {
+      // When both sides of the curve are occupied, look in the clear space between rows.
+      placement = [18, 30, 44, 60, 78].flatMap(distance =>
+        placements.flatMap(anchor => Array.from({ length: 8 }, (_, step) => {
+          const angle = step * Math.PI / 4;
+          return { x: anchor.x + Math.cos(angle) * distance, y: anchor.y + Math.sin(angle) * distance, anchor };
+        }))).find(fits);
+    }
     if (!placement) return;
     const { x, y } = placement;
     numberSlots.push({ x, y, width: box });
-    if ("anchor" in placement) {
-      const anchor = placement.anchor as Point;
+    if (placement.anchor) {
+      const { anchor } = placement;
       edgeLabels.append(svg("line", { x1: anchor.x, y1: anchor.y, x2: x, y2: y, class: "sw-edge-label-guide" }));
     }
     edgeLabels.append(svg("rect", { x: x - box / 2, y: y - 8, width: box, height: 16, rx: 6, class: "sw-edge-count-back" }),
@@ -400,10 +489,14 @@ function drawMentions(
   for (const node of placedNodes) {
     const group = svg("g", { class: "sw-mention-node" + (node.retired ? " is-retired" : ""),
       "data-member": node.name, transform: "translate(" + node.x + " " + node.y + ")" });
-    group.append(svgTitle(node.name), svg("rect", { x: -node.width / 2, y: -18, width: node.width, height: 36, rx: 18, class: "sw-node-face" }));
-    if (node.noMention) group.append(svg("rect", { x: -node.width / 2 - 4, y: -22, width: node.width + 8, height: 44, rx: 22, class: "sw-node-unlinked" }));
-    group.append(graphAvatar(node.name, node.vendor, -node.width / 2 + 7, -11, 22),
-      label(node.displayName, -node.width / 2 + mentionTextOffset, 5, "sw-node-name", "start"));
+    const avatarSize = layout.narrow ? narrowAvatarSize : 22;
+    const textOffset = layout.narrow ? narrowTextOffset : mentionTextOffset;
+    group.append(svgTitle(node.name), svg("rect", { x: -node.width / 2, y: -halfHeight, width: node.width,
+      height: capsuleHeight, rx: halfHeight, class: "sw-node-face" }));
+    if (node.noMention) group.append(svg("rect", { x: -node.width / 2 - 4, y: -halfHeight - 4, width: node.width + 8,
+      height: capsuleHeight + 8, rx: halfHeight + 4, class: "sw-node-unlinked" }));
+    group.append(graphAvatar(node.name, node.vendor, -node.width / 2 + 7, -avatarSize / 2, avatarSize),
+      label(node.displayName, -node.width / 2 + textOffset, layout.narrow ? 4 : 5, "sw-node-name", "start"));
     if (roster.has(node.name)) interact(group, "查看 " + node.name, () => focusMember(node.name));
     diagram.append(group);
   }
@@ -417,23 +510,32 @@ export class SwarmGraph {
   private visible = false;
   private frame = 0;
   private timer: number | null = null;
+  private layout: GraphLayout | null = null;
+  private resizeFrame: number | null = null;
   private readonly first = quietButton("⏮", "首帖");
   private readonly previous = quietButton("‹", "前进一步");
   private readonly play = quietButton("▶", "播放时间轴");
   private readonly next = quietButton("›", "后进一步");
   private readonly range = el("input", "sw-graph-range");
-  private readonly liveButton = button("Live", "sw-control sw-graph-live");
+  private readonly liveButton = button("实时", "sw-control sw-graph-live");
   private readonly summary = el("span", "sw-graph-summary");
   private readonly seq = el("span", "sw-frame-number");
-  private readonly hive = button("Hive", "sw-segment");
-  private readonly mentions = button("Mentions", "sw-segment");
+  private readonly hive = button("蜂巢", "sw-segment");
+  private readonly mentions = button("提及关系", "sw-segment");
   private readonly speed = el("select", "sw-graph-speed");
-  private readonly inactive = check("Hide inactive", "hide-inactive");
-  private readonly broadcast = check("Expand @all", "expand-all");
+  private readonly inactive = check("隐藏未发言", "hide-inactive");
+  private readonly broadcast = check("展开 @all", "expand-all");
   private readonly extra = el("div", "sw-graph-extra");
   private readonly stage = el("div", "sw-graph-stage");
   private readonly textContext = document.createElement("canvas").getContext("2d");
   private readonly legend = el("div", "sw-graph-legend");
+  private readonly resizeObserver = new ResizeObserver(() => {
+    if (!this.visible || this.resizeFrame !== null) return;
+    this.resizeFrame = window.requestAnimationFrame(() => {
+      this.resizeFrame = null;
+      if (this.visible && this.measureStage()) this.render();
+    });
+  });
 
   constructor(root: HTMLElement, private readonly focusMember: (name: string) => void) {
     const time = el("div", "sw-graph-time");
@@ -455,6 +557,8 @@ export class SwarmGraph {
       this.speed.append(option);
     }
     options.append(this.summary, segments, this.speed, this.extra);
+    this.stage.setAttribute("role", "region");
+    this.stage.setAttribute("aria-label", "图谱画布");
     root.append(time, options, this.stage, this.legend);
     this.first.onclick = () => this.seek(1);
     this.previous.onclick = () => this.seek(this.frame - 1);
@@ -481,8 +585,35 @@ export class SwarmGraph {
   setVisible(visible: boolean): void {
     if (this.visible === visible) return;
     this.visible = visible;
-    if (!visible) this.pause();
-    else this.render();
+    if (visible) {
+      this.resizeObserver.observe(this.stage);
+      this.render();
+    } else {
+      this.resizeObserver.disconnect();
+      if (this.resizeFrame !== null) window.cancelAnimationFrame(this.resizeFrame);
+      this.resizeFrame = null;
+      this.layout = null;
+      this.pause();
+    }
+  }
+
+  private measureStage(): boolean {
+    const width = this.stage.getBoundingClientRect().width;
+    if (!width) {
+      this.layout = null;
+      return false;
+    }
+    // Use the outer width for the breakpoint so a scrollbar cannot flip the layout.
+    const narrow = width < narrowWidth;
+    const mode = narrow ? "narrow" : "wide";
+    if (this.stage.dataset.layout !== mode) {
+      this.stage.dataset.layout = mode;
+      this.stage.tabIndex = narrow ? 0 : -1;
+    }
+    const innerWidth = this.stage.clientWidth;
+    if (this.layout?.narrow === narrow && (!narrow || Math.abs(this.layout.width - innerWidth) < resizeStep)) return false;
+    this.layout = { narrow, width: innerWidth };
+    return true;
   }
 
   setData(data: GraphData, reset = false): void {
@@ -498,7 +629,9 @@ export class SwarmGraph {
   }
 
   private setMode(mode: GraphMode) {
+    if (mode === this.mode) return;
     this.mode = mode;
+    this.stage.scrollTo({ top: 0, behavior: "instant" });
     this.render();
   }
 
@@ -539,6 +672,9 @@ export class SwarmGraph {
 
   private render() {
     if (!this.visible) return;
+    this.measureStage();
+    const layout = this.layout;
+    if (!layout?.width) return;
     const { head, posts } = this.data;
     this.frame = this.live ? head : Math.max(head ? 1 : 0, Math.min(head, this.frame));
     this.range.min = head ? "1" : "0";
@@ -556,7 +692,9 @@ export class SwarmGraph {
     this.mentions.setAttribute("aria-pressed", String(this.mode === "mentions"));
     this.extra.classList.toggle("hidden", this.mode !== "mentions");
     this.summary.textContent = timelineSpan(posts);
+    this.summary.title = this.summary.textContent;
     const visiblePosts = posts.filter(post => post.seq <= this.frame);
+    const scrollTop = this.stage.scrollTop;
     const stageFocus = this.stage.contains(document.activeElement) &&
       document.activeElement instanceof SVGElement ? document.activeElement.getAttribute("aria-label") : null;
     const openMember = (name: string) => {
@@ -565,19 +703,22 @@ export class SwarmGraph {
     };
     if (this.textContext) {
       // Match the SVG caption styles before allocating label space.
-      this.textContext.font = (this.mode === "hive" ? "9px " : "650 15px ") + getComputedStyle(this.stage).fontFamily;
+      const font = this.mode === "hive" ? (layout.narrow ? narrowOwnerSize : 9) + "px "
+        : "650 " + (layout.narrow ? narrowNameSize : 15) + "px ";
+      this.textContext.font = font + getComputedStyle(this.stage).fontFamily;
     }
     if (this.mode === "hive") {
-      this.stage.replaceChildren(drawHive(this.data, visiblePosts, this.frame, openMember, this.textContext));
-      this.legend.replaceChildren(legendLine("done", "Tasks done"), legendLine("fresh", "Message just sent"), legendLine("wait", "Waiting on"));
+      this.stage.replaceChildren(drawHive(this.data, visiblePosts, this.frame, openMember, this.textContext, layout));
+      this.legend.replaceChildren(legendLine("done", "已完成"), legendLine("fresh", "刚发消息"), legendLine("wait", "等待中"));
     } else {
       const result = drawMentions(this.data, visiblePosts, this.inactive.input.checked, this.broadcast.input.checked, openMember,
-        this.textContext);
+        this.textContext, layout);
       this.stage.replaceChildren(result.diagram);
       if (!result.nodes) this.stage.append(el("p", "sw-empty", "当前帧还没有成员发言。"));
-      this.legend.replaceChildren(legendLine("direct", "@mention · 线宽表示次数"), legendLine("broadcast", "via @all"),
-        legendLine("unlinked", "posted with no mention"), el("span", "sw-all-count", "@all " + result.broadcasts));
+      this.legend.replaceChildren(legendLine("direct", "@提及 · 线宽示次数"), legendLine("broadcast", "经 @all 广播"),
+        legendLine("unlinked", "仅发帖未提及"), el("span", "sw-all-count", "@all " + result.broadcasts));
     }
+    if (scrollTop) this.stage.scrollTo({ top: scrollTop, behavior: "instant" });
     if (stageFocus) {
       const restore = [...this.stage.querySelectorAll<SVGElement>("[aria-label]")].find(node => node.getAttribute("aria-label") === stageFocus);
       restore?.focus({ preventScroll: true });

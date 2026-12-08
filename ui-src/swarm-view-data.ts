@@ -94,8 +94,13 @@ export function elapsed(ms: number): string {
     String(seconds % 60).padStart(2, "0") + "s";
 }
 
-export type WorkState = "done" | "active" | "blocked" | "queued";
-export const stateLabels: Record<WorkState, string> = { done: "Done", active: "Active", blocked: "Blocked", queued: "Queued" };
+export type WorkState = "done" | "active" | "queued" | "blocked" | "review" | "failed";
+export const stateLabels: Record<WorkState, string> = {
+  done: "已完成", active: "进行中", queued: "排队中", blocked: "已阻塞", review: "待验收", failed: "失败",
+};
+export const roleLabels: Record<string, string> = {
+  coordinator: "总指挥", worker: "执行成员", verifier: "验收员", narrator: "叙事员", monitor: "巡检员",
+};
 
 export interface Workstream {
   id: string;
@@ -124,10 +129,10 @@ export function records(value: unknown): Record<string, unknown>[] {
 }
 
 const workState = (state: unknown): WorkState => {
-  if (state === "done") return "done";
-  if (state === "blocked" || state === "failed") return "blocked";
-  if (state === "active" || state === "review") return "active";
-  return "queued";
+  switch (state) {
+    case "done": case "active": case "blocked": case "review": case "failed": return state;
+    default: return "queued";
+  }
 };
 
 function count(value: unknown, fallback: number): number {
@@ -202,8 +207,9 @@ export function threadsFrom(
 export function workTotals(work: Workstream[]): { done: number; total: number; state: WorkState } {
   const done = work.reduce((sum, item) => sum + item.done, 0);
   const total = work.reduce((sum, item) => sum + item.total, 0);
-  const state = total > 0 && done === total ? "done" : work.some(item => item.state === "blocked") ? "blocked"
-    : done > 0 || work.some(item => item.state === "active") ? "active" : "queued";
+  if (total > 0 && done === total) return { done, total, state: "done" };
+  const priority = (["failed", "blocked", "active", "review"] as const).find(state => work.some(item => item.state === state));
+  const state = priority ?? (done > 0 ? "active" : "queued");
   return { done, total, state };
 }
 

@@ -123,7 +123,7 @@
       <div class="shell-center">
       <div id="liveBar" class="live-bar"></div>
       <div id="swarmSubbar" class="swarm-subbar hidden">
-        <div class="swarm-subtabs" role="tablist" aria-label="Swarm 视图切换">
+        <div class="swarm-subtabs" role="tablist" aria-label="蜂群视图切换">
           <button class="swarm-subtab active" type="button" role="tab" data-swarm-tab="chat" aria-controls="feedStage">对话</button>
           <button class="swarm-subtab" type="button" role="tab" data-swarm-tab="overview" aria-controls="swarmOverviewPane">总览</button>
           <button class="swarm-subtab" type="button" role="tab" data-swarm-tab="board" aria-controls="swarmBoardPane">留言板 <span class="sw-tab-count" data-swarm-count="board"></span></button>
@@ -132,7 +132,7 @@
         </div>
         <div id="swarmChanPills" class="swarm-chan-pills hidden"></div>
         <div id="swarmLiveStrip" class="sw-live-strip hidden">
-          <span id="swarmLiveStatus" class="sw-work-status">Live</span>
+          <span id="swarmLiveStatus" class="sw-work-status">运行中</span>
           <strong id="swarmLiveTitle" class="sw-live-title"></strong>
           <span id="swarmLiveMetrics" class="sw-live-metrics"></span>
         </div>
@@ -150,8 +150,8 @@
         </main>
         <section id="swarmWorkspace" class="swarm-pane hidden" aria-labelledby="swarmWorkspaceTitle">
           <header class="sw-work-head">
-            <h2 id="swarmWorkspaceTitle">Swarm</h2>
-            <span id="swarmWorkspaceStatus" class="sw-work-status">Live</span>
+            <h2 id="swarmWorkspaceTitle">蜂群</h2>
+            <span id="swarmWorkspaceStatus" class="sw-work-status">运行中</span>
             <button id="swarmWideToggle" class="sw-control sw-wide-toggle" type="button" aria-pressed="false">宽屏展开</button>
           </header>
           <div class="swarm-subtabs sw-wide-tabs" role="tablist" aria-label="宽屏蜂群视图">
@@ -614,7 +614,7 @@
               <div class="settings-field">
                 <div class="segmented full">
                   <button id="codexEngineAppBtn" class="seg-btn active" type="button" title="连接常驻 codex app-server，支持多轮实时插话 (turn/steer) 与交互审批">App-Server (常驻)</button>
-                  <button id="codexEngineCliBtn" class="seg-btn" type="button" title="每频道独立运行原生 codex exec --json 子进程，强制禁用 Fast 模式，适合多频道/Swarm 并发">Codex CLI (exec)</button>
+                  <button id="codexEngineCliBtn" class="seg-btn" type="button" title="每频道独立运行原生 codex exec --json 子进程，强制禁用 Fast 模式，适合多频道蜂群并发">Codex CLI (exec)</button>
                 </div>
                 <div id="codexAppSessionWrap" style="margin-top: 4px;">
                   <div class="thread-row">
@@ -795,13 +795,13 @@
                 <button class="bp-preset-chip" data-bp-preset="claude_review_heavy" type="button">深度双审</button>
                 <button class="bp-preset-chip" data-bp-preset="ag_native_swarm" type="button">纯 AG 蜂群</button>
               </div>
-              <div id="bpPresetDesc" class="settings-desc">Claude 会前规划 + 2×Codex 独立 worktree 并发实施 + Claude 只读验收 + AG 辅助</div>
+              <div id="bpPresetDesc" class="settings-desc">Claude 会前规划，2 名 Codex 成员在独立工作树并发实施，Claude 只读验收，Antigravity 辅助</div>
 
               <div class="settings-field">
                 <div class="settings-label">主脑开工节奏</div>
                 <div class="segmented full">
                   <button id="bpKickoffMeetingBtn" class="seg-btn active" type="button" title="主脑先拉规划端在 #main 对齐 1 轮拆分与边界，再批量派单">先开短会再派人</button>
-                  <button id="bpKickoffDirectBtn" class="seg-btn" type="button" title="主脑直接按蓝图拆分派发实施与验收 Worker">直接拆分开工</button>
+                  <button id="bpKickoffDirectBtn" class="seg-btn" type="button" title="主脑直接按蓝图拆分任务，派给实施与验收成员">直接拆分开工</button>
                 </div>
               </div>
 
@@ -825,7 +825,7 @@
 
               <div class="bp-slot">
                 <div class="bp-slot-head">
-                  <span class="settings-label">主实施 Worker</span>
+                  <span class="settings-label">主实施成员</span>
                   <span class="settings-desc">默认并发数与隔离方式</span>
                 </div>
                 <div class="bp-slot-grid">
@@ -860,7 +860,7 @@
 
               <div class="bp-slot">
                 <div class="bp-slot-head">
-                  <span class="settings-label">独立验收员 (Verifier · 只读)</span>
+                  <span class="settings-label">独立验收员（只读）</span>
                   <button id="bpVerifierEnabledBtn" class="pill-toggle active" type="button">开启</button>
                 </div>
                 <div id="bpVerifierFields" class="bp-slot-grid">
@@ -878,7 +878,7 @@
 
               <div class="bp-slot">
                 <div class="bp-slot-head">
-                  <span class="settings-label">辅助员 (Narrator / Monitor)</span>
+                  <span class="settings-label">辅助成员（叙事员 / 巡检员）</span>
                   <span class="settings-desc">默认 AG Neon High</span>
                 </div>
                 <div class="bp-slot-grid">
@@ -896,7 +896,7 @@
 
               <div class="settings-divider"></div>
               <div class="settings-row-inline">
-                <label class="settings-label" for="swarmMaxWorkersSelect">单频道 Swarm 活跃上限</label>
+                <label class="settings-label" for="swarmMaxWorkersSelect">单频道蜂群活跃上限</label>
                 <div class="select-wrap" style="width: 112px; flex: 0 0 auto;">
                   <select id="swarmMaxWorkersSelect" class="thread-select">
                     <option value="4">4 人</option>
@@ -912,14 +912,14 @@
               </div>
               <div class="settings-row-inline">
                 <div>
-                  <div class="settings-label">自动挂载总览叙事员 (Narrator)</div>
+                  <div class="settings-label">自动挂载总览叙事员</div>
                   <div class="settings-desc">首次招人时自动维护总览看板</div>
                 </div>
                 <button id="swarmAutoNarratorBtn" class="pill-toggle active" type="button">开启</button>
               </div>
               <div class="settings-row-inline">
                 <div>
-                  <div class="settings-label">自动挂载防卡死巡检 (Monitor)</div>
+                  <div class="settings-label">自动挂载巡检员</div>
                   <div class="settings-desc">每 3 分钟巡检卡死与断档，完结自动休眠</div>
                 </div>
                 <button id="swarmAutoMonitorBtn" class="pill-toggle active" type="button">开启</button>
@@ -1064,7 +1064,7 @@
           </div>
         </div>
         <div class="settings-foot">
-          <span id="settingsVersionLabel" class="settings-ver">多端协同台 v3.5.3</span>
+          <span id="settingsVersionLabel" class="settings-ver">多端协同台 v3.5.4</span>
           <button id="forceReloadBtn" class="ghost-link-btn" type="button" title="强制重新拉取完整会话、消息与统计数据">↻ 强制重载数据</button>
         </div>
       </section>

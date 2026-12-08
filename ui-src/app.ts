@@ -1784,7 +1784,7 @@ function syncSettingsControls(): void {
       ? `Codex CLI 会话 · ${codexCliSessionId.slice(0, 12)}`
       : "Codex CLI 就绪（--disable fast_mode）";
   els.codexEngineHint.textContent = isCodexCli
-    ? "Codex CLI 模式：每频道独立运行原生 codex exec --json 子进程，强制 --disable fast_mode --disable ultrafast_mode，适合多频道/Swarm 并发。"
+    ? "Codex CLI 模式：每频道独立运行原生 codex exec --json 子进程，强制 --disable fast_mode --disable ultrafast_mode，适合多频道蜂群并发。"
     : "常驻 App-Server 模式：连接 codex app-server，支持多轮实时插话 (turn/steer) 与历史会话切换。";
   const isClaudeCmdAg =
     effTarget === "claude" && (collabPipelineMode === "plan_then_ag" || collabPipelineMode === "auto_relay_ag");
@@ -1982,7 +1982,7 @@ function updateRouteChip(): void {
     const modeShort = agOrchestrateMode === "confirm_before_dispatch" ? "确认派发" : "全自动";
     const swarmTarget = matchDirectSwarmMention(raw);
     if (swarmTarget) {
-      els.routeSummaryBtn.textContent = `${roomPrefix}Swarm → @${swarmTarget}`;
+      els.routeSummaryBtn.textContent = `${roomPrefix}蜂群 → @${swarmTarget}`;
       els.routeSummaryBtn.classList.add("override-ag");
     } else if (AG_MENTION_PREFIX_RE.test(raw)) {
       els.routeSummaryBtn.textContent = `${roomPrefix}本次 → @${agModeTag}`;
@@ -2025,7 +2025,7 @@ function updateRouteChip(): void {
     const modeShort = agOrchestrateMode === "confirm_before_dispatch" ? "确认派发" : "全自动";
     const swarmTargetCl = matchDirectSwarmMention(raw);
     if (swarmTargetCl) {
-      els.routeSummaryBtn.textContent = `${roomPrefix}Swarm → @${swarmTargetCl}`;
+      els.routeSummaryBtn.textContent = `${roomPrefix}蜂群 → @${swarmTargetCl}`;
       els.routeSummaryBtn.classList.add("override-claude");
     } else if (AG_MENTION_PREFIX_RE.test(raw)) {
       els.routeSummaryBtn.textContent = `${roomPrefix}本次 → @${agModeTag}`;
@@ -2069,7 +2069,7 @@ function updateRouteChip(): void {
     const codexLbl = codexEngine === "cli" ? "Codex (CLI)" : "Codex";
     const swarmTargetCx = matchDirectSwarmMention(raw);
     if (swarmTargetCx) {
-      els.routeSummaryBtn.textContent = `${roomPrefix}Swarm → @${swarmTargetCx}`;
+      els.routeSummaryBtn.textContent = `${roomPrefix}蜂群 → @${swarmTargetCx}`;
       els.routeSummaryBtn.classList.add("override-codex");
     } else if (AG_MENTION_PREFIX_RE.test(raw)) {
       els.routeSummaryBtn.textContent = `${roomPrefix}本次 → @${agModeTag}`;
@@ -9760,7 +9760,7 @@ async function handleSend(): Promise<void> {
         text: bodyText,
       });
       if (res.ok === false) {
-        showTransientHint(String(res.error || "发送 Swarm 留言失败"), 4000);
+        showTransientHint(String(res.error || "发送蜂群留言失败"), 4000);
       } else {
         const woken = Array.isArray(res.woken) ? (res.woken as string[]) : [];
         showTransientHint(
@@ -9770,7 +9770,7 @@ async function handleSend(): Promise<void> {
       }
       await pollCollabOnce(false);
     } catch (err) {
-      showTransientHint(`Swarm 发送失败: ${String(err)}`, 4000);
+      showTransientHint(`蜂群留言发送失败 · ${String(err)}`, 4000);
     } finally {
       els.sendBtn.disabled = false;
     }
@@ -11462,20 +11462,20 @@ els.swarmMaxWorkersSelect.onchange = () => {
   if (Number.isFinite(v) && v >= 1) {
     swarmMaxWorkers = Math.floor(v);
     void saveRoomSettings({ swarmMaxWorkers });
-    showTransientHint(`单频道 Swarm 上限已设为 ${swarmMaxWorkers} 人`, 2000);
+    showTransientHint(`单频道蜂群上限已设为 ${swarmMaxWorkers} 人`, 2000);
   }
 };
 
 els.swarmAutoNarratorBtn.onclick = () => {
   swarmAutoNarrator = !swarmAutoNarrator;
   void saveRoomSettings({ swarmAutoNarrator });
-  showTransientHint(swarmAutoNarrator ? "已开启自动挂载 Narrator" : "已关闭自动挂载 Narrator", 2000);
+  showTransientHint(swarmAutoNarrator ? "已开启自动挂载叙事员" : "已关闭自动挂载叙事员", 2000);
 };
 
 els.swarmAutoMonitorBtn.onclick = () => {
   swarmAutoMonitor = !swarmAutoMonitor;
   void saveRoomSettings({ swarmAutoMonitor });
-  showTransientHint(swarmAutoMonitor ? "已开启自动挂载 Monitor" : "已关闭自动挂载 Monitor", 2000);
+  showTransientHint(swarmAutoMonitor ? "已开启自动挂载巡检员" : "已关闭自动挂载巡检员", 2000);
 };
 
 function defaultModelForVendor(v: string): string {

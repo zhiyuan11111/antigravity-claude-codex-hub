@@ -423,6 +423,7 @@ const els = {
   shellDockCompact: document.getElementById("shellDockCompact") as HTMLElement,
   shellDockContent: document.getElementById("shellDockContent") as HTMLElement,
   shellDockToggle: document.getElementById("shellDockToggle") as HTMLButtonElement,
+  shellDockExpandBtn: document.getElementById("shellDockExpandBtn") as HTMLButtonElement,
   shellDockClose: document.getElementById("shellDockClose") as HTMLButtonElement,
   shellDockMiniAgents: document.getElementById("shellDockMiniAgents") as HTMLElement,
   shellDockPortraits: document.getElementById("shellDockPortraits") as HTMLElement,
@@ -2670,6 +2671,7 @@ function syncShellDock(): void {
     els.shellDockToggle.title = label;
     els.shellDockToggle.textContent = collapsed ? "‹" : "›";
   }
+  els.shellDockExpandBtn.classList.toggle("hidden", split);
 }
 
 function openDockOverlay(opener: HTMLElement, focus?: HTMLElement | null): void {
@@ -10278,6 +10280,14 @@ els.shellDockToggle.onclick = () => {
   writeShellPreference("hub.dockCollapsed", String(dockCollapsedByUser));
   syncShellDock();
   if (dockCollapsedByUser) els.shellDockMiniAgents.querySelector("button")?.focus();
+};
+els.shellDockExpandBtn.onclick = () => {
+  dockCollapsedByUser = false;
+  writeShellPreference("hub.dockCollapsed", "false");
+  delete els.appShell.dataset.dockOverlay;
+  dockOverlayOpener = null;
+  syncShellDock();
+  els.shellDockToggle.focus();
 };
 els.shellDockClose.onclick = () => closeDockOverlay();
 for (const button of layoutButtons) {

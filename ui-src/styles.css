@@ -2702,10 +2702,10 @@ html[data-theme="light"] .quota-hover-card {
   background: #6366f1;
 }
 
-/* Wide (>860px): crisp single row; Standard/Narrow (<=860px): clean 2-row layout
-   Row 1: route chip (left) + Interrupt/Send buttons (right)
-   Row 2: full-width telemetry strip (never leaves buttons dangling alone on row 2 left!) */
-@container (max-width: 860px) {
+/* Wide (>1080px): crisp single row; Standard/Landscape (<=1080px): clean 2-row layout
+   Row 1: route chip (left) + Attach/Interrupt/Send buttons (right)
+   Row 2: full-width telemetry strip (never clips CX 剩余 xx% behind buttons!) */
+@container (max-width: 1080px) {
   .composer-toolbar {
     flex-wrap: wrap;
     row-gap: 6px;
@@ -6689,14 +6689,33 @@ body[data-theme="light"] .bp-scope-badge {
 }
 
 .app-shell[data-layout="landscape"] :is(
-  .feed > .wx-row, .feed > .wx-time-divider, .feed > .empty-state, .composer-card, .approvals-area
+  .feed > .wx-row, .feed > .wx-time-divider, .feed > .empty-state, .composer-card, .approvals-area, .swarm-subbar
 ) {
   width: min(100%, max(0px, var(--read-w)));
   margin-inline: auto;
 }
 
+.app-shell[data-layout="landscape"] .swarm-subbar {
+  padding: 6px 0;
+  background: transparent;
+  backdrop-filter: none;
+  border-bottom-color: var(--border-subtle);
+}
+
+.app-shell[data-layout="landscape"] .swarm-subbar-actions {
+  margin-left: auto;
+}
+
 .app-shell[data-layout="landscape"] .wx-col {
   max-width: calc(100% - 36px);
+}
+
+.app-shell[data-layout="landscape"] .wx-row.left .wx-col:has(> .wx-step-group) {
+  width: calc(100% - 36px);
+}
+
+.app-shell[data-layout="landscape"] .wx-step-group {
+  width: 100%;
 }
 
 .app-shell[data-layout="landscape"] .wx-row .wx-avatar {
@@ -6721,7 +6740,29 @@ body[data-theme="light"] .bp-scope-badge {
 
 .app-shell[data-layout="landscape"] .tab-strip-actions {
   order: -1;
+  justify-content: stretch;
+  gap: 6px;
+  padding: 0 2px 8px;
+  margin-bottom: 4px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.app-shell[data-layout="landscape"][data-rail="expanded"] .tab-strip-actions .tab-add-wrap {
+  flex: 1;
+  display: flex;
+}
+
+.app-shell[data-layout="landscape"][data-rail="expanded"] .tab-strip-actions .tab-add-wrap > .tab-action-btn,
+.app-shell[data-layout="landscape"][data-rail="expanded"] .tab-strip-actions .split-btn {
+  flex: 1;
+  width: 100%;
   justify-content: center;
+}
+
+.app-shell[data-layout="landscape"][data-rail="collapsed"] .tab-strip-actions {
+  justify-content: center;
+  gap: 4px;
+  padding: 0 0 6px;
 }
 
 .app-shell[data-layout="landscape"] .tab-list {
@@ -6906,6 +6947,19 @@ body[data-theme="light"] .bp-scope-badge {
   width: 26px;
   height: 26px;
   border-radius: 6px;
+}
+
+.shell-dock-expand-btn {
+  margin-top: auto;
+  height: 28px;
+  font-size: 14px;
+  color: var(--text-2);
+  background: var(--surface-2);
+}
+
+.shell-dock-expand-btn:hover {
+  color: var(--text-1);
+  border-color: var(--border-strong);
 }
 
 .shell-dock .ready .status-dot { background: var(--ok); }

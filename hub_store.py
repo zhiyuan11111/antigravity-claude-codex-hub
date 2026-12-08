@@ -281,6 +281,7 @@ def format_swarm_blueprint_summary(bp: dict[str, Any], orchestrate_mode: str = "
 SWARM_CHANNEL_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 VALID_WAKE_MODES = {"auto", "manual"}
 VALID_VIEW_MODES = {"collab", "bridge", "claude", "rollout"}
+VALID_LAYOUT_MODES = {"auto", "portrait", "landscape"}
 VALID_EFFORTS = {"", "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"}
 
 
@@ -589,6 +590,7 @@ class HubStore:
                 ("last_active_room_id", "TEXT NOT NULL DEFAULT ''"),
                 ("persona_style", "TEXT NOT NULL DEFAULT 'anime'"),
                 ("persona_watermark", "INTEGER NOT NULL DEFAULT 1"),
+                ("layout_mode", "TEXT NOT NULL DEFAULT 'auto'"),
                 ("plan_expiry_json", "TEXT NOT NULL DEFAULT '{}'"),
                 ("swarm_global_blueprint_json", "TEXT NOT NULL DEFAULT ''"),
             ):
@@ -1333,25 +1335,29 @@ class HubStore:
                     out[key] = clean
         return out
 
+    def _read_ui_prefs(self, conn: sqlite3.Connection) -> dict[str, Any]:
+        row = conn.execute(
+            "SELECT persona_style, persona_watermark, plan_expiry_json, layout_mode FROM runtime_state WHERE id = 1"
+        ).fetchone()
+        if row is None:
+            return {"personaStyle": "anime", "personaWatermark": True, "planExpiry": {}, "layoutMode": "auto"}
+        st = str(row["persona_style"] or "anime").strip().lower()
+        if st not in ("anime", "minimal"):
+            st = "anime"
+        wm = bool(int(row["persona_watermark"]) if row["persona_watermark"] is not None else 1)
+        layout = row["layout_mode"]
+        try:
+            plan_exp = self._sanitize_plan_expiry(json.loads(row["plan_expiry_json"] or "{}"))
+        except (TypeError, ValueError):
+            plan_exp = {}
+        return {
+            "personaStyle": st, "personaWatermark": wm, "planExpiry": plan_exp,
+            "layoutMode": layout if layout in VALID_LAYOUT_MODES else "auto",
+        }
+
     def get_ui_prefs(self) -> dict[str, Any]:
-        with closing(self._connect()) as conn, conn:
-            row = conn.execute(
-                "SELECT persona_style, persona_watermark, plan_expiry_json FROM runtime_state WHERE id = 1"
-            ).fetchone()
-            if row is None:
-                return {"personaStyle": "anime", "personaWatermark": True, "planExpiry": {}}
-            st = str(row["persona_style"] or "anime").strip().lower()
-            if st not in ("anime", "minimal"):
-                st = "anime"
-            wm = bool(int(row["persona_watermark"]) if row["persona_watermark"] is not None else 1)
-            plan_exp: dict[str, str] = {}
-            try:
-                raw_json = row["plan_expiry_json"] if "plan_expiry_json" in row.keys() else "{}"
-                parsed = json.loads(raw_json or "{}")
-                plan_exp = self._sanitize_plan_expiry(parsed)
-            except Exception:
-                plan_exp = {}
-            return {"personaStyle": st, "personaWatermark": wm, "planExpiry": plan_exp}
+        with closing(self._connect()) as conn:
+            return self._read_ui_prefs(conn)
 
     def get_global_swarm_blueprint(self) -> dict[str, Any]:
         with closing(self._connect()) as conn, conn:
@@ -1497,34 +1503,36 @@ class HubStore:
         persona_style: str | None = None,
         persona_watermark: bool | None = None,
         plan_expiry: dict[str, Any] | None = None,
+        layout_mode: str | None = None,
     ) -> dict[str, Any]:
-        cur = self.get_ui_prefs()
-        next_style = cur["personaStyle"]
-        next_wm = cur["personaWatermark"]
-        next_exp = dict(cur.get("planExpiry") or {})
-        if persona_style is not None:
-            cand = str(persona_style).strip().lower()
-            if cand in ("anime", "minimal"):
-                next_style = cand
-        if persona_watermark is not None:
-            next_wm = bool(persona_watermark)
-        if isinstance(plan_expiry, dict):
-            for key in ("ag", "claude", "codex"):
-                if key not in plan_expiry:
-                    continue
-                val = str(plan_expiry.get(key) or "").strip()
-                if not val:
-                    next_exp.pop(key, None)
-                else:
-                    cleaned = self._sanitize_plan_expiry({key: val})
-                    if key in cleaned:
-                        next_exp[key] = cleaned[key]
         with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            prefs = self._read_ui_prefs(conn)
+            if persona_style is not None:
+                style = str(persona_style).strip().lower()
+                if style in ("anime", "minimal"):
+                    prefs["personaStyle"] = style
+            if persona_watermark is not None:
+                prefs["personaWatermark"] = bool(persona_watermark)
+            if isinstance(layout_mode, str) and layout_mode in VALID_LAYOUT_MODES:
+                prefs["layoutMode"] = layout_mode
+            if isinstance(plan_expiry, dict):
+                expiry = prefs["planExpiry"]
+                updates = {
+                    key: str(plan_expiry[key] or "").strip()
+                    for key in ("ag", "claude", "codex") if key in plan_expiry
+                }
+                for key, value in updates.items():
+                    if not value:
+                        expiry.pop(key, None)
+                expiry.update(self._sanitize_plan_expiry(updates))
             conn.execute(
-                "UPDATE runtime_state SET persona_style = ?, persona_watermark = ?, plan_expiry_json = ?, updated_at_ms = ? WHERE id = 1",
-                (next_style, 1 if next_wm else 0, json.dumps(next_exp, ensure_ascii=False), now_ms()),
+                "UPDATE runtime_state SET persona_style = ?, persona_watermark = ?, plan_expiry_json = ?, "
+                "layout_mode = ?, updated_at_ms = ? WHERE id = 1",
+                (prefs["personaStyle"], int(prefs["personaWatermark"]),
+                 json.dumps(prefs["planExpiry"], ensure_ascii=False), prefs["layoutMode"], now_ms()),
             )
-        return {"personaStyle": next_style, "personaWatermark": next_wm, "planExpiry": next_exp}
+            return prefs
 
     def get_last_active_room_id(self) -> str:
         with closing(self._connect()) as conn, conn:

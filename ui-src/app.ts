@@ -8,6 +8,9 @@ import { PERSONA_ASSETS, TRIO_BG_IMAGE, type PersonaKey } from "./personas";
 import { SwarmUiController, type SwarmBlueprint, type SwarmBlueprintBundle, type SwarmTab } from "./swarm-ui";
 
 type Mode = "collab" | "bridge" | "claude" | "rollout";
+type LayoutMode = "auto" | "portrait" | "landscape";
+type ShellLayout = "portrait" | "landscape" | "short";
+type ShellTier = "m" | "l" | "xl";
 type SenderKind = "panel" | "antigravity" | "claude" | "codex" | "desktop" | "cli" | "exec";
 type BadgeTone = "ready" | "running" | "warn" | "offline";
 
@@ -415,6 +418,19 @@ const app = new App({ name: "多端协同台", version: pluginVersion }, {});
 
 const els = {
   appShell: document.querySelector(".app-shell") as HTMLElement,
+  shellRailToggle: document.getElementById("shellRailToggle") as HTMLButtonElement,
+  shellDock: document.getElementById("shellDock") as HTMLElement,
+  shellDockCompact: document.getElementById("shellDockCompact") as HTMLElement,
+  shellDockContent: document.getElementById("shellDockContent") as HTMLElement,
+  shellDockToggle: document.getElementById("shellDockToggle") as HTMLButtonElement,
+  shellDockClose: document.getElementById("shellDockClose") as HTMLButtonElement,
+  shellDockMiniAgents: document.getElementById("shellDockMiniAgents") as HTMLElement,
+  shellDockPortraits: document.getElementById("shellDockPortraits") as HTMLElement,
+  shellDockMetrics: document.getElementById("shellDockMetrics") as HTMLElement,
+  feedStage: document.getElementById("feedStage") as HTMLElement,
+  swarmOverviewPane: document.getElementById("swarmOverviewPane") as HTMLElement,
+  swarmRosterPane: document.getElementById("swarmRosterPane") as HTMLElement,
+  layoutModeStatus: document.getElementById("layoutModeStatus") as HTMLElement,
   quickViewSelect: document.getElementById("quickViewSelect") as HTMLSelectElement,
   tabStrip: document.getElementById("tabStrip") as HTMLElement,
   tabList: document.getElementById("tabList") as HTMLElement,
@@ -662,6 +678,7 @@ const els = {
   personaStyleAnimeBtn: document.getElementById("personaStyleAnimeBtn") as HTMLButtonElement,
   personaStyleMinimalBtn: document.getElementById("personaStyleMinimalBtn") as HTMLButtonElement,
   personaWatermarkRow: document.getElementById("personaWatermarkRow") as HTMLElement,
+  personaWatermarkLabel: document.getElementById("personaWatermarkLabel") as HTMLElement,
   personaWatermarkToggleBtn: document.getElementById("personaWatermarkToggleBtn") as HTMLButtonElement,
   personaGalleryStrip: document.getElementById("personaGalleryStrip") as HTMLElement,
   personaModal: document.getElementById("personaModal") as HTMLElement,
@@ -783,6 +800,31 @@ let seenSeqsInitialized = false;
 let desiredSplitCount: 1 | 2 | 3 = 1;
 let splitRoomIds: string[] = [];
 let paneWidthPx = typeof window !== "undefined" ? window.innerWidth || 640 : 640;
+let paneHeightPx = window.innerHeight;
+let shellLayout: ShellLayout = "portrait";
+let automaticShellLayout: ShellLayout = "portrait";
+let shellTier: ShellTier = "m";
+const shellWidths = { m: { rail: 208, dock: 300 }, l: { rail: 208, dock: 340 }, xl: { rail: 240, dock: 400 } };
+const railCollapsedWidth = 64;
+const dockCollapsedWidth = 48;
+const storedLayoutMode = readShellPreference("hub.layoutMode");
+let layoutMode: LayoutMode = isLayoutMode(storedLayoutMode) ? storedLayoutMode : "auto";
+let layoutPrefPending = false;
+let layoutWriteId = 0;
+let layoutWrite = Promise.resolve();
+let railPreference = readShellPreference("hub.railCollapsed");
+let dockCollapsedByUser = readShellPreference("hub.dockCollapsed") === "true";
+let dockOverlayOpener: HTMLElement | null = null;
+const layoutButtons = Array.from(document.querySelectorAll<HTMLButtonElement>("[data-layout-mode]"));
+const dockAgents = new Map<PersonaKey, {
+  portrait: HTMLButtonElement;
+  mini: HTMLButtonElement;
+  stand: HTMLImageElement;
+  role: HTMLElement;
+  timer: HTMLElement;
+  quota: HTMLElement;
+  context: HTMLElement;
+}>();
 let paneCaches = new Map<string, RoomPaneCache>();
 let paneHistoryLoading = new Map<string, number>();
 let paneHistoryRequestGeneration = 0;
@@ -965,6 +1007,7 @@ function setBadge(
   extraClass = ""
 ): void {
   el.className = `status-pill ${tone}${extraClass ? ` ${extraClass}` : ""}`;
+  el.setAttribute("aria-label", text);
   textEl.textContent = text;
   el.title = title;
 }
@@ -1000,7 +1043,7 @@ function updateTopBadges(): void {
   // Antigravity Commander/Executor badge (shown in collab, Claude solo, and Codex solo)
   const showAgTop = mode !== "rollout";
   els.agTopBadge.classList.toggle("hidden", !showAgTop);
-  if (showAgTop) {
+  {
     let agTone: BadgeTone = "ready";
     const agRoleVerb = isAgExecRole ? "执行中" : isAgCommander ? "指挥中" : "运行中";
     const agIdleRole = isAgExecRole ? "实施" : isAgCommander ? "指挥" : "协同";
@@ -1033,7 +1076,8 @@ function updateTopBadges(): void {
     if (canClickSwap) {
       agTitle += isAgCommander ? "\n状态：当前指挥端" : "\n点击切换为 Antigravity 指挥";
     }
-    setBadge(els.agTopBadge, els.agTopText, agTone, agShort, agTitle, agExtra);
+    if (showAgTop) setBadge(els.agTopBadge, els.agTopText, agTone, agShort, agTitle, agExtra);
+    setDockAgentStatus("antigravity", agTone, agIdleRole, isAgCommander, agShort);
   }
 
   // Claude badge (shown in collab and Claude single-client modes)
@@ -1118,11 +1162,12 @@ function updateTopBadges(): void {
   els.claudeSessionDot.className = `peer-dot ${claudeTone}`;
   els.claudeSessionInfo.textContent = claudeSessionLabel;
   els.claudeSessionInfo.title = claudeTitle;
+  setDockAgentStatus("claude", claudeTone, claudeIdleRole, canClickSwap && effTarget === "claude", claudeShort);
 
   // Codex badge (hidden in Claude single-client mode)
   const showCodexTop = mode !== "claude";
   els.codexTopBadge.classList.toggle("hidden", !showCodexTop);
-  if (showCodexTop) {
+  {
     const codexIdleRole = isCodexCmdAg ? "指挥" : "实施";
     const codexRunVerb = isCodexCmdAg ? "指挥中" : "执行中";
     let codexTone: BadgeTone = "ready";
@@ -1151,8 +1196,12 @@ function updateTopBadges(): void {
     if (canClickSwap) {
       codexTitle += cxIsCmd ? "\n状态：当前主控/默认发送端" : "\n点击切换为 Codex 指挥";
     }
-    setBadge(els.codexTopBadge, els.codexTopText, codexTone, codexShort, codexTitle, cxExtra);
-    els.codexTopBadge.disabled = !canClickSwap;
+    if (showCodexTop) {
+      setBadge(els.codexTopBadge, els.codexTopText, codexTone, codexShort, codexTitle, cxExtra);
+      els.codexTopBadge.disabled = !canClickSwap;
+    }
+    const cxDockTone = activeTurnId || codexCliRunning ? "running" : codexTone;
+    setDockAgentStatus("codex", cxDockTone, codexIdleRole, cxIsCmd, codexShort);
   }
   els.liveBar.classList.toggle("active", Boolean(activeTurnId || isClaudeRunning || agHealth.running));
 }
@@ -1980,6 +2029,90 @@ function isPersonaSender(s: SenderKind): s is PersonaKey {
   return s === "antigravity" || s === "claude" || s === "codex";
 }
 
+function sizeDockStand(img: HTMLImageElement): void {
+  const dpr = window.devicePixelRatio || 1;
+  img.style.setProperty("--stand-native-w", `${Math.floor(img.naturalWidth / dpr)}px`);
+  img.style.setProperty("--stand-native-h", `${Math.floor(img.naturalHeight / dpr)}px`);
+}
+
+function initDockAgents(): void {
+  const names = { antigravity: "AG", claude: "CL", codex: "CX" } as const;
+  for (const [key, shortName] of Object.entries(names) as [PersonaKey, string][]) {
+    const asset = PERSONA_ASSETS[key];
+    const portrait = document.createElement("button");
+    portrait.type = "button";
+    portrait.className = "shell-dock-agent offline";
+    portrait.dataset.persona = key;
+    portrait.setAttribute("aria-haspopup", "dialog");
+    portrait.setAttribute("aria-label", `查看 ${asset.name} 立绘`);
+    portrait.onclick = () => openPersonaModal(key, portrait);
+    const art = document.createElement("span");
+    art.className = "shell-dock-art";
+    const stand = document.createElement("img");
+    stand.alt = "";
+    stand.decoding = "async";
+    stand.onload = () => sizeDockStand(stand);
+    stand.src = asset.stand;
+    const letter = document.createElement("span");
+    letter.className = "shell-dock-letter";
+    letter.textContent = shortName;
+    art.append(stand, letter);
+    const name = document.createElement("span");
+    name.className = "shell-dock-name";
+    name.textContent = asset.name;
+    const meta = document.createElement("span");
+    meta.className = "shell-dock-agent-meta";
+    const dot = document.createElement("span");
+    dot.className = "status-dot";
+    const role = document.createElement("span");
+    const timer = document.createElement("span");
+    timer.className = "shell-dock-timer";
+    meta.append(dot, role, timer);
+    portrait.append(art, name, meta);
+    els.shellDockPortraits.appendChild(portrait);
+
+    const mini = document.createElement("button");
+    mini.type = "button";
+    mini.className = "shell-dock-mini-btn offline";
+    mini.setAttribute("aria-label", `打开 ${asset.name} 状态`);
+    const avatar = document.createElement("img");
+    avatar.alt = "";
+    avatar.src = asset.avatar;
+    mini.append(avatar, letter.cloneNode(true), dot.cloneNode(true));
+    mini.onclick = () => {
+      swarmUi?.setTab("board");
+      openDockOverlay(mini, portrait);
+    };
+    els.shellDockMiniAgents.appendChild(mini);
+
+    const metrics = document.createElement("div");
+    metrics.className = "shell-dock-metric";
+    metrics.dataset.persona = key;
+    const metricsName = document.createElement("strong");
+    metricsName.textContent = asset.name;
+    const context = document.createElement("span");
+    context.className = "shell-dock-context";
+    const quota = document.createElement("span");
+    quota.className = "shell-dock-quota";
+    metrics.append(metricsName, context, quota);
+    els.shellDockMetrics.appendChild(metrics);
+    dockAgents.set(key, { portrait, mini, stand, role, timer, quota, context });
+  }
+  window.addEventListener("resize", () => {
+    for (const { stand } of dockAgents.values()) sizeDockStand(stand);
+  });
+}
+
+function setDockAgentStatus(key: PersonaKey, tone: BadgeTone, role: string, commander: boolean, title: string): void {
+  const agent = dockAgents.get(key);
+  if (!agent) return;
+  agent.role.textContent = role;
+  agent.portrait.className = `shell-dock-agent ${tone}${commander ? " is-commander" : ""}`;
+  agent.mini.className = `shell-dock-mini-btn ${tone}`;
+  agent.portrait.title = `${title}\n点击查看角色立绘`;
+  agent.mini.title = title;
+}
+
 function getPersonaRoleText(key: PersonaKey): string {
   const effTarget = getEffectiveTarget();
   const isClaudeCmdAg =
@@ -2152,6 +2285,9 @@ function togglePlanExpiryEditor(force?: boolean, focusProvider?: PlanExpiryProvi
 function applyUiPrefs(raw: unknown): void {
   if (!raw || typeof raw !== "object") return;
   const p = raw as Record<string, unknown>;
+  if (!layoutPrefPending && isLayoutMode(p.layoutMode) && p.layoutMode !== layoutMode) {
+    setLayoutPreference(p.layoutMode);
+  }
   let changed = false;
   let expiryChanged = false;
   if (p.personaStyle === "anime" || p.personaStyle === "minimal") {
@@ -2328,8 +2464,6 @@ function updateModeChrome(): void {
   const supportsSwarm = mode !== "rollout";
   els.tabStrip.classList.toggle("hidden", !supportsSwarm);
   swarmUi?.setVisible(supportsSwarm);
-  const showFeed = !supportsSwarm || !swarmUi || swarmUi.getTab() === "board";
-  els.feed.classList.toggle("hidden", !showFeed);
   syncSettingsControls();
   renderTabBar();
   syncSplitLayout();
@@ -2388,6 +2522,12 @@ function updateProgressStrip(): void {
   } else {
     els.claudeTimerLabel.textContent = "";
   }
+  for (const [key, label] of [
+    ["antigravity", els.agTimerLabel], ["claude", els.claudeTimerLabel], ["codex", els.timerLabel],
+  ] as const) {
+    const agent = dockAgents.get(key);
+    if (agent) agent.timer.textContent = label.textContent;
+  }
 }
 
 function resetRollout(): void {
@@ -2441,12 +2581,194 @@ function setDesiredSplitCount(next: 1 | 2 | 3): void {
   const previous = getEffectiveSplitCount();
   desiredSplitCount = next;
   if (getEffectiveSplitCount() !== previous) splitLayoutGeneration++;
+  syncShellDock();
 }
 
-function setPaneWidth(next: number): void {
-  const previous = getEffectiveSplitCount();
-  paneWidthPx = next;
-  if (getEffectiveSplitCount() !== previous) splitLayoutGeneration++;
+function readShellPreference(key: string): string | null {
+  try {
+    return localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function writeShellPreference(key: string, value: string): void {
+  try {
+    localStorage.setItem(key, value);
+  } catch {
+    // The UI still works in hosts with storage disabled.
+  }
+}
+
+function isLayoutMode(value: unknown): value is LayoutMode {
+  return value === "auto" || value === "portrait" || value === "landscape";
+}
+
+function setLayoutPreference(value: LayoutMode): void {
+  layoutMode = value;
+  writeShellPreference("hub.layoutMode", value);
+  updateShellLayout();
+}
+
+function saveLayoutPreference(value: LayoutMode): void {
+  layoutPrefPending = true;
+  const id = ++layoutWriteId;
+  const roomId = collabRoomId;
+  setLayoutPreference(value);
+  layoutWrite = layoutWrite.then(async () => {
+    try {
+      const res = await callTool("collab_set_pipeline", { action: "set_ui_prefs", roomId, layoutMode: value });
+      const prefs = res.uiPrefs as { layoutMode?: unknown } | undefined;
+      if (id === layoutWriteId && isLayoutMode(prefs?.layoutMode)) {
+        layoutPrefPending = false;
+        setLayoutPreference(prefs.layoutMode);
+      }
+    } catch {
+      // Keep the local preference when the host cannot save it.
+    }
+  });
+}
+
+function getAutomaticShellLayout(width: number, height: number, previous: ShellLayout): ShellLayout {
+  if ((width >= 900 && height < 500) || (previous === "short" && height < 540)) return "short";
+  const ratio = width / height;
+  if (previous === "landscape") {
+    return width >= 868 && height >= 500 && ratio >= 1.05 ? "landscape" : "portrait";
+  }
+  return width >= 932 && height >= 540 && ratio >= 1.15 ? "landscape" : "portrait";
+}
+
+function isRailCollapsed(): boolean {
+  return railPreference === null ? shellTier === "m" : railPreference === "true";
+}
+
+function isDockCollapsed(): boolean {
+  return dockCollapsedByUser || getEffectiveSplitCount() >= 2;
+}
+
+function syncShellDock(): void {
+  const split = getEffectiveSplitCount() >= 2;
+  const collapsed = isDockCollapsed();
+  const dock = els.appShell;
+  const dockState = collapsed ? "collapsed" : "expanded";
+  if (dock.dataset.dock !== dockState) dock.dataset.dock = dockState;
+  const expandedWidth = shellWidths[shellTier].dock;
+  const dockWidth = `${collapsed ? dockCollapsedWidth : expandedWidth}px`;
+  if (dock.style.getPropertyValue("--dock-w") !== dockWidth) dock.style.setProperty("--dock-w", dockWidth);
+  const panelWidth = `${expandedWidth}px`;
+  if (dock.style.getPropertyValue("--dock-expanded-w") !== panelWidth) dock.style.setProperty("--dock-expanded-w", panelWidth);
+  if (!collapsed || shellLayout !== "landscape") {
+    dockOverlayOpener = null;
+    delete dock.dataset.dockOverlay;
+  }
+  const overlay = dock.dataset.dockOverlay === "open";
+  els.shellDockClose.classList.toggle("hidden", !overlay);
+  els.shellDockToggle.classList.toggle("hidden", split);
+  const label = collapsed ? "固定展开右栏" : "收起右栏";
+  if (els.shellDockToggle.getAttribute("aria-label") !== label) {
+    els.shellDockToggle.setAttribute("aria-label", label);
+    els.shellDockToggle.title = label;
+    els.shellDockToggle.textContent = collapsed ? "‹" : "›";
+  }
+}
+
+function openDockOverlay(opener: HTMLElement, focus?: HTMLElement | null): void {
+  if (shellLayout !== "landscape" || !isDockCollapsed()) return;
+  if (els.appShell.dataset.dockOverlay !== "open" || els.shellDockCompact.contains(opener)) {
+    dockOverlayOpener = opener;
+  }
+  els.appShell.dataset.dockOverlay = "open";
+  syncShellDock();
+  focus?.focus({ preventScroll: true });
+}
+
+function closeDockOverlay(restoreFocus = true): void {
+  if (els.appShell.dataset.dockOverlay !== "open") return;
+  const opener = dockOverlayOpener;
+  delete els.appShell.dataset.dockOverlay;
+  dockOverlayOpener = null;
+  syncShellDock();
+  if (restoreFocus && opener?.isConnected) opener.focus({ preventScroll: true });
+}
+
+function updateShellLayout(width = paneWidthPx, height = paneHeightPx, previousSplit = getEffectiveSplitCount()): void {
+  const previousLayout = shellLayout;
+  const active = document.activeElement;
+  const swarmHasFocus = active instanceof HTMLElement &&
+    (els.swarmOverviewPane.contains(active) || els.swarmRosterPane.contains(active));
+  paneWidthPx = width;
+  paneHeightPx = height;
+  automaticShellLayout = getAutomaticShellLayout(width, height, automaticShellLayout);
+  const fallback = layoutMode === "landscape" && width < 760;
+  const forceShort = height < 500 || (previousLayout === "short" && height < 540) || automaticShellLayout === "short";
+  shellLayout = layoutMode === "portrait" ? "portrait"
+    : layoutMode === "landscape" && !fallback
+      ? forceShort ? "short" : "landscape"
+      : automaticShellLayout;
+  shellTier = width >= 1920 ? "xl" : width >= 1280 ? "l" : "m";
+
+  const shell = els.appShell;
+  const modeChanged = shell.dataset.layout !== shellLayout;
+  if (modeChanged) shell.dataset.layout = shellLayout;
+  if (shell.dataset.tier !== shellTier) shell.dataset.tier = shellTier;
+  const collapsed = isRailCollapsed();
+  const rail = collapsed ? "collapsed" : "expanded";
+  const railChanged = shell.dataset.rail !== rail;
+  if (railChanged) shell.dataset.rail = rail;
+  const railWidth = `${collapsed ? railCollapsedWidth : shellWidths[shellTier].rail}px`;
+  if (shell.style.getPropertyValue("--rail-w") !== railWidth) shell.style.setProperty("--rail-w", railWidth);
+  if (modeChanged || railChanged) {
+    const railLabel = collapsed ? "展开频道栏" : "收起频道栏";
+    els.shellRailToggle.setAttribute("aria-label", railLabel);
+    els.shellRailToggle.setAttribute("aria-expanded", String(!collapsed));
+    els.shellRailToggle.title = railLabel;
+    els.shellRailToggle.firstElementChild!.textContent = collapsed ? "›" : "‹";
+    els.tabList.setAttribute("aria-orientation", shellLayout === "landscape" ? "vertical" : "horizontal");
+  }
+
+  if (modeChanged && previousLayout !== shellLayout) {
+    const docked = shellLayout === "landscape";
+    const destination = docked ? els.shellDockContent : els.feedStage;
+    destination.appendChild(els.swarmOverviewPane);
+    destination.appendChild(els.swarmRosterPane);
+    swarmUi?.setDocked(docked);
+    els.personaWatermarkLabel.textContent = docked ? "模糊背景" : "合影背景 + 气泡水印";
+  }
+  if (shellLayout === "landscape" && swarmHasFocus && isDockCollapsed() && !dockOverlayOpener) {
+    const opener = els.shellDockCompact.querySelector<HTMLElement>('[data-dock-tab="' + swarmUi?.getTab() + '"]');
+    if (opener) openDockOverlay(opener);
+  }
+  if (shellLayout === "landscape" && collapsed && renamingTabRoomId) {
+    els.tabList.querySelector(".tab-rename-input")?.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+  }
+  syncShellDock();
+
+  const nextSplit = getEffectiveSplitCount();
+  if (nextSplit !== previousSplit) {
+    splitLayoutGeneration++;
+    renderedSplitKey = "";
+    markVisibleRoomsSeen();
+    renderTabBar();
+    syncSplitLayout(true);
+    updateRouteChip();
+    if (nextSplit >= 2) void pollSecondarySplitRooms();
+  } else if (modeChanged || railChanged) {
+    renderTabBar();
+    syncSplitLayout();
+    updateScrollButtonUI();
+  }
+  if (modeChanged && previousLayout === "short") autoResizeComposer();
+  if (modeChanged && swarmHasFocus && active.isConnected) active.focus({ preventScroll: true });
+  updateTabScrollControls();
+  updateTabAddPopoverHeight();
+  for (const button of layoutButtons) {
+    const checked = button.dataset.layoutMode === layoutMode;
+    button.classList.toggle("active", checked);
+    button.setAttribute("aria-pressed", String(checked));
+  }
+  const label = shellLayout === "landscape" ? "横屏" : shellLayout === "short" ? "矮横屏" : "竖屏";
+  els.layoutModeStatus.textContent = `当前：${label} · ${width}×${height}${fallback
+    ? ` · 当前宽度不足，已按${label}显示` : ""}`;
 }
 
 function setPaneThread(cache: RoomPaneCache, threadId: string): void {
@@ -3202,6 +3524,26 @@ function renderTelemetry(): void {
     ? (ag3pResetSec || agGemResetSec)
     : (agGemResetSec || ag3pResetSec);
 
+  for (const [key, pct, resetAt, unknownText] of [
+    ["antigravity", agActiveMin, agActiveResetSec, "额度暂无数据"],
+    ["claude", claudeMin, claudeResetSec, claudeChipText === "--" ? "额度暂无数据" : claudeChipText],
+    ["codex", codexMin, codexResetSec, "额度暂无数据"],
+  ] as const) {
+    const agent = dockAgents.get(key);
+    if (!agent) continue;
+    const context = telemetryData?.contextBreakdown?.byProvider?.[key];
+    const occupancy = context && context.contextWindow > 0 ? context.usedPct
+      : ctxProvRaw === key && s.contextWindow > 0 ? ctxPct : null;
+    agent.context.textContent = occupancy !== null && Number.isFinite(occupancy)
+      ? `上下文 ${Math.max(0, Math.min(100, Math.round(occupancy)))}%` : "上下文 —";
+    const untilReset = resetAt - nowSec;
+    const reset = resetAt > 86400
+      ? untilReset > 0 ? ` · ${Math.max(1, Math.ceil(untilReset / 3600))} 小时后重置` : " · 已重置"
+      : "";
+    agent.quota.className = `shell-dock-quota ${quotaPctTone(pct)}`;
+    agent.quota.textContent = pct !== null ? `剩余 ${pct.toFixed(0)}%${reset}` : `${unknownText}${reset}`;
+  }
+
   const bottomChips: Array<{
     prefix: string;
     valueText: string;
@@ -3286,6 +3628,12 @@ function renderTelemetry(): void {
       sp.textContent = `${chip.prefix} `;
       const st = document.createElement("strong");
       st.textContent = chip.valueText;
+      if (/^\d+%$/.test(chip.valueText)) {
+        const prefix = document.createElement("span");
+        prefix.className = "tele-quota-prefix";
+        prefix.textContent = "剩余 ";
+        st.prepend(prefix);
+      }
       sp.appendChild(st);
       if (chip.resetTag) {
         const rs = document.createElement("span");
@@ -4083,6 +4431,110 @@ function splitTableRow(line: string): string[] {
   return line.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map((c) => c.trim());
 }
 
+const markdownRule = /^\s{0,3}([-*_])(?:\s*\1){2,}\s*$/;
+const markdownHeading = /^ {0,3}(#{1,6})[ \t]+(.+)$/;
+const markdownQuote = /^\s*>[ \t]?/;
+
+function startsMarkdownBlock(lines: string[], index: number): boolean {
+  const line = lines[index];
+  return line.trimStart().startsWith("```") || markdownHeading.test(line) || markdownQuote.test(line) ||
+    markdownRule.test(line) || (line.includes("|") && index + 1 < lines.length && isTableSeparatorLine(lines[index + 1]));
+}
+
+function readMarkdownListMarker(line: string) {
+  const match = /^([ \t]*)([-+*•]|\d+[.)])([ \t]+)(.*)$/.exec(line);
+  if (!match) return null;
+  const indent = match[1].replace(/\t/g, "    ").length;
+  return {
+    indent,
+    contentColumn: indent + match[2].length + match[3].replace(/\t/g, "    ").length,
+    ordinal: /^\d/.test(match[2]) ? Number.parseInt(match[2], 10) : null,
+    text: match[4],
+  };
+}
+
+function renderMarkdownList(
+  lines: string[],
+  start: number,
+  first: NonNullable<ReturnType<typeof readMarkdownListMarker>>,
+  ctx: MarkdownRenderContext,
+): { list: HTMLElement; next: number } {
+  type Marker = typeof first;
+  const appendItem = (list: HTMLElement, marker: Marker): HTMLLIElement => {
+    const item = document.createElement("li");
+    const task = /^\[([ xX])\](?:[ \t]+|$)/.exec(marker.text);
+    if (task && list.tagName === "UL") {
+      item.className = "md-task-item";
+      const check = document.createElement("input");
+      check.type = "checkbox";
+      check.disabled = true;
+      check.checked = task[1].toLowerCase() === "x";
+      check.setAttribute("aria-label", "任务完成状态");
+      item.appendChild(check);
+      appendInlineMarkdown(item, marker.text.slice(task[0].length), ctx);
+    } else {
+      appendInlineMarkdown(item, marker.text, ctx);
+    }
+    list.appendChild(item);
+    return item;
+  };
+  const newLevel = (marker: Marker) => {
+    const ordered = marker.ordinal !== null;
+    const list = ordered ? document.createElement("ol") : document.createElement("ul");
+    if (list instanceof HTMLOListElement && marker.ordinal !== null && marker.ordinal !== 1) {
+      list.start = marker.ordinal;
+    }
+    return { list, ordered, indent: marker.indent, contentColumn: marker.contentColumn, item: appendItem(list, marker) };
+  };
+
+  const root = newLevel(first);
+  const stack = [root];
+  let blank = false;
+  let next = start + 1;
+  for (; next < lines.length; next++) {
+    const line = lines[next];
+    if (!line.trim()) {
+      blank = true;
+      continue;
+    }
+    if (startsMarkdownBlock(lines, next)) break;
+    const marker = readMarkdownListMarker(line);
+    let level = stack[stack.length - 1];
+    if (marker) {
+      const ordered = marker.ordinal !== null;
+      while (stack.length > 1 && (marker.indent < level.indent ||
+        (marker.indent === level.indent && ordered !== level.ordered))) {
+        stack.pop();
+        level = stack[stack.length - 1];
+      }
+      if (marker.indent === level.indent && ordered === level.ordered) {
+        level.item = appendItem(level.list, marker);
+        level.contentColumn = marker.contentColumn;
+      } else if (marker.indent >= level.contentColumn) {
+        const child = newLevel(marker);
+        level.item.appendChild(child.list);
+        stack.push(child);
+      } else {
+        break;
+      }
+    } else {
+      const indent = (line.match(/^[ \t]*/)?.[0] || "").replace(/\t/g, "    ").length;
+      let parentIndex = stack.length - 1;
+      while (parentIndex >= 0 && indent < stack[parentIndex].contentColumn) parentIndex--;
+      if (parentIndex >= 0) {
+        stack.length = parentIndex + 1;
+        level = stack[parentIndex];
+      } else if (blank) {
+        break;
+      }
+      level.item.appendChild(document.createElement("br"));
+      appendInlineMarkdown(level.item, line.trimStart(), ctx);
+    }
+    blank = false;
+  }
+  return { list: root.list, next };
+}
+
 function renderMarkdown(
   text: string,
   scopeKey = "md",
@@ -4340,9 +4792,15 @@ function renderMarkdown(
       continue;
     }
 
-    const headingMatch = /^(#{1,4})\s+(.+)$/.exec(line);
+    if (markdownRule.test(line)) {
+      root.appendChild(document.createElement("hr"));
+      i++;
+      continue;
+    }
+
+    const headingMatch = markdownHeading.exec(line);
     if (headingMatch) {
-      const level = Math.min(4, headingMatch[1].length);
+      const level = headingMatch[1].length;
       const h = document.createElement(`h${level}`);
       appendInlineMarkdown(h, headingMatch[2], ctx);
       root.appendChild(h);
@@ -4350,11 +4808,11 @@ function renderMarkdown(
       continue;
     }
 
-    if (line.trimStart().startsWith("> ")) {
+    if (markdownQuote.test(line)) {
       const bq = document.createElement("blockquote");
       const quoteLines: string[] = [];
-      while (i < lines.length && lines[i].trimStart().startsWith("> ")) {
-        quoteLines.push(lines[i].trimStart().slice(2));
+      while (i < lines.length && markdownQuote.test(lines[i])) {
+        quoteLines.push(lines[i].replace(markdownQuote, ""));
         i++;
       }
       appendInlineMarkdown(bq, quoteLines.join("\n"), ctx);
@@ -4362,27 +4820,11 @@ function renderMarkdown(
       continue;
     }
 
-    if (/^\s*[-*•]\s+/.test(line)) {
-      const ul = document.createElement("ul");
-      while (i < lines.length && /^\s*[-*•]\s+/.test(lines[i])) {
-        const li = document.createElement("li");
-        appendInlineMarkdown(li, lines[i].replace(/^\s*[-*•]\s+/, ""), ctx);
-        ul.appendChild(li);
-        i++;
-      }
-      root.appendChild(ul);
-      continue;
-    }
-
-    if (/^\s*\d+\.\s+/.test(line)) {
-      const ol = document.createElement("ol");
-      while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
-        const li = document.createElement("li");
-        appendInlineMarkdown(li, lines[i].replace(/^\s*\d+\.\s+/, ""), ctx);
-        ol.appendChild(li);
-        i++;
-      }
-      root.appendChild(ol);
+    const marker = readMarkdownListMarker(line);
+    if (marker) {
+      const { list, next } = renderMarkdownList(lines, i, marker, ctx);
+      root.appendChild(list);
+      i = next;
       continue;
     }
 
@@ -4390,12 +4832,8 @@ function renderMarkdown(
     while (
       i < lines.length &&
       lines[i].trim() &&
-      !lines[i].trimStart().startsWith("```") &&
-      !/^(#{1,4})\s+/.test(lines[i]) &&
-      !lines[i].trimStart().startsWith("> ") &&
-      !/^\s*[-*•]\s+/.test(lines[i]) &&
-      !/^\s*\d+\.\s+/.test(lines[i]) &&
-      !(lines[i].includes("|") && i + 1 < lines.length && isTableSeparatorLine(lines[i + 1]))
+      !startsMarkdownBlock(lines, i) &&
+      !readMarkdownListMarker(lines[i])
     ) {
       paraLines.push(lines[i]);
       i++;
@@ -5384,6 +5822,7 @@ function renderApprovals(): void {
     const title = document.createElement("div");
     title.className = "approval-title";
     title.textContent = `需要确认: ${req.method}`;
+    title.title = title.textContent;
     card.appendChild(title);
 
     const detail = document.createElement("pre");
@@ -5685,8 +6124,8 @@ function computeDigest(items: FeedItem[]): string {
 }
 
 function updateScrollButtonUI(): void {
-  const onBoard = mode === "rollout" || !swarmUi || swarmUi.getTab() === "board";
-  if (autoScroll || !onBoard) {
+  const onBoard = shellLayout === "landscape" || mode === "rollout" || !swarmUi || swarmUi.getTab() === "board";
+  if (autoScroll || !onBoard || getEffectiveSplitCount() >= 2) {
     if (autoScroll) hasUnreadBelow = false;
     els.scrollBottomBtn.classList.add("hidden");
     els.scrollBottomBtn.classList.remove("has-unread");
@@ -7143,12 +7582,18 @@ function getOpenRooms(): RoomSummary[] {
   return [{ id: collabRoomId || "default", name: "默认协同频道", tabOpen: true }];
 }
 
-function getEffectiveSplitCount(): 1 | 2 | 3 {
+function getEffectiveSplitCount(requested = desiredSplitCount): 1 | 2 | 3 {
   if (mode === "rollout") return 1;
-  if (desiredSplitCount === 1) return 1;
+  if (requested === 1) return 1;
+  if (shellLayout === "landscape") {
+    const rail = isRailCollapsed() ? railCollapsedWidth : shellWidths[shellTier].rail;
+    const centerAvail = paneWidthPx - rail - dockCollapsedWidth;
+    if (centerAvail < 800) return 1;
+    return requested === 3 && centerAvail >= 1140 ? 3 : 2;
+  }
   if (paneWidthPx <= 720) return 1;
-  if (desiredSplitCount === 3 && paneWidthPx <= 960) return 2;
-  return desiredSplitCount;
+  if (shellLayout === "short" || paneWidthPx <= 960) return 2;
+  return requested;
 }
 
 function getVisibleRoomIds(): string[] {
@@ -7235,15 +7680,15 @@ function renderTabBar(): void {
   els.splitToggleBtn.classList.toggle("active", desiredSplitCount > 1);
   if (effSplit >= 2) {
     els.splitToggleLabel.textContent = `${effSplit} 栏`;
-  } else if (desiredSplitCount > 1 && paneWidthPx <= 720) {
+  } else if (desiredSplitCount > 1) {
     els.splitToggleLabel.textContent = `分屏 (窄)`;
   } else {
     els.splitToggleLabel.textContent = "分屏";
   }
   els.splitToggleBtn.title =
-    paneWidthPx <= 720
-      ? "当前宽度 ≤720px，拉宽或切至全屏侧栏视图即可展开 2～3 栏分屏"
-      : `切换多栏分屏视图（当前 ${effSplit} 栏，点击在 1 / 2 / 3 栏间循环）`;
+    getEffectiveSplitCount(2) === 1
+      ? "中间列空间不足，拉宽窗口即可展开预设分屏"
+      : `切换多栏分屏视图（当前 ${effSplit} 栏，最多 ${getEffectiveSplitCount(3)} 栏）`;
   updateTabAddPopoverHeight();
 
   // Skip rebuilding DOM if inline rename input is active inside tabList
@@ -7263,7 +7708,8 @@ function renderTabBar(): void {
       startedAtMs: status?.running ? status.activeStartedAtMs : null,
     };
   });
-  const key = JSON.stringify([timeZoneMode, renamingTabRoomId, tabs]);
+  const allowRename = shellLayout !== "landscape" || !isRailCollapsed();
+  const key = JSON.stringify([timeZoneMode, allowRename, renamingTabRoomId, tabs]);
   if (key === renderedTabBarKey) return;
   renderedTabBarKey = key;
 
@@ -7272,6 +7718,7 @@ function renderTabBar(): void {
     ? focused?.closest<HTMLElement>(".room-tab")?.dataset.roomId
     : undefined;
   const prevScrollLeft = els.tabList.scrollLeft;
+  const prevScrollTop = els.tabList.scrollTop;
   els.tabList.innerHTML = "";
   const canCloseTab = tabs.length > 1;
 
@@ -7339,13 +7786,14 @@ function renderTabBar(): void {
       select.setAttribute("role", "tab");
       select.setAttribute("aria-selected", String(isActive));
       select.setAttribute("aria-label", r.name);
-      select.title = `${r.name} · ${dotState.tip}（双击改名）`;
+      select.title = `${r.name} · ${dotState.tip}${allowRename ? "（双击改名）" : ""}`;
       select.appendChild(dot);
       select.onkeydown = (ev) => {
-        if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(ev.key)) return;
+        if (!["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End"].includes(ev.key)) return;
+        if ((ev.key === "ArrowUp" || ev.key === "ArrowDown") && shellLayout !== "landscape") return;
         const buttons = [...els.tabList.querySelectorAll<HTMLButtonElement>(".tab-select")];
         const index = buttons.indexOf(select);
-        const offset = ev.key === "ArrowLeft" ? -1 : 1;
+        const offset = ev.key === "ArrowLeft" || ev.key === "ArrowUp" ? -1 : 1;
         const next = ev.key === "Home" ? 0 : ev.key === "End" ? buttons.length - 1
           : (index + offset + buttons.length) % buttons.length;
         ev.preventDefault();
@@ -7354,12 +7802,18 @@ function renderTabBar(): void {
       const title = document.createElement("span");
       title.className = "tab-title";
       title.textContent = r.name;
-      title.ondblclick = (ev) => {
+      const startRename = (ev: MouseEvent) => {
         ev.stopPropagation();
+        if (shellLayout === "landscape" && isRailCollapsed()) return;
         renamingTabRoomId = r.id;
         renderTabBar();
       };
-      select.appendChild(title);
+      title.ondblclick = startRename;
+      const shortTitle = document.createElement("span");
+      shortTitle.className = "tab-short-title";
+      shortTitle.textContent = Array.from(r.name).slice(0, 2).join("");
+      shortTitle.setAttribute("aria-hidden", "true");
+      select.append(title, shortTitle);
       tab.appendChild(select);
       tabContent = select;
     }
@@ -7418,6 +7872,7 @@ function renderTabBar(): void {
     restored.focus({ preventScroll: true });
   }
   els.tabList.scrollLeft = prevScrollLeft;
+  els.tabList.scrollTop = prevScrollTop;
   const activeTabEl = els.tabList.querySelector<HTMLElement>(".room-tab.active");
   if (activeTabEl && activeTabEl.dataset.roomId !== lastScrolledTabRoomId) {
     lastScrolledTabRoomId = activeTabEl.dataset.roomId || "";
@@ -7431,7 +7886,7 @@ let lastScrolledTabRoomId = "";
 
 function updateTabScrollControls(): void {
   const list = els.tabList;
-  const overflow = list.scrollWidth > list.clientWidth + 2;
+  const overflow = shellLayout !== "landscape" && list.scrollWidth > list.clientWidth + 2;
   els.tabScrollLeftBtn.classList.toggle("hidden", !overflow);
   els.tabScrollRightBtn.classList.toggle("hidden", !overflow);
   if (!overflow) return;
@@ -7453,6 +7908,7 @@ function initTabStripScroll(): void {
   list.addEventListener(
     "wheel",
     (ev: WheelEvent) => {
+      if (shellLayout === "landscape") return;
       if (list.scrollWidth <= list.clientWidth + 2) return;
       const delta = Math.abs(ev.deltaY) >= Math.abs(ev.deltaX) ? ev.deltaY : ev.deltaX;
       if (delta === 0) return;
@@ -7474,8 +7930,15 @@ function initTabStripScroll(): void {
 
 function updateTabAddPopoverHeight(): void {
   if (els.tabAddPopover.classList.contains("hidden")) return;
-  const bottom = Math.min(window.innerHeight, els.appShell.getBoundingClientRect().bottom);
-  const available = bottom - els.tabAddPopover.getBoundingClientRect().top - 8;
+  const shell = els.appShell.getBoundingClientRect();
+  const left = Math.max(0, shell.left) + 8;
+  const right = Math.min(window.innerWidth, shell.right) - 8;
+  els.tabAddPopover.style.translate = "";
+  const rect = els.tabAddPopover.getBoundingClientRect();
+  const shift = Math.max(left, Math.min(rect.left, right - rect.width)) - rect.left;
+  if (shift) els.tabAddPopover.style.translate = `${shift}px`;
+  const bottom = Math.min(window.innerHeight, shell.bottom);
+  const available = bottom - rect.top - 8;
   els.tabAddPopover.style.maxHeight = `${Math.max(0, Math.min(360, Math.floor(available)))}px`;
 }
 
@@ -8143,7 +8606,9 @@ function renderSplitPanes(force = false): void {
 function syncSplitLayout(force = false): void {
   const eff = getEffectiveSplitCount();
   const inSplit = eff >= 2;
-  const onSwarmSubpane = mode !== "rollout" && Boolean(swarmUi && swarmUi.getTab() !== "board");
+  const onSwarmSubpane = shellLayout !== "landscape" && mode !== "rollout" &&
+    Boolean(swarmUi && swarmUi.getTab() !== "board");
+  syncShellDock();
   els.appShell.classList.toggle("is-split", inSplit && !onSwarmSubpane);
   els.feed.classList.toggle("hidden", inSplit || onSwarmSubpane);
   els.splitGrid.classList.toggle("hidden", !inSplit || onSwarmSubpane);
@@ -9192,7 +9657,7 @@ async function handleSend(): Promise<void> {
     }
     const prefix = target === "claude" ? "@Claude " : target === "codex" ? "@Codex " : "";
     const optDisplayText =
-      target === "antigravity" || prompt.toLowerCase().startsWith(("@claude", "@codex"))
+      target === "antigravity" || CLAUDE_MENTION_PREFIX_RE.test(prompt) || CODEX_MENTION_PREFIX_RE.test(prompt)
         ? prompt
         : `${prefix}${prompt}`;
     const optKey = `opt:${Date.now()}:${Math.random().toString(36).slice(2, 6)}`;
@@ -9802,56 +10267,49 @@ els.tabAddPopover.onclick = (ev) => {
   ev.stopPropagation();
 };
 window.addEventListener("resize", updateTabAddPopoverHeight);
+els.shellRailToggle.onclick = () => {
+  const previousSplit = getEffectiveSplitCount();
+  railPreference = String(!isRailCollapsed());
+  writeShellPreference("hub.railCollapsed", railPreference);
+  updateShellLayout(paneWidthPx, paneHeightPx, previousSplit);
+};
+els.shellDockToggle.onclick = () => {
+  dockCollapsedByUser = !dockCollapsedByUser;
+  writeShellPreference("hub.dockCollapsed", String(dockCollapsedByUser));
+  syncShellDock();
+  if (dockCollapsedByUser) els.shellDockMiniAgents.querySelector("button")?.focus();
+};
+els.shellDockClose.onclick = () => closeDockOverlay();
+for (const button of layoutButtons) {
+  button.onclick = () => {
+    const value = button.dataset.layoutMode;
+    if (isLayoutMode(value) && value !== layoutMode) saveLayoutPreference(value);
+  };
+}
 els.splitToggleBtn.onclick = () => {
   toggleTabAddPopover(false);
-  if (paneWidthPx <= 720) {
-    setDesiredSplitCount(desiredSplitCount === 1 ? 2 : 1);
-    renderTabBar();
-    showTransientHint(
-      desiredSplitCount > 1
-        ? "已预设分屏：当前面板较窄（≤720px），拉宽或在全屏侧栏视图下将自动展开"
-        : "已切回单栏视图",
-      3200
-    );
-    return;
+  const previous = getEffectiveSplitCount();
+  const maximum = Math.max(2, getEffectiveSplitCount(3));
+  setDesiredSplitCount(desiredSplitCount === 1 ? 2 : desiredSplitCount === 2 && maximum === 3 ? 3 : 1);
+  const next = getEffectiveSplitCount();
+  if (previous !== next) {
+    renderedSplitKey = "";
+    markVisibleRoomsSeen();
+    syncSplitLayout(true);
+    updateRouteChip();
+    if (next >= 2) void pollSecondarySplitRooms();
   }
-  if (paneWidthPx <= 960) {
-    setDesiredSplitCount(desiredSplitCount === 1 ? 2 : 1);
-  } else {
-    setDesiredSplitCount(desiredSplitCount === 1 ? 2 : desiredSplitCount === 2 ? 3 : 1);
-  }
-  renderedSplitKey = "";
-  markVisibleRoomsSeen();
   renderTabBar();
-  syncSplitLayout(true);
-  updateRouteChip();
-  if (getEffectiveSplitCount() >= 2) {
-    void pollSecondarySplitRooms();
-    showTransientHint(`已开启 ${getEffectiveSplitCount()} 栏并排分屏（点击任意栏切换底部输入焦点）`, 2600);
-  } else {
-    showTransientHint("已切回单栏标签视图", 1800);
-  }
+  showTransientHint(next >= 2 ? `已开启 ${next} 栏并排分屏`
+    : desiredSplitCount > 1 ? "已预设分屏，拉宽窗口后自动展开" : "已切回单栏标签视图", 2400);
 };
 
-if (typeof ResizeObserver !== "undefined" && els.appShell) {
-  const ro = new ResizeObserver((entries) => {
-    for (const entry of entries) {
-      const nextW = Math.round(entry.contentRect.width);
-      if (nextW > 0 && Math.abs(nextW - paneWidthPx) >= 4) {
-        const prevEff = getEffectiveSplitCount();
-        setPaneWidth(nextW);
-        const nextEff = getEffectiveSplitCount();
-        if (prevEff !== nextEff) {
-          renderedSplitKey = "";
-          markVisibleRoomsSeen();
-          renderTabBar();
-          syncSplitLayout(true);
-          updateRouteChip();
-          if (nextEff >= 2) {
-            void pollSecondarySplitRooms();
-          }
-        }
-      }
+if (typeof ResizeObserver !== "undefined") {
+  const ro = new ResizeObserver(([entry]) => {
+    const width = Math.round(entry.contentRect.width);
+    const height = Math.round(entry.contentRect.height);
+    if (width > 0 && height > 0 && (width !== paneWidthPx || height !== paneHeightPx)) {
+      updateShellLayout(width, height);
     }
   });
   ro.observe(els.appShell);
@@ -10053,6 +10511,8 @@ window.addEventListener("keydown", (ev) => {
       toggleContextPopover(false);
     } else if (!els.speedPopover.classList.contains("hidden")) {
       toggleSpeedPopover(false);
+    } else if (els.appShell.dataset.dockOverlay === "open") {
+      closeDockOverlay();
     }
   }
 });
@@ -11573,6 +12033,7 @@ async function boot(): Promise<void> {
   initQuotaHoverCard();
   initTabStripScroll();
   initSettingsTabs();
+  initDockAgents();
   swarmUi = new SwarmUiController({
     callTool,
     getRoomId: () => collabRoomId,
@@ -11592,11 +12053,16 @@ async function boot(): Promise<void> {
     refreshRoom: async () => {
       await pollCollabOnce(false);
     },
-    onTabChange: (_tab: SwarmTab) => {
+    onTabChange: (tab: SwarmTab, opener) => {
+      if (opener && (!els.shellDock.contains(opener) || els.shellDockCompact.contains(opener))) {
+        const dockTab = els.shellDock.querySelector<HTMLElement>(`[role="tab"][data-dock-tab="${tab}"]`);
+        openDockOverlay(opener, dockTab);
+      }
       syncSplitLayout(false);
       updateScrollButtonUI();
     },
   });
+  updateShellLayout(els.appShell.clientWidth, els.appShell.clientHeight);
   updateModeChrome();
   await app.connect();
   const ctx = app.getHostContext();

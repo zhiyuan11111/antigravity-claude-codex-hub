@@ -3118,6 +3118,7 @@ TOOLS: list[dict[str, Any]] = [
                 "tabOpen": {"type": "boolean"},
                 "personaStyle": {"type": "string", "enum": ["anime", "minimal"]},
                 "personaWatermark": {"type": "boolean"},
+                "layoutMode": {"type": "string", "enum": ["auto", "portrait", "landscape"]},
                 "planExpiry": {"type": "object"},
                 "imageDataUrl": {"type": "string"},
                 "fileName": {"type": "string"},
@@ -4611,6 +4612,7 @@ def dispatch_tool(
             prefs = bridge.hub.set_ui_prefs(
                 persona_style=str(args["personaStyle"]) if "personaStyle" in args else None,
                 persona_watermark=bool(args["personaWatermark"]) if "personaWatermark" in args else None,
+                layout_mode=str(args["layoutMode"]) if "layoutMode" in args else None,
                 plan_expiry=args["planExpiry"] if isinstance(args.get("planExpiry"), dict) else None,
             )
             return {"ok": True, "uiPrefs": prefs}

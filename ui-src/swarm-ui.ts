@@ -107,7 +107,7 @@ export interface SwarmUiHost {
   openLightbox: (title: string, target: string, info: { dataUrl: string; width?: number; height?: number; sizeBytes?: number; name?: string }) => void;
   insertComposerPrefix: (prefix: string) => void;
   refreshRoom: () => Promise<void>;
-  onTabChange: (tab: SwarmTab) => void;
+  onTabChange: (tab: SwarmTab, opener?: HTMLButtonElement) => void;
 }
 
 const VENDOR_MODELS: Record<string, string[]> = {
@@ -133,6 +133,9 @@ function fmtDur(ms: number): string {
 export class SwarmUiController {
   private host: SwarmUiHost;
   private activeTab: SwarmTab = "board";
+  private docked = false;
+  private readonly dockTabs = Array.from(document.querySelectorAll<HTMLButtonElement>("[data-dock-tab]"));
+  private readonly dockStatus = document.getElementById("shellDockStatus") as HTMLElement;
   private selectedChannel = "*";
   private focusedMember = "";
   private showCustomHtml = false;
@@ -179,6 +182,10 @@ export class SwarmUiController {
     this.tabOverviewBtn.onclick = () => this.setTab("overview");
     this.tabBoardBtn.onclick = () => this.setTab("board");
     this.tabRosterBtn.onclick = () => this.setTab("roster");
+    for (const btn of this.dockTabs) {
+      const tab = btn.dataset.dockTab as SwarmTab;
+      btn.onclick = () => this.setTab(tab, btn);
+    }
     if (this.kickoffBtn) {
       this.kickoffBtn.onclick = () => {
         const bp = this.state?.blueprint?.effective;
@@ -191,9 +198,10 @@ export class SwarmUiController {
       };
     }
     this.quickAddBtn.onclick = () => {
+      const onRoster = this.activeTab === "roster";
       this.addDrawerOpen = true;
-      this.setTab("roster");
-      this.renderRoster(true);
+      this.setTab("roster", this.quickAddBtn);
+      if (onRoster) this.renderRoster(false);
     };
   }
 
@@ -222,22 +230,39 @@ export class SwarmUiController {
 
   public setVisible(visible: boolean): void {
     this.subbarEl.classList.toggle("hidden", !visible);
+    for (const btn of this.dockTabs) {
+      btn.classList.toggle("hidden", !visible && btn.dataset.dockTab !== "board");
+    }
     if (!visible && this.activeTab !== "board") {
       this.setTab("board");
     }
   }
 
-  public setTab(tab: SwarmTab): void {
+  public setDocked(docked: boolean): void {
+    this.docked = docked;
+    this.syncChannelVisibility();
+  }
+
+  public setTab(tab: SwarmTab, opener?: HTMLButtonElement): void {
+    const changed = tab !== this.activeTab;
     this.activeTab = tab;
-    this.tabOverviewBtn.classList.toggle("active", tab === "overview");
-    this.tabBoardBtn.classList.toggle("active", tab === "board");
-    this.tabRosterBtn.classList.toggle("active", tab === "roster");
+    for (const [button, selected] of [
+      [this.tabBoardBtn, tab === "board"],
+      [this.tabOverviewBtn, tab === "overview"],
+      [this.tabRosterBtn, tab === "roster"],
+      ...this.dockTabs.filter((btn) => btn.getAttribute("role") === "tab")
+        .map((btn) => [btn, btn.dataset.dockTab === tab] as const),
+    ] as const) {
+      button.classList.toggle("active", selected);
+      button.setAttribute("aria-selected", String(selected));
+    }
+    this.dockStatus.classList.toggle("hidden", tab !== "board");
     this.overviewPane.classList.toggle("hidden", tab !== "overview");
     this.rosterPane.classList.toggle("hidden", tab !== "roster");
-    this.chanBarEl.classList.toggle("hidden", tab !== "board" || !(this.state && this.state.channels.length > 1));
-    this.host.onTabChange(tab);
-    if (tab === "overview") this.renderOverview(true);
-    if (tab === "roster") this.renderRoster(true);
+    this.syncChannelVisibility();
+    this.host.onTabChange(tab, opener);
+    if (tab === "overview" && (changed || !this.overviewPane.childElementCount)) this.renderOverview(true);
+    if (tab === "roster" && (changed || !this.rosterPane.childElementCount)) this.renderRoster(false);
   }
 
   public applyState(raw: unknown): void {
@@ -249,10 +274,14 @@ export class SwarmUiController {
     const viewObj = (next.overview?.view || {}) as Record<string, unknown>;
     const attArr = Array.isArray(viewObj.attention) ? viewObj.attention : [];
 
-    this.rosterBadgeEl.textContent = `${liveMembers.length}`;
-    this.rosterBadgeEl.classList.toggle("is-working", workingCount > 0);
-    this.overviewBadgeEl.textContent = attArr.length > 0 ? `${attArr.length}` : "";
-    this.overviewBadgeEl.classList.toggle("hidden", attArr.length === 0);
+    for (const badge of [this.rosterBadgeEl, ...document.querySelectorAll('[data-dock-badge="roster"]')]) {
+      badge.textContent = String(liveMembers.length);
+      badge.classList.toggle("is-working", workingCount > 0);
+    }
+    for (const badge of [this.overviewBadgeEl, ...document.querySelectorAll('[data-dock-badge="overview"]')]) {
+      badge.textContent = attArr.length > 0 ? String(attArr.length) : "";
+      badge.classList.toggle("hidden", attArr.length === 0);
+    }
 
     // Render channel pills when > 1 channel
     this.renderChannelPills();
@@ -284,11 +313,16 @@ export class SwarmUiController {
     if (this.activeTab === "roster") this.renderRoster(false);
   }
 
+  private syncChannelVisibility(): boolean {
+    const show = (this.docked || this.activeTab === "board") && (this.state?.channels.length ?? 0) > 1;
+    this.chanBarEl.classList.toggle("hidden", !show);
+    return show;
+  }
+
   private renderChannelPills(): void {
     const chs = this.state?.channels || [];
-    const show = this.activeTab === "board" && chs.length > 1;
-    this.chanBarEl.classList.toggle("hidden", !show);
-    if (!show) return;
+    this.syncChannelVisibility();
+    if (chs.length <= 1) return;
     this.chanBarEl.innerHTML = "";
     const makePill = (id: string, label: string) => {
       const btn = document.createElement("button");
@@ -846,8 +880,8 @@ export class SwarmUiController {
       if (this.focusedMember === m.name) {
         const detail = document.createElement("div");
         detail.className = "sw-mem-detail";
-        const myPosts = (this.state.posts || []).filter((p) => p.author === m.name || p.mentions.includes(m.name)).slice(-8);
-        const myLive = (this.state.liveItems || []).filter((it) => String(it.memberName || "").toLowerCase() === m.name);
+        const myPosts = (this.state?.posts || []).filter((p) => p.author === m.name || p.mentions.includes(m.name)).slice(-8);
+        const myLive = (this.state?.liveItems || []).filter((it) => String(it.memberName || "").toLowerCase() === m.name);
         if (m.brief) {
           const br = document.createElement("div");
           br.className = "sw-mem-brief";

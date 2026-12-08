@@ -2342,8 +2342,14 @@ def _normalize_local_path(raw_path: str) -> Path:
     return Path(clean)
 
 
-def read_local_text_file(raw_path: str, max_bytes: int = 240_000) -> dict[str, Any]:
-    """Read a local text/markdown/code file for in-app preview modal."""
+def read_local_text_file(
+    raw_path: str,
+    max_bytes: int = 240_000,
+    start_line: int | None = None,
+    end_line: int | None = None,
+    max_lines: int | None = None,
+) -> dict[str, Any]:
+    """Read a local text/markdown/code file (or a line range) for in-app preview."""
     p = _normalize_local_path(raw_path)
     if not p.exists():
         raise FileNotFoundError(f"找不到文件: {p}")
@@ -2365,11 +2371,58 @@ def read_local_text_file(raw_path: str, max_bytes: int = 240_000) -> dict[str, A
             "isDir": True,
             "isMarkdown": True,
             "sizeBytes": len(entries),
+            "startLine": 1,
+            "endLine": len(entries),
+            "totalLines": len(entries),
             "truncated": False,
             "content": f"### 目录列表：`{p}`\n\n{listing or '(空目录)'}",
         }
     cap = max(4096, min(int(max_bytes or 240_000), 600_000))
     size_bytes = p.stat().st_size
+    ext = p.suffix.lower()
+    use_line_slice = start_line is not None or end_line is not None or max_lines is not None
+
+    if use_line_slice:
+        # Read safely up to 2MB for accurate line slicing of large source files
+        slice_read_cap = max(cap, 2_000_000)
+        with p.open("rb") as fh:
+            raw_probe = fh.read(slice_read_cap + 1)
+        hit_file_cap = len(raw_probe) > slice_read_cap
+        if hit_file_cap:
+            raw_probe = raw_probe[:slice_read_cap]
+        if b"\x00" in raw_probe[:4096]:
+            raise ValueError(f"二进制文件 ({p.name}, {size_bytes // 1024} KB)，请点击「系统打开」查看。")
+        all_lines = raw_probe.decode("utf-8", errors="replace").splitlines()
+        total_lines = len(all_lines)
+        s_ln = max(1, int(start_line or 1))
+        lim = max(1, min(int(max_lines or 120), 600))
+        if end_line is not None and int(end_line) >= s_ln:
+            e_ln = min(int(end_line), s_ln + lim - 1)
+        else:
+            e_ln = s_ln + lim - 1
+        e_ln = min(e_ln, total_lines) if total_lines > 0 else 0
+        sliced = all_lines[s_ln - 1 : e_ln] if e_ln >= s_ln else []
+        text = "\n".join(sliced)
+        byte_trunc = False
+        if len(text.encode("utf-8", errors="ignore")) > cap:
+            text = text[:cap]
+            byte_trunc = True
+        truncated = byte_trunc or hit_file_cap or (total_lines > e_ln)
+        return {
+            "ok": True,
+            "path": str(p),
+            "name": p.name,
+            "ext": ext,
+            "isDir": False,
+            "isMarkdown": ext in (".md", ".markdown", ".mdx"),
+            "sizeBytes": size_bytes,
+            "startLine": s_ln if sliced else 1,
+            "endLine": e_ln,
+            "totalLines": total_lines,
+            "truncated": truncated,
+            "content": text,
+        }
+
     with p.open("rb") as fh:
         raw = fh.read(cap + 1)
     truncated = len(raw) > cap
@@ -2378,7 +2431,7 @@ def read_local_text_file(raw_path: str, max_bytes: int = 240_000) -> dict[str, A
     if b"\x00" in raw[:4096]:
         raise ValueError(f"二进制文件 ({p.name}, {size_bytes // 1024} KB)，请点击「系统打开」查看。")
     text = raw.decode("utf-8", errors="replace")
-    ext = p.suffix.lower()
+    line_count = len(text.splitlines())
     return {
         "ok": True,
         "path": str(p),
@@ -2387,6 +2440,9 @@ def read_local_text_file(raw_path: str, max_bytes: int = 240_000) -> dict[str, A
         "isDir": False,
         "isMarkdown": ext in (".md", ".markdown", ".mdx"),
         "sizeBytes": size_bytes,
+        "startLine": 1,
+        "endLine": line_count,
+        "totalLines": line_count,
         "truncated": truncated,
         "content": text,
     }
@@ -2681,12 +2737,15 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "codex_read_local_file",
-        "description": "Read a local Markdown/text/code file or directory listing for the built-in MCP App viewer modal.",
+        "description": "Read a local Markdown/text/code file (or specific line range) or directory listing for in-app preview.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "path": {"type": "string"},
                 "maxBytes": {"type": "integer", "minimum": 4096, "maximum": 600000, "default": 240000},
+                "startLine": {"type": "integer", "minimum": 1},
+                "endLine": {"type": "integer", "minimum": 1},
+                "maxLines": {"type": "integer", "minimum": 1, "maximum": 600},
             },
             "required": ["path"],
         },
@@ -3818,6 +3877,9 @@ def dispatch_tool(
         return read_local_text_file(
             str(args.get("path") or ""),
             max_bytes=int(args.get("maxBytes", 240_000)),
+            start_line=int(args["startLine"]) if args.get("startLine") is not None else None,
+            end_line=int(args["endLine"]) if args.get("endLine") is not None else None,
+            max_lines=int(args["maxLines"]) if args.get("maxLines") is not None else None,
         )
 
     if name == "codex_open_local_path":

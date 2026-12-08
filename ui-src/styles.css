@@ -6257,3 +6257,309 @@ body[data-theme="light"] .swarm-pane {
   border-radius: 5px;
   background: rgba(255, 255, 255, 0.03);
 }
+
+/* ===== v3.1.0 Inline File/Image Step Preview ===== */
+.wx-op-tag.is-read {
+  background: rgba(56, 189, 248, 0.16);
+  color: #7dd3fc;
+}
+
+.wx-op-tag.is-img {
+  background: rgba(168, 85, 247, 0.18);
+  color: #d8b4fe;
+}
+
+.wx-op-tag.is-mcp {
+  background: rgba(16, 185, 129, 0.16);
+  color: #6ee7b7;
+}
+
+:root[data-theme="light"] .wx-op-tag.is-read,
+body[data-theme="light"] .wx-op-tag.is-read {
+  background: rgba(2, 132, 199, 0.12);
+  color: #0369a1;
+}
+
+:root[data-theme="light"] .wx-op-tag.is-img,
+body[data-theme="light"] .wx-op-tag.is-img {
+  background: rgba(147, 51, 234, 0.1);
+  color: #7e22ce;
+}
+
+:root[data-theme="light"] .wx-op-tag.is-mcp,
+body[data-theme="light"] .wx-op-tag.is-mcp {
+  background: rgba(5, 150, 105, 0.1);
+  color: #047857;
+}
+
+.wx-op-range {
+  font-size: 10px;
+  font-family: var(--font-mono);
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--surface-2);
+  color: var(--text-3);
+  flex-shrink: 0;
+}
+
+.wx-file-preview {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  border-radius: 8px;
+  border: 1px solid var(--border-subtle);
+  background: var(--term-bg);
+  overflow: hidden;
+}
+
+.wx-file-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 8px;
+  background: rgba(255, 255, 255, 0.035);
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+:root[data-theme="light"] .wx-file-bar,
+body[data-theme="light"] .wx-file-bar {
+  background: rgba(15, 23, 42, 0.04);
+}
+
+.wx-file-path {
+  appearance: none;
+  border: none;
+  background: transparent;
+  padding: 0;
+  color: var(--text-2);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  text-align: left;
+  cursor: pointer;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+  flex: 1;
+}
+
+.wx-file-path:hover {
+  color: var(--text-1);
+  text-decoration: underline;
+}
+
+.wx-file-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.wx-file-act-btn {
+  appearance: none;
+  border: 1px solid var(--border-strong);
+  background: var(--surface-1);
+  color: var(--text-2);
+  font-family: inherit;
+  font-size: 10.5px;
+  padding: 2px 7px;
+  border-radius: 5px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.12s, color 0.12s, border-color 0.12s;
+}
+
+.wx-file-act-btn:hover {
+  color: var(--text-1);
+  background: var(--surface-2);
+}
+
+.wx-file-act-btn.primary {
+  border-color: rgba(79, 140, 255, 0.45);
+  background: rgba(79, 140, 255, 0.16);
+  color: #93c5fd;
+}
+
+:root[data-theme="light"] .wx-file-act-btn.primary,
+body[data-theme="light"] .wx-file-act-btn.primary {
+  color: var(--accent);
+  background: rgba(37, 99, 235, 0.1);
+}
+
+.wx-file-content {
+  display: flex;
+  flex-direction: column;
+}
+
+.wx-file-status {
+  padding: 10px 12px;
+  font-size: 11.5px;
+  color: var(--text-3);
+}
+
+.wx-file-status.error {
+  color: var(--err);
+}
+
+.wx-code-view {
+  max-height: 360px;
+  overflow: auto;
+  padding: 6px 0;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+.wx-code-row {
+  display: flex;
+  align-items: flex-start;
+  padding: 0 10px 0 0;
+}
+
+.wx-code-row:hover {
+  background: rgba(255, 255, 255, 0.035);
+}
+
+:root[data-theme="light"] .wx-code-row:hover,
+body[data-theme="light"] .wx-code-row:hover {
+  background: rgba(15, 23, 42, 0.035);
+}
+
+.wx-code-ln {
+  flex: 0 0 42px;
+  padding: 0 8px 0 6px;
+  text-align: right;
+  color: var(--text-3);
+  user-select: none;
+  font-variant-numeric: tabular-nums;
+  opacity: 0.72;
+}
+
+.wx-code-txt {
+  flex: 1;
+  min-width: 0;
+  white-space: pre;
+  color: var(--text-1);
+}
+
+.wx-file-img-wrap {
+  padding: 10px;
+  display: flex;
+  justify-content: center;
+  background: rgba(0, 0, 0, 0.2);
+}
+
+.wx-file-img {
+  max-width: 100%;
+  max-height: 300px;
+  border-radius: 7px;
+  border: 1px solid var(--border-subtle);
+  object-fit: contain;
+  cursor: zoom-in;
+}
+
+.wx-file-md {
+  padding: 8px 12px;
+  max-height: 360px;
+  overflow: auto;
+}
+
+.wx-file-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 9px;
+  border-top: 1px solid var(--border-subtle);
+  background: rgba(255, 255, 255, 0.025);
+  font-size: 10.5px;
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+}
+
+/* ===== v3.1.0 Wide-Screen Golden Reading Spine & Multi-Column Views ===== */
+.sw-ov-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.sw-ov-main,
+.sw-ov-side {
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+  min-width: 0;
+}
+
+@container (min-width: 1020px) {
+  .app-shell:not(.is-split) .feed {
+    padding: 18px 28px 26px;
+    gap: 14px;
+  }
+
+  .app-shell:not(.is-split) .feed > .wx-row,
+  .app-shell:not(.is-split) .feed > .wx-time-divider,
+  .app-shell:not(.is-split) .feed > .empty-state {
+    width: 100%;
+    max-width: 1120px;
+    margin-inline: auto;
+  }
+
+  .app-shell:not(.is-split) .feed > .wx-row .wx-col {
+    max-width: min(calc(100% - 46px), 880px);
+  }
+
+  .app-shell:not(.is-split) .feed > .wx-row .wx-step-group {
+    width: 100%;
+    max-width: 880px;
+  }
+
+  .app-shell:not(.is-split) .composer-card {
+    max-width: 1120px;
+    width: 100%;
+    margin-inline: auto;
+  }
+
+  .app-shell:not(.is-split) .live-bar,
+  .app-shell:not(.is-split) .approvals-area {
+    max-width: 1120px;
+    width: 100%;
+    margin-inline: auto;
+  }
+
+  .sw-ov-wrap,
+  .sw-roster-wrap {
+    max-width: 1180px;
+  }
+
+  .sw-ov-grid {
+    display: grid;
+    grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
+    gap: 14px;
+    align-items: start;
+  }
+
+  .sw-member-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+    align-items: start;
+  }
+
+  .sw-add-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+@media (min-width: 1080px) {
+  .file-viewer-dialog {
+    width: min(92vw, 1200px);
+    max-height: 88vh;
+  }
+
+  .settings-sheet {
+    width: min(460px, 95vw);
+  }
+}

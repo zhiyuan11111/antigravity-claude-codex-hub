@@ -5673,11 +5673,131 @@ function updateScrollButtonUI(): void {
   }
 }
 
+interface StepFileInfo {
+  path: string;
+  startLine?: number;
+  endLine?: number;
+  isImage: boolean;
+  isRead: boolean;
+}
+
+interface CachedStepFileSlice {
+  path: string;
+  name: string;
+  content: string;
+  startLine: number;
+  endLine: number;
+  totalLines: number;
+  sizeBytes: number;
+  truncated: boolean;
+  isDir: boolean;
+}
+
+const stepFilePreviewCache = new Map<string, CachedStepFileSlice>();
+
+function unescapeJsonPath(raw: string): string {
+  try {
+    return JSON.parse(`"${raw}"`) as string;
+  } catch {
+    return raw.replace(/\\\\/g, "\\");
+  }
+}
+
+function extractStepFileInfo(item: FeedItem): StepFileInfo | null {
+  const title = item.title || "";
+  const text = item.text || "";
+  const isRead = title.startsWith("读取文件:");
+  const isWriteOrEdit = title.startsWith("文件写入:") || title.startsWith("文件编辑:");
+  if (!isRead && !isWriteOrEdit) return null;
+
+  let path = "";
+  const mPathLine = text.match(/^路径:\s*(.+)$/m);
+  if (mPathLine && mPathLine[1]) {
+    path = mPathLine[1].trim();
+  }
+  if (!path) {
+    const mJson = text.match(/"(?:Path|AbsolutePath|file_path|TargetFile|path)"\s*:\s*"([^"]+)"/);
+    if (mJson && mJson[1]) {
+      path = unescapeJsonPath(mJson[1]).trim();
+    }
+  }
+  if (!path) {
+    const firstLine = text.split(/\r?\n/, 1)[0]?.trim() || "";
+    if (/^(?:[a-zA-Z]:[\\/]|\/|\.{1,2}[\\/])/.test(firstLine) && !firstLine.includes("{")) {
+      path = firstLine;
+    }
+  }
+  if (!path) return null;
+
+  let startLine: number | undefined;
+  let endLine: number | undefined;
+  const mTitleRange = title.match(/\(L(\d+)(?:-L(\d+)|\+)?\)/);
+  if (mTitleRange) {
+    startLine = Number(mTitleRange[1]);
+    if (mTitleRange[2]) endLine = Number(mTitleRange[2]);
+  }
+  if (startLine === undefined) {
+    const mLineHdr = text.match(/^行段:\s*L(\d+)(?:-L(\d+)|\+)?/m);
+    if (mLineHdr) {
+      startLine = Number(mLineHdr[1]);
+      if (mLineHdr[2]) endLine = Number(mLineHdr[2]);
+    }
+  }
+  if (startLine === undefined) {
+    const mS = text.match(/"(?:StartLine|start_line|offset)"\s*:\s*(\d+)/);
+    const mE = text.match(/"(?:EndLine|end_line)"\s*:\s*(\d+)/);
+    const mLim = text.match(/"limit"\s*:\s*(\d+)/);
+    if (mS) startLine = Number(mS[1]);
+    if (mE) endLine = Number(mE[1]);
+    else if (startLine !== undefined && mLim) endLine = startLine + Number(mLim[1]) - 1;
+  }
+
+  const clean = cleanLinkTarget(path);
+  const isImage = /\.(png|jpe?g|webp|gif|bmp|svg|ico)$/i.test(clean);
+  return {
+    path: clean,
+    startLine: startLine && Number.isFinite(startLine) && startLine >= 1 ? startLine : undefined,
+    endLine: endLine && Number.isFinite(endLine) && endLine >= 1 ? endLine : undefined,
+    isImage,
+    isRead,
+  };
+}
+
+function resolveStepDisplayTitle(item: FeedItem, isCmd: boolean): string {
+  if (isCmd) return shortenCommandTitle(item.title);
+  if (item.title === "工具: call_mcp_tool" && item.text) {
+    const m = item.text.match(/"(?:ToolName|tool_name|tool)"\s*:\s*"([^"]+)"/);
+    if (m && m[1]) return `MCP: ${m[1]}`;
+  }
+  return item.title;
+}
+
+function renderCodeLinesInto(container: HTMLElement, content: string, startLine: number): void {
+  container.innerHTML = "";
+  const lines = content.split(/\r?\n/);
+  const frag = document.createDocumentFragment();
+  for (let i = 0; i < lines.length; i++) {
+    const row = document.createElement("div");
+    row.className = "wx-code-row";
+    const ln = document.createElement("span");
+    ln.className = "wx-code-ln";
+    ln.textContent = String(startLine + i);
+    const txt = document.createElement("span");
+    txt.className = "wx-code-txt";
+    txt.textContent = lines[i] || " ";
+    row.appendChild(ln);
+    row.appendChild(txt);
+    frag.appendChild(row);
+  }
+  container.appendChild(frag);
+}
+
 function buildStepItemEl(item: FeedItem): HTMLElement {
   const row = document.createElement("div");
   row.className = "wx-op-item";
   // STRICTLY collapsed by default — only expanded when user manually clicks!
   const isExpanded = expandedKeys.has(item.key);
+  const fileInfo = extractStepFileInfo(item);
 
   const headerBtn = document.createElement("button");
   headerBtn.type = "button";
@@ -5686,18 +5806,42 @@ function buildStepItemEl(item: FeedItem): HTMLElement {
   const left = document.createElement("span");
   left.className = "wx-op-left";
 
-  const tag = document.createElement("span");
-  tag.className = "wx-op-tag";
   const isCmd = item.title.startsWith("命令");
+  const displayTitle = resolveStepDisplayTitle(item, isCmd);
+  const isMcp = displayTitle.startsWith("MCP:");
   const isFile = item.title.startsWith("文件");
-  tag.textContent = item.kind === "reasoning" ? "进展" : isCmd ? "终端" : isFile ? "文件" : "操作";
+
+  const tag = document.createElement("span");
+  tag.className =
+    "wx-op-tag" +
+    (fileInfo?.isImage ? " is-img" : fileInfo?.isRead ? " is-read" : isMcp ? " is-mcp" : "");
+  tag.textContent =
+    item.kind === "reasoning"
+      ? "进展"
+      : isCmd
+        ? "终端"
+        : fileInfo?.isImage
+          ? "图片"
+          : fileInfo?.isRead
+            ? "读档"
+            : isFile
+              ? "文件"
+              : isMcp
+                ? "MCP"
+                : "操作";
 
   const titleSpan = document.createElement("span");
   titleSpan.className = "wx-op-title";
-  titleSpan.textContent = isCmd ? shortenCommandTitle(item.title) : item.title;
+  titleSpan.textContent = displayTitle;
 
   left.appendChild(tag);
   left.appendChild(titleSpan);
+  if (fileInfo && fileInfo.startLine && !displayTitle.includes("(L")) {
+    const rBadge = document.createElement("span");
+    rBadge.className = "wx-op-range";
+    rBadge.textContent = fileInfo.endLine ? `L${fileInfo.startLine}-${fileInfo.endLine}` : `L${fileInfo.startLine}+`;
+    left.appendChild(rBadge);
+  }
   headerBtn.appendChild(left);
 
   const rightSpan = document.createElement("span");
@@ -5730,10 +5874,210 @@ function buildStepItemEl(item: FeedItem): HTMLElement {
 
   const bodyWrap = document.createElement("div");
   bodyWrap.className = isExpanded ? "wx-op-body" : "wx-op-body hidden";
-  const body = document.createElement("pre");
-  body.className = "msg-body mono";
-  body.textContent = item.title.startsWith("命令:") ? `$ ${item.title.replace(/^命令:\s*/, "")}\n\n${item.text}` : item.text || "(等待输出...)";
-  bodyWrap.appendChild(body);
+
+  let filePreviewLoaded = false;
+  const loadInlineFilePreview = (overrideStart?: number, overrideMaxLines = 120) => {
+    if (!fileInfo) return;
+    filePreviewLoaded = true;
+    bodyWrap.innerHTML = "";
+
+    const box = document.createElement("div");
+    box.className = "wx-file-preview";
+
+    const bar = document.createElement("div");
+    bar.className = "wx-file-bar";
+
+    const pathBtn = document.createElement("button");
+    pathBtn.type = "button";
+    pathBtn.className = "wx-file-path";
+    pathBtn.textContent = fileInfo.path;
+    pathBtn.title = `${fileInfo.path}（点击复制路径）`;
+    pathBtn.onclick = () => {
+      void copyTextToClipboard(fileInfo.path).then((ok) => {
+        showTransientHint(ok ? "✓ 已复制文件路径" : "复制受限", 1600);
+      });
+    };
+    bar.appendChild(pathBtn);
+
+    const actions = document.createElement("div");
+    actions.className = "wx-file-actions";
+    if (!fileInfo.isImage) {
+      const modalBtn = document.createElement("button");
+      modalBtn.type = "button";
+      modalBtn.className = "wx-file-act-btn primary";
+      modalBtn.textContent = "大窗全文";
+      modalBtn.onclick = () => {
+        const base = fileInfo.path.split(/[\\/]/).pop() || "文档预览";
+        void openFileViewerModal(base, fileInfo.path);
+      };
+      actions.appendChild(modalBtn);
+    }
+    const ideBtn = document.createElement("button");
+    ideBtn.type = "button";
+    ideBtn.className = "wx-file-act-btn";
+    ideBtn.textContent = "IDE 打开";
+    ideBtn.onclick = () => openFileInEditor(fileInfo.path);
+    actions.appendChild(ideBtn);
+    bar.appendChild(actions);
+    box.appendChild(bar);
+
+    const contentArea = document.createElement("div");
+    contentArea.className = "wx-file-content";
+    contentArea.innerHTML = '<div class="wx-file-status">正在读取文件内容...</div>';
+    box.appendChild(contentArea);
+    bodyWrap.appendChild(box);
+
+    if (fileInfo.isImage) {
+      void fetchImagePreview(fileInfo.path, 1000)
+        .then((info) => {
+          if (!contentArea.isConnected) return;
+          contentArea.innerHTML = "";
+          const imgWrap = document.createElement("div");
+          imgWrap.className = "wx-file-img-wrap";
+          const img = document.createElement("img");
+          img.className = "wx-file-img";
+          img.src = info.dataUrl;
+          img.alt = info.name || fileInfo.path;
+          img.title = "点击放大查看原图";
+          img.onclick = () =>
+            openImageLightbox(info.name || fileInfo.path.split(/[\\/]/).pop() || "图片", fileInfo.path, info);
+          imgWrap.appendChild(img);
+
+          const foot = document.createElement("div");
+          foot.className = "wx-file-foot";
+          const metaTxt = document.createElement("span");
+          metaTxt.textContent = formatImageMeta(info) || "图片预览";
+          const zoomBtn = document.createElement("button");
+          zoomBtn.type = "button";
+          zoomBtn.className = "wx-file-act-btn";
+          zoomBtn.textContent = "放大预览";
+          zoomBtn.onclick = () =>
+            openImageLightbox(info.name || fileInfo.path.split(/[\\/]/).pop() || "图片", fileInfo.path, info);
+          foot.appendChild(metaTxt);
+          foot.appendChild(zoomBtn);
+          contentArea.appendChild(imgWrap);
+          contentArea.appendChild(foot);
+        })
+        .catch((err) => {
+          if (!contentArea.isConnected) return;
+          contentArea.innerHTML = "";
+          const errEl = document.createElement("div");
+          errEl.className = "wx-file-status error";
+          errEl.textContent = `图片读取失败：${String(err)}`;
+          contentArea.appendChild(errEl);
+        });
+      return;
+    }
+
+    const reqStart = overrideStart ?? fileInfo.startLine ?? 1;
+    const reqEnd = overrideStart !== undefined ? undefined : fileInfo.endLine;
+    const reqMax = overrideMaxLines;
+    const cacheKey = `${fileInfo.path}::${reqStart}::${reqEnd || 0}::${reqMax}`;
+
+    const renderSlice = (slice: CachedStepFileSlice) => {
+      if (!contentArea.isConnected) return;
+      contentArea.innerHTML = "";
+      if (slice.isDir) {
+        const md = renderMarkdown(slice.content, `stepdir:${fileInfo.path}`);
+        md.root.classList.add("wx-file-md");
+        contentArea.appendChild(md.root);
+      } else {
+        const codeEl = document.createElement("div");
+        codeEl.className = "wx-code-view";
+        renderCodeLinesInto(codeEl, slice.content || "(空文件)", slice.startLine);
+        contentArea.appendChild(codeEl);
+      }
+      const foot = document.createElement("div");
+      foot.className = "wx-file-foot";
+      const kb = slice.sizeBytes >= 1024 ? `${(slice.sizeBytes / 1024).toFixed(1)} KB` : `${slice.sizeBytes} B`;
+      const stat = document.createElement("span");
+      stat.textContent = slice.isDir
+        ? `目录 · ${slice.totalLines} 项`
+        : `显示 L${slice.startLine}-${slice.endLine} / 共 ${slice.totalLines} 行 · ${kb}`;
+      foot.appendChild(stat);
+
+      const footBtns = document.createElement("div");
+      footBtns.className = "wx-file-actions";
+      if (!slice.isDir && slice.totalLines > slice.endLine) {
+        const moreBtn = document.createElement("button");
+        moreBtn.type = "button";
+        moreBtn.className = "wx-file-act-btn";
+        moreBtn.textContent = `展开更多 (+120 行)`;
+        moreBtn.onclick = () => loadInlineFilePreview(reqStart, Math.min(600, reqMax + 120));
+        footBtns.appendChild(moreBtn);
+      }
+      if (!slice.isDir && slice.truncated) {
+        const fullBtn = document.createElement("button");
+        fullBtn.type = "button";
+        fullBtn.className = "wx-file-act-btn primary";
+        fullBtn.textContent = "大窗查看全文";
+        fullBtn.onclick = () => void openFileViewerModal(slice.name || "文档预览", fileInfo.path);
+        footBtns.appendChild(fullBtn);
+      }
+      foot.appendChild(footBtns);
+      contentArea.appendChild(foot);
+    };
+
+    const cached = stepFilePreviewCache.get(cacheKey);
+    if (cached) {
+      renderSlice(cached);
+      return;
+    }
+
+    const reqArgs: Record<string, unknown> = {
+      path: fileInfo.path,
+      startLine: reqStart,
+      maxLines: reqMax,
+      maxBytes: 120000,
+    };
+    if (reqEnd && reqEnd >= reqStart) reqArgs.endLine = reqEnd;
+
+    void callTool("codex_read_local_file", reqArgs)
+      .then((res) => {
+        const slice: CachedStepFileSlice = {
+          path: String(res.path || fileInfo.path),
+          name: String(res.name || fileInfo.path.split(/[\\/]/).pop() || ""),
+          content: String(res.content || ""),
+          startLine: Number(res.startLine || reqStart),
+          endLine: Number(res.endLine || reqStart),
+          totalLines: Number(res.totalLines || 0),
+          sizeBytes: Number(res.sizeBytes || 0),
+          truncated: Boolean(res.truncated),
+          isDir: Boolean(res.isDir),
+        };
+        if (stepFilePreviewCache.size > 120) {
+          const firstKey = stepFilePreviewCache.keys().next().value;
+          if (firstKey) stepFilePreviewCache.delete(firstKey);
+        }
+        stepFilePreviewCache.set(cacheKey, slice);
+        renderSlice(slice);
+      })
+      .catch((err) => {
+        if (!contentArea.isConnected) return;
+        contentArea.innerHTML = "";
+        const errEl = document.createElement("div");
+        errEl.className = "wx-file-status error";
+        errEl.textContent = `本地文件不可读：${String(err)}`;
+        contentArea.appendChild(errEl);
+        if (item.text) {
+          const rawPre = document.createElement("pre");
+          rawPre.className = "msg-body mono";
+          rawPre.textContent = item.text;
+          contentArea.appendChild(rawPre);
+        }
+      });
+  };
+
+  if (fileInfo) {
+    if (isExpanded) {
+      loadInlineFilePreview();
+    }
+  } else {
+    const body = document.createElement("pre");
+    body.className = "msg-body mono";
+    body.textContent = item.title.startsWith("命令:") ? `$ ${item.title.replace(/^命令:\s*/, "")}\n\n${item.text}` : item.text || "(等待输出...)";
+    bodyWrap.appendChild(body);
+  }
 
   headerBtn.onclick = () => {
     const open = !bodyWrap.classList.contains("hidden");
@@ -5745,6 +6089,9 @@ function buildStepItemEl(item: FeedItem): HTMLElement {
       expandedKeys.add(item.key);
       bodyWrap.classList.remove("hidden");
       arrowSpan.textContent = "▾";
+      if (fileInfo && !filePreviewLoaded) {
+        loadInlineFilePreview();
+      }
     }
   };
 
@@ -7772,6 +8119,7 @@ function syncSplitLayout(force = false): void {
   const eff = getEffectiveSplitCount();
   const inSplit = eff >= 2;
   const onSwarmSubpane = mode !== "rollout" && Boolean(swarmUi && swarmUi.getTab() !== "board");
+  els.appShell.classList.toggle("is-split", inSplit && !onSwarmSubpane);
   els.feed.classList.toggle("hidden", inSplit || onSwarmSubpane);
   els.splitGrid.classList.toggle("hidden", !inSplit || onSwarmSubpane);
   if (onSwarmSubpane) {

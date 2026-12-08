@@ -230,7 +230,27 @@ def _format_tool_step(name: str, inp: dict[str, Any]) -> tuple[str, str]:
         return (f"文件编辑: {Path(p).name if p else n}", p)
     if low in ("read", "read_file", "view"):
         p = str(inp.get("file_path") or inp.get("path") or "")
-        return (f"读取文件: {Path(p).name if p else n}", p)
+        off = inp.get("offset") or inp.get("start_line") or inp.get("StartLine")
+        lim = inp.get("limit")
+        end_ln = inp.get("end_line") or inp.get("EndLine")
+        if off is not None and end_ln is None and lim is not None:
+            try:
+                end_ln = int(off) + int(lim) - 1
+            except Exception:
+                end_ln = None
+        range_tag = ""
+        if off is not None and end_ln is not None:
+            range_tag = f" (L{off}-L{end_ln})"
+        elif off is not None:
+            range_tag = f" (L{off}+)"
+        body = f"路径: {p}" if p else ""
+        if range_tag:
+            body = f"{body}\n行段: {range_tag.strip(' ()')}" if body else range_tag.strip(" ()")
+        return (f"读取文件: {Path(p).name}{range_tag}" if p else f"读取文件: {n}", body or p)
+    if low.startswith("mcp__"):
+        parts = n.split("__")
+        tool_short = parts[-1] if parts else n
+        return (f"MCP: {tool_short}", json.dumps(inp, ensure_ascii=False)[:600])
     if low in ("grep", "glob", "ls", "find"):
         pat = str(inp.get("pattern") or inp.get("path") or "")
         return (f"检索: {pat[:90]}" if pat else f"操作: {n}", json.dumps(inp, ensure_ascii=False)[:600])

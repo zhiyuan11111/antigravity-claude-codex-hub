@@ -362,6 +362,14 @@ export class SwarmUiController {
     }
     wrap.appendChild(hero);
 
+    // Wide-screen 2-column dashboard container (stacks vertically on narrow panes)
+    const grid = document.createElement("div");
+    grid.className = "sw-ov-grid";
+    const mainCol = document.createElement("div");
+    mainCol.className = "sw-ov-main";
+    const sideCol = document.createElement("div");
+    sideCol.className = "sw-ov-side";
+
     // 2. Attention Items
     const attention = Array.isArray(view.attention) ? (view.attention as Array<Record<string, unknown>>) : [];
     if (attention.length) {
@@ -402,7 +410,7 @@ export class SwarmUiController {
         }
         sec.appendChild(card);
       }
-      wrap.appendChild(sec);
+      mainCol.appendChild(sec);
     }
 
     // 3. Deliverable Threads + Workstreams
@@ -453,7 +461,7 @@ export class SwarmUiController {
         }
         sec.appendChild(card);
       }
-      wrap.appendChild(sec);
+      mainCol.appendChild(sec);
     }
 
     // 4. Visual Progress Reel (Screenshots)
@@ -495,7 +503,7 @@ export class SwarmUiController {
         }
       }
       sec.appendChild(strip);
-      wrap.appendChild(sec);
+      sideCol.appendChild(sec);
     }
 
     // 5. Narrator Feedback Loop
@@ -554,7 +562,15 @@ export class SwarmUiController {
     fbRow.appendChild(fbDefaultLbl);
     fbRow.appendChild(fbBtn);
     fbBox.appendChild(fbRow);
-    wrap.appendChild(fbBox);
+    sideCol.appendChild(fbBox);
+
+    if (mainCol.childElementCount > 0) {
+      grid.appendChild(mainCol);
+      grid.appendChild(sideCol);
+      wrap.appendChild(grid);
+    } else {
+      wrap.appendChild(sideCol);
+    }
 
     this.overviewPane.appendChild(wrap);
   }

@@ -340,6 +340,7 @@ def _format_tool_step(tool_name: str, tool_info: dict[str, Any] | None) -> tuple
     err = info.get("error")
 
     short_name = raw_name.split("/")[-1]
+    file_header_lines: list[str] = []
     if short_name == "director_dispatch_task":
         target = str(params.get("target") or "codex").lower()
         target_lbl = "Claude" if target == "claude" else "Codex"
@@ -348,7 +349,44 @@ def _format_tool_step(tool_name: str, tool_info: dict[str, Any] | None) -> tuple
     elif short_name in ("read_file", "view_file", "view_file_outline"):
         raw_p = str(params.get("Path") or params.get("AbsolutePath") or params.get("path") or "")
         base = Path(raw_p).name if raw_p else ""
-        title = f"读取文件: {base}" if base else f"读取文件: {short_name}"
+        s_ln = params.get("StartLine") or params.get("start_line") or params.get("offset")
+        e_ln = params.get("EndLine") or params.get("end_line")
+        if s_ln is not None and e_ln is None and params.get("limit") is not None:
+            try:
+                e_ln = int(s_ln) + int(params["limit"]) - 1
+            except Exception:
+                e_ln = None
+        range_tag = ""
+        if s_ln is not None and e_ln is not None:
+            range_tag = f" (L{s_ln}-L{e_ln})"
+        elif s_ln is not None:
+            range_tag = f" (L{s_ln}+)"
+        title = f"读取文件: {base}{range_tag}" if base else f"读取文件: {short_name}"
+        if raw_p:
+            file_header_lines.append(f"路径: {raw_p}")
+            if range_tag:
+                file_header_lines.append(f"行段: {range_tag.strip(' ()')}")
+    elif short_name in ("write_file", "write_to_file", "create_file"):
+        raw_p = str(params.get("Path") or params.get("TargetFile") or params.get("path") or "")
+        base = Path(raw_p).name if raw_p else ""
+        title = f"文件写入: {base}" if base else f"文件写入: {short_name}"
+        if raw_p:
+            file_header_lines.append(f"路径: {raw_p}")
+    elif short_name in ("edit_file", "replace_file_content", "multi_replace_file_content"):
+        raw_p = str(params.get("Path") or params.get("TargetFile") or params.get("path") or "")
+        base = Path(raw_p).name if raw_p else ""
+        title = f"文件编辑: {base}" if base else f"文件编辑: {short_name}"
+        if raw_p:
+            file_header_lines.append(f"路径: {raw_p}")
+    elif short_name == "call_mcp_tool":
+        mcp_tool = str(params.get("ToolName") or params.get("tool_name") or params.get("tool") or "").strip()
+        mcp_srv = str(params.get("ServerName") or params.get("server_name") or params.get("server") or "").strip()
+        if mcp_tool:
+            title = f"MCP: {mcp_tool}"
+        elif mcp_srv:
+            title = f"MCP: {mcp_srv}"
+        else:
+            title = "工具: call_mcp_tool"
     elif short_name in ("run_command",):
         cmd = " ".join(str(params.get("CommandLine") or params.get("command") or "").split())[:84]
         title = f"命令: {cmd}" if cmd else "命令执行"
@@ -359,6 +397,8 @@ def _format_tool_step(tool_name: str, tool_info: dict[str, Any] | None) -> tuple
         title = f"工具: {short_name}"
 
     body_parts: list[str] = []
+    if file_header_lines:
+        body_parts.append("\n".join(file_header_lines))
     if params:
         try:
             body_parts.append("参数:\n" + json.dumps(params, ensure_ascii=False, indent=2)[:800])

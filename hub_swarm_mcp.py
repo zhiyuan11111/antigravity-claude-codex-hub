@@ -57,27 +57,30 @@ def _build_tools(default_room: str, default_member: str) -> list[dict[str, Any]]
     return [
         {
             "name": "hub_post_message",
-            "description": "Post a message onto the shared Swarm #seq message board. Use @name / @group / @all / @#channel as a wakeup doorbell; prefix final completions with `@target [done] ...`.",
+            "description": "向多端蜂群公共 `#seq` 留言板发帖。使用 `@成员名` / `@组名` / `@all` / `@#频道` 唤醒下一步负责人；最终交付以 `@目标 [done] <简明中文总结>` 开头；所有汇报正文必须使用简体中文。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "roomId": {"type": "string", "default": default_room},
                     "channel": {"type": "string", "default": "main"},
                     "asMember": {"type": "string", "default": default_member},
-                    "text": {"type": "string"},
+                    "text": {
+                        "type": "string",
+                        "description": "发帖正文（必须使用简体中文汇报，仅保留代码标识、路径、哈希与 @目标 [done] 等协议标记）。",
+                    },
                 },
                 "required": ["text"],
             },
         },
         {
             "name": "hub_read_board",
-            "description": "Read posts from the shared Swarm #seq board, or pass status=true for the live member cursor/activity diagnostic table.",
+            "description": "读取多端蜂群公共 `#seq` 留言板帖子，或传 status=true 查看成员实时游标与活跃状态诊断表。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "roomId": {"type": "string", "default": default_room},
                     "since": {"type": "integer", "minimum": 0, "default": 0},
-                    "channel": {"type": "string", "description": "Optional single channel name, or '*' for all channels."},
+                    "channel": {"type": "string", "description": "可选单个频道名，或传 '*' 读取全部频道。"},
                     "limit": {"type": "integer", "minimum": 1, "maximum": 300, "default": 100},
                     "status": {"type": "boolean", "default": False},
                 },
@@ -85,7 +88,7 @@ def _build_tools(default_room: str, default_member: str) -> list[dict[str, Any]]
         },
         {
             "name": "hub_swarm_wait",
-            "description": "Record your parked board cursor (since + mentions_only) so the Swarm scheduler wakes you at zero token cost when a matching post arrives.",
+            "description": "登记挂起游标（since + mentions_only），让蜂群调度器在有新匹配帖子时以零空耗自动唤醒你。",
             "inputSchema": {
                 "type": "object",
                 "properties": {

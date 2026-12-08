@@ -75,6 +75,73 @@ _SWARM_POLL_SEC = 1.0
 _HELPER_FAILURE_BACKOFF_MS = 45_000
 
 
+_CLAUDE_READONLY_DISALLOWED_TOOLS = "Edit,Write,NotebookEdit,EnterPlanMode,ExitPlanMode"
+_CLAUDE_READONLY_ALLOWED_TOOLS = ",".join(
+    [
+        "Read",
+        "Glob",
+        "Grep",
+        "WebFetch",
+        "WebSearch",
+        "mcp__hub-swarm__*",
+        "mcp__hub-swarm__hub_post_message",
+        "mcp__hub-swarm__hub_read_board",
+        "mcp__hub-swarm__hub_swarm_wait",
+        "Bash(git status*)",
+        "Bash(git diff*)",
+        "Bash(git log*)",
+        "Bash(git show*)",
+        "Bash(git branch*)",
+        "Bash(git rev-parse*)",
+        "Bash(git ls-files*)",
+        "Bash(git ls-tree*)",
+        "Bash(rg *)",
+        "Bash(dir *)",
+        "Bash(python *)",
+    ]
+)
+
+
+def _build_claude_worker_command(
+    binary: str,
+    mcp_config_path: Path,
+    *,
+    session_id: str = "",
+    model: str = "",
+    perm_mode: str = "readonly_plan",
+    role: str = "worker",
+) -> list[str]:
+    cmd = [
+        binary,
+        "-p",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--mcp-config",
+        str(mcp_config_path),
+    ]
+    if session_id:
+        cmd.extend(["--resume", session_id])
+    if model:
+        cmd.extend(["--model", model])
+    if perm_mode == "full_access" and role not in ("verifier", "monitor"):
+        cmd.append("--dangerously-skip-permissions")
+    else:
+        # Headless read-only workers must NOT use `--permission-mode plan`, which blocks
+        # MCP board posts (`hub_post_message`) and traps the session in interactive plan mode.
+        cmd.extend(
+            [
+                "--permission-mode",
+                "dontAsk",
+                "--disallowedTools",
+                _CLAUDE_READONLY_DISALLOWED_TOOLS,
+                "--allowedTools",
+                _CLAUDE_READONLY_ALLOWED_TOOLS,
+            ]
+        )
+    return cmd
+
+
 def _log(msg: str) -> None:
     sys.stderr.write(f"[swarm-engine] {msg}\n")
     sys.stderr.flush()
@@ -1501,23 +1568,14 @@ class SwarmEngine:
             mcp_tmp = Path(tmp_name)
             mcp_tmp.write_text(json.dumps(mcp_cfg, ensure_ascii=False), encoding="utf-8")
 
-            cmd = [
+            cmd = _build_claude_worker_command(
                 binary,
-                "-p",
-                "--output-format",
-                "stream-json",
-                "--verbose",
-                "--mcp-config",
-                str(mcp_tmp),
-            ]
-            if sid:
-                cmd.extend(["--resume", sid])
-            if mem["model"]:
-                cmd.extend(["--model", mem["model"]])
-            if mem["permMode"] == "full_access" and mem["role"] not in ("verifier", "monitor"):
-                cmd.append("--dangerously-skip-permissions")
-            else:
-                cmd.extend(["--permission-mode", "plan"])
+                mcp_tmp,
+                session_id=sid,
+                model=str(mem.get("model") or ""),
+                perm_mode=str(mem.get("permMode") or "readonly_plan"),
+                role=str(mem.get("role") or "worker"),
+            )
 
             kwargs: dict[str, Any] = {
                 "stdin": subprocess.PIPE,

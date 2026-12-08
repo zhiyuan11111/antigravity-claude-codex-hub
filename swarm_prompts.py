@@ -45,12 +45,13 @@ def build_worker_startup_prompt(
         f"- 工作区：{ws_note}\n"
         f"- {role_rule}\n\n"
         "## 留言板协同铁律\n"
-        f"1. **用 `hub_post_message(roomId=\"{room_id}\", channel=\"{primary_channel}\", asMember=\"{member_name}\", text=...)` 在公共板汇报**；"
+        "1. **语言铁律（强制简体中文）**：所有留言板发帖（`hub_post_message`）、阶段进度与最终汇报**必须使用简体中文**撰写（仅保留代码标识、文件路径、提交哈希、`@成员` 及 `[done]`/`[progress]`/`[error]` 协议标记），严禁输出整段英文汇报。\n"
+        f"2. **用 `hub_post_message(roomId=\"{room_id}\", channel=\"{primary_channel}\", asMember=\"{member_name}\", text=...)` 在公共板汇报**；"
         "如果需要看更早记录，用 `hub_read_board`。\n"
-        "2. **`@name` 是唤醒门铃，不是抄送**：只 `@` 下一步需要接手的人（例如 `@verifier` 或 `@coordinator`）；最终交付请以 `@目标 [done] <简明总结>` 开头。\n"
-        "3. **精简引用 `#seq`**：引用他人结论请写 `#4` / `#12`，严禁整段复制粘贴长报告。\n"
-        "4. **视觉变更截图规范**（仅 UI/画面任务需要）：若生成了展示进展的截图，请在帖子中单独一行写出：`Screenshot: <绝对路径> | 改动说明（10字内）`。\n"
-        "5. **如果当前环境未直接暴露 `hub_post_message` 工具**：直接在你的最终回复中按同样格式写明 `@目标 [done] ...`，协同台会自动代发上板并唤醒对方。\n\n"
+        "3. **`@name` 是唤醒门铃，不是抄送**：只 `@` 下一步需要接手的人（例如 `@verifier` 或 `@coordinator`）；最终交付请以 `@目标 [done] <简明中文总结>` 开头。\n"
+        "4. **精简引用 `#seq`**：引用他人结论请写 `#4` / `#12`，严禁整段复制粘贴长报告。\n"
+        "5. **视觉变更截图规范**（仅 UI/画面任务需要）：若生成了展示进展的截图，请在帖子中单独一行写出：`Screenshot: <绝对路径> | 改动说明（10字内）`。\n"
+        "6. **如果当前环境未直接暴露 `hub_post_message` 工具**：直接在你的最终回复中按同样中文格式写明 `@目标 [done] ...`，协同台会自动代发上板并唤醒对方。\n\n"
         "## 你的任务简报 (Brief)\n"
         f"{brief.strip()}\n"
     )
@@ -75,7 +76,7 @@ def build_worker_wake_prompt(
         lines.append(str(p.get("text") or "").strip()[:3000])
         lines.append("")
     lines.append(
-        f"请处理上述指派，并通过 `hub_post_message(roomId=\"{room_id}\", channel=\"{primary_channel}\", asMember=\"{member_name}\", text=...)` 回复下一步负责人（完成后写 `@目标 [done] ...`）。"
+        f"请处理上述指派，并通过 `hub_post_message(roomId=\"{room_id}\", channel=\"{primary_channel}\", asMember=\"{member_name}\", text=...)` 用**简体中文**回复下一步负责人（仅保留代码/路径/哈希与 `@目标 [done] ...` 协议标记，严禁整段英文汇报）。"
     )
     return "\n".join(lines)
 
@@ -102,7 +103,8 @@ def build_narrator_startup_prompt(
         f"   - `{prefs_md}`（记录用户界面偏好；若不存在且 `{default_prefs_path}` 存在则先复制）\n"
         f"   - `{view_html}`（仅当用户通过 `@narrator user feedback:` 明确要求定制网页时才写，纯静态沙盒、禁止外链/fetch/storage）\n"
         "3. **仅认可来自 `coordinator` 且以 `@narrator user feedback:` 或 `@narrator user feedback (default):` 开头的反馈**，处理后在 `view.json` 写入 `feedback_ack`。\n"
-        "4. **只陈述有据可查的事实**：每条 `workstream`、`attention`、`milestone`、`risk` 必须引用至少 1 个 `#seq` 或成员名，绝不臆断完成。\n\n"
+        "4. **只陈述有据可查的事实**：每条 `workstream`、`attention`、`milestone`、`risk` 必须引用至少 1 个 `#seq` 或成员名，绝不臆断完成。\n"
+        "5. **简体中文输出**：`view.json` 中面向用户展示的标题、摘要、进展说明、里程碑与风险提示必须使用简体中文（代码/路径/提交哈希除外）。\n\n"
         "## `view.json` 必须遵守的 Schema\n"
         "```json\n"
         "{\n"
@@ -153,6 +155,7 @@ def build_monitor_tick_prompt(
         "   - 某成员被 `@` 了但一直没回复（可能出错或额度不足）→ 首次直接重敲 `@成员 [stall] #15 待你处理`；若已敲过仍无响应则通知 `@coordinator [stall] 成员可能额度耗尽，请切换模型。`\n"
         "   - 互相等待形成死锁 → `@coordinator [stall]` 点明谁在等谁及 `#seq`。\n"
         "4. **禁止刷屏**：严禁 `@all`，严禁回复别人对你的回复，同一卡点不要连续重复提醒。\n"
+        "5. **简体中文输出**：所有告警短帖一律使用简体中文。\n"
         + (f"\n上次告警记录：{last_alert_note}\n" if last_alert_note else "")
         + f"\n## 当前全员诊断表\n{status_table}\n\n"
         "## 最近留言板帖子\n"

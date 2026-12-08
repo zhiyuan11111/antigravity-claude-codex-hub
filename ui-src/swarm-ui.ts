@@ -285,6 +285,7 @@ export class SwarmUiController {
       b.tabIndex = selected || (this.activeTab === "chat" && b.closest(".sw-wide-tabs") && b.dataset.swarmTab === "overview") ? 0 : -1;
     }
     this.workspace.classList.toggle("hidden", this.activeTab === "chat");
+    this.workspaceStatus.classList.toggle("hidden", this.activeTab === "graph");
     this.dockStatus.classList.toggle("hidden", this.activeTab !== "chat");
     for (const [name, page] of Object.entries(this.pages)) page.classList.toggle("hidden", name !== this.activeTab);
     this.wideToggle.classList.toggle("hidden", !this.docked);

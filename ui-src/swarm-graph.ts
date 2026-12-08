@@ -46,6 +46,21 @@ function shorten(value: string, maxWidth: number): string {
   return out;
 }
 
+function textWidth(value: string, context: CanvasRenderingContext2D | null, fallbackSize: number): number {
+  const metrics = context?.measureText(value);
+  return metrics ? Math.max(metrics.width, metrics.actualBoundingBoxRight) : [...value].length * fallbackSize;
+}
+
+function fitLabel(value: string, maxWidth: number, context: CanvasRenderingContext2D | null, fallbackSize: number): string {
+  if (textWidth(value, context, fallbackSize) <= maxWidth) return value;
+  let prefix = "";
+  for (const char of value) {
+    if (textWidth(prefix + char + "…", context, fallbackSize) > maxWidth) break;
+    prefix += char;
+  }
+  return prefix + "…";
+}
+
 function label(text: string, x: number, y: number, className: string, anchor = "middle"): SVGTextElement {
   const node = svg("text", { x, y, class: className, "text-anchor": anchor });
   node.textContent = text;
@@ -96,6 +111,11 @@ function axialRing(radius: number, pitch: number): Point[] {
 }
 
 function hivePositions(count: number, pitch: number): Point[] {
+  if (count === 1) return [{ x: -pitch, y: 0 }, { x: pitch, y: 0 }];
+  if (count === 2) {
+    const wingY = -Math.sqrt(3) * pitch / 2;
+    return [{ x: 0, y: 0 }, { x: -1.5 * pitch, y: wingY }, { x: 1.5 * pitch, y: wingY }];
+  }
   const centers: Point[] = [{ x: 0, y: 0 }];
   for (let radius = 1; centers.length <= count; radius++) {
     const ring = axialRing(radius, pitch);
@@ -117,7 +137,10 @@ function progressAt(item: Workstream, posts: SwarmBoardPost[], live: boolean): n
   return Math.min(item.total, matching.length);
 }
 
-function drawHive(data: GraphData, posts: SwarmBoardPost[], frame: number, focusMember: (name: string) => void) {
+function drawHive(
+  data: GraphData, posts: SwarmBoardPost[], frame: number, focusMember: (name: string) => void,
+  context: CanvasRenderingContext2D | null,
+) {
   const radius = 93;
   const apothem = Math.sqrt(3) * radius / 2;
   const centers = hivePositions(data.threads.length, radius + 4);
@@ -156,25 +179,37 @@ function drawHive(data: GraphData, posts: SwarmBoardPost[], frame: number, focus
     if (twoLines) group.append(label(shorten(thread.title.slice(first.length - 1).trimStart(), 17), 0, -32, "sw-hive-label"));
     group.append(label(done + "/" + count, 0, twoLines ? -14 : -28, "sw-graph-note"));
 
-    const shown = owners.slice(0, 4);
+    const shown = owners.slice(0, 3);
     const n = shown.length;
     const overflow = owners.length - n;
-    const spacing = n <= 2 ? 56 : n === 3 ? 44 : 34;
-    const captionWidth = n <= 2 ? 8 : n === 3 ? 6 : 5;
+    // The outer captions sit above the bevel; the overflow count gets a separate centered row.
+    const spacing = n === 3 ? 39 : 58;
+    const captionWidth = n === 3 ? 34 : n === 2 ? 50 : 88;
     shown.forEach((name, i) => {
-      const x = (i - (n - 1) / 2) * spacing + (overflow ? -10 : 0);
+      const x = (i - (n - 1) / 2) * spacing;
       const member = members.get(name);
-      const avatarGroup = graphAvatar(name, member?.vendor, x - 12, 10, 24);
+      const avatarGroup = graphAvatar(name, member?.vendor, x - 12, 4, 24);
       if (member?.state === "killed") avatarGroup.classList.add("is-retired");
-      group.append(avatarGroup, label(shorten(name, captionWidth), x, 50, "sw-graph-note sw-hive-owner-caption"));
+      const caption = label(fitLabel(name, captionWidth, context, 9), x, 42, "sw-graph-note sw-hive-owner-caption");
+      caption.append(svgTitle(name));
+      group.append(avatarGroup, caption);
     });
-    if (overflow) group.append(label("+" + overflow, 70, 26, "sw-graph-note"));
+    if (overflow) {
+      const countLabel = "+" + overflow;
+      const width = Math.max(28, countLabel.length * 7 + 12);
+      const badge = svg("g", { class: "sw-hive-overflow" });
+      badge.append(svgTitle(owners.slice(n).join(", ")),
+        svg("rect", { x: -width / 2, y: 52, width, height: 16, rx: 8 }),
+        label(countLabel, 0, 63.5, "sw-graph-note"));
+      group.append(badge);
+    }
     if (owners.length && members.has(owners[0])) interact(group, thread.title + " · 查看 " + owners[0], () => focusMember(owners[0]));
     diagram.append(group);
   });
 
+  const corePosition = centers[0];
   const center = svg("g", { class: "sw-hive-cell sw-hive-core", "data-state": total > 0 && finished === total ? "done" : "core",
-    "data-progress": finished + "/" + total });
+    "data-progress": finished + "/" + total, transform: "translate(" + corePosition.x + " " + corePosition.y + ")" });
   center.append(svg("polygon", { points, class: "sw-hive-face" }), graphAvatar("coordinator", "antigravity", -23, -43, 46),
     label("Coordinator", 0, 26, "sw-hive-label"), label(finished + " of " + total + " done", 0, 45, "sw-graph-note"));
   if (members.has("coordinator")) interact(center, "查看 Coordinator", () => focusMember("coordinator"));
@@ -200,21 +235,9 @@ const mentionMinWidth = 110;
 const mentionMaxWidth = 204;
 
 function sizeMentionCapsule(name: string, context: CanvasRenderingContext2D | null): MentionCapsule {
-  const measure = (value: string) => {
-    const metrics = context?.measureText(value);
-    return metrics ? Math.max(metrics.width, metrics.actualBoundingBoxRight) : [...value].length * 15;
-  };
   const maxTextWidth = mentionMaxWidth - mentionTextOffset - mentionRightInset;
-  let displayName = name;
-  if (measure(name) > maxTextWidth) {
-    let prefix = "";
-    for (const char of name) {
-      if (measure(prefix + char + "…") > maxTextWidth) break;
-      prefix += char;
-    }
-    displayName = prefix + "…";
-  }
-  const width = Math.max(mentionMinWidth, Math.ceil(measure(displayName)) + mentionTextOffset + mentionRightInset);
+  const displayName = fitLabel(name, maxTextWidth, context, 15);
+  const width = Math.max(mentionMinWidth, Math.ceil(textWidth(displayName, context, 15)) + mentionTextOffset + mentionRightInset);
   return { name, displayName, width };
 }
 
@@ -409,7 +432,7 @@ export class SwarmGraph {
   private readonly broadcast = check("Expand @all", "expand-all");
   private readonly extra = el("div", "sw-graph-extra");
   private readonly stage = el("div", "sw-graph-stage");
-  private readonly mentionTextContext = document.createElement("canvas").getContext("2d");
+  private readonly textContext = document.createElement("canvas").getContext("2d");
   private readonly legend = el("div", "sw-graph-legend");
 
   constructor(root: HTMLElement, private readonly focusMember: (name: string) => void) {
@@ -540,16 +563,16 @@ export class SwarmGraph {
       this.pause();
       this.focusMember(name);
     };
+    if (this.textContext) {
+      // Match the SVG caption styles before allocating label space.
+      this.textContext.font = (this.mode === "hive" ? "9px " : "650 15px ") + getComputedStyle(this.stage).fontFamily;
+    }
     if (this.mode === "hive") {
-      this.stage.replaceChildren(drawHive(this.data, visiblePosts, this.frame, openMember));
+      this.stage.replaceChildren(drawHive(this.data, visiblePosts, this.frame, openMember, this.textContext));
       this.legend.replaceChildren(legendLine("done", "Tasks done"), legendLine("fresh", "Message just sent"), legendLine("wait", "Waiting on"));
     } else {
-      if (this.mentionTextContext) {
-        // Match the SVG's .sw-node-name font when measuring proportional glyphs.
-        this.mentionTextContext.font = "650 15px " + getComputedStyle(this.stage).fontFamily;
-      }
       const result = drawMentions(this.data, visiblePosts, this.inactive.input.checked, this.broadcast.input.checked, openMember,
-        this.mentionTextContext);
+        this.textContext);
       this.stage.replaceChildren(result.diagram);
       if (!result.nodes) this.stage.append(el("p", "sw-empty", "当前帧还没有成员发言。"));
       this.legend.replaceChildren(legendLine("direct", "@mention · 线宽表示次数"), legendLine("broadcast", "via @all"),

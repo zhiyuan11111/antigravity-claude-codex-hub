@@ -2168,6 +2168,7 @@ function initDockAgents(): void {
     const mini = document.createElement("button");
     mini.type = "button";
     mini.className = "shell-dock-mini-btn offline";
+    mini.dataset.persona = key;
     mini.setAttribute("aria-label", `打开 ${asset.name} 状态`);
     const avatar = document.createElement("img");
     avatar.alt = "";

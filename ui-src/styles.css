@@ -6165,17 +6165,6 @@ body[data-theme="light"] .bp-scope-badge {
   margin-inline: auto;
 }
 
-.app-shell[data-layout="landscape"] .swarm-subbar {
-  padding: 6px 0;
-  background: transparent;
-  backdrop-filter: none;
-  border-bottom-color: var(--border-subtle);
-}
-
-.app-shell[data-layout="landscape"] .swarm-subbar-actions {
-  margin-left: auto;
-}
-
 .app-shell[data-layout="landscape"] .wx-col {
   max-width: calc(100% - 36px);
 }
@@ -6325,8 +6314,15 @@ body[data-theme="light"] .bp-scope-badge {
   min-width: 0;
   min-height: 0;
   z-index: 23;
-  border-inline-start: 1px solid var(--border-subtle);
-  background: var(--surface-0);
+  border-inline-start: 1px solid var(--shell-hairline);
+}
+
+.app-shell[data-layout="landscape"] .shell-dock::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
 }
 
 .shell-dock-panel {
@@ -6398,34 +6394,12 @@ body[data-theme="light"] .bp-scope-badge {
   position: absolute;
   inset: 0 100% 0 auto;
   width: min(var(--dock-expanded-w), calc(100vw - var(--rail-w) - 56px));
-  background: var(--surface-0);
-  border: 1px solid var(--border-strong);
-  box-shadow: -10px 4px 30px rgba(8, 13, 30, 0.3);
-}
-
-body[data-persona-style="anime"] .app-shell[data-layout="landscape"] {
-  --shell-glass: rgba(12, 15, 28, 0.72);
-  --composer-fade: rgba(12, 15, 28, 0.32);
-}
-
-:root[data-theme="light"] body[data-persona-style="anime"] .app-shell[data-layout="landscape"],
-body[data-persona-style="anime"][data-theme="light"] .app-shell[data-layout="landscape"] {
-  --shell-glass: rgba(248, 250, 255, 0.78);
-  --composer-fade: rgba(248, 250, 255, 0.36);
-}
-
-body[data-persona-style="anime"] .app-shell[data-layout="landscape"] :is(.tab-strip, .shell-rail, .shell-dock),
-body[data-persona-style="anime"] .app-shell[data-layout="landscape"][data-dock-overlay="open"] .shell-dock-panel {
-  background: var(--shell-glass);
-  backdrop-filter: blur(18px);
-}
-
-body[data-persona-style="anime"] .app-shell[data-layout="landscape"] .shell-dock-head {
-  background: transparent;
-}
-
-body[data-persona-style="anime"] .app-shell[data-layout="landscape"] .composer-wrap {
-  background: linear-gradient(to top, var(--shell-glass), var(--composer-fade) 60%, transparent);
+  background: var(--shell-panel);
+  border: 1px solid var(--shell-hairline);
+  border-inline-start-color: var(--shell-panel-edge);
+  border-radius: 12px 0 0 12px;
+  box-shadow: -14px 4px 40px var(--shell-panel-shadow);
+  overflow: hidden;
 }
 
 .shell-dock-mini-btn {
@@ -6457,17 +6431,6 @@ body[data-persona-style="anime"] .app-shell[data-layout="landscape"] .composer-w
 
 #shellDockExpandBtn {
   margin-top: auto;
-  height: 30px;
-  font-size: 21px;
-  font-weight: 650;
-  line-height: 1;
-  color: var(--text-1);
-  border-color: var(--accent);
-  background: color-mix(in srgb, var(--accent) 24%, var(--surface-1));
-}
-
-#shellDockExpandBtn:hover {
-  background: color-mix(in srgb, var(--accent) 38%, var(--surface-1));
 }
 
 #shellDockExpandBtn:focus-visible { outline-offset: 2px; }
@@ -6699,10 +6662,46 @@ body[data-persona-style="minimal"] .app-shell[data-layout="short"] #codexTopBadg
   .app-shell[data-layout="portrait"] .composer-input { max-height: clamp(32px, 15vh, 70px); }
 }
 
+/* Landscape glass surfaces, from the shell to the opaque raised panels. */
+body:has(> .app-shell[data-layout="landscape"]) {
+  --shell-chrome: rgba(17, 23, 43, .83);
+  --shell-card: rgba(22, 29, 52, .88);
+  --shell-float: rgba(26, 33, 58, .91);
+  --shell-panel: #11172c;
+  --shell-hairline: rgba(176, 190, 246, .19);
+  --shell-panel-edge: rgba(177, 191, 255, .46);
+  --shell-panel-shadow: rgba(5, 9, 24, .52);
+  --shell-card-shadow: 0 5px 18px rgba(5, 9, 24, .24), inset 0 1px 0 rgba(229, 236, 255, .07);
+  --shell-control: rgba(155, 174, 249, .09);
+  --shell-control-active: rgba(155, 174, 249, .21);
+  --shell-heading: #f2f5ff;
+  --shell-detail: #cbd7f3;
+  --shell-user-card: rgba(38, 58, 113, .90);
+  --shell-user-text: #f5f7ff;
+  --shell-card-radius: 12px;
+  --popover-bg: var(--shell-panel);
+}
+
+:root[data-theme="light"] body:has(> .app-shell[data-layout="landscape"]),
+body[data-theme="light"]:has(> .app-shell[data-layout="landscape"]) {
+  --shell-chrome: rgba(245, 249, 255, .86);
+  --shell-card: rgba(250, 252, 255, .87);
+  --shell-float: rgba(249, 252, 255, .91);
+  --shell-panel: #f9fbff;
+  --shell-hairline: rgba(79, 101, 163, .20);
+  --shell-panel-edge: rgba(90, 114, 185, .43);
+  --shell-panel-shadow: rgba(26, 40, 80, .24);
+  --shell-card-shadow: 0 5px 18px rgba(42, 59, 108, .10), inset 0 1px 0 rgba(255, 255, 255, .65);
+  --shell-control: rgba(130, 149, 209, .12);
+  --shell-control-active: rgba(95, 112, 190, .21);
+  --shell-heading: #24304c;
+  --shell-detail: #405473;
+  --shell-user-card: rgba(53, 80, 169, .94);
+}
+
 /* Shared glass canopy and Swarm view surfaces */
 .app-shell {
   --canopy-glass: rgba(17, 20, 41, .78);
-  --canopy-rail: rgba(15, 19, 37, .74);
   --sw-workspace: rgba(14, 17, 34, .73);
   --sw-card: rgba(144, 151, 225, .1);
   --sw-line: rgba(169, 181, 244, .17);
@@ -6718,7 +6717,6 @@ body[data-persona-style="minimal"] .app-shell[data-layout="short"] #codexTopBadg
 }
 :is(:root, body)[data-theme="light"] .app-shell {
   --canopy-glass: rgba(247, 250, 255, .84);
-  --canopy-rail: rgba(246, 248, 255, .78);
   --sw-workspace: rgba(244, 247, 255, .78);
   --sw-card: rgba(255, 255, 255, .56);
   --sw-line: rgba(57, 67, 130, .17);
@@ -6743,8 +6741,8 @@ body[data-persona-style="minimal"] .app-shell[data-layout="short"] #codexTopBadg
 }
 .app-shell .app-header.app-header,
 :is(:root, body)[data-theme="light"] .app-shell .app-header.app-header {
-  background: var(--canopy-glass);
-  border-bottom: 1px solid var(--canopy-edge,var(--sw-line));
+  background: var(--shell-chrome, var(--canopy-glass));
+  border-bottom: 1px solid var(--canopy-edge, var(--shell-hairline, var(--sw-line)));
   box-shadow: none;
   backdrop-filter: blur(18px);
 }
@@ -6818,49 +6816,127 @@ body[data-persona-style="minimal"] .app-shell[data-layout="short"] #codexTopBadg
   backdrop-filter: blur(18px);
 }
 .app-shell:is([data-layout="portrait"], [data-layout="short"]) .tab-strip::after { display: none; }
-.app-shell[data-layout="landscape"] .shell-rail.shell-rail,
-.app-shell[data-layout="landscape"] .tab-strip.tab-strip,
-.app-shell[data-layout="landscape"] .shell-dock.shell-dock {
-  background: var(--canopy-rail);
+.app-shell[data-layout="landscape"] :is(#tabStrip, #shellRail),
+.app-shell[data-layout="landscape"] .shell-dock::before {
+  background: var(--shell-chrome);
   backdrop-filter: blur(18px);
 }
+.app-shell[data-layout="landscape"] :is(#tabStrip, #shellRail) {
+  border-inline-end-color: var(--shell-hairline);
+  border-bottom: 0;
+  box-shadow: none;
+}
+.app-shell[data-layout="landscape"] #tabStrip::after { display: none; }
+.app-shell[data-layout="landscape"] .tab-strip-actions { border-bottom-color: var(--shell-hairline); }
+
 .room-tab.swarm-running .tab-timer { color: var(--sw-highlight); background: var(--sw-hover); }
-.app-shell[data-layout="landscape"][data-rail="collapsed"] .room-tab.swarm-running:has(.tab-timer) {
+.app-shell[data-layout="landscape"][data-rail="collapsed"] .room-tab {
   position: relative;
+  height: 30px;
+  padding-inline: 3px;
+  border-radius: 8px;
+  border-color: var(--shell-hairline);
+  background: var(--shell-control);
+  box-shadow: none;
+}
+.app-shell[data-layout="landscape"][data-rail="collapsed"] .room-tab:is(.active, :hover, :focus-within) {
+  border-color: var(--shell-panel-edge);
+  background: var(--shell-control-active);
+}
+.app-shell[data-layout="landscape"][data-rail="collapsed"] .room-tab:has(.tab-timer) {
   height: auto;
   min-height: 38px;
   padding-block: 3px;
 }
-.app-shell[data-layout="landscape"][data-rail="collapsed"] .room-tab.swarm-running .tab-select:has(.tab-timer) {
+.app-shell[data-layout="landscape"][data-rail="collapsed"] .tab-select {
   display: grid;
-  grid-template-columns: auto minmax(0, 1fr);
+  grid-template-columns: 9px minmax(0, 1fr) 9px;
+  justify-items: center;
   height: auto;
-  gap: 2px;
+  gap: 2px 1px;
 }
-.app-shell[data-layout="landscape"][data-rail="collapsed"] .room-tab.swarm-running:has(.tab-timer) .tab-short-title {
-  padding-inline-end: 14px;
+.app-shell[data-layout="landscape"][data-rail="collapsed"] .tab-short-title {
+  max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
   font-size: 10px;
 }
-.app-shell[data-layout="landscape"][data-rail="collapsed"] .room-tab.swarm-running:has(.tab-timer) .tab-close-btn {
+.app-shell[data-layout="landscape"][data-rail="collapsed"] .tab-close-btn {
   position: absolute;
-  inset-block-start: 3px;
-  inset-inline-end: 3px;
+  inset-block-start: 4px;
+  inset-inline-end: 1px;
   width: 12px;
 }
 .app-shell[data-layout="landscape"][data-rail="collapsed"] .room-tab.swarm-running .tab-timer {
   display: block;
   grid-column: 1 / -1;
-  justify-self: center;
-  max-width: 100%;
-  padding: 0 2px;
+  max-width: calc(100% + 4px);
+  padding: 0 1px;
+  border-color: var(--shell-hairline);
+  background: var(--shell-control-active);
+  color: var(--shell-detail);
   overflow: hidden;
   text-overflow: ellipsis;
   text-align: center;
-  font-size: 8px;
-  line-height: 12px;
+  font: 8px/12px var(--font-mono);
 }
+
+.app-shell[data-layout="landscape"] :is(#shellRailToggle, #shellDockExpandBtn, .shell-dock-compact .shell-dock-mini-btn, .tab-strip-actions .tab-action-btn) {
+  border: 1px solid var(--shell-hairline);
+  border-radius: 8px;
+  background: var(--shell-control);
+  color: var(--shell-detail);
+  box-shadow: none;
+}
+.app-shell[data-layout="landscape"] :is(#shellRailToggle, #shellDockExpandBtn, .shell-dock-compact .shell-dock-mini-btn, .tab-strip-actions .tab-action-btn):hover,
+.app-shell[data-layout="landscape"][data-dock-overlay="open"] #shellDockCompact .shell-dock-mini-btn[data-dock-tab].active {
+  border-color: var(--shell-panel-edge);
+  background: var(--shell-control-active);
+  color: var(--shell-heading);
+}
+.app-shell[data-layout="landscape"][data-rail="collapsed"] #shellRailToggle,
+.app-shell[data-layout="landscape"] #shellDockExpandBtn {
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  font: 600 18px/1 var(--font-sans);
+}
+.shell-dock-compact .shell-dock-mini-btn > svg { width: 15px; height: 15px; }
+.shell-dock-mini-count {
+  position: absolute;
+  right: -2px;
+  bottom: -2px;
+  min-width: 13px;
+  padding: 0 2px;
+  border: 1px solid var(--shell-hairline);
+  border-radius: 6px;
+  background: var(--shell-panel);
+  color: var(--shell-detail);
+  font: 8px/10px var(--font-mono);
+}
+.shell-dock-mini-count:empty { display: none; }
+.shell-dock-mini-btn[data-persona="antigravity"] { --dock-avatar-tint: var(--sw-ag); }
+.shell-dock-mini-btn[data-persona="claude"] { --dock-avatar-tint: var(--sw-cl); }
+.shell-dock-mini-btn[data-persona="codex"] { --dock-avatar-tint: var(--sw-cx); }
+.shell-dock-mini-agents .shell-dock-mini-btn :is(img, .shell-dock-letter) {
+  width: 23px;
+  height: 23px;
+  border-radius: 6px;
+  object-fit: cover;
+}
+.shell-dock-mini-agents .shell-dock-mini-btn.running :is(img, .shell-dock-letter) {
+  box-shadow: 0 0 0 1px var(--dock-avatar-tint), 0 0 9px color-mix(in srgb, var(--dock-avatar-tint) 48%, transparent);
+}
+.shell-dock-mini-agents .shell-dock-mini-btn .status-dot {
+  right: 2px;
+  bottom: 2px;
+  width: 7px;
+  height: 7px;
+  border: 1px solid var(--shell-panel);
+}
+.shell-dock-mini-agents .shell-dock-mini-btn.running .status-dot { background: var(--dock-avatar-tint); }
 
 .app-shell .swarm-subbar {
   z-index: 12;
@@ -6895,13 +6971,79 @@ body[data-persona-style="minimal"] .app-shell[data-layout="short"] #codexTopBadg
   display: flex;
   align-items: center;
   justify-content: flex-start;
-  padding-inline: 0;
-  background: transparent;
-  backdrop-filter: none;
+  margin-block: 8px 6px;
+  padding: 5px 10px;
+  border: 1px solid var(--shell-hairline);
+  border-radius: var(--shell-card-radius);
+  background: var(--shell-float);
+  backdrop-filter: blur(16px);
+  box-shadow: var(--shell-card-shadow);
   flex-wrap: nowrap;
 }
+.app-shell[data-layout="landscape"] .swarm-subbar :is(.sw-live-metrics, .sw-work-status) { color: var(--shell-detail); }
+.app-shell[data-layout="landscape"] .swarm-subbar .sw-live-title { color: var(--shell-heading); }
 .app-shell[data-layout="landscape"] .swarm-subbar-actions { margin-inline-start: auto; }
 .app-shell[data-layout="landscape"] .swarm-subbar > .swarm-subtabs { display: none; }
+.app-shell[data-layout="landscape"] #swarmSubbar:not(.hidden) ~ .feed-stage { margin-block-start: 2px; }
+.app-shell[data-layout="landscape"] #swarmSubbar:not(.hidden) ~ .feed-stage:has(> .feed:not(.hidden))::before {
+  content: "";
+  position: absolute;
+  inset-block-start: 0;
+  inset-inline: 0;
+  width: min(100%, max(0px, var(--read-w)));
+  height: 12px;
+  margin-inline: auto;
+  background: linear-gradient(to bottom, color-mix(in srgb, var(--shell-chrome) 78%, transparent), transparent);
+  z-index: 2;
+  pointer-events: none;
+}
+
+.app-shell[data-layout="landscape"] .composer-wrap {
+  border-top: 0;
+  background: linear-gradient(to top, var(--shell-chrome), transparent);
+}
+.app-shell[data-layout="landscape"] .shell-center :is(.wx-row .wx-bubble, .composer-card),
+:is(:root, body)[data-theme="light"] .app-shell[data-layout="landscape"] .shell-center :is(.wx-row .wx-bubble, .composer-card) {
+  background: var(--shell-bubble-bg, var(--shell-card));
+  border-color: var(--shell-bubble-edge, var(--shell-hairline));
+  backdrop-filter: blur(16px);
+  box-shadow: var(--shell-card-shadow);
+}
+.app-shell[data-layout="landscape"] .wx-bubble {
+  border-radius: 5px var(--shell-card-radius) var(--shell-card-radius) var(--shell-card-radius);
+}
+.app-shell[data-layout="landscape"] .wx-bubble.antigravity { --shell-bubble-tint: var(--sw-ag); }
+.app-shell[data-layout="landscape"] .wx-bubble.claude { --shell-bubble-tint: var(--sw-cl); }
+.app-shell[data-layout="landscape"] .wx-bubble.codex { --shell-bubble-tint: var(--sw-cx); }
+.app-shell[data-layout="landscape"] .wx-bubble.error { --shell-bubble-tint: var(--err); }
+.app-shell[data-layout="landscape"] .wx-bubble:is(.antigravity, .claude, .codex, .error) {
+  --shell-bubble-bg: color-mix(in srgb, var(--shell-card) 92%, var(--shell-bubble-tint));
+  --shell-bubble-edge: color-mix(in srgb, var(--shell-hairline) 78%, var(--shell-bubble-tint));
+}
+.app-shell[data-layout="landscape"] .wx-row.right .wx-bubble {
+  --shell-bubble-bg: var(--shell-user-card);
+  --shell-bubble-edge: var(--shell-panel-edge);
+  border-radius: var(--shell-card-radius) 5px var(--shell-card-radius) var(--shell-card-radius);
+  color: var(--shell-user-text);
+}
+.app-shell[data-layout="landscape"] .composer-card { border-radius: var(--shell-card-radius); }
+.app-shell[data-layout="landscape"] .shell-center .composer-card:is(:focus-within, .drag-over) {
+  --shell-bubble-edge: var(--shell-panel-edge);
+}
+body:has(> .app-shell[data-layout="landscape"]) :is(
+  .settings-sheet, .persona-card-dialog, .img-lightbox-dialog, .file-viewer-dialog, .tab-add-popover
+) {
+  background: var(--shell-panel);
+  border-color: var(--shell-panel-edge);
+  box-shadow: 0 16px 54px var(--shell-panel-shadow);
+}
+body:has(> .app-shell[data-layout="landscape"]) .persona-card-dialog { backdrop-filter: none; }
+
+@container (max-width: 920px) {
+  .app-shell[data-layout="landscape"] .sw-live-workers :is(.is-second, .is-wide) { display: none; }
+  .app-shell[data-layout="landscape"] .sw-live-workers .is-narrow { display: inline-flex; }
+}
+
 .app-shell:not([data-layout="landscape"]) .swarm-subbar {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto auto;
@@ -7456,6 +7598,8 @@ body[data-persona-style="minimal"] .sw-avatar-vector { display: block; }
 .sw-hive-label { font-size: 15px; font-weight: 650; }
 .sw-graph-note { font-size: 11px; fill: var(--sw-quiet); }
 .sw-hive-owner-caption { font-size: 9px; }
+.sw-hive-overflow rect { fill: var(--sw-chart-surface); stroke: var(--sw-line); }
+.sw-hive-overflow text { font-size: 10px; }
 .sw-graph-avatar { color: var(--persona-accent,var(--sw-highlight)); }
 .sw-graph-avatar-tile { fill: color-mix(in srgb, currentColor 18%, var(--sw-chart-surface)); }
 .sw-graph-avatar.is-retired { opacity: .55; }

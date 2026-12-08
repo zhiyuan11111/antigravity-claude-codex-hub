@@ -4,7 +4,7 @@ import {
   applyHostStyleVariables,
 } from "@modelcontextprotocol/ext-apps";
 import { version as pluginVersion } from "../plugin.json";
-import { PERSONA_ASSETS, TRIO_BG_IMAGE, type PersonaKey } from "./personas";
+import { PERSONA_ASSETS, TRIO_BG_IMAGE, TRIO_BG_LANDSCAPE_IMAGE, type PersonaKey } from "./personas";
 import { SwarmUiController, type SwarmBlueprint, type SwarmBlueprintBundle, type SwarmTab } from "./swarm-ui";
 
 type Mode = "collab" | "bridge" | "claude" | "rollout";
@@ -2160,6 +2160,21 @@ function getPersonaStatusText(key: PersonaKey): string {
   return codexHealth.ready && !codexBridgeError ? "桥接就绪" : "未就绪";
 }
 
+function getTrioBackground(): string {
+  return shellLayout === "portrait" ? TRIO_BG_IMAGE : TRIO_BG_LANDSCAPE_IMAGE;
+}
+
+function syncTrioBackground(): void {
+  const variant = shellLayout === "portrait" ? "portrait" : "landscape";
+  if (els.personaWatermarkImg.dataset.variant === variant) return;
+  const image = getTrioBackground();
+  els.personaWatermarkImg.src = image;
+  els.personaWatermarkImg.dataset.variant = variant;
+  els.personaWatermarkLabel.textContent = variant === "portrait" ? "合影背景 + 气泡水印" : "横版合影背景";
+  const thumbnail = els.personaGalleryStrip.querySelector<HTMLImageElement>("[data-trio-thumbnail]");
+  if (thumbnail) thumbnail.src = image;
+}
+
 function syncPersonaChrome(hasFeedMessages = true): void {
   document.body.dataset.personaStyle = personaStyle;
   document.body.dataset.commander = getEffectiveTarget();
@@ -2174,9 +2189,7 @@ function syncPersonaChrome(hasFeedMessages = true): void {
     mode !== "rollout";
   els.personaWatermark.classList.toggle("hidden", !showBackdrop);
   els.personaWatermark.classList.toggle("is-empty", !hasFeedMessages);
-  if (showBackdrop && els.personaWatermarkImg.getAttribute("src") !== TRIO_BG_IMAGE) {
-    els.personaWatermarkImg.src = TRIO_BG_IMAGE;
-  }
+  syncTrioBackground();
 
   els.personaStyleAnimeBtn.classList.toggle("active", personaStyle === "anime");
   els.personaStyleMinimalBtn.classList.toggle("active", personaStyle === "minimal");
@@ -2208,16 +2221,20 @@ function syncPersonaChrome(hasFeedMessages = true): void {
     trioChip.type = "button";
     trioChip.className = "persona-mini-chip";
     trioChip.title = "查看三角色全员合影原图";
+    trioChip.setAttribute("aria-haspopup", "dialog");
     const trioImg = document.createElement("img");
-    trioImg.src = TRIO_BG_IMAGE;
-    trioImg.alt = "全员合影";
+    trioImg.src = getTrioBackground();
+    trioImg.dataset.trioThumbnail = "";
+    trioImg.alt = "";
     const trioSp = document.createElement("span");
     trioSp.textContent = "合影";
     trioChip.appendChild(trioImg);
     trioChip.appendChild(trioSp);
     trioChip.onclick = () => {
-      openImageLightbox("多端协同台 · 三角色全员合影", "", {
-        dataUrl: TRIO_BG_IMAGE,
+      const orientation = shellLayout === "portrait" ? "竖版" : "横版";
+      openImageLightbox(`多端协同台 · 三角色${orientation}合影`, "", {
+        dataUrl: getTrioBackground(),
+        ...(orientation === "横版" ? { width: 1440, height: 810 } : {}),
         name: "Antigravity × Claude × Codex",
       }, trioChip);
     };
@@ -2734,8 +2751,8 @@ function updateShellLayout(width = paneWidthPx, height = paneHeightPx, previousS
     destination.appendChild(els.swarmOverviewPane);
     destination.appendChild(els.swarmRosterPane);
     swarmUi?.setDocked(docked);
-    els.personaWatermarkLabel.textContent = docked ? "模糊背景" : "合影背景 + 气泡水印";
   }
+  if (modeChanged) syncTrioBackground();
   if (shellLayout === "landscape" && swarmHasFocus && isDockCollapsed() && !dockOverlayOpener) {
     const opener = els.shellDockCompact.querySelector<HTMLElement>('[data-dock-tab="' + swarmUi?.getTab() + '"]');
     if (opener) openDockOverlay(opener);
@@ -12123,7 +12140,8 @@ async function boot(): Promise<void> {
     for (const el of liveNodes) {
       const startMs = Number(el.dataset.liveStartMs || 0);
       if (startMs > 0) {
-        el.textContent = formatElapsedDuration(Math.max(0, (now - startMs) / 1000));
+        const elapsed = formatElapsedDuration(Math.max(0, (now - startMs) / 1000));
+        el.textContent = el.classList.contains("sw-mem-time") ? elapsed.replaceAll(" ", "") : elapsed;
       }
     }
     if (

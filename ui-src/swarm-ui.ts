@@ -123,11 +123,39 @@ const VENDOR_MODELS: Record<string, string[]> = {
   codex: ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra", "gpt-6.1-sol", "gpt-6-luna"],
 };
 
+const MEMBER_STATES: Record<string, string> = {
+  working: "运行中",
+  waiting: "待命",
+  stopped: "已停止",
+  killed: "已退场",
+};
+
+const WORKSTREAM_STATES: Record<string, string> = {
+  queued: "待开始",
+  active: "进行中",
+  review: "待复核",
+  blocked: "受阻",
+  failed: "失败",
+  done: "已完成",
+};
+
 function fmtDur(ms: number): string {
   const s = Math.max(0, Math.floor(ms / 1000));
-  const m = Math.floor(s / 60);
-  const rem = s % 60;
-  return m > 0 ? `${m}m ${rem}s` : `${rem}s`;
+  if (s < 60) return `${s}s`;
+  const hours = Math.floor(s / 3600);
+  const minutes = Math.floor((s % 3600) / 60);
+  const seconds = String(s % 60).padStart(2, "0");
+  return hours ? `${hours}h${String(minutes).padStart(2, "0")}m${seconds}s` : `${minutes}m${seconds}s`;
+}
+
+function shortModelName(model: string): string {
+  return model
+    .replace(/^gpt-/i, "GPT-")
+    .replace(/^gemini-/i, "Gemini ")
+    .replace(/^claude-/i, "")
+    .replace(/(\d)-(\d+)(?=-|$)/g, "$1.$2")
+    .replace(/(^|-)([a-z])/g, (_, sep: string, ch: string) => (sep ? " " : "") + ch.toUpperCase()) ||
+    "默认模型";
 }
 
 export class SwarmUiController {
@@ -150,6 +178,8 @@ export class SwarmUiController {
     brief: "",
   };
   private feedbackDraft = "";
+  private feedbackDefault = false;
+  private readonly memberActionsInFlight = new Set<string>();
   private lastDigest = "";
   private state: SwarmStateBundle | null = null;
 
@@ -287,29 +317,32 @@ export class SwarmUiController {
     this.renderChannelPills();
 
     const digest = JSON.stringify({
+      room: next.roomId,
       t: this.activeTab,
       en: next.swarmEnabled,
       h: next.boardHead,
       d: next.swarmDone,
-      m: liveMembers.map((x) => `${x.name}:${x.state}:${x.model}:${x.quotaError || ""}:${x.worktreeStatus?.dirtyCount || 0}:${x.worktreeStatus?.unmergedCount || 0}`),
-      ov: next.overview?.source,
-      as: viewObj.as_of_seq,
-      hl: viewObj.headline || "",
-      att: attArr.length,
-      ws: Array.isArray(viewObj.workstreams) ? viewObj.workstreams.length : 0,
+      m: (next.members || []).map((m) => this.activeTab === "roster" ? [
+        m.name, m.state, m.role, m.vendor, m.model, m.activeStartedMs, m.workspaceMode, m.workspaceBranch,
+        m.workspacePath, m.quotaError, m.worktreeStatus?.dirtyCount, m.worktreeStatus?.unmergedCount,
+        m.name === this.focusedMember ? [m.brief, m.channels, m.lastPostSeq] : null,
+      ] : [m.name, m.state]),
+      max: next.maxWorkers,
+      title: next.title,
+      ov: this.activeTab === "overview" ? [
+        next.overview?.source, next.overview?.hasCustomHtml, viewObj,
+        this.showCustomHtml ? next.overview?.customHtml : undefined,
+      ] : undefined,
+      live: this.activeTab === "roster" && this.focusedMember ? next.liveItems : undefined,
       ch: this.selectedChannel,
       fm: this.focusedMember,
       ad: this.addDrawerOpen,
     });
     if (digest === this.lastDigest) return;
+    // Let the next poll apply the change once the feedback editor loses focus.
+    if (this.activeTab === "overview" && this.overviewPane.contains(document.activeElement)) return;
     this.lastDigest = digest;
-
-    if (this.activeTab === "overview") {
-      // Never blow away the Narrator feedback input while the user is actively typing in it
-      if (!this.overviewPane.contains(document.activeElement)) {
-        this.renderOverview(false);
-      }
-    }
+    if (this.activeTab === "overview") this.renderOverview(false);
     if (this.activeTab === "roster") this.renderRoster(false);
   }
 
@@ -346,7 +379,7 @@ export class SwarmUiController {
     if (force) this.lastDigest = "";
     const ov = this.state.overview;
     const view = (ov?.view || {}) as Record<string, unknown>;
-    this.overviewPane.innerHTML = "";
+    this.overviewPane.replaceChildren();
 
     const wrap = document.createElement("div");
     wrap.className = "sw-ov-wrap";
@@ -377,14 +410,13 @@ export class SwarmUiController {
       }
     }
 
-    // 1. Hero Goal Card
     const goal = (view.goal && typeof view.goal === "object" ? view.goal : {}) as Record<string, unknown>;
     const phase = (view.phase && typeof view.phase === "object" ? view.phase : null) as Record<string, unknown> | null;
     const hero = document.createElement("div");
     hero.className = "sw-hero";
     const hTop = document.createElement("div");
     hTop.className = "sw-hero-top";
-    const hTitle = document.createElement("div");
+    const hTitle = document.createElement("h3");
     hTitle.className = "sw-hero-title";
     hTitle.textContent = String(goal.title || this.state.title || "多端异构 Swarm");
     hTop.appendChild(hTitle);
@@ -403,17 +435,10 @@ export class SwarmUiController {
 
     const hLine = document.createElement("div");
     hLine.className = "sw-hero-line";
-    hLine.textContent = String(goal.line || view.headline || view.running_summary || "在「成员」页签添加多端 Worker 即可启动并行蜂群。");
+    hLine.textContent = String(goal.line || view.headline || view.running_summary || "在「编队」添加 Worker，启动并行协作。");
+    if (view.running_summary && view.running_summary !== hLine.textContent) hLine.title = String(view.running_summary);
     hero.appendChild(hLine);
 
-    if (view.running_summary && view.running_summary !== hLine.textContent) {
-      const rSum = document.createElement("div");
-      rSum.className = "sw-running-summary";
-      rSum.textContent = String(view.running_summary);
-      hero.appendChild(rSum);
-    }
-
-    // Quick active roster pills in hero
     const nowMap = (view.now && typeof view.now === "object" ? view.now : {}) as Record<string, string>;
     const live = (this.state.members || []).filter((m) => m.state !== "killed");
     if (live.length) {
@@ -422,8 +447,15 @@ export class SwarmUiController {
       for (const m of live) {
         const pill = document.createElement("button");
         pill.type = "button";
-        pill.className = `sw-now-pill ${m.state}`;
-        pill.innerHTML = `<span class="sw-dot ${m.state}"></span><strong>${this.esc(m.name)}</strong><span>${this.esc(nowMap[m.name] || (m.state === "working" ? "执行中" : "待命"))}</span>`;
+        pill.className = "sw-now-pill";
+        const label = nowMap[m.name] || MEMBER_STATES[m.state] || m.state;
+        pill.title = `${m.name} · ${label}`;
+        pill.setAttribute("aria-label", pill.title);
+        const dot = document.createElement("span");
+        dot.className = `sw-dot ${m.state}`;
+        const name = document.createElement("span");
+        name.textContent = m.name;
+        pill.append(dot, name);
         pill.onclick = () => {
           this.focusedMember = m.name;
           this.setTab("roster");
@@ -442,7 +474,6 @@ export class SwarmUiController {
     const sideCol = document.createElement("div");
     sideCol.className = "sw-ov-side";
 
-    // 2. Attention Items
     const attention = Array.isArray(view.attention) ? (view.attention as Array<Record<string, unknown>>) : [];
     if (attention.length) {
       const sec = document.createElement("div");
@@ -485,16 +516,18 @@ export class SwarmUiController {
       mainCol.appendChild(sec);
     }
 
-    // 3. Deliverable Threads + Workstreams
     const workstreams = Array.isArray(view.workstreams) ? (view.workstreams as Array<Record<string, unknown>>) : [];
-    const wsById = new Map<string, Record<string, unknown>>();
-    for (const w of workstreams) wsById.set(String(w.id || ""), w);
+    const wsById = new Map(workstreams.map((ws) => [String(ws.id || ""), ws]));
+    const rendered = new Set<Record<string, unknown>>();
     const threads = Array.isArray(view.threads) ? (view.threads as Array<Record<string, unknown>>) : [];
 
-    if (threads.length) {
-      const sec = document.createElement("div");
+    if (threads.length || workstreams.length) {
+      const sec = document.createElement("section");
       sec.className = "sw-section";
-      sec.innerHTML = `<div class="sw-sec-title">成果进展 (${threads.length})</div>`;
+      const title = document.createElement("h3");
+      title.className = "sw-sec-title";
+      title.textContent = "成果进展";
+      sec.appendChild(title);
       for (const th of threads) {
         const card = document.createElement("div");
         card.className = "sw-thread-card";
@@ -505,50 +538,41 @@ export class SwarmUiController {
           </div>
           <div class="sw-thread-goal">${this.esc(String(th.goal || ""))}</div>
         `;
-        const wsIds = Array.isArray(th.workstreams) ? (th.workstreams as string[]) : [];
-        if (wsIds.length) {
-          const list = document.createElement("div");
-          list.className = "sw-ws-list";
-          for (const wid of wsIds) {
-            const ws = wsById.get(wid);
-            if (!ws) continue;
-            const sh = (ws.short && typeof ws.short === "object" ? ws.short : {}) as Record<string, unknown>;
-            const prog = (ws.progress && typeof ws.progress === "object" ? ws.progress : null) as Record<string, number> | null;
-            const row = document.createElement("div");
-            row.className = "sw-ws-row";
-            const st = String(ws.state || "queued");
-            const pct = prog && prog.total > 0 ? Math.min(100, Math.round((prog.done / prog.total) * 100)) : (st === "done" ? 100 : st === "active" ? 50 : 8);
-            row.innerHTML = `
-              <div class="sw-ws-top">
-                <span class="sw-ws-state st-${this.esc(st)}">${this.esc(st)}</span>
-                <span class="sw-ws-title">${this.esc(String(sh.title || ws.title || wid))}</span>
-                <span class="sw-ws-meta">${prog ? `${prog.done}/${prog.total}` : this.esc(Array.isArray(ws.owners) ? (ws.owners as string[]).join(",") : "")}</span>
-              </div>
-              <div class="sw-ws-bar"><div class="sw-ws-fill st-${this.esc(st)}" style="width:${pct}%"></div></div>
-              <div class="sw-ws-note">${this.esc(String(sh.line || ws.note || ""))}</div>
-            `;
-            list.appendChild(row);
-          }
-          card.appendChild(list);
+        const list = document.createElement("div");
+        list.className = "sw-ws-list";
+        for (const id of Array.isArray(th.workstreams) ? th.workstreams : []) {
+          const ws = wsById.get(String(id));
+          if (!ws) continue;
+          list.appendChild(this.buildWorkstreamRow(ws));
+          rendered.add(ws);
         }
+        if (list.childElementCount) card.appendChild(list);
         sec.appendChild(card);
       }
-      mainCol.appendChild(sec);
+      const ungrouped = workstreams.filter((ws) => !rendered.has(ws));
+      if (ungrouped.length) {
+        const list = document.createElement("div");
+        list.className = "sw-ws-list sw-thread-card";
+        for (const ws of ungrouped) list.appendChild(this.buildWorkstreamRow(ws));
+        sec.appendChild(list);
+      }
+      mainCol.prepend(sec);
     }
 
-    // 4. Visual Progress Reel (Screenshots)
     const reel = (view.reel && typeof view.reel === "object" ? view.reel : null) as Record<string, unknown> | null;
     const frames = reel && Array.isArray(reel.frames) ? (reel.frames as Array<Record<string, unknown>>) : [];
     if (frames.length) {
       const sec = document.createElement("div");
       sec.className = "sw-section";
-      sec.innerHTML = `<div class="sw-sec-title">视觉进展时间线 (${frames.length})</div>`;
+      sec.innerHTML = `<h3 class="sw-sec-title">视觉进展 <span>${frames.length}</span></h3>`;
       const strip = document.createElement("div");
       strip.className = "sw-reel-strip";
       for (const fr of frames) {
         const fPath = String(fr.path || "");
         const cap = String(fr.caption || `#${fr.seq || ""}`);
-        const item = document.createElement("div");
+        const item = document.createElement("button");
+        item.type = "button";
+        item.disabled = true;
         item.className = "sw-reel-card";
         const imgSlot = document.createElement("div");
         imgSlot.className = "sw-reel-img-slot";
@@ -556,6 +580,7 @@ export class SwarmUiController {
         const capEl = document.createElement("div");
         capEl.className = "sw-reel-cap";
         capEl.textContent = cap;
+        capEl.title = cap;
         item.appendChild(imgSlot);
         item.appendChild(capEl);
         strip.appendChild(item);
@@ -563,22 +588,21 @@ export class SwarmUiController {
         if (fPath) {
           void this.host.fetchImagePreview(fPath, 640).then((info) => {
             if (!imgSlot.isConnected) return;
-            imgSlot.innerHTML = "";
             const img = document.createElement("img");
             img.src = info.dataUrl;
-            img.alt = cap;
-            img.onclick = () => this.host.openLightbox(cap, fPath, info);
-            imgSlot.appendChild(img);
+            img.alt = "";
+            item.disabled = false;
+            item.onclick = () => this.host.openLightbox(cap, fPath, info);
+            imgSlot.replaceChildren(img);
           }).catch(() => {
             if (imgSlot.isConnected) imgSlot.textContent = "预览不可用";
           });
-        }
+        } else imgSlot.textContent = "预览不可用";
       }
       sec.appendChild(strip);
       sideCol.appendChild(sec);
     }
 
-    // 5. Narrator Feedback Loop
     const fbAck = (view.feedback_ack && typeof view.feedback_ack === "object" ? view.feedback_ack : null) as Record<string, unknown> | null;
     const fbBox = document.createElement("div");
     fbBox.className = "sw-feedback-box";
@@ -593,33 +617,39 @@ export class SwarmUiController {
     const fbInput = document.createElement("input");
     fbInput.type = "text";
     fbInput.className = "input-sm";
-    fbInput.placeholder = "向 Narrator 提总览排版建议（如：改成按模块看板）...";
+    fbInput.placeholder = "向 Narrator 提建议...";
+    fbInput.setAttribute("aria-label", fbInput.placeholder);
     const fbDefaultLbl = document.createElement("label");
     fbDefaultLbl.className = "sw-fb-chk";
     const fbDefChk = document.createElement("input");
     fbDefChk.type = "checkbox";
+    fbDefChk.checked = this.feedbackDefault;
+    fbDefChk.onchange = () => { this.feedbackDefault = fbDefChk.checked; };
     fbDefaultLbl.appendChild(fbDefChk);
     fbDefaultLbl.appendChild(document.createTextNode("全局默认"));
     const fbBtn = document.createElement("button");
     fbBtn.type = "button";
     fbBtn.className = "icon-btn compact-btn primary";
-    fbBtn.textContent = "发给 Narrator";
+    fbBtn.textContent = "发送";
     fbBtn.onclick = async () => {
       const txt = fbInput.value.trim();
-      if (!txt) return;
+      if (!txt || fbBtn.disabled) return;
+      const roomId = this.host.getRoomId();
       fbBtn.disabled = true;
       try {
         const prefix = fbDefChk.checked ? "@narrator user feedback (default): " : "@narrator user feedback: ";
         await this.host.callTool("hub_post_message", {
-          roomId: this.host.getRoomId(),
+          roomId,
           asMember: "coordinator",
           channel: "main",
           text: `${prefix}${txt}`,
         });
-        fbInput.value = "";
-        this.feedbackDraft = "";
+        if (fbInput.value.trim() === txt) {
+          fbInput.value = "";
+          if (this.feedbackDraft.trim() === txt) this.feedbackDraft = "";
+        }
         this.host.showHint("✓ 已向 Narrator 发送总览反馈", 2600);
-        await this.host.refreshRoom();
+        if (roomId === this.host.getRoomId()) await this.host.refreshRoom();
       } catch (err) {
         this.host.showHint(`反馈发送失败: ${String(err)}`, 4000);
       } finally {
@@ -630,10 +660,13 @@ export class SwarmUiController {
     fbInput.oninput = () => {
       this.feedbackDraft = fbInput.value;
     };
-    fbRow.appendChild(fbInput);
-    fbRow.appendChild(fbDefaultLbl);
-    fbRow.appendChild(fbBtn);
-    fbBox.appendChild(fbRow);
+    fbInput.onkeydown = (event) => {
+      if (event.key !== "Enter" || event.isComposing) return;
+      event.preventDefault();
+      fbBtn.click();
+    };
+    fbRow.append(fbInput, fbBtn);
+    fbBox.append(fbRow, fbDefaultLbl);
     sideCol.appendChild(fbBox);
 
     if (mainCol.childElementCount > 0) {
@@ -647,274 +680,378 @@ export class SwarmUiController {
     this.overviewPane.appendChild(wrap);
   }
 
+  private buildWorkstreamRow(ws: Record<string, unknown>): HTMLElement {
+    const short = (ws.short && typeof ws.short === "object" ? ws.short : {}) as Record<string, unknown>;
+    const title = String(short.title || ws.title || ws.id || "成果");
+    const rawState = String(ws.state || "queued");
+    const state = Object.hasOwn(WORKSTREAM_STATES, rawState) ? rawState : "queued";
+    const progress = (ws.progress && typeof ws.progress === "object" ? ws.progress : {}) as Record<string, unknown>;
+    const { done, total } = progress;
+    const counted = typeof done === "number" && Number.isFinite(done) &&
+      typeof total === "number" && Number.isFinite(total) && total > 0;
+    const percent = counted ? Math.max(0, Math.min(100, Math.round(done / total * 100))) :
+      state === "done" ? 100 : undefined;
+    const row = document.createElement("div");
+    row.className = "sw-ws-row";
+    const head = document.createElement("div");
+    head.className = "sw-ws-top";
+    const label = document.createElement("strong");
+    label.className = "sw-ws-title";
+    label.textContent = title;
+    label.title = title;
+    const badge = document.createElement("span");
+    badge.className = `sw-ws-state st-${state}`;
+    badge.textContent = WORKSTREAM_STATES[state];
+    head.append(label, badge);
+    if (counted) {
+      const counter = document.createElement("span");
+      counter.className = "sw-ws-meta";
+      counter.textContent = `${done}/${total}`;
+      head.appendChild(counter);
+    }
+    row.appendChild(head);
+
+    if (percent !== undefined || state === "active") {
+      const bar = document.createElement("div");
+      bar.className = "sw-ws-bar";
+      bar.setAttribute("role", "progressbar");
+      bar.setAttribute("aria-label", title);
+      const fill = document.createElement("div");
+      fill.className = `sw-ws-fill st-${state}`;
+      if (percent !== undefined) {
+        bar.setAttribute("aria-valuenow", String(percent));
+        fill.style.width = `${percent}%`;
+      } else fill.classList.add("indeterminate");
+      bar.appendChild(fill);
+      row.appendChild(bar);
+    } else {
+      const track = document.createElement("div");
+      track.className = "sw-ws-bar";
+      track.setAttribute("aria-hidden", "true");
+      row.appendChild(track);
+    }
+    const note = String(short.line || ws.note || "");
+    if (note) {
+      const noteEl = document.createElement("div");
+      noteEl.className = "sw-ws-note";
+      noteEl.textContent = note;
+      row.appendChild(noteEl);
+    }
+    const owners = Array.isArray(ws.owners) ? ws.owners.filter(Boolean) : [];
+    if (owners.length) {
+      const names = document.createElement("div");
+      names.className = "sw-ws-owners";
+      names.setAttribute("aria-label", "负责人");
+      for (const owner of owners) {
+        const chip = document.createElement("span");
+        chip.className = "sw-ws-owner";
+        chip.textContent = String(owner);
+        chip.title = chip.textContent;
+        names.appendChild(chip);
+      }
+      row.appendChild(names);
+    }
+    return row;
+  }
+
   private renderRoster(force: boolean): void {
     if (!this.state) return;
     if (force) this.lastDigest = "";
 
-    const liveWorkers = (this.state.members || []).filter((m) => m.state !== "killed" && (m.role === "worker" || m.role === "verifier"));
-    const summaryText = `活跃 Worker：${liveWorkers.length} / ${this.state.maxWorkers} · 留言板 #${this.state.boardHead}`;
+    const members = this.state.members || [];
+    const execution = members.filter((m) => m.role === "worker" || m.role === "verifier");
+    const activeCount = execution.filter((m) => m.state !== "killed").length;
+    const summaryText = `${activeCount}/${this.state.maxWorkers} 活跃 · #${this.state.boardHead}`;
+    const active = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const activeMember = active?.closest<HTMLElement>(".sw-member-card")?.dataset.memberName;
+    const activeControl = active?.dataset.rosterControl;
+    const existingSummary = this.rosterPane.querySelector(".sw-roster-summary");
+    const existingGroups = this.rosterPane.querySelector(".sw-roster-groups");
+    const existingDrawer = this.rosterPane.querySelector(".sw-add-drawer");
+    if (existingSummary) existingSummary.textContent = summaryText;
 
-    // If this is a background poll refresh while the Add Worker drawer is open,
-    // update ONLY the summary + member grid in-place so typing / IME / presets are never wiped!
-    if (!force && this.addDrawerOpen) {
-      const existingSummary = this.rosterPane.querySelector(".sw-roster-summary");
-      const existingGrid = this.rosterPane.querySelector(".sw-member-grid");
-      const existingDrawer = this.rosterPane.querySelector(".sw-add-drawer");
-      if (existingSummary && existingGrid && existingDrawer) {
-        existingSummary.textContent = summaryText;
-        const freshGrid = this.buildMemberGrid();
-        existingGrid.replaceWith(freshGrid);
-        return;
-      }
+    // A poll may arrive while Windows has the native model picker open.
+    if (!force && this.rosterPane.contains(active) && active?.matches(".sw-model-select")) {
+      this.lastDigest = "";
+      return;
     }
 
-    this.rosterPane.innerHTML = "";
-
-    const wrap = document.createElement("div");
-    wrap.className = "sw-roster-wrap";
-
-    // Toolbar
-    const bar = document.createElement("div");
-    bar.className = "sw-roster-toolbar";
-    const info = document.createElement("span");
-    info.className = "sw-roster-summary";
-    info.textContent = summaryText;
-    bar.appendChild(info);
-
-    const actions = document.createElement("div");
-    actions.className = "sw-roster-actions";
-    const addBtn = document.createElement("button");
-    addBtn.type = "button";
-    addBtn.className = "icon-btn compact-btn primary";
-    addBtn.textContent = this.addDrawerOpen ? "收起添加" : "+ 添加 Worker";
-    addBtn.onclick = () => {
-      this.addDrawerOpen = !this.addDrawerOpen;
-      this.renderRoster(true);
-    };
-    actions.appendChild(addBtn);
-    bar.appendChild(actions);
-    wrap.appendChild(bar);
-
-    // Inline Add Worker Drawer
-    if (this.addDrawerOpen) {
-      wrap.appendChild(this.buildAddWorkerDrawer());
+    const groups = document.createElement("div");
+    groups.className = "sw-roster-groups";
+    const system = members.filter((m) => m.role !== "worker" && m.role !== "verifier");
+    for (const [kind, title, items] of [
+      ["execution", "执行编队", execution],
+      ["system", "协管与系统", system],
+    ] as const) {
+      if (!items.length) continue;
+      const section = document.createElement("section");
+      section.className = "sw-roster-group";
+      section.dataset.group = kind;
+      const heading = document.createElement("h3");
+      heading.className = "sw-roster-group-title";
+      heading.textContent = title;
+      const grid = document.createElement("div");
+      grid.className = "sw-member-grid";
+      for (const member of items) grid.appendChild(this.buildMemberCard(member));
+      section.append(heading, grid);
+      groups.appendChild(section);
     }
 
-    wrap.appendChild(this.buildMemberGrid());
-    this.rosterPane.appendChild(wrap);
+    if (existingGroups && Boolean(existingDrawer) === this.addDrawerOpen) {
+      // Replacing only the grouped cards keeps the add form's input and IME state.
+      existingGroups.replaceWith(groups);
+    } else {
+      const wrap = document.createElement("div");
+      wrap.className = "sw-roster-wrap";
+      const bar = document.createElement("div");
+      bar.className = "sw-roster-toolbar";
+      const summary = document.createElement("span");
+      summary.className = "sw-roster-summary";
+      summary.textContent = summaryText;
+      const add = document.createElement("button");
+      add.type = "button";
+      add.className = "sw-roster-add";
+      add.textContent = this.addDrawerOpen ? "收起添加" : "+ 添成员";
+      add.setAttribute("aria-expanded", String(this.addDrawerOpen));
+      add.onclick = () => {
+        this.addDrawerOpen = !this.addDrawerOpen;
+        this.renderRoster(true);
+      };
+      bar.append(summary, add);
+      wrap.appendChild(bar);
+      if (this.addDrawerOpen) wrap.appendChild(this.buildAddWorkerDrawer());
+      wrap.appendChild(groups);
+      this.rosterPane.replaceChildren(wrap);
+    }
+
+    if (activeMember && activeControl) {
+      const card = groups.querySelector<HTMLElement>(`[data-member-name="${CSS.escape(activeMember)}"]`);
+      const control = card?.querySelector<HTMLElement>(`[data-roster-control="${CSS.escape(activeControl)}"]`);
+      (control || card?.querySelector<HTMLElement>(".sw-mem-top"))?.focus({ preventScroll: true });
+    } else if (active?.classList.contains("sw-roster-add") && !active.isConnected) {
+      this.rosterPane.querySelector<HTMLButtonElement>(".sw-roster-add")?.focus({ preventScroll: true });
+    }
   }
 
-  private buildMemberGrid(): HTMLElement {
-    // Member Cards
-    const grid = document.createElement("div");
-    grid.className = "sw-member-grid";
-    for (const m of this.state?.members || []) {
-      const card = document.createElement("div");
-      card.className = `sw-member-card state-${m.state}${this.focusedMember === m.name ? " focused" : ""}`;
+  private buildMemberCard(m: SwarmMember): HTMLElement {
+    const expanded = this.focusedMember === m.name;
+    const isCoordinator = m.role === "coordinator" || m.name === "coordinator";
+    const card = document.createElement("article");
+    card.className = `sw-member-card state-${m.state}${expanded ? " focused" : ""}`;
+    card.dataset.memberName = m.name;
 
-      const top = document.createElement("div");
-      top.className = "sw-mem-top";
-      const left = document.createElement("div");
-      left.className = "sw-mem-id";
-      const dur = m.state === "working" && m.activeStartedMs > 0 ? ` · ${fmtDur(Date.now() - m.activeStartedMs)}` : "";
-      left.innerHTML = `
-        <span class="sw-dot ${this.esc(m.state)}"></span>
-        <strong>${this.esc(m.name)}</strong>
-        <span class="sw-role-tag">${this.esc(m.role)}</span>
-        <span class="model-prov-tag ${this.esc(m.vendor)}">${m.vendor === "antigravity" ? "AG" : m.vendor === "claude" ? "CL" : "CX"}</span>
-      `;
-      const stateBadge = document.createElement("span");
-      stateBadge.className = `sw-state-lbl st-${m.state}`;
-      stateBadge.textContent = `${m.state}${dur}`;
-      top.appendChild(left);
-      top.appendChild(stateBadge);
-      card.appendChild(top);
+    const top = document.createElement("button");
+    top.type = "button";
+    top.className = "sw-mem-top";
+    top.dataset.rosterControl = "header";
+    top.setAttribute("aria-expanded", String(expanded));
+    top.title = m.name;
+    const toggleDetails = () => {
+      this.focusedMember = expanded ? "" : m.name;
+      this.renderRoster(true);
+    };
+    top.onclick = toggleDetails;
+    card.onclick = (ev) => {
+      if (!(ev.target instanceof Element) || ev.target.closest("button, select, .sw-mem-detail")) return;
+      top.focus({ preventScroll: true });
+      toggleDetails();
+    };
 
-      const meta = document.createElement("div");
-      meta.className = "sw-mem-meta";
-      const wsLabel = m.workspaceMode === "share" ? `worktree: ${m.workspaceBranch || "share"}` : "共享主目录 (inherit)";
-      meta.textContent = `${m.model || "默认模型"} · ${wsLabel} · 频道 ${m.channels.map((c) => `#${c}`).join(" ")}`;
-      card.appendChild(meta);
-
-      if (m.quotaError) {
-        const qe = document.createElement("div");
-        qe.className = "sw-mem-quota-err";
-        qe.textContent = `⚠ 额度不足：${m.quotaError}`;
-        card.appendChild(qe);
-      }
-
-      if (m.worktreeStatus && m.state !== "killed") {
-        const wsBox = document.createElement("div");
-        wsBox.className = "sw-wt-box";
-        wsBox.textContent = `改动状态：未提交 ${m.worktreeStatus.dirtyCount} 个 · 未合入提交 ${m.worktreeStatus.unmergedCount} 个`;
-        card.appendChild(wsBox);
-      }
-
-      // Controls row
-      if (m.state !== "killed") {
-        const ctrl = document.createElement("div");
-        ctrl.className = "sw-mem-controls";
-
-        const mentionBtn = document.createElement("button");
-        mentionBtn.type = "button";
-        mentionBtn.className = "icon-btn compact-btn";
-        mentionBtn.textContent = `@${m.name}`;
-        mentionBtn.onclick = () => {
-          this.host.insertComposerPrefix(`@${m.name} `);
-          this.setTab("board");
-        };
-        ctrl.appendChild(mentionBtn);
-
-        const viewBtn = document.createElement("button");
-        viewBtn.type = "button";
-        viewBtn.className = "icon-btn compact-btn";
-        viewBtn.textContent = this.focusedMember === m.name ? "收起详情" : "详情流";
-        viewBtn.onclick = () => {
-          this.focusedMember = this.focusedMember === m.name ? "" : m.name;
-          this.renderRoster(true);
-        };
-        ctrl.appendChild(viewBtn);
-
-        if (m.name !== "coordinator" && m.state !== "working") {
-          const modelSel = document.createElement("select");
-          modelSel.className = "sw-model-select";
-          modelSel.title = "原地切换模型（保留上下文）";
-          const opts = VENDOR_MODELS[m.vendor] || [];
-          const list = opts.includes(m.model) ? opts : [m.model, ...opts].filter(Boolean);
-          for (const mid of list) {
-            const o = document.createElement("option");
-            o.value = mid;
-            o.textContent = mid;
-            o.selected = mid === m.model;
-            modelSel.appendChild(o);
-          }
-          modelSel.onchange = async () => {
-            try {
-              await this.host.callTool("hub_swarm", {
-                action: "model",
-                roomId: this.host.getRoomId(),
-                name: m.name,
-                model: modelSel.value,
-                reason: "用户手动在成员面板切换",
-              });
-              this.host.showHint(`✓ 已将 ${m.name} 切换为 ${modelSel.value}`, 2500);
-              await this.host.refreshRoom();
-            } catch (err) {
-              this.host.showHint(`换模失败: ${String(err)}`, 4000);
-            }
-          };
-          ctrl.appendChild(modelSel);
-        }
-
-        if (m.workspaceMode === "share" && m.workspaceBranch) {
-          const mergeBtn = document.createElement("button");
-          mergeBtn.type = "button";
-          mergeBtn.className = "icon-btn compact-btn primary";
-          mergeBtn.textContent = "合入主分支";
-          mergeBtn.onclick = async () => {
-            mergeBtn.disabled = true;
-            try {
-              const res = await this.host.callTool("hub_swarm", {
-                action: "merge",
-                roomId: this.host.getRoomId(),
-                name: m.name,
-                mergeMode: "merge",
-              });
-              this.host.showHint(`✓ 合入完成 (${String(res.mergedCommits ?? 0)} 个提交)`, 3200);
-              await this.host.refreshRoom();
-            } catch (err) {
-              this.host.showHint(`合入拦截: ${String(err)}`, 5000);
-            } finally {
-              mergeBtn.disabled = false;
-            }
-          };
-          ctrl.appendChild(mergeBtn);
-        }
-
-        if (m.state === "working" && m.name !== "coordinator") {
-          const stopBtn = document.createElement("button");
-          stopBtn.type = "button";
-          stopBtn.className = "icon-btn compact-btn danger";
-          stopBtn.textContent = "中断";
-          stopBtn.onclick = async () => {
-            await this.host.callTool("hub_swarm", {
-              action: "interrupt",
-              roomId: this.host.getRoomId(),
-              name: m.name,
-            });
-            this.host.showHint(`已中断 ${m.name}`, 2000);
-            await this.host.refreshRoom();
-          };
-          ctrl.appendChild(stopBtn);
-        }
-
-        if (m.name !== "coordinator") {
-          const killBtn = document.createElement("button");
-          killBtn.type = "button";
-          killBtn.className = "icon-btn compact-btn danger";
-          killBtn.textContent = "退场 Kill";
-          killBtn.onclick = async () => {
-            killBtn.disabled = true;
-            try {
-              await this.host.callTool("hub_swarm", {
-                action: "kill",
-                roomId: this.host.getRoomId(),
-                name: m.name,
-                force: false,
-              });
-              this.host.showHint(`✓ 已回收成员 ${m.name}`, 2400);
-              await this.host.refreshRoom();
-            } catch (err) {
-              this.host.showHint(String(err), 5500);
-            } finally {
-              killBtn.disabled = false;
-            }
-          };
-          ctrl.appendChild(killBtn);
-        }
-
-        card.appendChild(ctrl);
-      }
-
-      // Expanded member detail stream
-      if (this.focusedMember === m.name) {
-        const detail = document.createElement("div");
-        detail.className = "sw-mem-detail";
-        const myPosts = (this.state?.posts || []).filter((p) => p.author === m.name || p.mentions.includes(m.name)).slice(-8);
-        const myLive = (this.state?.liveItems || []).filter((it) => String(it.memberName || "").toLowerCase() === m.name);
-        if (m.brief) {
-          const br = document.createElement("div");
-          br.className = "sw-mem-brief";
-          br.textContent = `简报：${m.brief}`;
-          detail.appendChild(br);
-        }
-        if (myLive.length) {
-          for (const it of myLive) {
-            const lv = document.createElement("div");
-            lv.className = "sw-mem-live-line";
-            lv.textContent = `[实时] ${String(it.title || "")}: ${String(it.text || "").slice(-260)}`;
-            detail.appendChild(lv);
-          }
-        }
-        if (myPosts.length) {
-          for (const p of myPosts) {
-            const pl = document.createElement("div");
-            pl.className = "sw-mem-post-line";
-            pl.textContent = `#${p.seq} [${p.author}] ${p.text.slice(0, 220)}`;
-            detail.appendChild(pl);
-          }
-        } else if (!myLive.length) {
-          const em = document.createElement("div");
-          em.className = "sw-mem-brief";
-          em.textContent = "该成员暂无留言板交互记录。";
-          detail.appendChild(em);
-        }
-        card.appendChild(detail);
-      }
-
-      grid.appendChild(card);
+    const left = document.createElement("span");
+    left.className = "sw-mem-id";
+    const dot = document.createElement("span");
+    dot.className = `sw-dot ${m.state}`;
+    dot.setAttribute("aria-hidden", "true");
+    const vendor = document.createElement("span");
+    vendor.className = `sw-mem-vendor ${m.vendor}`;
+    vendor.textContent = m.vendor === "antigravity" ? "AG" : m.vendor === "claude" ? "CL" : m.vendor === "codex" ? "CX" : m.vendor.slice(0, 2).toUpperCase();
+    const name = document.createElement("strong");
+    name.className = "sw-mem-name";
+    name.textContent = m.name;
+    left.append(dot, vendor, name);
+    const status = document.createElement("span");
+    status.className = `sw-state-lbl st-${m.state}`;
+    status.textContent = MEMBER_STATES[m.state] || m.state;
+    if (m.state === "working" && m.activeStartedMs > 0) {
+      const time = document.createElement("span");
+      time.className = "sw-mem-time wx-live-dur";
+      time.dataset.liveStartMs = String(m.activeStartedMs);
+      time.textContent = fmtDur(Date.now() - m.activeStartedMs);
+      status.appendChild(time);
     }
-    return grid;
+    top.append(left, status);
+    card.appendChild(top);
+
+    const meta = document.createElement("div");
+    meta.className = "sw-mem-meta";
+    const model = document.createElement("span");
+    model.className = "sw-mem-model";
+    model.textContent = shortModelName(m.model);
+    model.title = m.model || "默认模型";
+    meta.appendChild(model);
+    if (m.workspaceMode && m.workspaceMode !== "inherit") {
+      const workspace = document.createElement("span");
+      workspace.className = "sw-mem-workspace";
+      workspace.textContent = m.workspaceMode === "share" ? "Worktree" : "分支工作区";
+      workspace.title = m.workspaceBranch || m.workspacePath || m.workspaceMode;
+      meta.appendChild(workspace);
+    }
+    const dirty = m.worktreeStatus?.dirtyCount || 0;
+    const unmerged = m.worktreeStatus?.unmergedCount || 0;
+    if (m.state !== "killed" && (dirty || unmerged || m.quotaError)) {
+      const warnings = document.createElement("span");
+      warnings.className = "sw-mem-warning";
+      const problems = [
+        dirty ? `未提交 ${dirty}` : "", unmerged ? `未合入 ${unmerged}` : "", m.quotaError ? "额度" : "",
+      ].filter(Boolean);
+      warnings.textContent = problems.join(" · ");
+      warnings.title = [...problems, m.quotaError || ""].filter(Boolean).join("\n");
+      meta.appendChild(warnings);
+    }
+    card.appendChild(meta);
+
+    if (m.state !== "killed") {
+      const controls = document.createElement("div");
+      controls.className = "sw-mem-controls";
+      const mention = document.createElement("button");
+      mention.type = "button";
+      mention.className = "sw-mem-action";
+      mention.dataset.rosterControl = "mention";
+      mention.textContent = "@";
+      mention.setAttribute("aria-label", `点名 ${m.name}`);
+      mention.title = `点名 ${m.name}`;
+      mention.onclick = () => {
+        this.setTab("board");
+        this.host.insertComposerPrefix(`@${m.name} `);
+      };
+      const details = document.createElement("button");
+      details.type = "button";
+      details.className = "sw-mem-action";
+      details.dataset.rosterControl = "details";
+      details.setAttribute("aria-expanded", String(expanded));
+      details.textContent = expanded ? "详情 ▴" : "详情 ▾";
+      details.onclick = toggleDetails;
+      controls.append(mention, details);
+
+      if (m.state === "working" && !isCoordinator) {
+        const stop = document.createElement("button");
+        stop.type = "button";
+        stop.className = "sw-mem-action sw-mem-stop";
+        stop.dataset.rosterControl = "stop";
+        stop.textContent = "中断";
+        stop.onclick = () => void this.runMemberAction(m, stop, { action: "interrupt" },
+          () => `已中断 ${m.name}`, "中断失败");
+        controls.appendChild(stop);
+      }
+      card.appendChild(controls);
+    }
+
+    if (expanded) card.appendChild(this.buildMemberDetail(m, isCoordinator));
+    return card;
+  }
+
+  private async runMemberAction(
+    m: SwarmMember, control: HTMLButtonElement | HTMLSelectElement, args: Record<string, unknown>,
+    success: (result: Record<string, unknown>) => string, failure: string,
+  ): Promise<boolean> {
+    const key = JSON.stringify([m.roomId, m.name]);
+    if (control.disabled || this.memberActionsInFlight.has(key) || m.roomId !== this.host.getRoomId()) return false;
+    this.memberActionsInFlight.add(key);
+    control.disabled = true;
+    try {
+      const result = await this.host.callTool("hub_swarm", { ...args, roomId: m.roomId, name: m.name });
+      this.host.showHint(success(result), 2800);
+      if (m.roomId === this.host.getRoomId()) await this.host.refreshRoom();
+      return true;
+    } catch (err) {
+      this.host.showHint(`${failure} · ${String(err)}`, 5000);
+      return false;
+    } finally {
+      this.memberActionsInFlight.delete(key);
+      control.disabled = false;
+    }
+  }
+
+  private buildMemberDetail(m: SwarmMember, isCoordinator: boolean): HTMLElement {
+    const detail = document.createElement("div");
+    detail.className = "sw-mem-detail";
+    if (m.state !== "killed") {
+      const manage = document.createElement("div");
+      manage.className = "sw-mem-management";
+      if (!isCoordinator && m.state !== "working") {
+        const models = [...new Set([m.model, ...(VENDOR_MODELS[m.vendor] || [])].filter(Boolean))];
+        if (models.length) {
+          const field = document.createElement("label");
+          field.className = "sw-model-field";
+          const label = document.createElement("span");
+          label.textContent = "模型";
+          const select = document.createElement("select");
+          select.className = "sw-model-select";
+          select.dataset.rosterControl = "model";
+          select.title = "原地切换模型（保留上下文）";
+          const group = document.createElement("optgroup");
+          group.label = "可用模型";
+          for (const modelId of models) {
+            const option = document.createElement("option");
+            option.value = modelId;
+            option.textContent = modelId;
+            option.selected = modelId === m.model;
+            group.appendChild(option);
+          }
+          select.appendChild(group);
+          select.onchange = async () => {
+            const chosen = select.value;
+            if (chosen === m.model) return;
+            const ok = await this.runMemberAction(m, select, {
+              action: "model", model: chosen, reason: "用户手动在成员面板切换",
+            }, () => `已将 ${m.name} 切换为 ${chosen}`, "换模失败");
+            if (!ok) select.value = m.model;
+          };
+          field.append(label, select);
+          manage.appendChild(field);
+        }
+      }
+      const actions = document.createElement("div");
+      actions.className = "sw-mem-management-actions";
+      if (m.workspaceMode === "share" && m.workspaceBranch) {
+        const merge = document.createElement("button");
+        merge.type = "button";
+        merge.className = "sw-mem-action";
+        merge.dataset.rosterControl = "merge";
+        merge.textContent = "合入主分支";
+        merge.onclick = () => void this.runMemberAction(m, merge, { action: "merge", mergeMode: "merge" },
+          (res) => `合入完成（${String(res.mergedCommits ?? 0)} 个提交）`, "合入拦截");
+        actions.appendChild(merge);
+      }
+      if (!isCoordinator) {
+        const kill = document.createElement("button");
+        kill.type = "button";
+        kill.className = "sw-mem-action sw-mem-stop";
+        kill.dataset.rosterControl = "kill";
+        kill.textContent = "退场";
+        kill.onclick = () => void this.runMemberAction(m, kill, { action: "kill", force: false },
+          () => `已回收成员 ${m.name}`, "退场拦截");
+        actions.appendChild(kill);
+      }
+      if (actions.childElementCount) manage.appendChild(actions);
+      if (manage.childElementCount) detail.appendChild(manage);
+    }
+
+    const addLine = (className: string, text: string) => {
+      const line = document.createElement("div");
+      line.className = className;
+      line.textContent = text;
+      detail.appendChild(line);
+    };
+    if (m.brief) addLine("sw-mem-brief", `简报 · ${m.brief}`);
+    if (m.channels?.length) addLine("sw-mem-brief", m.channels.map((channel) => `#${channel}`).join(" "));
+    if (m.quotaError) addLine("sw-mem-warning", `额度 · ${m.quotaError}`);
+    const posts = (this.state?.posts || []).filter((p) => p.author === m.name || p.mentions.includes(m.name)).slice(-8);
+    const live = (this.state?.liveItems || []).filter((it) => String(it.memberName || "").toLowerCase() === m.name.toLowerCase());
+    for (const it of live) addLine("sw-mem-live-line", `[实时] ${String(it.title || "")} ${String(it.text || "").slice(-260)}`);
+    for (const post of posts) addLine("sw-mem-post-line", `#${post.seq} [${post.author}] ${post.text.slice(0, 220)}`);
+    if (!posts.length && !live.length) addLine("sw-mem-brief", "暂无交互记录");
+    return detail;
   }
 
   private buildAddWorkerDrawer(): HTMLElement {

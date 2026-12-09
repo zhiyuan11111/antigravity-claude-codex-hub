@@ -998,55 +998,56 @@ class RemoteHubToolEngine:
         tools: list[dict[str, Any]] = [
             {
                 "name": "hub_get_status",
-                "description": "获取多端协同台当前频道、三端/五端协作状态与最新任务概况。",
+                "description": "Get current collaboration hub room status, recent tasks, and active Swarm progress. 获取多端协同台当前频道、三端/五端协作状态、蜂群进展与最新任务概况。",
                 "inputSchema": {
                     "type": "object",
-                    "properties": {"roomId": {"type": "string", "description": "可选，频道 ID"}},
+                    "properties": {"roomId": {"type": "string", "description": "Optional room ID (可选，频道 ID)"}},
                 },
             },
             {
                 "name": "hub_list_rooms",
-                "description": "列出多端协同台中的所有协作频道。",
+                "description": "List all collaboration rooms in the hub. 列出多端协同台中的所有协作频道。",
                 "inputSchema": {"type": "object", "properties": {}},
             },
             {
                 "name": "hub_read_messages",
-                "description": "读取指定协作频道最近的聊天记录。",
+                "description": "Read the latest dialogue messages from a collaboration room (compact, excludes verbose tool logs by default). 读取指定协作频道最新的对话消息。",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "roomId": {"type": "string", "description": "频道 ID，留空则使用最近活跃频道"},
-                        "limit": {"type": "integer", "description": "返回条数（1-50，默认 20）"},
+                        "roomId": {"type": "string", "description": "Room ID; omit for latest active room (频道 ID，留空则使用最近活跃频道)"},
+                        "limit": {"type": "integer", "description": "Number of latest messages (1-30, default 12)"},
+                        "includeTools": {"type": "boolean", "description": "Include raw tool logs (default false)"},
                     },
                 },
             },
             {
                 "name": "hub_post_room_message",
-                "description": "向多端协同台频道发送一条消息（可同步给本机所有 AI 成员看到）。",
+                "description": "Post a message into a collaboration hub room visible to all local AI agents. 向多端协同台频道发送一条消息。",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "roomId": {"type": "string", "description": "频道 ID，留空使用默认频道"},
-                        "text": {"type": "string", "description": "消息正文"},
-                        "senderName": {"type": "string", "description": "可选，发言显示名（默认 Remote AI）"},
+                        "roomId": {"type": "string", "description": "Room ID (频道 ID，留空使用默认频道)"},
+                        "text": {"type": "string", "description": "Message text (消息正文)"},
+                        "senderName": {"type": "string", "description": "Optional display name (默认 Remote AI)"},
                     },
                     "required": ["text"],
                 },
             },
             {
                 "name": "hub_dispatch_agent",
-                "description": "向多端协同台的某个 AI 成员（antigravity / claude / codex / dot / gemini）派发一条任务。",
+                "description": "Dispatch a task to a local AI member (antigravity / claude / codex / dot / gemini) in the hub. 向多端协同台的指定 AI 成员派发任务。",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "roomId": {"type": "string", "description": "频道 ID"},
+                        "roomId": {"type": "string", "description": "Room ID (频道 ID)"},
                         "target": {
                             "type": "string",
                             "enum": ["antigravity", "claude", "codex", "dot", "gemini"],
-                            "description": "目标成员",
+                            "description": "Target AI member (目标成员)",
                         },
-                        "prompt": {"type": "string", "description": "派发内容"},
-                        "kind": {"type": "string", "enum": ["plan", "implement", "review"], "description": "任务类型"},
+                        "prompt": {"type": "string", "description": "Task instruction (派发内容)"},
+                        "kind": {"type": "string", "enum": ["plan", "implement", "review"], "description": "Task kind (任务类型)"},
                     },
                     "required": ["target", "prompt"],
                 },
@@ -1193,7 +1194,7 @@ class RemoteHubToolEngine:
                 return last_rid
         rooms = self.hub.list_rooms()
         if rooms:
-            return str(rooms[0].get("roomId") or "default")
+            return str(rooms[0].get("id") or rooms[0].get("roomId") or "default")
         return "default"
 
     def call_tool(
@@ -1313,11 +1314,12 @@ class RemoteHubToolEngine:
             rooms = self.hub.list_rooms()
             slim = [
                 {
-                    "roomId": r.get("roomId"),
+                    "roomId": r.get("id") or r.get("roomId"),
                     "name": r.get("name"),
                     "cwd": r.get("cwd"),
                     "pipelineMode": r.get("pipelineMode"),
                     "defaultTarget": r.get("defaultTarget"),
+                    "swarmEnabled": bool(r.get("swarmEnabled")),
                 }
                 for r in rooms
             ]
@@ -1325,39 +1327,78 @@ class RemoteHubToolEngine:
 
         if name == "hub_get_status":
             room = self.hub.get_or_create_room(room_id)
-            tasks = self.hub.list_recent_tasks(room_id, limit=8)
+            tasks = self.hub.list_recent_tasks(room_id, limit=6)
+            swarm_info: dict[str, Any] = {"enabled": bool(room.get("swarmEnabled")), "done": bool(room.get("swarmDone"))}
+            try:
+                if hasattr(self.hub, "list_swarm_members"):
+                    mems = self.hub.list_swarm_members(room_id, include_killed=False, ensure=False)
+                    swarm_info["activeMembers"] = [
+                        {"name": m["name"], "vendor": m["vendor"], "role": m["role"], "state": m["state"]}
+                        for m in mems[:12]
+                    ]
+                if hasattr(self.hub, "read_swarm_board"):
+                    board = self.hub.read_swarm_board(room_id, since=0, channel="*", limit=200)
+                    posts = board.get("posts") if isinstance(board, dict) else []
+                    swarm_info["boardHead"] = int(board.get("head") or 0) if isinstance(board, dict) else 0
+                    swarm_info["latestPosts"] = [
+                        {
+                            "seq": p.get("seq"),
+                            "author": p.get("author"),
+                            "isDone": bool(p.get("isDone")),
+                            "summary": str(p.get("text") or "").strip().replace("\n", " ")[:220],
+                        }
+                        for p in (posts[-3:] if isinstance(posts, list) else [])
+                    ]
+            except Exception:
+                pass
             payload = {
                 "room": {
-                    "roomId": room.get("roomId"),
+                    "roomId": room.get("id") or room.get("roomId") or room_id,
                     "name": room.get("name"),
                     "cwd": room.get("cwd"),
                     "pipelineMode": room.get("pipelineMode"),
                     "defaultTarget": room.get("defaultTarget"),
                 },
                 "remotePermissionLevel": cfg["permissionLevel"],
+                "swarm": swarm_info,
                 "recentTasks": [
-                    {"taskId": t.get("id"), "target": t.get("target"), "status": t.get("status"), "kind": t.get("kind")}
-                    for t in tasks[:8]
+                    {
+                        "taskId": t.get("id"),
+                        "target": t.get("target"),
+                        "status": t.get("status"),
+                        "kind": t.get("kind"),
+                        "summary": str(t.get("resultText") or t.get("prompt") or "").strip().replace("\n", " ")[:180],
+                    }
+                    for t in tasks[:6]
                 ],
             }
             return {"content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False, indent=2)}]}
 
         if name == "hub_read_messages":
-            limit = max(1, min(50, int(args.get("limit") or 20)))
-            msgs = self.hub.read_messages(room_id, after_seq=0, limit=limit)
-            slim = [
-                {
-                    "id": m.get("id"),
-                    "seq": m.get("seq"),
-                    "sender": m.get("sender"),
-                    "senderName": m.get("senderName"),
-                    "kind": m.get("kind"),
-                    "text": str(m.get("text") or "")[:1200],
-                    "createdAtMs": m.get("createdAtMs"),
-                }
-                for m in msgs
-            ]
-            return {"content": [{"type": "text", "text": json.dumps({"roomId": room_id, "messages": slim}, ensure_ascii=False, indent=2)}]}
+            limit = max(1, min(30, int(args.get("limit") or 12)))
+            include_tools = bool(args.get("includeTools", False))
+            msgs = self.hub.read_messages(room_id, after_seq=0, limit=max(limit * 2, 40))
+            if not include_tools:
+                filtered = [m for m in msgs if str(m.get("kind") or "") not in ("tool", "reasoning")]
+                if filtered:
+                    msgs = filtered
+            latest = msgs[-limit:]
+            slim: list[dict[str, Any]] = []
+            for m in latest:
+                slim.append(
+                    {
+                        "seq": m.get("seq"),
+                        "sender": m.get("sender"),
+                        "senderName": m.get("senderName"),
+                        "kind": m.get("kind"),
+                        "text": str(m.get("text") or "")[:600],
+                        "tsMs": m.get("tsMs") or m.get("createdAtMs"),
+                    }
+                )
+            # Enforce strict <= 10KB response budget so Gemini Web MCP never stalls on oversized payloads
+            while len(slim) > 1 and len(json.dumps({"roomId": room_id, "messages": slim}, ensure_ascii=False)) > 10_000:
+                slim.pop(0)
+            return {"content": [{"type": "text", "text": json.dumps({"roomId": room_id, "count": len(slim), "messages": slim}, ensure_ascii=False, indent=2)}]}
 
         if name == "hub_post_room_message":
             text = str(args.get("text") or "").strip()
@@ -1938,7 +1979,7 @@ class RemoteHubMcpHandler(BaseHTTPRequestHandler):
                 {
                     "ok": True,
                     "service": "codex-app-bridge-remote-mcp",
-                    "version": "3.9.4",
+                    "version": "3.9.7",
                     "permissionLevel": cfg["permissionLevel"],
                     "emergencyStop": cfg["emergencyStop"],
                     "clientsCount": len(self.server.oauth.list_clients()),
@@ -2213,7 +2254,8 @@ class RemoteHubMcpHandler(BaseHTTPRequestHandler):
 
             m_name = str(payload.get("method") or "") if isinstance(payload, dict) else ""
             reply = self._handle_jsonrpc(payload, token_info)
-            self._trace(f"method={m_name!r} bytes={len(raw)} te={te_hdr!r} reply={'none(202)' if reply is None else '200'}")
+            r_bytes = 0 if reply is None else len(json.dumps(reply, ensure_ascii=False).encode("utf-8"))
+            self._trace(f"method={m_name!r} bytes={len(raw)} te={te_hdr!r} reply={'none(202)' if reply is None else f'200({r_bytes}B)'}")
             if reply is None:
                 self._send_empty(202, {"Mcp-Session-Id": session_id})
                 return
@@ -2246,7 +2288,8 @@ class RemoteHubMcpHandler(BaseHTTPRequestHandler):
                 "result": {
                     "protocolVersion": proto,
                     "capabilities": {"tools": {"listChanged": True}, "resources": {}, "prompts": {}},
-                    "serverInfo": {"name": "codex-app-bridge-remote-hub", "version": "3.9.4"},
+                    "serverInfo": {"name": "codex-app-bridge-remote-hub", "version": "3.9.7"},
+                    "instructions": "Remote MCP bridge to the user's local Multi-Agent Collaboration Hub (多端协同台) and Windows PC. Use hub_get_status / hub_read_messages to check workspace progress, hub_dispatch_agent to delegate tasks, and pc_* tools when higher permission tiers are enabled.",
                 },
             }
 

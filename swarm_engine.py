@@ -1719,7 +1719,11 @@ class SwarmEngine:
         result_text = ""
         err_text = ""
         saw_result = False
+        result_usage: dict[str, Any] = {}
+        result_duration_sec = 0.0
+        started_mono = time.monotonic()
         cid = mem.get("sessionRef") or ""
+        eff_model = (mem.get("model") or DEFAULT_AG_MODEL).strip() or DEFAULT_AG_MODEL
 
         def publish_step(index: int, kind: str, title: str, text: str, running: bool) -> None:
             key = f"swag:{mem['name']}:{index}:{kind}"
@@ -1746,7 +1750,7 @@ class SwarmEngine:
         try:
             cmd = build_agy_worker_command(
                 resolve_agy_binary(),
-                (mem.get("model") or DEFAULT_AG_MODEL).strip() or DEFAULT_AG_MODEL,
+                eff_model,
                 role=str(mem.get("role") or "worker"),
                 conversation_id=cid,
                 effort=str(mem.get("effort") or "").strip().lower(),
@@ -1821,6 +1825,12 @@ class SwarmEngine:
                         break
                     saw_result = True
                     cid = str(result.get("conversation_id") or cid).strip()
+                    if isinstance(result.get("usage"), dict):
+                        result_usage = dict(result["usage"])
+                    try:
+                        result_duration_sec = float(result.get("duration_seconds") or 0.0)
+                    except (ValueError, TypeError):
+                        result_duration_sec = 0.0
                     status = str(result.get("status") or "ERROR").upper()
                     if status == "SUCCESS":
                         result_text = str(result.get("response") or "").strip()
@@ -1849,6 +1859,29 @@ class SwarmEngine:
         finally:
             if proc is not None:
                 _terminate_worker_process(proc)
+
+        if result_usage:
+            try:
+                u_in = int(result_usage.get("input_tokens") or 0)
+                u_cache = int(result_usage.get("cache_read_tokens") or 0)
+                u_out = int(result_usage.get("output_tokens") or 0)
+                gross_in = u_in + u_cache
+                if gross_in + u_out > 0:
+                    eff_sec = result_duration_sec if result_duration_sec > 0.05 else (time.monotonic() - started_mono)
+                    dur_ms = max(250, int(eff_sec * 1000))
+                    self._hub.record_token_ledger(
+                        room_id=str(mem.get("roomId") or DEFAULT_ROOM_ID),
+                        task_id=f"swarm:{mem['name']}:{handle.started_ms}",
+                        provider="antigravity",
+                        model=eff_model,
+                        input_tokens=gross_in,
+                        cached_input_tokens=u_cache,
+                        output_tokens=u_out,
+                        duration_ms=dur_ms,
+                        session_id=cid,
+                    )
+            except Exception as exc:
+                _log(f"record_token_ledger (agy swarm) failed: {exc}")
 
         on_done(
             {

@@ -2473,6 +2473,33 @@ class TokenTelemetryCollector:
         include_claude_session = view_mode not in ("bridge", "rollout")
         include_ag_session = view_mode != "rollout"
 
+        # Collect all session IDs belonging to this room, including active & retired Swarm sub-agents.
+        swarm_members: list[dict[str, Any]] = []
+        if hub_store is not None and room_id:
+            try:
+                swarm_members = hub_store.list_swarm_members(room_id, include_killed=True, ensure=False)
+            except Exception:
+                swarm_members = []
+        room_codex_sids: set[str] = set()
+        if active_thread_id:
+            room_codex_sids.add(str(active_thread_id).strip())
+        if room:
+            cli_cx_sid = str(room.get("codexCliSessionId") or "").strip()
+            if cli_cx_sid:
+                room_codex_sids.add(cli_cx_sid)
+        active_cl_sid = str((room or {}).get("claudeCliSessionId") or "").strip()
+        room_claude_sids: list[str] = [active_cl_sid] if active_cl_sid else []
+        for sm in swarm_members:
+            sm_sid = str(sm.get("sessionRef") or "").strip()
+            if not sm_sid:
+                continue
+            sm_vendor = str(sm.get("vendor") or "").lower()
+            if sm_vendor == "codex":
+                room_codex_sids.add(sm_sid)
+            elif sm_vendor == "claude" and sm_sid not in room_claude_sids:
+                room_claude_sids.append(sm_sid)
+        counted_codex_sids: set[str] = set()
+
         today_total = 0
         month_total = 0
         quota_info: dict[str, Any] | None = None
@@ -2488,8 +2515,9 @@ class TokenTelemetryCollector:
             created_at = t["created_at"]
             updated_at = t["updated_at"]
             is_active = bool(active_thread_id and tid == active_thread_id)
+            is_room_codex = tid in room_codex_sids
 
-            if not is_active and updated_at < month_epoch:
+            if not is_active and not is_room_codex and updated_at < month_epoch:
                 continue
 
             tail = self._read_rollout_tail(rpath) if rpath else {}
@@ -2529,9 +2557,15 @@ class TokenTelemetryCollector:
                     if fb_rate > 0:
                         current_rate = fb_rate
                         rate = fb_rate
-                if include_codex_session:
-                    session_usage = dict(tot)
-                    _add_model_bucket(session_models, eff_model, "codex", tot, rate)
+
+            if include_codex_session and is_room_codex:
+                session_usage["input_tokens"] += tot["input_tokens"]
+                session_usage["cached_input_tokens"] += tot["cached_input_tokens"]
+                session_usage["output_tokens"] += tot["output_tokens"]
+                session_usage["reasoning_output_tokens"] += tot["reasoning_output_tokens"]
+                session_usage["total_tokens"] += tot["total_tokens"]
+                _add_model_bucket(session_models, eff_model, "codex", tot, rate)
+                counted_codex_sids.add(tid)
 
             if updated_at >= month_epoch:
                 if created_at >= month_epoch:
@@ -2568,25 +2602,36 @@ class TokenTelemetryCollector:
             except Exception:
                 pass
             cli_t_add, cli_m_add, cli_extra, claude_jsonl_sids = self._scan_claude_cli_jsonl(month_epoch, today_epoch)
-            active_cl_sid = str((room or {}).get("claudeCliSessionId") or "").strip()
-            active_cl_path = self._find_claude_cli_jsonl_path(active_cl_sid) if (include_claude_session and active_cl_sid) else None
-            cl_recs = self._read_claude_jsonl_records(active_cl_path) if active_cl_path is not None else []
-            cl_recs = [rec for rec in cl_recs if rec["sessionId"] == active_cl_sid]
+            covered_claude_sids: set[str] = set()
+            claude_session_groups: list[tuple[str, list[dict[str, Any]]]] = []
+            if include_claude_session:
+                for csid in room_claude_sids:
+                    cpath = self._find_claude_cli_jsonl_path(csid)
+                    if cpath is None:
+                        continue
+                    crecs = [rec for rec in self._read_claude_jsonl_records(cpath) if rec["sessionId"] == csid]
+                    if crecs:
+                        covered_claude_sids.add(csid)
+                        claude_session_groups.append((csid, crecs))
 
             room_ledger = hub_store.list_token_ledger(since_ms=0, room_id=room_id)
             for row in room_ledger:
                 if str(row.get("model") or "").strip() == "<synthetic>":
                     continue
                 prov = str(row.get("provider") or "").lower()
+                row_sid = str(row.get("sessionId") or "").strip()
                 if prov == "claude" and not include_claude_session:
                     continue
-                if prov == "claude" and cl_recs:
+                if prov == "claude" and (
+                    (row_sid and row_sid in covered_claude_sids)
+                    or (not row_sid and active_cl_sid and active_cl_sid in covered_claude_sids)
+                ):
                     if float(row.get("tokPerSec") or 0) > 0:
                         latest_ledger_rate = float(row["tokPerSec"])
                     continue
                 if prov == "antigravity" and not include_ag_session:
                     continue
-                if prov == "codex" and not include_codex_session:
+                if prov == "codex" and (not include_codex_session or (row_sid and row_sid in counted_codex_sids)):
                     continue
                 u = {
                     "input_tokens": row["inputTokens"],
@@ -2603,11 +2648,11 @@ class TokenTelemetryCollector:
                 if float(row.get("tokPerSec") or 0) > 0:
                     latest_ledger_rate = float(row["tokPerSec"])
 
-            if cl_recs:
-                cl_stats_tmp = self._sample_claude_session_stats(active_cl_sid) or {}
+            for csid, crecs in claude_session_groups:
+                cl_stats_tmp = self._sample_claude_session_stats(csid) or {}
                 cl_tps_val = float(cl_stats_tmp.get("sessionTps") or cl_stats_tmp.get("latestTps") or latest_ledger_rate or 0.0)
                 cl_by_m: dict[str, dict[str, int]] = {}
-                for r in cl_recs:
+                for r in crecs:
                     m = r["model"]
                     bm = cl_by_m.get(m)
                     if bm is None:

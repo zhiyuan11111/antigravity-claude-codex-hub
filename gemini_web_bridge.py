@@ -244,13 +244,17 @@ _JS_PROBE_STATE = r"""
     document.querySelector('button[aria-label*="停止"]') ||
     document.querySelector('[data-mat-icon-name="stop"], .stop-icon');
   const responses = document.querySelectorAll('model-response, .model-response-text, message-content.model-response-text');
+  const isChatPage = /gemini\.google\.com\/(app|u\/\d+\/app)/i.test(url);
   const loggedIn = !onAccounts && Boolean(editor) && !signInBtn;
+  const loggedInOtherPage = !onAccounts && !signInBtn && !editor && /gemini\.google\.com/i.test(url) && !isChatPage;
   return {
     url,
     title,
     onAccounts,
     hasEditor: Boolean(editor),
+    isChatPage,
     loggedIn,
+    loggedInOtherPage,
     generating: Boolean(stopBtn && stopBtn.offsetParent !== null),
     responseCount: responses.length,
   };
@@ -403,6 +407,7 @@ class GeminiWebBridgeManager:
         profile_dir = str(stored.get("profileDir") or "").strip() or str(DEFAULT_GEMINI_PROFILE_DIR)
         browser_path = _detect_browser_executable(str(stored.get("browserPath") or ""))
         app_url = str(stored.get("appUrl") or "").strip() or DEFAULT_GEMINI_URL
+        headless_mode = bool(stored.get("headlessMode", False))
         return {
             "enabled": enabled,
             "cdpPort": port,
@@ -411,7 +416,33 @@ class GeminiWebBridgeManager:
             "browserPath": browser_path,
             "browserAvailable": bool(browser_path),
             "appUrl": app_url,
+            "headlessMode": headless_mode,
         }
+
+    def _mode_marker_path(self, profile_dir: str | Path) -> Path:
+        return Path(profile_dir) / ".codex_hub_mode"
+
+    def _read_running_headless(self, ver_info: Any, profile_dir: str | Path) -> bool:
+        if isinstance(ver_info, dict):
+            ua = str(ver_info.get("User-Agent") or "").lower()
+            br = str(ver_info.get("Browser") or "").lower()
+            if "headless" in ua or "headless" in br:
+                return True
+        try:
+            marker = self._mode_marker_path(profile_dir)
+            if marker.is_file():
+                return marker.read_text(encoding="utf-8").strip().lower() == "headless"
+        except Exception:
+            pass
+        return False
+
+    def _write_mode_marker(self, profile_dir: str | Path, headless: bool) -> None:
+        try:
+            p = Path(profile_dir)
+            p.mkdir(parents=True, exist_ok=True)
+            self._mode_marker_path(p).write_text("headless" if headless else "visible", encoding="utf-8")
+        except Exception:
+            pass
 
     def update_config(self, updates: dict[str, Any]) -> dict[str, Any]:
         if hasattr(self.hub, "set_gemini_config"):
@@ -460,6 +491,7 @@ class GeminiWebBridgeManager:
             **cfg,
             "configured": bool(cfg["enabled"] and cfg["browserAvailable"]),
             "browserRunning": False,
+            "runningHeadless": False,
             "tabOpen": False,
             "loggedIn": False,
             "ready": False,
@@ -471,8 +503,9 @@ class GeminiWebBridgeManager:
             base["lastError"] = "已在设置中关闭 Gemini 网页直连"
         else:
             try:
-                self._cdp_http_json(cfg["cdpPort"], "/json/version", timeout=1.0)
+                ver_info = self._cdp_http_json(cfg["cdpPort"], "/json/version", timeout=1.0)
                 base["browserRunning"] = True
+                base["runningHeadless"] = self._read_running_headless(ver_info, cfg["profileDir"])
                 target = self._find_gemini_target(cfg["cdpPort"])
                 if target and target.get("webSocketDebuggerUrl"):
                     base["tabUrl"] = str(target.get("url") or "")
@@ -484,19 +517,27 @@ class GeminiWebBridgeManager:
                             with _CdpWebSocket(str(target["webSocketDebuggerUrl"]), timeout=2.5) as ws:
                                 probe = ws.eval_js(_JS_PROBE_STATE, await_promise=False, timeout=2.5)
                             if isinstance(probe, dict):
-                                base["loggedIn"] = bool(probe.get("loggedIn"))
+                                base["loggedIn"] = bool(probe.get("loggedIn") or probe.get("loggedInOtherPage"))
                                 base["tabTitle"] = str(probe.get("title") or base["tabTitle"])
                                 if not base["loggedIn"]:
-                                    base["lastError"] = "专用窗口已打开，请完成 Google 登录"
+                                    base["lastError"] = (
+                                        "后台登录态已失效，请点「显示窗口」重新登录 Google"
+                                        if base["runningHeadless"]
+                                        else "专用窗口已打开，请完成 Google 登录"
+                                    )
                         except Exception as exc:
                             base["lastError"] = f"CDP 探测失败: {str(exc)[:140]}"
                     else:
-                        base["lastError"] = "专用窗口未停留在 gemini.google.com，点击「打开专用窗口」跳转"
+                        base["lastError"] = "专用窗口未停留在 gemini.google.com，点击「打开窗口」跳转"
                 else:
                     base["lastError"] = "专用浏览器无可用标签页"
                 base["ready"] = bool(base["browserRunning"] and base["tabOpen"] and base["loggedIn"])
             except Exception:
-                base["lastError"] = "专用 Gemini 浏览器未启动（点击「启动专用登录窗口」）"
+                base["lastError"] = (
+                    "后台静默浏览器未启动（点「静默启动」或直接发消息时自动唤醒）"
+                    if cfg["headlessMode"]
+                    else "专用 Gemini 浏览器未启动（点击「打开窗口」）"
+                )
 
         with self._lock:
             self._health_cache = dict(base)
@@ -547,25 +588,77 @@ class GeminiWebBridgeManager:
 
     # ── Browser Lifecycle & Chat Control ──────────────────────────────────────
 
-    def launch_browser(self, open_url: str | None = None) -> dict[str, Any]:
+    def close_browser(self) -> dict[str, Any]:
+        cfg = self.get_effective_config()
+        was_running = False
+        try:
+            ver = self._cdp_http_json(cfg["cdpPort"], "/json/version", timeout=1.0)
+            was_running = True
+            ws_url = str((ver or {}).get("webSocketDebuggerUrl") or "") if isinstance(ver, dict) else ""
+            if ws_url:
+                with _CdpWebSocket(ws_url, timeout=4.0) as ws:
+                    ws.call("Browser.close", {}, timeout=4.0)
+        except Exception:
+            pass
+
+        if was_running:
+            deadline = time.monotonic() + 6.0
+            while time.monotonic() < deadline:
+                time.sleep(0.25)
+                try:
+                    self._cdp_http_json(cfg["cdpPort"], "/json/version", timeout=0.5)
+                except Exception:
+                    break
+            # Small flush grace period for Windows profile lock release
+            time.sleep(0.35)
+
+        with self._lock:
+            self._health_cache_ts = 0.0
+        return {"ok": True, "wasRunning": was_running, "health": self.get_health(force=True)}
+
+    def set_headless_mode(self, enabled: bool) -> dict[str, Any]:
+        want = bool(enabled)
+        if hasattr(self.hub, "set_gemini_config"):
+            self.hub.set_gemini_config({"headlessMode": want})
+        with self._lock:
+            self._health_cache_ts = 0.0
+        if want:
+            res = self.launch_browser(headless=True, restart_if_mode_mismatch=True)
+            return {**res, "headlessMode": True}
+        return {"ok": True, "headlessMode": False, "health": self.get_health(force=True)}
+
+    def launch_browser(
+        self,
+        open_url: str | None = None,
+        *,
+        headless: bool | None = None,
+        restart_if_mode_mismatch: bool = True,
+    ) -> dict[str, Any]:
         cfg = self.get_effective_config()
         target_url = str(open_url or cfg["appUrl"] or DEFAULT_GEMINI_URL).strip()
+        want_headless = cfg["headlessMode"] if headless is None else bool(headless)
 
-        # If already running on CDP port, focus or navigate to Gemini tab
+        # If already running on CDP port, check mode match or switch cleanly
         try:
-            self._cdp_http_json(cfg["cdpPort"], "/json/version", timeout=0.8)
-            existing = self._find_gemini_target(cfg["cdpPort"])
-            if existing and existing.get("webSocketDebuggerUrl"):
-                with _CdpWebSocket(str(existing["webSocketDebuggerUrl"]), timeout=4.0) as ws:
-                    ws.call("Page.bringToFront", {})
-                    if "gemini.google.com" not in str(existing.get("url") or "").lower():
-                        ws.call("Page.navigate", {"url": target_url})
+            ver_info = self._cdp_http_json(cfg["cdpPort"], "/json/version", timeout=0.8)
+            cur_headless = self._read_running_headless(ver_info, cfg["profileDir"])
+            if restart_if_mode_mismatch and cur_headless != want_headless:
+                self.close_browser()
             else:
-                q = urllib.parse.quote(target_url, safe=":/?=&")
-                self._cdp_http_json(cfg["cdpPort"], f"/json/new?{q}", timeout=2.0, method="PUT")
-            with self._lock:
-                self._health_cache_ts = 0.0
-            return {"ok": True, "alreadyRunning": True, "health": self.get_health(force=True)}
+                existing = self._find_gemini_target(cfg["cdpPort"])
+                if existing and existing.get("webSocketDebuggerUrl"):
+                    with _CdpWebSocket(str(existing["webSocketDebuggerUrl"]), timeout=4.0) as ws:
+                        if not cur_headless:
+                            ws.call("Page.bringToFront", {})
+                        cur_u = str(existing.get("url") or "").lower()
+                        if "gemini.google.com/app" not in cur_u and "accounts.google.com" not in cur_u:
+                            ws.call("Page.navigate", {"url": target_url})
+                else:
+                    q = urllib.parse.quote(target_url, safe=":/?=&")
+                    self._cdp_http_json(cfg["cdpPort"], f"/json/new?{q}", timeout=2.0, method="PUT")
+                with self._lock:
+                    self._health_cache_ts = 0.0
+                return {"ok": True, "alreadyRunning": True, "runningHeadless": cur_headless, "health": self.get_health(force=True)}
         except Exception:
             pass
 
@@ -575,6 +668,7 @@ class GeminiWebBridgeManager:
 
         profile_dir = Path(cfg["profileDir"])
         profile_dir.mkdir(parents=True, exist_ok=True)
+        self._write_mode_marker(profile_dir, want_headless)
         cmd = [
             exe,
             f"--remote-debugging-port={cfg['cdpPort']}",
@@ -583,30 +677,57 @@ class GeminiWebBridgeManager:
             "--no-default-browser-check",
             "--disable-background-timer-throttling",
             "--disable-renderer-backgrounding",
-            target_url,
+            "--disable-blink-features=AutomationControlled",
         ]
-        try:
-            subprocess.Popen(
-                cmd,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                close_fds=True,
+        if want_headless:
+            cmd.extend(
+                [
+                    "--headless=new",
+                    "--window-size=1280,900",
+                    "--user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36",
+                ]
             )
+        cmd.append(target_url)
+
+        popen_kwargs: dict[str, Any] = {
+            "stdin": subprocess.DEVNULL,
+            "stdout": subprocess.DEVNULL,
+            "stderr": subprocess.DEVNULL,
+            "close_fds": True,
+        }
+        if os.name == "nt" and want_headless:
+            si = subprocess.STARTUPINFO()
+            si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+            si.wShowWindow = 0
+            popen_kwargs["creationflags"] = 0x08000000
+            popen_kwargs["startupinfo"] = si
+
+        try:
+            subprocess.Popen(cmd, **popen_kwargs)
         except Exception as exc:
             return {"ok": False, "error": f"启动专用浏览器失败: {exc}"}
 
-        for _ in range(12):
+        cdp_up = False
+        for _ in range(18):
             time.sleep(0.35)
             try:
                 self._cdp_http_json(cfg["cdpPort"], "/json/version", timeout=0.8)
+                cdp_up = True
                 break
             except Exception:
                 continue
 
+        if cdp_up and want_headless:
+            # Give Gemini SPA a brief moment to hydrate the logged-in editor in headless mode
+            for _ in range(10):
+                time.sleep(0.5)
+                h = self.get_health(force=True)
+                if h.get("ready") or ("accounts.google.com" in str(h.get("tabUrl") or "").lower()):
+                    break
+
         with self._lock:
             self._health_cache_ts = 0.0
-        return {"ok": True, "alreadyRunning": False, "health": self.get_health(force=True)}
+        return {"ok": True, "alreadyRunning": False, "runningHeadless": want_headless, "health": self.get_health(force=True)}
 
     def new_chat(self) -> dict[str, Any]:
         cfg = self.get_effective_config()
@@ -641,8 +762,15 @@ class GeminiWebBridgeManager:
             target = self._find_gemini_target(cfg["cdpPort"])
         except Exception:
             target = None
+        if (not target or not target.get("webSocketDebuggerUrl")) and cfg.get("headlessMode"):
+            # Auto-wake silent headless background browser on demand
+            self.launch_browser(headless=True, restart_if_mode_mismatch=False)
+            try:
+                target = self._find_gemini_target(cfg["cdpPort"])
+            except Exception:
+                target = None
         if not target or not target.get("webSocketDebuggerUrl"):
-            err = "专用 Gemini 浏览器未运行，请先在「设置 → 引擎 → Gemini 网页端」点击「启动专用登录窗口」。"
+            err = "专用 Gemini 浏览器未运行，请先在「设置 → 引擎 → Gemini 网页端」点击「打开窗口」或开启「后台静默运行」。"
             if task_id and hasattr(self.hub, "fail_task"):
                 try:
                     self.hub.fail_task(task_id, err)
@@ -772,7 +900,18 @@ class GeminiWebBridgeManager:
                     self._health_cache_ts = 0.0
 
     def _execute_cdp_turn(self, *, ws_url: str, prompt: str, task_id: str, timeout_sec: float = 180.0) -> str:
+        cfg = self.get_effective_config()
         with _CdpWebSocket(ws_url, timeout=15.0) as ws:
+            # Ensure tab is on Gemini chat page (not /customize/connectors or /apps) before sending
+            probe = ws.eval_js(_JS_PROBE_STATE, await_promise=False, timeout=5.0)
+            if isinstance(probe, dict) and not probe.get("hasEditor") and not probe.get("onAccounts"):
+                ws.call("Page.navigate", {"url": cfg["appUrl"]}, timeout=8.0)
+                nav_deadline = time.monotonic() + 12.0
+                while time.monotonic() < nav_deadline:
+                    time.sleep(0.5)
+                    p2 = ws.eval_js(_JS_PROBE_STATE, await_promise=False, timeout=5.0)
+                    if isinstance(p2, dict) and p2.get("hasEditor"):
+                        break
             send_res = ws.eval_js(_build_js_send_prompt(prompt), await_promise=True, timeout=15.0)
             if not isinstance(send_res, dict) or not send_res.get("ok"):
                 raise RuntimeError(str((send_res or {}).get("error") or "无法向 Gemini 页面注入消息"))

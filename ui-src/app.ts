@@ -407,6 +407,8 @@ interface GeminiWebHealth {
   enabled: boolean;
   configured: boolean;
   browserRunning: boolean;
+  headlessMode?: boolean;
+  runningHeadless?: boolean;
   tabOpen: boolean;
   loggedIn: boolean;
   ready: boolean;
@@ -746,6 +748,8 @@ const els = {
   geminiLaunchBtn: document.getElementById("geminiLaunchBtn") as HTMLButtonElement,
   geminiNewChatBtn: document.getElementById("geminiNewChatBtn") as HTMLButtonElement,
   geminiRefreshBtn: document.getElementById("geminiRefreshBtn") as HTMLButtonElement,
+  geminiCloseBtn: document.getElementById("geminiCloseBtn") as HTMLButtonElement,
+  geminiHeadlessToggleBtn: document.getElementById("geminiHeadlessToggleBtn") as HTMLButtonElement,
   geminiCdpPortInput: document.getElementById("geminiCdpPortInput") as HTMLInputElement,
   geminiSaveConfigBtn: document.getElementById("geminiSaveConfigBtn") as HTMLButtonElement,
   geminiWebHint: document.getElementById("geminiWebHint") as HTMLElement,
@@ -1093,6 +1097,8 @@ let geminiHealth: GeminiWebHealth = {
   enabled: true,
   configured: false,
   browserRunning: false,
+  headlessMode: false,
+  runningHeadless: false,
   tabOpen: false,
   loggedIn: false,
   ready: false,
@@ -1396,15 +1402,19 @@ function syncGeminiWebControls(): void {
       : geminiHealth.browserRunning
         ? "Gemini 待登录"
         : "Gemini 离线";
+  const headlessOn = Boolean(geminiHealth.headlessMode);
+  const runningHeadless = Boolean(geminiHealth.browserRunning && geminiHealth.runningHeadless);
   const tipParts = [
     "Gemini 网页端直连（独立专用 Chrome/Edge Profile CDP）",
-    `CDP 端口：127.0.0.1:${geminiHealth.cdpPort || 9225}`,
+    `CDP 端口：127.0.0.1:${geminiHealth.cdpPort || 9225}${runningHeadless ? " · 后台静默无窗口" : ""}`,
     geminiHealth.ready
-      ? `状态：已登录就绪${geminiHealth.tabTitle ? ` · ${geminiHealth.tabTitle}` : ""}`
+      ? `状态：${runningHeadless ? "后台静默就绪" : "已登录就绪"}${geminiHealth.tabTitle ? ` · ${geminiHealth.tabTitle}` : ""}`
       : geminiHealth.browserRunning
         ? `状态：${geminiHealth.lastError || "请在专用窗口完成 Google 登录"}`
-        : "状态：专用浏览器未启动（点击打开设置启动）",
-    geminiHealth.ready ? "点击切换默认发送对象为 Gemini（也可随时输入 @gemini）" : "点击打开「设置 → 引擎」启动专用 Gemini 浏览器",
+        : headlessOn
+          ? "状态：静默模式已就绪（发消息时自动无窗口唤醒）"
+          : "状态：专用浏览器未启动（点击打开设置启动）",
+    geminiHealth.ready ? "点击切换默认发送对象为 Gemini（也可随时输入 @gemini）" : "点击打开「设置 → 引擎」管理专用 Gemini 浏览器",
   ].filter(Boolean);
 
   const gemIsCmd = mode !== "rollout" && getEffectiveTarget() === "gemini";
@@ -1428,19 +1438,39 @@ function syncGeminiWebControls(): void {
   els.shellDockGeminiSub.textContent = isRunning
     ? "生成中…"
     : geminiHealth.ready
-      ? `CDP:${geminiHealth.cdpPort}`
+      ? runningHeadless
+        ? "静默后台"
+        : `CDP:${geminiHealth.cdpPort}`
       : geminiHealth.browserRunning
         ? "请登录"
-        : "未启动";
+        : headlessOn
+          ? "静默待命"
+          : "未启动";
 
   els.geminiWebDot.className = `peer-dot ${tone === "ready" || tone === "running" ? "online" : tone === "warn" ? "standby" : "offline"}`;
   els.geminiWebStatusInfo.textContent = isRunning
     ? "Gemini 网页端正在生成回复…"
     : geminiHealth.ready
-      ? `已登录就绪 · CDP :${geminiHealth.cdpPort}`
+      ? runningHeadless
+        ? `后台静默就绪 · CDP :${geminiHealth.cdpPort}`
+        : `已登录就绪 · CDP :${geminiHealth.cdpPort}`
       : geminiHealth.browserRunning
         ? geminiHealth.lastError || "专用窗口已开，等待登录 Gemini"
         : geminiHealth.lastError || "专用浏览器未启动";
+
+  els.geminiHeadlessToggleBtn.textContent = headlessOn ? "已开启" : "关闭";
+  els.geminiHeadlessToggleBtn.classList.toggle("active", headlessOn);
+  els.geminiCloseBtn.classList.toggle("hidden", !geminiHealth.browserRunning);
+  if (runningHeadless) {
+    els.geminiLaunchBtn.textContent = "🌐 显示窗口";
+    els.geminiLaunchBtn.title = "从后台静默切回可见窗口（用于重新登录或查看页面）";
+  } else if (!geminiHealth.browserRunning && headlessOn) {
+    els.geminiLaunchBtn.textContent = "🔇 静默启动";
+    els.geminiLaunchBtn.title = "无窗口在后台启动专用 Gemini 浏览器（不占任务栏）";
+  } else {
+    els.geminiLaunchBtn.textContent = "🌐 打开窗口";
+    els.geminiLaunchBtn.title = "启动或聚焦独立专用 Gemini 浏览器窗口（不影响日常浏览器）";
+  }
 
   if (!geminiInputsHydrated || document.activeElement !== els.geminiCdpPortInput) {
     els.geminiCdpPortInput.value = String(geminiHealth.cdpPort || 9225);
@@ -12728,23 +12758,83 @@ els.dotAutostartToggleBtn.onclick = async () => {
 
 els.geminiLaunchBtn.onclick = async () => {
   els.geminiLaunchBtn.disabled = true;
-  els.geminiWebHint.textContent = "正在启动或唤起独立专用 Gemini 浏览器窗口…";
+  const currentlyHeadless = Boolean(geminiHealth.browserRunning && geminiHealth.runningHeadless);
+  const wantSilent = !currentlyHeadless && Boolean(geminiHealth.headlessMode) && !geminiHealth.browserRunning;
+  els.geminiWebHint.textContent = currentlyHeadless
+    ? "正在从后台静默切换为可见浏览器窗口…"
+    : wantSilent
+      ? "正在后台无窗口静默启动专用 Gemini 浏览器…"
+      : "正在启动或唤起独立专用 Gemini 浏览器窗口…";
   try {
-    const res = await callTool("collab_set_pipeline", {
+    const payload: Record<string, unknown> = {
       action: "gemini_launch_browser",
       roomId: collabRoomId,
-    });
+    };
+    if (currentlyHeadless) payload.headless = false;
+    const res = await callTool("collab_set_pipeline", payload);
     if (res.gemini) applyHealthBundle({ gemini: res.gemini });
     els.geminiWebHint.textContent =
       res.ok === false
         ? `启动失败：${String(res.error || "未知错误")}`
         : geminiHealth.ready
-          ? "✓ 专用 Gemini 窗口已登录就绪，可直接输入 @gemini 对话！"
+          ? geminiHealth.runningHeadless
+            ? "✓ 专用 Gemini 已在后台静默就绪（无窗口、不占任务栏），可直接对话！"
+            : "✓ 专用 Gemini 窗口已登录就绪，可直接输入 @gemini 对话！"
           : "✓ 专用窗口已打开，请在窗口内登录一次 Google 账号，随后点「↻ 检测」。";
   } catch (err) {
     els.geminiWebHint.textContent = `启动失败：${String(err)}`;
   } finally {
     els.geminiLaunchBtn.disabled = false;
+  }
+};
+
+els.geminiCloseBtn.onclick = async () => {
+  els.geminiCloseBtn.disabled = true;
+  els.geminiWebHint.textContent = "正在安全关闭专用 Gemini 浏览器（保留登录态）…";
+  try {
+    const res = await callTool("collab_set_pipeline", {
+      action: "gemini_close_browser",
+      roomId: collabRoomId,
+    });
+    if (res.gemini) applyHealthBundle({ gemini: res.gemini });
+    els.geminiWebHint.textContent =
+      res.ok === false
+        ? `关闭失败：${String(res.error || "")}`
+        : geminiHealth.headlessMode
+          ? "✓ 已关闭专用浏览器进程；下次给 Gemini 发消息时会自动后台静默唤醒。"
+          : "✓ 已关闭专用浏览器窗口，登录态已保存。";
+  } catch (err) {
+    els.geminiWebHint.textContent = `关闭失败：${String(err)}`;
+  } finally {
+    els.geminiCloseBtn.disabled = false;
+  }
+};
+
+els.geminiHeadlessToggleBtn.onclick = async () => {
+  els.geminiHeadlessToggleBtn.disabled = true;
+  const next = !Boolean(geminiHealth.headlessMode);
+  els.geminiWebHint.textContent = next
+    ? "正在切换为后台静默运行（关闭可见窗口并无窗口后台启动）…"
+    : "正在关闭后台静默运行偏好…";
+  try {
+    const res = await callTool("collab_set_pipeline", {
+      action: "gemini_set_headless",
+      roomId: collabRoomId,
+      headlessMode: next,
+    });
+    if (res.gemini) applyHealthBundle({ gemini: res.gemini });
+    els.geminiWebHint.textContent =
+      res.ok === false
+        ? `切换失败：${String(res.error || "")}`
+        : next
+          ? geminiHealth.ready
+            ? "✓ 已开启后台静默运行！可见窗口已关闭，Gemini 在后台无窗口常驻就绪。"
+            : "✓ 已开启后台静默启动（若未登录请先点「🌐 显示窗口」登录一次）。"
+          : "✓ 已关闭后台静默启动，下次点「🌐 打开窗口」将显示可见窗口。";
+  } catch (err) {
+    els.geminiWebHint.textContent = `切换失败：${String(err)}`;
+  } finally {
+    els.geminiHeadlessToggleBtn.disabled = false;
   }
 };
 

@@ -3282,6 +3282,8 @@ TOOLS: list[dict[str, Any]] = [
                         "dot_set_autostart",
                         "gemini_get_status",
                         "gemini_launch_browser",
+                        "gemini_close_browser",
+                        "gemini_set_headless",
                         "gemini_new_chat",
                         "gemini_update_config",
                         "remote_mcp_get_status",
@@ -3353,6 +3355,8 @@ TOOLS: list[dict[str, Any]] = [
                 "pipelineMode": {"type": "string", "enum": ["free", "plan_then_exec", "auto_relay", "plan_then_ag", "auto_relay_ag"]},
                 "defaultTarget": {"type": "string", "enum": ["antigravity", "claude", "codex", "dot", "gemini"]},
                 "dotConfig": {"type": "object"},
+                "headless": {"type": "boolean"},
+                "headlessMode": {"type": "boolean"},
                 "geminiConfig": {"type": "object"},
                 "remoteMcpConfig": {"type": "object"},
                 "autostartEnabled": {"type": "boolean"},
@@ -5397,8 +5401,19 @@ def dispatch_tool(
             return {"ok": True, "gemini": bridge.gemini_web.get_health(room_id, force=True)}
 
         if action == "gemini_launch_browser":
-            gl_res = bridge.gemini_web.launch_browser()
+            h_arg = args.get("headless")
+            gl_res = bridge.gemini_web.launch_browser(
+                headless=(bool(h_arg) if h_arg is not None else None),
+            )
             return {**gl_res, "gemini": gl_res.get("health") or bridge.gemini_web.get_health(room_id, force=True)}
+
+        if action == "gemini_close_browser":
+            gc_res = bridge.gemini_web.close_browser()
+            return {**gc_res, "gemini": gc_res.get("health") or bridge.gemini_web.get_health(room_id, force=True)}
+
+        if action == "gemini_set_headless":
+            gh_res = bridge.gemini_web.set_headless_mode(bool(args.get("headlessMode", False)))
+            return {**gh_res, "gemini": gh_res.get("health") or bridge.gemini_web.get_health(room_id, force=True)}
 
         if action == "gemini_new_chat":
             gn_res = bridge.gemini_web.new_chat()

@@ -1511,12 +1511,12 @@ class HubStore:
     def set_gemini_config(self, updates: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(updates, dict):
             return self.get_gemini_config()
-        allowed_keys = {"enabled", "cdpPort", "profileDir", "browserPath", "appUrl"}
+        allowed_keys = {"enabled", "cdpPort", "profileDir", "browserPath", "appUrl", "headlessMode"}
         cur = self.get_gemini_config()
         for k, v in updates.items():
             if k not in allowed_keys or v is None:
                 continue
-            if k == "enabled":
+            if k in ("enabled", "headlessMode"):
                 cur[k] = bool(v)
             elif k == "cdpPort":
                 try:

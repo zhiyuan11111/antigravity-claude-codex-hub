@@ -43,6 +43,8 @@ from hub_store import DEFAULT_CWD, DEFAULT_DB_PATH, HubStore
 DEFAULT_REMOTE_PORT = 8766
 DEFAULT_PUBLIC_URL = "https://mcp.example.com"
 DEFAULT_OAUTH_DB_PATH = Path.home() / ".dots-bridge" / "data" / "remote_hub_oauth.sqlite3"
+DEFAULT_TRACE_LOG_PATH = Path.home() / ".dots-bridge" / "logs" / "remote_hub_mcp.log"
+_TRACE_LOCK = threading.Lock()
 
 PERMISSION_LEVELS = (
     "collab_only",
@@ -1748,7 +1750,9 @@ def _render_authorize_html(
 
 class RemoteHubMcpHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
-    allow_reuse_address = True
+    # On Windows, SO_REUSEADDR lets a second process bind the same port without error,
+    # silently shadowing traffic/logs. Disable reuse on Windows so single-instance is enforced.
+    allow_reuse_address = os.name != "nt"
 
     def __init__(
         self,
@@ -1757,10 +1761,12 @@ class RemoteHubMcpHTTPServer(ThreadingHTTPServer):
         hub: HubStore,
         oauth_store: RemoteOAuthStore,
         engine: RemoteHubToolEngine,
+        trace_log_path: Path | str | None = DEFAULT_TRACE_LOG_PATH,
     ) -> None:
         self.hub = hub
         self.oauth = oauth_store
         self.engine = engine
+        self.trace_log_path = Path(trace_log_path) if trace_log_path else None
         super().__init__(server_address, RemoteHubMcpHandler)
 
 
@@ -1768,12 +1774,38 @@ class RemoteHubMcpHandler(BaseHTTPRequestHandler):
     server: RemoteHubMcpHTTPServer
     protocol_version = "HTTP/1.1"
 
+    def setup(self) -> None:
+        super().setup()
+        try:
+            self.connection.settimeout(30.0)
+        except Exception:
+            pass
+
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         return
 
     def _trace(self, detail: str) -> None:
         try:
-            print(f"[remote-hub-mcp] {self.command} {self.path} {detail}", flush=True)
+            parsed = urllib.parse.urlsplit(self.path)
+            qkeys = ",".join(sorted(urllib.parse.parse_qs(parsed.query, keep_blank_values=True).keys()))
+            path_safe = f"{parsed.path}?[{qkeys}]" if qkeys else parsed.path
+            ts = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
+            line = f"[{ts}] [remote-hub-mcp] {self.command} {path_safe} {detail}"
+            print(line, flush=True)
+            log_path = getattr(self.server, "trace_log_path", None)
+            if log_path is not None:
+                with _TRACE_LOCK:
+                    log_path.parent.mkdir(parents=True, exist_ok=True)
+                    try:
+                        if log_path.exists() and log_path.stat().st_size > 2 * 1024 * 1024:
+                            bak = log_path.with_suffix(".log.old")
+                            if bak.exists():
+                                bak.unlink()
+                            log_path.rename(bak)
+                    except Exception:
+                        pass
+                    with open(log_path, "a", encoding="utf-8") as fh:
+                        fh.write(line + "\n")
         except Exception:
             pass
 
@@ -1906,7 +1938,7 @@ class RemoteHubMcpHandler(BaseHTTPRequestHandler):
                 {
                     "ok": True,
                     "service": "codex-app-bridge-remote-mcp",
-                    "version": "3.9.3",
+                    "version": "3.9.4",
                     "permissionLevel": cfg["permissionLevel"],
                     "emergencyStop": cfg["emergencyStop"],
                     "clientsCount": len(self.server.oauth.list_clients()),
@@ -1915,6 +1947,7 @@ class RemoteHubMcpHandler(BaseHTTPRequestHandler):
             return
 
         if path in ("/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/mcp"):
+            self._trace("status=200 prm")
             self._send_json(
                 200,
                 {
@@ -1926,7 +1959,12 @@ class RemoteHubMcpHandler(BaseHTTPRequestHandler):
             )
             return
 
-        if path in ("/.well-known/oauth-authorization-server", "/.well-known/openid-configuration"):
+        if path in (
+            "/.well-known/oauth-authorization-server",
+            "/.well-known/oauth-authorization-server/mcp",
+            "/.well-known/openid-configuration",
+        ):
+            self._trace("status=200 asm")
             self._send_json(
                 200,
                 {
@@ -1950,12 +1988,18 @@ class RemoteHubMcpHandler(BaseHTTPRequestHandler):
             redirect_uri = qs.get("redirect_uri", "")
             client = self.server.oauth.get_client(cid)
             if not client:
+                self._trace(f"status=400 invalid_client client={cid[:16]}")
                 self._send_json(400, {"error": "invalid_client", "error_description": "Unknown client_id"})
                 return
             if client["redirectUris"] and redirect_uri not in client["redirectUris"]:
+                self._trace(f"status=400 redirect_mismatch client={cid[:16]}")
                 self._send_json(400, {"error": "invalid_request", "error_description": "redirect_uri mismatch"})
                 return
             cfg = self.server.engine.get_config()
+            self._trace(
+                f"status=200 client={cid[:16]} has_state={bool(qs.get('state'))} "
+                f"pkce={qs.get('code_challenge_method', '') or ('S256' if qs.get('code_challenge') else 'none')}"
+            )
             body = _render_authorize_html(
                 client_name=client["clientName"],
                 redirect_uri=redirect_uri,
@@ -1977,15 +2021,18 @@ class RemoteHubMcpHandler(BaseHTTPRequestHandler):
         if path == "/mcp":
             tok = self._extract_bearer()
             if not self.server.oauth.validate_access_token(tok):
+                self._trace("status=401 get_mcp")
                 self._send_json(
                     401,
                     {"error": "unauthorized"},
                     {"WWW-Authenticate": f'Bearer resource_metadata="{base}/.well-known/oauth-protected-resource"'},
                 )
                 return
+            self._trace("status=405 get_mcp_authed")
             self._send_json(405, {"error": "method_not_allowed", "detail": "Use POST /mcp for Streamable HTTP"}, {"Allow": "POST, DELETE, OPTIONS"})
             return
 
+        self._trace("status=404")
         self._send_json(404, {"error": "not_found"})
 
     def do_POST(self) -> None:
@@ -1993,21 +2040,29 @@ class RemoteHubMcpHandler(BaseHTTPRequestHandler):
         path = parsed.path
         base = self._public_base()
         raw = self._read_body()
+        te_hdr = str(self.headers.get("Transfer-Encoding") or "")
 
         if path == "/register":
             try:
                 body = json.loads(raw.decode("utf-8")) if raw else {}
             except Exception:
+                self._trace(f"status=400 invalid_json bytes={len(raw)} te={te_hdr!r}")
                 self._send_json(400, {"error": "invalid_client_metadata"})
                 return
             uris = body.get("redirect_uris")
             if not isinstance(uris, list) or not uris:
+                self._trace(f"status=400 missing_redirect_uris bytes={len(raw)}")
                 self._send_json(400, {"error": "invalid_redirect_uri", "error_description": "redirect_uris required"})
                 return
+            auth_method = str(body.get("token_endpoint_auth_method") or "none")
             res = self.server.oauth.register_client(
                 client_name=str(body.get("client_name") or "Remote MCP Client"),
                 redirect_uris=uris,
-                token_endpoint_auth_method=str(body.get("token_endpoint_auth_method") or "none"),
+                token_endpoint_auth_method=auth_method,
+            )
+            self._trace(
+                f"status=201 client={res['client_id'][:16]} name={res['client_name']!r} "
+                f"auth={res['token_endpoint_auth_method']} uris={len(uris)} bytes={len(raw)} te={te_hdr!r}"
             )
             self._send_json(201, res)
             return
@@ -2019,10 +2074,12 @@ class RemoteHubMcpHandler(BaseHTTPRequestHandler):
             redirect_uri = form.get("redirect_uri", "")
             client = self.server.oauth.get_client(cid)
             if not client or (client["redirectUris"] and redirect_uri not in client["redirectUris"]):
+                self._trace(f"status=400 invalid_request client={cid[:16]} bytes={len(raw)}")
                 self._send_json(400, {"error": "invalid_request"})
                 return
             ok, err_msg = self.server.oauth.verify_pairing_code(form.get("pairing_code", ""))
             if not ok:
+                self._trace(f"status=400 pairing_failed client={cid[:16]}")
                 cfg = self.server.engine.get_config()
                 params = {k: v for k, v in form.items() if k != "pairing_code"}
                 self._send_html(
@@ -2049,7 +2106,7 @@ class RemoteHubMcpHandler(BaseHTTPRequestHandler):
             if form.get("state"):
                 q_parts["state"] = form["state"]
             location = f"{redirect_uri}{sep}{urllib.parse.urlencode(q_parts)}"
-            self._trace(f"authorize_ok client={cid}")
+            self._trace(f"status=302 authorize_ok client={cid[:16]} has_state={bool(form.get('state'))}")
             self._send_empty(302, {"Location": location})
             return
 
@@ -2066,15 +2123,19 @@ class RemoteHubMcpHandler(BaseHTTPRequestHandler):
             cid = str(form.get("client_id") or "").strip()
             csec = str(form.get("client_secret") or "").strip()
             auth_hdr = str(self.headers.get("Authorization") or "").strip()
+            auth_kind = "none"
             if auth_hdr.lower().startswith("basic "):
+                auth_kind = "basic"
                 try:
                     decoded = base64.b64decode(auth_hdr[6:].strip()).decode("utf-8")
                     if ":" in decoded:
                         b_cid, b_csec = decoded.split(":", 1)
-                        cid = cid or urllib.parse.unquote(b_cid)
-                        csec = csec or urllib.parse.unquote(b_csec)
+                        cid = cid or urllib.parse.unquote_plus(b_cid)
+                        csec = csec or urllib.parse.unquote_plus(b_csec)
                 except Exception:
-                    pass
+                    auth_kind = "basic_bad"
+            elif csec:
+                auth_kind = "post"
 
             grant_type = str(form.get("grant_type") or "").strip()
             if grant_type == "authorization_code":
@@ -2092,12 +2153,18 @@ class RemoteHubMcpHandler(BaseHTTPRequestHandler):
                     client_secret=csec,
                 )
             else:
+                self._trace(f"status=400 unsupported_grant={grant_type!r} auth={auth_kind} bytes={len(raw)} te={te_hdr!r}")
                 self._send_json(400, {"error": "unsupported_grant_type"})
                 return
 
             if err or not tok_res:
+                self._trace(
+                    f"status=400 grant={grant_type} err={err!r} client={cid[:16]} auth={auth_kind} "
+                    f"has_verifier={bool(form.get('code_verifier'))} bytes={len(raw)} te={te_hdr!r}"
+                )
                 self._send_json(400, {"error": err or "invalid_grant"})
                 return
+            self._trace(f"status=200 grant={grant_type} client={cid[:16]} auth={auth_kind} bytes={len(raw)} te={te_hdr!r}")
             self._send_json(200, tok_res, {"Cache-Control": "no-store", "Pragma": "no-cache"})
             return
 
@@ -2179,7 +2246,7 @@ class RemoteHubMcpHandler(BaseHTTPRequestHandler):
                 "result": {
                     "protocolVersion": proto,
                     "capabilities": {"tools": {"listChanged": True}, "resources": {}, "prompts": {}},
-                    "serverInfo": {"name": "codex-app-bridge-remote-hub", "version": "3.9.3"},
+                    "serverInfo": {"name": "codex-app-bridge-remote-hub", "version": "3.9.4"},
                 },
             }
 

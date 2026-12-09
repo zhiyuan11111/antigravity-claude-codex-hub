@@ -308,13 +308,13 @@ def estimate_text_tokens(text: str) -> int:
 _FENCE_RE = re.compile(r"```[\s\S]*?```", re.MULTILINE)
 _INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
 _MENTION_RE = re.compile(
-    r"(?<![A-Za-z0-9_.-])@(antigravity|ag|总指挥|claude|codex)(?![A-Za-z_])",
+    r"(?<![A-Za-z0-9_.-])@(antigravity|ag|总指挥|claude|codex|dot|gemini)(?![A-Za-z_])",
     re.IGNORECASE,
 )
 
 
 def extract_mentions(text: str, *, exclude_sender: str = "") -> list[str]:
-    """Extract canonical agent targets ('antigravity'|'claude'|'codex') mentioned via @tag outside code blocks."""
+    """Extract canonical agent targets ('antigravity'|'claude'|'codex'|'dot'|'gemini') mentioned via @tag outside code blocks."""
     if not text:
         return []
     cleaned = _FENCE_RE.sub(" ", text)
@@ -332,6 +332,10 @@ def extract_mentions(text: str, *, exclude_sender: str = "") -> list[str]:
             canon = "claude"
         elif raw == "codex":
             canon = "codex"
+        elif raw == "dot":
+            canon = "dot"
+        elif raw == "gemini":
+            canon = "gemini"
         else:
             continue
         if canon == ex or canon in seen:
@@ -1462,6 +1466,7 @@ class HubStore:
         allowed_keys = {
             "enabled",
             "autoRenew",
+            "autoWakeCommander",
             "bridgeUrl",
             "publicUrl",
             "apiKey",
@@ -1476,7 +1481,7 @@ class HubStore:
         for k, v in updates.items():
             if k not in allowed_keys or v is None:
                 continue
-            if k in ("enabled", "autoRenew"):
+            if k in ("enabled", "autoRenew", "autoWakeCommander"):
                 cur[k] = bool(v)
             else:
                 cur[k] = str(v).strip()

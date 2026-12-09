@@ -24,6 +24,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from hub_store import extract_mentions
+
 DEFAULT_GEMINI_URL = "https://gemini.google.com/app"
 DEFAULT_GEMINI_CDP_PORT = 9225
 DEFAULT_GEMINI_PROFILE_DIR = Path.home() / ".codex-hub-gemini-profile"
@@ -668,6 +670,7 @@ class GeminiWebBridgeManager:
                 "task_id": tid,
                 "prompt": prompt,
                 "ws_url": str(target["webSocketDebuggerUrl"]),
+                "sender": sender,
             },
             name=f"gemini-web-{tid[:8]}",
             daemon=True,
@@ -675,7 +678,7 @@ class GeminiWebBridgeManager:
         worker.start()
         return {"ok": True, "taskId": tid, "sender": sender}
 
-    def _run_turn_worker(self, *, room_id: str, task_id: str, prompt: str, ws_url: str) -> None:
+    def _run_turn_worker(self, *, room_id: str, task_id: str, prompt: str, ws_url: str, sender: str = "panel") -> None:
         with self._send_lock:
             try:
                 reply = self._execute_cdp_turn(ws_url=ws_url, prompt=prompt, task_id=task_id)
@@ -693,6 +696,37 @@ class GeminiWebBridgeManager:
                     if hasattr(self.hub, "complete_task"):
                         try:
                             self.hub.complete_task(task_id, reply)
+                        except Exception:
+                            pass
+                    if hasattr(self.hub, "enqueue_wake_event"):
+                        try:
+                            enqueued: set[str] = set()
+                            if sender in ("antigravity", "antigravity_director"):
+                                ev = self.hub.enqueue_wake_event(
+                                    room_id,
+                                    "gemini",
+                                    "antigravity",
+                                    reason="task_completed",
+                                    summary_text=f"Gemini 已完成你派发的任务（`{task_id}`）：\n\n{reply[:3600]}",
+                                    task_id=task_id,
+                                    dedup_key=f"gemini_done:{task_id}:antigravity",
+                                )
+                                if ev:
+                                    enqueued.add("antigravity")
+                            for tgt in extract_mentions(reply, exclude_sender="gemini"):
+                                if tgt in enqueued:
+                                    continue
+                                ev = self.hub.enqueue_wake_event(
+                                    room_id,
+                                    "gemini",
+                                    tgt,
+                                    reason="explicit_mention",
+                                    summary_text=f"Gemini 在回复（`{task_id}`）中 @ 了你：\n\n{reply[:3600]}",
+                                    task_id=task_id,
+                                    dedup_key=f"gemini_mention:{task_id}:{tgt}",
+                                )
+                                if ev:
+                                    enqueued.add(tgt)
                         except Exception:
                             pass
                 else:

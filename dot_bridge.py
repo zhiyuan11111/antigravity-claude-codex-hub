@@ -21,6 +21,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
+from hub_store import extract_mentions, room_roles
+
 DEFAULT_DOT_BRIDGE_DIR = Path.home() / ".dots-bridge"
 DEFAULT_BRIDGE_URL = "http://127.0.0.1:8765"
 DEFAULT_CHANNEL = "default"
@@ -30,18 +32,42 @@ DEFAULT_SSH_KEY = str(Path.home() / ".ssh" / "id_ed25519")
 AUTOSTART_REG_SUBKEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 AUTOSTART_REG_VALUE = "CodexHubGateway"
 
+_RADAR_IGNORE_DIRS = {
+    ".git",
+    "node_modules",
+    ".venv",
+    "venv",
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    "dist",
+    "build",
+    ".next",
+    ".godot",
+    ".import",
+    "target",
+    ".cache",
+    "logs",
+}
+
 SUBSCRIPTION_PROMPT_TEMPLATE = (
     '请先调用 dots-bridge 的 get_current_user 检查连接，然后订阅 app.message.created 事件（channel="{channel}"）。\n'
     "这是我的多端协同台应用。请把每条事件的 data.text 当作我发给你的消息处理：\n"
-    "- 处理中途如需汇报进展，用 report_progress（带上 data.request_id、纯文本和唯一的 idempotency_key）；\n"
-    "- 最终答复务必通过 reply_to_app 发回（带上同一个 data.request_id）；\n"
-    "- 仅当更新的请求明确替代未完成请求时才调用 cancel_request；\n"
+    "- 在关键节点（建队/拆解完成、阶段产物落地、遇到阻塞或停工请拍板时）务必主动调用 report_progress 汇报进展（带上 data.request_id、纯文本和唯一的 idempotency_key）；\n"
+    "- 最终答复（含停工请拍板、报错或完工总结）务必通过 reply_to_app 发回（带上同一个 data.request_id）；\n"
+    "- 收到「轻询进展」类消息时，严禁调用 cancel_request 取消正在运行的任务，仅简短汇报当前阶段即可；\n"
+    "- 仅当用户明确要求中止/替换未完成请求时才调用 cancel_request；\n"
     "- 完成后请确认订阅是否成功。"
 )
 
 RENEWAL_PROMPT_TEMPLATE = (
     '请立即续订 dots-bridge 的 app.message.created 事件（channel="{channel}"），避免 24 小时订阅到期断开。'
     "完成后请通过 reply_to_app（带上同一个 data.request_id）简短回复「已续订」。"
+)
+
+PROGRESS_CHECK_PROMPT_TEMPLATE = (
+    "【轻询进展 · 请勿取消原任务】请不要调用 cancel_request 取消或替代任何正在进行中的任务。"
+    "请简短汇报当前所处阶段、已完成项与下一步动作（可用 report_progress 或直接 reply_to_app 回复）。"
 )
 
 
@@ -99,6 +125,8 @@ class DotBridgeManager:
         self._last_renew_check_ts: float = 0.0
         self._last_auto_renew_ts: float = 0.0
         self._last_auto_renew_at_ms: int = 0
+        # room_id -> (mono_ts, cwd, entries)
+        self._radar_cache: dict[str, tuple[float, str, list[dict[str, Any]]]] = {}
 
         self._poll_thread: threading.Thread | None = None
         if start_poller:
@@ -144,12 +172,14 @@ class DotBridgeManager:
         default_push_room = str(stored.get("defaultPushRoomId") or "").strip()
         enabled = bool(stored.get("enabled", True))
         auto_renew = bool(stored.get("autoRenew", True))
+        auto_wake_commander = bool(stored.get("autoWakeCommander", True))
         gateway_script = self._bridge_dir / "start_dot_gateway.ps1"
         silent_launcher = self._bridge_dir / "start_gateway_silent.vbs"
 
         return {
             "enabled": enabled,
             "autoRenew": auto_renew,
+            "autoWakeCommander": auto_wake_commander,
             "bridgeUrl": bridge_url,
             "publicUrl": public_url,
             "apiKey": api_key,
@@ -303,6 +333,7 @@ class DotBridgeManager:
             "expiresInSec": 0,
             "expiringSoon": False,
             "autoRenewEnabled": bool(cfg.get("autoRenew", True)),
+            "autoWakeCommander": bool(cfg.get("autoWakeCommander", True)),
             "lastAutoRenewAtMs": self._last_auto_renew_at_ms,
             "autostartEnabled": self.get_autostart_enabled(),
             "lastError": "",
@@ -372,6 +403,84 @@ class DotBridgeManager:
                 out["lastError"] = self._last_poll_error
         return out
 
+    # ── Lightweight Local Workspace Activity Radar (Zero Quota) ───────────────
+
+    def _scan_workspace_radar(self, room_id: str) -> tuple[str, list[dict[str, Any]]]:
+        now_m = time.monotonic()
+        with self._lock:
+            cached = self._radar_cache.get(room_id)
+            if cached and (now_m - cached[0]) < 3.0:
+                return cached[1], list(cached[2])
+
+        cwd_str = ""
+        try:
+            rm = self.hub.get_room(room_id) if hasattr(self.hub, "get_room") else None
+            if isinstance(rm, dict):
+                cwd_str = str(rm.get("cwd") or "").strip()
+        except Exception:
+            cwd_str = ""
+        if not cwd_str:
+            return "", []
+
+        root = Path(cwd_str)
+        if not root.is_dir():
+            return cwd_str, []
+
+        now_wall = time.time()
+        cutoff = now_wall - 900.0  # last 15 minutes
+        found: list[tuple[float, str, int, bool]] = []
+        visited_dirs = 0
+        max_dirs = 360
+        max_depth = 4
+        root_parts_len = len(root.parts)
+
+        try:
+            for dirpath, dirnames, filenames in os.walk(root):
+                visited_dirs += 1
+                if visited_dirs > max_dirs:
+                    break
+                cur_p = Path(dirpath)
+                depth = len(cur_p.parts) - root_parts_len
+                if depth >= max_depth:
+                    dirnames[:] = []
+                else:
+                    dirnames[:] = [
+                        d for d in dirnames
+                        if d not in _RADAR_IGNORE_DIRS and not d.startswith(".")
+                    ][:40]
+                for fn in filenames[:120]:
+                    if fn.endswith((".pyc", ".tmp", ".wal", ".shm", "-journal")):
+                        continue
+                    fp = cur_p / fn
+                    try:
+                        st = fp.stat()
+                    except OSError:
+                        continue
+                    if st.st_mtime < cutoff:
+                        continue
+                    try:
+                        rel = str(fp.relative_to(root)).replace("\\", "/")
+                    except Exception:
+                        rel = fn
+                    is_log = fn.lower().endswith((".log", ".txt", ".md", ".json", ".jsonl"))
+                    found.append((st.st_mtime, rel, int(st.st_size), is_log))
+        except Exception:
+            pass
+
+        found.sort(key=lambda x: x[0], reverse=True)
+        entries = [
+            {
+                "path": rel,
+                "ageSec": max(0, int(now_wall - mtime)),
+                "sizeBytes": sz,
+                "isLog": is_log,
+            }
+            for mtime, rel, sz, is_log in found[:5]
+        ]
+        with self._lock:
+            self._radar_cache[room_id] = (time.monotonic(), cwd_str, list(entries))
+        return cwd_str, entries
+
     # ── Live Items for UI Feed ────────────────────────────────────────────────
 
     def get_live_state(self, room_id: str) -> dict[str, Any]:
@@ -379,11 +488,12 @@ class DotBridgeManager:
             room_pending = [
                 (req_id, dict(info))
                 for req_id, info in self._pending.items()
-                if info.get("roomId") == room_id
+                if info.get("roomId") == room_id and not info.get("isAutoRenew")
             ]
         if not room_pending:
             return {"running": False, "liveItems": []}
 
+        radar_cwd, radar_entries = self._scan_workspace_radar(room_id)
         live_items: list[dict[str, Any]] = []
         for req_id, info in room_pending:
             steps = list(info.get("steps") or [])
@@ -413,6 +523,8 @@ class DotBridgeManager:
                     "taskId": task_id,
                     "tsMs": int(steps[-1]["tsMs"]) if steps else started_ms,
                     "running": True,
+                    "radarCwd": radar_cwd,
+                    "radar": radar_entries,
                 }
             )
         return {
@@ -420,6 +532,8 @@ class DotBridgeManager:
             "activeTaskId": str(room_pending[0][1].get("taskId") or ""),
             "activeStartedAtMs": min(int(info.get("startedAtMs") or 0) for _, info in room_pending) or None,
             "liveItems": live_items,
+            "radarCwd": radar_cwd,
+            "radar": radar_entries,
         }
 
     # ── Send Message to Dot ───────────────────────────────────────────────────
@@ -433,6 +547,7 @@ class DotBridgeManager:
         sender: str = "panel",
         channel: str | None = None,
         is_auto_renew: bool = False,
+        is_progress_check: bool = False,
     ) -> dict[str, Any]:
         cfg = self.get_effective_config()
         if not cfg["enabled"]:
@@ -450,6 +565,7 @@ class DotBridgeManager:
                 "sender": sender,
                 "source": "codex-app-bridge",
                 "autoRenew": bool(is_auto_renew),
+                "progressCheck": bool(is_progress_check),
             },
         }
         try:
@@ -467,18 +583,54 @@ class DotBridgeManager:
         if not req_id:
             return {"ok": False, "error": f"dots-bridge 未返回 request_id: {res}"}
 
+        relay_round: int | None = None
+        try:
+            rm = self.hub.get_room(room_id) if hasattr(self.hub, "get_room") else None
+            if isinstance(rm, dict) and rm.get("relayRound") is not None:
+                relay_round = int(rm["relayRound"])
+        except Exception:
+            relay_round = None
+
         with self._lock:
             self._pending[req_id] = {
                 "roomId": room_id,
                 "taskId": task_id,
+                "sender": sender,
+                "relayRound": relay_round,
                 "startedAtMs": _now_ms(),
                 "prompt": prompt[:200],
                 "steps": [],
                 "isAutoRenew": bool(is_auto_renew),
+                "isProgressCheck": bool(is_progress_check),
             }
             self._health_cache_ts = 0.0
         self._wake_event.set()
         return {"ok": True, "requestId": req_id, "channel": ch, "response": res}
+
+    def check_progress(self, room_id: str) -> dict[str, Any]:
+        """Send a lightweight non-cancelling progress inquiry to Dot."""
+        cfg = self.get_effective_config()
+        rid = str(room_id or "").strip()
+        if not rid:
+            rid, _ = self._resolve_target_room(cfg, None)
+        res = self.send_prompt(
+            room_id=rid,
+            prompt=PROGRESS_CHECK_PROMPT_TEMPLATE,
+            sender="panel_progress_check",
+            channel=cfg["channel"],
+            is_progress_check=True,
+        )
+        if res.get("ok"):
+            self.hub.add_message(
+                rid,
+                "panel",
+                "我",
+                "relay_notice",
+                "🔎 已向 Dot 轻询当前进展（不取消原任务）",
+                "",
+                meta=str(res.get("requestId") or "dot_progress_check"),
+            )
+        return res
 
     def renew_subscription(self, room_id: str | None = None, *, auto: bool = False) -> dict[str, Any]:
         cfg = self.get_effective_config()
@@ -651,6 +803,82 @@ class DotBridgeManager:
                 return last_rid, ""
         return "room_default", ""
 
+    def _enqueue_completion_wakes(
+        self,
+        *,
+        cfg: dict[str, Any],
+        room_id: str,
+        req_id: str,
+        task_id: str,
+        sender: str,
+        relay_round: int | None,
+        text: str,
+        is_cancel: bool = False,
+        is_progress_check: bool = False,
+    ) -> list[str]:
+        if not hasattr(self.hub, "enqueue_wake_event"):
+            return []
+        room = self.hub.get_room(room_id) if hasattr(self.hub, "get_room") else None
+        if not isinstance(room, dict):
+            return []
+        summary_body = (text or "").strip()[:3600] or ("Dot 已取消请求。" if is_cancel else "Dot 已返回最终答复。")
+        key_base = req_id or task_id or str(_now_ms())
+        enqueued: list[str] = []
+
+        # 1) Tasks dispatched by Antigravity Commander ALWAYS wake Antigravity on reply or cancel
+        if sender in ("antigravity", "antigravity_director") and not is_progress_check:
+            ev = self.hub.enqueue_wake_event(
+                room_id,
+                "dot",
+                "antigravity",
+                reason="task_completed",
+                summary_text=(
+                    f"Dot 已{'取消' if is_cancel else '完成/停工回复'}你派发的任务（`{task_id or req_id}`）：\n\n{summary_body}"
+                ),
+                task_id=task_id or req_id,
+                relay_round=relay_round,
+                dedup_key=f"dot_done:{key_base}:antigravity",
+            )
+            if ev:
+                enqueued.append("antigravity")
+
+        # 2) Bidirectional explicit @mentions inside Dot's reply
+        for tgt in extract_mentions(text or "", exclude_sender="dot"):
+            if tgt in enqueued:
+                continue
+            ev = self.hub.enqueue_wake_event(
+                room_id,
+                "dot",
+                tgt,
+                reason="explicit_mention",
+                summary_text=f"Dot 在回复（`{req_id or task_id}`）中 @ 了你：\n\n{summary_body}",
+                task_id=task_id or req_id,
+                relay_round=relay_round,
+                dedup_key=f"dot_mention:{key_base}:{tgt}",
+            )
+            if ev:
+                enqueued.append(tgt)
+
+        # 3) Panel-sent (or wake-sent) Dot replies auto-wake the room's commander when enabled (default ON)
+        if not is_progress_check and bool(cfg.get("autoWakeCommander", True)):
+            commander, _ = room_roles(room)
+            if commander and commander != "dot" and commander not in enqueued:
+                ev = self.hub.enqueue_wake_event(
+                    room_id,
+                    "dot",
+                    commander,
+                    reason="auto_review",
+                    summary_text=(
+                        f"Dot 已{'取消任务' if is_cancel else '返回最终回复/停工请拍板'}（`{task_id or req_id}`，已开启 Dot 回复自动唤醒指挥端）：\n\n{summary_body}"
+                    ),
+                    task_id=task_id or req_id,
+                    relay_round=relay_round,
+                    dedup_key=f"dot_auto_wake:{key_base}:{commander}",
+                )
+                if ev:
+                    enqueued.append(commander)
+        return enqueued
+
     def _handle_received_message(self, cfg: dict[str, Any], msg: dict[str, Any]) -> None:
         kind = str(msg.get("kind") or "").strip().lower()
         req_id = str(msg.get("request_id") or "").strip()
@@ -675,6 +903,9 @@ class DotBridgeManager:
                 finished_info = self._pending.pop(req_id, None)
                 self._health_cache_ts = 0.0
             is_auto_renew = bool(finished_info and finished_info.get("isAutoRenew"))
+            is_progress_check = bool(finished_info and finished_info.get("isProgressCheck"))
+            sender_origin = str((finished_info or {}).get("sender") or "panel")
+            relay_round = (finished_info or {}).get("relayRound")
             if is_auto_renew:
                 self.hub.add_message(
                     room_id,
@@ -714,7 +945,7 @@ class DotBridgeManager:
                     "dot",
                     "Dot",
                     "assistant",
-                    "Dot",
+                    "Dot · 进展回复" if is_progress_check else "Dot",
                     text,
                     meta=req_id or "dot",
                     task_id=task_id,
@@ -724,11 +955,27 @@ class DotBridgeManager:
                     self.hub.complete_task(task_id, text or "（Dot 已完成回复）")
                 except Exception:
                     pass
+            try:
+                self._enqueue_completion_wakes(
+                    cfg=cfg,
+                    room_id=room_id,
+                    req_id=req_id,
+                    task_id=task_id,
+                    sender=sender_origin,
+                    relay_round=relay_round,
+                    text=text,
+                    is_cancel=False,
+                    is_progress_check=is_progress_check,
+                )
+            except Exception:
+                pass
             return
 
         if kind == "cancel":
             with self._lock:
-                self._pending.pop(req_id, None)
+                cancelled_info = self._pending.pop(req_id, None)
+            sender_origin = str((cancelled_info or {}).get("sender") or "panel")
+            relay_round = (cancelled_info or {}).get("relayRound")
             superseded = str(msg.get("superseded_by") or "")
             note = f"该请求已被更新的 Dot 请求替代（{superseded}）。" if superseded else "Dot 已取消该请求。"
             self.hub.add_message(
@@ -746,6 +993,20 @@ class DotBridgeManager:
                     self.hub.fail_task(task_id, note)
                 except Exception:
                     pass
+            try:
+                self._enqueue_completion_wakes(
+                    cfg=cfg,
+                    room_id=room_id,
+                    req_id=req_id,
+                    task_id=task_id,
+                    sender=sender_origin,
+                    relay_round=relay_round,
+                    text=note,
+                    is_cancel=True,
+                    is_progress_check=False,
+                )
+            except Exception:
+                pass
             return
 
         if kind == "push":
@@ -759,6 +1020,20 @@ class DotBridgeManager:
                     text,
                     meta="push",
                 )
+                try:
+                    self._enqueue_completion_wakes(
+                        cfg=cfg,
+                        room_id=room_id,
+                        req_id=f"push_{seq}",
+                        task_id="",
+                        sender="dot_push",
+                        relay_round=None,
+                        text=text,
+                        is_cancel=False,
+                        is_progress_check=False,
+                    )
+                except Exception:
+                    pass
 
     def poll_once(self) -> int:
         """Poll dots-bridge once and process any newly received messages. Returns processed count."""

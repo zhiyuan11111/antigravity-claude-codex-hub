@@ -183,6 +183,13 @@ interface FeedItem {
   turnUsage?: TurnUsage;
   optimistic?: boolean;
   optimisticRaw?: string;
+  radarCwd?: string;
+  radar?: Array<{
+    path: string;
+    ageSec: number;
+    sizeBytes: number;
+    isLog?: boolean;
+  }>;
   localImages?: Array<{
     name: string;
     dataUrl: string;
@@ -389,6 +396,7 @@ interface DotHealth {
   expiresInSec: number;
   expiringSoon: boolean;
   autoRenewEnabled: boolean;
+  autoWakeCommander: boolean;
   autostartEnabled: boolean;
   lastError: string;
   subscriptionPrompt: string;
@@ -722,6 +730,7 @@ const els = {
   dotRenewSubBtn: document.getElementById("dotRenewSubBtn") as HTMLButtonElement,
   dotTestPingBtn: document.getElementById("dotTestPingBtn") as HTMLButtonElement,
   dotCopySubPromptBtn: document.getElementById("dotCopySubPromptBtn") as HTMLButtonElement,
+  dotAutoWakeToggleBtn: document.getElementById("dotAutoWakeToggleBtn") as HTMLButtonElement,
   dotAutostartToggleBtn: document.getElementById("dotAutostartToggleBtn") as HTMLButtonElement,
   dotBridgeUrlInput: document.getElementById("dotBridgeUrlInput") as HTMLInputElement,
   dotChannelInput: document.getElementById("dotChannelInput") as HTMLInputElement,
@@ -1066,6 +1075,7 @@ let dotHealth: DotHealth = {
   expiresInSec: 0,
   expiringSoon: false,
   autoRenewEnabled: true,
+  autoWakeCommander: true,
   autostartEnabled: false,
   lastError: "",
   subscriptionPrompt: "",
@@ -1351,6 +1361,8 @@ function syncDotBridgeControls(): void {
         : dotHealth.online
           ? `本地网关在线，未发现活跃订阅`
           : `未连接${dotHealth.lastError ? ` · ${dotHealth.lastError}` : ""}`;
+  els.dotAutoWakeToggleBtn.classList.toggle("active", dotHealth.autoWakeCommander);
+  els.dotAutoWakeToggleBtn.textContent = dotHealth.autoWakeCommander ? "已开启" : "关闭";
   els.dotAutostartToggleBtn.classList.toggle("active", dotHealth.autostartEnabled);
   els.dotAutostartToggleBtn.textContent = dotHealth.autostartEnabled ? "已开启" : "关闭";
   if (!dotConfigInputsHydrated || document.activeElement !== els.dotBridgeUrlInput) {
@@ -1870,6 +1882,7 @@ function applyHealthBundle(health: unknown): void {
       expiresInSec: typeof d.expiresInSec === "number" ? d.expiresInSec : 0,
       expiringSoon: Boolean(d.expiringSoon),
       autoRenewEnabled: d.autoRenewEnabled !== false,
+      autoWakeCommander: d.autoWakeCommander !== false,
       autostartEnabled: Boolean(d.autostartEnabled),
       lastError: typeof d.lastError === "string" ? d.lastError : "",
       subscriptionPrompt: typeof d.subscriptionPrompt === "string" ? d.subscriptionPrompt : dotHealth.subscriptionPrompt,
@@ -4943,6 +4956,19 @@ function createGeminiStarSvg(): SVGSVGElement {
 
 const collapsedDotProgressKeys = new Set<string>();
 
+function formatRadarAge(sec: number): string {
+  const s = Math.max(0, Math.round(sec));
+  if (s < 60) return `${s}s前`;
+  const m = Math.floor(s / 60);
+  return `${m}m前`;
+}
+
+function formatRadarBytes(bytes: number): string {
+  if (!bytes || bytes < 1024) return `${Math.max(0, bytes)}B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)}KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)}MB`;
+}
+
 function buildDotProgressCard(item: FeedItem): HTMLElement {
   const card = document.createElement("div");
   const isRunning = Boolean(item.running);
@@ -4958,8 +4984,9 @@ function buildDotProgressCard(item: FeedItem): HTMLElement {
   card.className = `dot-progress-card${isRunning ? " is-running" : " is-done"}${collapsed ? " is-collapsed" : ""}`;
   if (item.meta) card.title = `请求 ID: ${item.meta}`;
 
-  const head = document.createElement("button");
-  head.type = "button";
+  const head = document.createElement("div");
+  head.setAttribute("role", "button");
+  head.tabIndex = 0;
   head.className = "dot-prog-head";
 
   const left = document.createElement("span");
@@ -4977,6 +5004,37 @@ function buildDotProgressCard(item: FeedItem): HTMLElement {
 
   const right = document.createElement("span");
   right.className = "dot-prog-head-right";
+  if (isRunning) {
+    const checkBtn = document.createElement("button");
+    checkBtn.type = "button";
+    checkBtn.className = "dot-prog-check-btn";
+    checkBtn.textContent = "🔎 查进展";
+    checkBtn.title = "一键轻询 Dot 当前阶段进度（明确声明不取消当前任务）";
+    checkBtn.onclick = async (ev) => {
+      ev.stopPropagation();
+      checkBtn.disabled = true;
+      checkBtn.textContent = "查询中…";
+      try {
+        const res = await callTool("collab_set_pipeline", {
+          action: "dot_check_progress",
+          roomId: collabRoomId,
+        });
+        if (res.ok === false) {
+          showTransientHint(`查进展失败：${String(res.error || "")}`, 3000);
+        } else {
+          showTransientHint("已轻询 Dot 进展（不取消原任务）", 2400);
+        }
+      } catch (err) {
+        showTransientHint(`查进展失败：${String(err)}`, 3000);
+      } finally {
+        window.setTimeout(() => {
+          checkBtn.disabled = false;
+          checkBtn.textContent = "🔎 查进展";
+        }, 3500);
+      }
+    };
+    right.appendChild(checkBtn);
+  }
   if (item.tsMs) {
     const timeEl = document.createElement("span");
     timeEl.className = "dot-prog-time";
@@ -4989,12 +5047,19 @@ function buildDotProgressCard(item: FeedItem): HTMLElement {
   right.appendChild(toggleEl);
 
   head.append(left, right);
-  head.onclick = () => {
+  const toggleCard = () => {
     const nextCollapsed = !card.classList.contains("is-collapsed");
     card.classList.toggle("is-collapsed", nextCollapsed);
     toggleEl.textContent = nextCollapsed ? "展开 ▸" : "收起 ▾";
     if (nextCollapsed) collapsedDotProgressKeys.add(key);
     else collapsedDotProgressKeys.delete(key);
+  };
+  head.onclick = toggleCard;
+  head.onkeydown = (ev) => {
+    if (ev.key === "Enter" || ev.key === " ") {
+      ev.preventDefault();
+      toggleCard();
+    }
   };
   card.appendChild(head);
 
@@ -5029,6 +5094,41 @@ function buildDotProgressCard(item: FeedItem): HTMLElement {
     list.appendChild(row);
   });
   card.appendChild(list);
+
+  // Local workspace activity radar (zero quota cost)
+  const radarItems = Array.isArray(item.radar) ? item.radar : [];
+  if (isRunning || radarItems.length > 0) {
+    const radar = document.createElement("div");
+    radar.className = "dot-radar-strip";
+    const rHead = document.createElement("div");
+    rHead.className = "dot-radar-head";
+    const rTitle = document.createElement("span");
+    rTitle.textContent = radarItems.length
+      ? `📡 工作区活动雷达 · 近 15 分钟 ${radarItems.length} 处写入`
+      : "📡 工作区活动雷达 · 近 15 分钟暂无新文件写入";
+    const rMeta = document.createElement("span");
+    rMeta.textContent = "零额度 · 3s 刷新";
+    rHead.append(rTitle, rMeta);
+    radar.appendChild(rHead);
+    if (radarItems.length > 0) {
+      const rList = document.createElement("div");
+      rList.className = "dot-radar-list";
+      for (const rf of radarItems.slice(0, 5)) {
+        const chip = document.createElement("span");
+        chip.className = "dot-radar-chip";
+        chip.title = `${rf.path} (${formatRadarBytes(rf.sizeBytes)})`;
+        const ageSpan = document.createElement("span");
+        ageSpan.className = "radar-age";
+        ageSpan.textContent = formatRadarAge(rf.ageSec);
+        const pathSpan = document.createElement("span");
+        pathSpan.textContent = rf.path.length > 34 ? `…${rf.path.slice(-33)}` : rf.path;
+        chip.append(ageSpan, pathSpan);
+        rList.appendChild(chip);
+      }
+      radar.appendChild(rList);
+    }
+    card.appendChild(radar);
+  }
   return card;
 }
 
@@ -6609,6 +6709,12 @@ function applyCollabRoomState(
         tsMs: normalizeTsMs(raw.tsMs),
         text: String(raw.text || ""),
         running: raw.running !== false,
+        radarCwd: typeof raw.radarCwd === "string" ? raw.radarCwd : (typeof dotEv.radarCwd === "string" ? dotEv.radarCwd : ""),
+        radar: Array.isArray(raw.radar)
+          ? (raw.radar as FeedItem["radar"])
+          : Array.isArray(dotEv.radar)
+            ? (dotEv.radar as FeedItem["radar"])
+            : [],
       });
     }
     collabLiveDotItems = parsedDotLive;
@@ -8512,6 +8618,46 @@ function renderFeedItemsToEl(
         const footLeft = document.createElement("div");
         footLeft.className = "wx-bubble-foot-left";
         mdRes.bindFooterToggle(footLeft);
+        if (item.kind === "assistant" && (item.sender === "dot" || item.sender === "gemini") && mode !== "rollout") {
+          const handoffBtn = document.createElement("button");
+          handoffBtn.type = "button";
+          handoffBtn.className = "wx-bubble-handoff-btn";
+          const srcLabel = item.sender === "dot" ? "Dot" : "Gemini";
+          handoffBtn.textContent = "⚡ 交给总指挥审阅";
+          handoffBtn.title = `将 ${srcLabel} 的这条回复一键转交给当前频道指挥端审阅/拍板`;
+          handoffBtn.onclick = async () => {
+            handoffBtn.disabled = true;
+            handoffBtn.textContent = "转交中…";
+            const snippet = (item.text || "").trim().slice(0, 1200);
+            const handoffPrompt = `请审阅并拍板 ${srcLabel} 刚刚在频道中的回复：\n\n${snippet}`;
+            const cmdTarget =
+              collabTarget === "claude" && (collabPipelineMode === "plan_then_ag" || collabPipelineMode === "auto_relay_ag" || collabPipelineMode === "plan_then_exec" || collabPipelineMode === "auto_relay")
+                ? "claude"
+                : collabTarget === "codex" && (collabPipelineMode === "plan_then_ag" || collabPipelineMode === "auto_relay_ag")
+                  ? "codex"
+                  : "antigravity";
+            try {
+              const res = await callTool("collab_assign_task", {
+                roomId: ctx.roomId || collabRoomId,
+                target: cmdTarget,
+                kind: "review",
+                prompt: handoffPrompt,
+                sender: "panel",
+              });
+              if (res && res.deliverViaIdeHost && typeof res.idePrompt === "string") {
+                await sendPromptToIdeHost(String(res.idePrompt), ctx.roomId || collabRoomId, String(res.ideConversationId || ""));
+              }
+              showTransientHint(`已将 ${srcLabel} 回复交给指挥端审阅`, 2400);
+              handoffBtn.textContent = "✓ 已转交";
+              await pollCollabOnce(false);
+            } catch (err) {
+              showTransientHint(`转交失败：${String(err)}`, 3200);
+              handoffBtn.disabled = false;
+              handoffBtn.textContent = "⚡ 交给总指挥审阅";
+            }
+          };
+          footLeft.appendChild(handoffBtn);
+        }
         foot.appendChild(footLeft);
         if (item.optimistic) {
           const optTag = document.createElement("span");
@@ -12296,6 +12442,26 @@ els.dotRenewSubBtn.onclick = async () => {
     els.dotBridgeHint.textContent = `续订失败：${String(err)}`;
   } finally {
     els.dotRenewSubBtn.disabled = false;
+  }
+};
+
+els.dotAutoWakeToggleBtn.onclick = async () => {
+  els.dotAutoWakeToggleBtn.disabled = true;
+  const nextVal = !dotHealth.autoWakeCommander;
+  try {
+    const res = await callTool("collab_set_pipeline", {
+      action: "dot_update_config",
+      roomId: collabRoomId,
+      dotConfig: { autoWakeCommander: nextVal },
+    });
+    if (res.dot) applyHealthBundle({ dot: res.dot });
+    els.dotBridgeHint.textContent = nextVal
+      ? "✓ 已开启：Dot 返回答复/停工求拍板时将自动唤醒当前频道指挥端。"
+      : "已关闭面板发单后的自动唤醒（AG 派发给 Dot 的任务及正文 @提及仍会自动唤醒）。";
+  } catch (err) {
+    els.dotBridgeHint.textContent = `切换失败：${String(err)}`;
+  } finally {
+    els.dotAutoWakeToggleBtn.disabled = false;
   }
 };
 

@@ -1080,6 +1080,10 @@ class AppServerBridge:
             return "Claude"
         if low == "codex":
             return "Codex"
+        if low == "dot":
+            return "Dot"
+        if low == "gemini":
+            return "Gemini"
         return agent or "AI"
 
     def _on_codex_turn_completed_wakes(
@@ -1251,7 +1255,7 @@ class AppServerBridge:
             )
             self.hub.add_message(
                 room_id,
-                ev["sourceAgent"] if ev["sourceAgent"] in ("antigravity", "claude", "codex") else "antigravity",
+                ev["sourceAgent"] if ev["sourceAgent"] in ("antigravity", "claude", "codex", "dot", "gemini") else "antigravity",
                 src_lbl, "relay_notice", title, "", meta=hop_tag, task_id=ev["id"],
             )
 
@@ -1354,6 +1358,42 @@ class AppServerBridge:
                     status="pending",
                     handoff_status="queued_for_codex",
                     relay_round=relay_round,
+                )
+            elif tgt == "dot":
+                wake_prompt_dot = f"[{src_lbl} @Dot 唤醒 · {hop_tag}]\n\n{summary}"
+                task = self.hub.create_task(
+                    room_id=room_id,
+                    target="dot",
+                    kind="custom",
+                    sender=f"wake:{ev['sourceAgent']}",
+                    prompt=wake_prompt_dot,
+                    status="running",
+                    relay_round=relay_round,
+                )
+                dispatched_task_id = task["id"]
+                self.dot.send_prompt(
+                    room_id=room_id,
+                    prompt=wake_prompt_dot,
+                    task_id=task["id"],
+                    sender=f"wake:{ev['sourceAgent']}",
+                )
+            elif tgt == "gemini":
+                wake_prompt_gem = f"[{src_lbl} @Gemini 唤醒 · {hop_tag}]\n\n{summary}"
+                task = self.hub.create_task(
+                    room_id=room_id,
+                    target="gemini",
+                    kind="custom",
+                    sender=f"wake:{ev['sourceAgent']}",
+                    prompt=wake_prompt_gem,
+                    status="running",
+                    relay_round=relay_round,
+                )
+                dispatched_task_id = task["id"]
+                self.gemini_web.send_prompt(
+                    room_id=room_id,
+                    prompt=wake_prompt_gem,
+                    task_id=task["id"],
+                    sender=f"wake:{ev['sourceAgent']}",
                 )
         except Exception as exc:
             if dispatched_task_id:
@@ -3237,6 +3277,7 @@ TOOLS: list[dict[str, Any]] = [
                         "dot_update_config",
                         "dot_start_gateway",
                         "dot_test_ping",
+                        "dot_check_progress",
                         "dot_renew_subscription",
                         "dot_set_autostart",
                         "gemini_get_status",
@@ -5342,6 +5383,10 @@ def dispatch_tool(
         if action == "dot_renew_subscription":
             ren_res = bridge.dot.renew_subscription(room_id=room_id, auto=False)
             return {"ok": bool(ren_res.get("ok")), "dot": bridge.dot.get_health(room_id, force=True), "result": ren_res, "error": ren_res.get("error")}
+
+        if action == "dot_check_progress":
+            chk_res = bridge.dot.check_progress(room_id=room_id)
+            return {"ok": bool(chk_res.get("ok")), "dot": bridge.dot.get_health(room_id, force=True), "result": chk_res, "error": chk_res.get("error")}
 
         if action == "dot_set_autostart":
             en = bool(args.get("autostartEnabled", False))

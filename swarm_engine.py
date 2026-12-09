@@ -32,6 +32,7 @@ from typing import Any
 
 from agy_bridge import (
     FALLBACK_AG_MODELS,
+    build_agy_session_settings_json,
     build_agy_stream_command,
     encode_agy_user_prompt,
     format_agy_tool_step,
@@ -90,6 +91,29 @@ _CLAUDE_READONLY_ALLOWED_TOOLS = ",".join(
         "mcp__hub-swarm__hub_swarm_wait",
     ]
 )
+
+
+def build_agy_worker_command(
+    binary: str,
+    model: str,
+    *,
+    role: str = "worker",
+    conversation_id: str = "",
+    effort: str = "",
+) -> list[str]:
+    """Build an agy stream-json command with --settings modelProvider=null and role-scoped permissions."""
+    perm_mode = "readonly_commander" if role in ("verifier", "monitor") else "full_access"
+    settings_json, skip_perms = build_agy_session_settings_json(perm_mode)
+    cmd = build_agy_stream_command(
+        binary,
+        model,
+        conversation_id=conversation_id,
+        effort=effort,
+    )
+    cmd[1:1] = ["--settings", settings_json]
+    if skip_perms:
+        cmd.append("--dangerously-skip-permissions")
+    return cmd
 
 
 def _build_claude_worker_command(
@@ -1391,10 +1415,8 @@ class SwarmEngine:
                     return
                 interrupted = bool(res.get("interrupted") or handle.interrupted)
                 failure = ""
-                if not interrupted:
-                    failure = err_msg
-                    if not failure and not res.get("ok"):
-                        failure = "Worker exited without a successful result"
+                if not interrupted and not res.get("ok"):
+                    failure = err_msg or "Worker exited without a successful result"
                 helper = cur["role"] in ("narrator", "monitor")
                 patch: dict[str, Any] = {
                     "state": "waiting",
@@ -1713,11 +1735,12 @@ class SwarmEngine:
                 else:
                     handle.live_items[pos] = item
 
+        stderr_thread: threading.Thread | None = None
         try:
-            cmd = build_agy_stream_command(
+            cmd = build_agy_worker_command(
                 resolve_agy_binary(),
                 (mem.get("model") or DEFAULT_AG_MODEL).strip() or DEFAULT_AG_MODEL,
-                mode="plan" if mem["role"] in ("verifier", "monitor") else "auto",
+                role=str(mem.get("role") or "worker"),
                 conversation_id=cid,
                 effort=str(mem.get("effort") or "").strip().lower(),
             )
@@ -1749,8 +1772,12 @@ class SwarmEngine:
             stderr_thread.start()
 
             assert proc.stdin is not None and proc.stdout is not None
-            proc.stdin.write(encode_agy_user_prompt(prompt))
-            proc.stdin.flush()
+            write_err: Exception | None = None
+            try:
+                proc.stdin.write(encode_agy_user_prompt(prompt))
+                proc.stdin.flush()
+            except (BrokenPipeError, OSError) as exc:
+                write_err = exc
             # Keep stdin open through the terminal result, as the commander runner does.
             for raw in proc.stdout:
                 try:
@@ -1797,13 +1824,21 @@ class SwarmEngine:
                     err_text = str(event.get("message") or event.get("error") or "agy error")
                     break
 
-            proc.stdin.close()
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
             rc = proc.wait(timeout=3)
             stderr_thread.join(timeout=1.5)
             if (rc != 0 or not saw_result) and not err_text and not handle.interrupted:
-                err_text = "\n".join(stderr_lines) or f"agy exited without a successful result (exit={rc})"
+                err_text = "\n".join(stderr_lines) or (
+                    f"{write_err} (exit={rc})" if write_err else f"agy exited without a successful result (exit={rc})"
+                )
         except Exception as exc:
-            err_text = err_text or str(exc) or type(exc).__name__
+            if stderr_thread is not None:
+                stderr_thread.join(timeout=1.5)
+            stderr_summary = "\n".join(stderr_lines).strip()
+            err_text = err_text or stderr_summary or str(exc) or type(exc).__name__
         finally:
             if proc is not None:
                 _terminate_worker_process(proc)

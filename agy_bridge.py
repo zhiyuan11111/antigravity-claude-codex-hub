@@ -301,6 +301,9 @@ def _build_session_settings_json(perm_mode: str) -> tuple[str, bool]:
     return json.dumps(settings_obj, ensure_ascii=False), False
 
 
+build_agy_session_settings_json = _build_session_settings_json
+
+
 def _build_commander_prompt(
     user_prompt: str,
     room: dict[str, Any],

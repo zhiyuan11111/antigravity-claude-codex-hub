@@ -4876,6 +4876,10 @@ def dispatch_tool(
 
         if action == "refresh_quota":
             try:
+                bridge.telemetry.invalidate_codex_cache()
+            except Exception as exc:
+                log_err(f"refresh_quota (codex) failed: {exc}")
+            try:
                 import agy_bridge
                 agy_bridge.get_agy_quota_cached(force_refresh=True, wait_sec=8.0)
             except Exception as exc:

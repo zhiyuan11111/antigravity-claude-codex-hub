@@ -443,6 +443,9 @@ class CodexCliBridge:
         final_parts: list[str] = []
         stderr_lines: list[str] = []
         error_text = ""
+        turn_completed = False
+        turn_failed = False
+        exit_code: int | None = None
         usage_totals = {"input_tokens": 0, "cached_input_tokens": 0, "output_tokens": 0}
         discovered_sid = run.session_id
         discovered_model = run.model or "codex-cli"
@@ -626,6 +629,10 @@ class CodexCliBridge:
                         )
 
                 elif etype == "turn.completed":
+                    turn_completed = True
+                    turn_failed = False
+                    # A completed turn supersedes any preceding transient retry/reconnect error events.
+                    error_text = ""
                     u = ev.get("usage") if isinstance(ev.get("usage"), dict) else {}
                     if u:
                         usage_totals["input_tokens"] += int(u.get("input_tokens") or 0)
@@ -633,6 +640,8 @@ class CodexCliBridge:
                         usage_totals["output_tokens"] += int(u.get("output_tokens") or 0)
 
                 elif etype in ("turn.failed", "error"):
+                    if etype == "turn.failed":
+                        turn_failed = True
                     err_obj = ev.get("error")
                     if isinstance(err_obj, dict):
                         error_text = str(err_obj.get("message") or err_obj)
@@ -640,6 +649,7 @@ class CodexCliBridge:
                         error_text = str(ev.get("message") or err_obj or "Codex CLI turn failed")
 
             rc = proc.wait()
+            exit_code = rc
             err_thread.join(timeout=1.5)
             if rc != 0 and not error_text and not run.interrupted:
                 error_text = "\n".join(stderr_lines[-8:]) or f"codex exec exited with code {rc}"
@@ -652,7 +662,14 @@ class CodexCliBridge:
                     st.run = None
 
         final_text = "\n\n".join(p.strip() for p in final_parts if p and p.strip()).strip()
-        is_quota_err = bool(error_text and _QUOTA_ERR_RE.search(error_text))
+        is_ok = (
+            (not run.interrupted)
+            and (not turn_failed)
+            and (exit_code is None or exit_code == 0)
+            and (turn_completed or not error_text or bool(final_text))
+        )
+        effective_error = "" if is_ok else error_text
+        is_quota_err = bool(effective_error and _QUOTA_ERR_RE.search(effective_error))
 
         # Record token ledger for non-empty usage
         tot_tok = usage_totals["input_tokens"] + usage_totals["output_tokens"]
@@ -686,16 +703,16 @@ class CodexCliBridge:
                     room_id, "codex", sender_name, "error", "Codex CLI 已中断", "任务已被用户中断。",
                     meta=run.task_id, task_id=run.task_id,
                 )
-            elif error_text and not final_text:
+            elif effective_error and not final_text:
                 if run.task_id:
                     try:
-                        self._hub.fail_task(run.task_id, error_text)
+                        self._hub.fail_task(run.task_id, effective_error)
                     except Exception:
                         pass
                 self._hub.add_message(
                     room_id, "codex", sender_name, "error",
                     "Codex CLI 额度不足" if is_quota_err else "Codex CLI 执行失败",
-                    error_text, meta=run.task_id, task_id=run.task_id,
+                    effective_error, meta=run.task_id, task_id=run.task_id,
                 )
             else:
                 out_body = final_text or "(Codex CLI 已完成，无文本输出)"
@@ -734,10 +751,10 @@ class CodexCliBridge:
             try:
                 on_complete(
                     {
-                        "ok": (not run.interrupted) and (not error_text or bool(final_text)),
+                        "ok": is_ok,
                         "interrupted": run.interrupted,
                         "isQuotaError": is_quota_err,
-                        "error": error_text,
+                        "error": effective_error,
                         "text": final_text,
                         "sessionId": discovered_sid,
                         "taskId": run.task_id,

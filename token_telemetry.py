@@ -1401,6 +1401,52 @@ class TokenTelemetryCollector:
         finally:
             conn.close()
 
+    def invalidate_codex_cache(self) -> None:
+        """Force next telemetry summary to re-read Codex threads and plan expiry."""
+        global _CODEX_PLAN_EXPIRY_CACHE
+        with self._lock:
+            self._threads_cache = (0.0, [])
+        _CODEX_PLAN_EXPIRY_CACHE = (0.0, None)
+
+    def _probe_freshest_disk_codex_quota(self, best_ts: int) -> tuple[int, dict[str, Any] | None]:
+        """Inspect the newest 1-3 rollout files in today/yesterday UTC session dirs so active CLI runs update quota immediately."""
+        sessions_root = self._codex_home / "sessions"
+        if not sessions_root.is_dir():
+            return best_ts, None
+        now_utc = datetime.now(timezone.utc)
+        candidates: list[tuple[int, Path]] = []
+        for delta_days in (0, 1):
+            day = now_utc - timedelta(days=delta_days)
+            day_dir = sessions_root / f"{day.year:04d}" / f"{day.month:02d}" / f"{day.day:02d}"
+            if not day_dir.is_dir():
+                continue
+            try:
+                for p in day_dir.iterdir():
+                    if not (p.name.startswith("rollout-") and p.name.endswith(".jsonl")):
+                        continue
+                    try:
+                        m = int(p.stat().st_mtime)
+                    except OSError:
+                        continue
+                    if m > best_ts:
+                        candidates.append((m, p))
+            except OSError:
+                continue
+        if not candidates:
+            return best_ts, None
+        candidates.sort(key=lambda pair: pair[0], reverse=True)
+        best_q: dict[str, Any] | None = None
+        for mtime_s, p in candidates[:3]:
+            tail = self._read_rollout_tail(str(p))
+            q = tail.get("quota")
+            if not isinstance(q, dict):
+                continue
+            q_ts = int(q.get("sampledAt") or mtime_s or 0)
+            if q_ts > best_ts:
+                best_ts = q_ts
+                best_q = q
+        return best_ts, best_q
+
     def _list_codex_threads(self, force: bool = False) -> list[dict[str, Any]]:
         now = time.monotonic()
         with self._lock:
@@ -1537,6 +1583,8 @@ class TokenTelemetryCollector:
                                         sec_reset = int(sec.get("resets_at") or 0)
                                     except (ValueError, TypeError):
                                         sec_used = None
+                                rl_ts = _parse_iso_ts_s(obj.get("timestamp"))
+                                sampled_at = int(rl_ts) if rl_ts is not None else int(mtime_ns // 1_000_000_000)
                                 rate_limits_info = {
                                     "usedPct": used_pct,
                                     "remainingPct": round(max(0.0, 100.0 - used_pct), 1),
@@ -1548,6 +1596,7 @@ class TokenTelemetryCollector:
                                     "secondaryResetsAt": sec_reset,
                                     "planType": str(rl.get("plan_type") or ""),
                                     "creditsBalance": bal_val,
+                                    "sampledAt": sampled_at,
                                 }
                             except (ValueError, TypeError):
                                 pass
@@ -1577,7 +1626,7 @@ class TokenTelemetryCollector:
                 rates_sorted = sorted(rates[-6:])
                 recent_rate = round(rates_sorted[len(rates_sorted) // 2], 1)
 
-            if total_usage is not None and recent_rate > 0 and latest_turn_usage is not None:
+            if total_usage is not None and recent_rate > 0 and latest_turn_usage is not None and rate_limits_info is not None:
                 break
 
         result = {
@@ -2427,6 +2476,7 @@ class TokenTelemetryCollector:
         today_total = 0
         month_total = 0
         quota_info: dict[str, Any] | None = None
+        best_quota_ts = -1
         codex_rpath = ""
         codex_last_u: dict[str, int] = _zero_usage()
         codex_eff_model = ""
@@ -2443,8 +2493,12 @@ class TokenTelemetryCollector:
                 continue
 
             tail = self._read_rollout_tail(rpath) if rpath else {}
-            if tail.get("quota") and (is_active or quota_info is None):
-                quota_info = tail["quota"]
+            tail_q = tail.get("quota")
+            if isinstance(tail_q, dict):
+                q_ts = int(tail_q.get("sampledAt") or updated_at or 0)
+                if quota_info is None or q_ts > best_quota_ts or (q_ts == best_quota_ts and is_active):
+                    quota_info = tail_q
+                    best_quota_ts = q_ts
             tot = tail.get("total") or _zero_usage()
             if tot["total_tokens"] == 0 and t["tokens_used"] > 0:
                 tot = {
@@ -2495,6 +2549,11 @@ class TokenTelemetryCollector:
                     t_base = self._usage_before_utc_iso(rpath, today_iso)
                     t_delta = _sub_usage(tot, t_base)
                 today_total += t_delta["total_tokens"]
+
+        # Account-level Codex rate_limits may be newer in an actively-writing CLI/Swarm rollout on disk.
+        best_quota_ts, disk_q = self._probe_freshest_disk_codex_quota(best_quota_ts)
+        if disk_q is not None:
+            quota_info = disk_q
 
         # Merge Claude & Antigravity ledger entries from hub.sqlite3
         latest_ledger_rate = 0.0

@@ -3083,7 +3083,7 @@ class HubStore:
             return conn.execute(
                 """
                 UPDATE swarm_members SET state = 'working', active_started_ms = ?, last_read_seq = MAX(last_read_seq, ?),
-                    quota_error = '', updated_at_ms = ?
+                    last_error = '', quota_error = '', updated_at_ms = ?
                 WHERE room_id = ? AND name = ? AND state IN ('waiting', 'stopped') AND retry_after_ms <= ?
                 """,
                 (started_ms, read_seq, started_ms, room_id, name, started_ms),

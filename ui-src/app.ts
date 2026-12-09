@@ -583,6 +583,9 @@ const els = {
   telemetryPopover: document.getElementById("telemetryPopover") as HTMLElement,
   quotaPopover: document.getElementById("quotaPopover") as HTMLElement,
   contextPopover: document.getElementById("contextPopover") as HTMLElement,
+  routeTargetPopover: document.getElementById("routeTargetPopover") as HTMLElement,
+  routeTargetList: document.getElementById("routeTargetList") as HTMLElement,
+  routeOpenCollabSettingsBtn: document.getElementById("routeOpenCollabSettingsBtn") as HTMLButtonElement,
   ctxPopRing: document.getElementById("ctxPopRing") as HTMLElement,
   ctxProviderTabs: document.getElementById("ctxProviderTabs") as HTMLElement,
   ctxHeroUsed: document.getElementById("ctxHeroUsed") as HTMLElement,
@@ -1747,11 +1750,11 @@ function updateSwarmTopBadges(): void {
       badge.disabled = false;
       const reviewOnly = working.length === 1 && working[0].role === "verifier";
       text.textContent = label + (reviewOnly ? " 验收中" : working.length ? " 蜂群 ×" + working.length : " 蜂群告警");
-      badge.setAttribute("aria-label", text.textContent + (warnings.length ? "，" + warnings.length + " 项告警" : "") + "，查看蜂群成员");
+      badge.setAttribute("aria-label", text.textContent + (warnings.length ? "，" + warnings.length + " 项告警" : "") + "，左键切换默认发送对象，右键查看蜂群成员");
       badge.title = [
         working.length ? "运行中 · " + working.map(m => "@" + m.name).join("、") : "",
         ...warnings.map(m => "@" + m.name + " · " + (m.quotaError || m.lastError)),
-        "点击查看蜂群成员", baseTip,
+        "左键：切换默认发送对象 · 右键：查看蜂群成员", baseTip,
       ].filter(Boolean).join("\n");
       const dockAgent = dockAgents.get(vendor);
       if (dockAgent) {
@@ -2379,18 +2382,33 @@ function syncSettingsControls(): void {
     effTarget === "claude" && (collabPipelineMode === "plan_then_ag" || collabPipelineMode === "auto_relay_ag");
   const isCodexCmdAg =
     isBridgeSolo && effTarget === "codex" && (collabPipelineMode === "plan_then_ag" || collabPipelineMode === "auto_relay_ag");
+  const setTargetCard = (btn: HTMLButtonElement, main: string, sub: string) => {
+    const mEl = btn.querySelector(".target-card-main");
+    const sEl = btn.querySelector(".target-card-sub");
+    if (mEl && sEl) {
+      mEl.textContent = main;
+      sEl.textContent = sub;
+    } else {
+      btn.textContent = sub ? `${main} · ${sub}` : main;
+    }
+  };
   if (isClaudeSolo) {
-    els.targetAgBtn.textContent = "AG 指挥 → Claude";
-    els.targetClaudeBtn.textContent = isClaudeCmdAg ? "Claude 指挥 → AG" : "直发 Claude";
+    setTargetCard(els.targetAgBtn, "AG", "→ Claude");
+    setTargetCard(els.targetClaudeBtn, "Claude", isClaudeCmdAg ? "→ AG" : "直发");
   } else if (isBridgeSolo) {
-    els.targetAgBtn.textContent = "AG 指挥 → Codex";
-    els.targetCodexBtn.textContent = isCodexCmdAg ? "Codex 指挥 → AG" : "直发 Codex";
+    setTargetCard(els.targetAgBtn, "AG", "→ Codex");
+    setTargetCard(els.targetCodexBtn, "Codex", isCodexCmdAg ? "→ AG" : "直发");
   } else {
-    els.targetAgBtn.textContent = "AG · 指挥";
-    els.targetClaudeBtn.textContent =
-      claudePermMode === "full_access" || agExecutor === "claude" ? "Claude · 执行" : "Claude · 规划";
-    els.targetCodexBtn.textContent = "Codex · 实施";
+    setTargetCard(els.targetAgBtn, "AG", "指挥");
+    setTargetCard(
+      els.targetClaudeBtn,
+      "Claude",
+      claudePermMode === "full_access" || agExecutor === "claude" ? "执行" : "规划"
+    );
+    setTargetCard(els.targetCodexBtn, "Codex", "实施");
   }
+  setTargetCard(els.targetDotBtn, "Dot", "云端");
+  setTargetCard(els.targetGeminiBtn, "Gemini", "网页");
   els.targetAgBtn.classList.remove("hidden");
   els.targetClaudeBtn.classList.toggle("hidden", isBridgeSolo);
   els.targetCodexBtn.classList.toggle("hidden", isClaudeSolo);
@@ -2727,7 +2745,7 @@ function updateRouteChip(): void {
   if (roomCwd) {
     routeTipLines.push(`目录：${shortenTipText(roomCwd, 30)}`);
   }
-  routeTipLines.push("点击打开频道与模型设置");
+  routeTipLines.push("点击快捷切换默认发送对象");
   els.routeSummaryBtn.title = routeTipLines.join("\n");
 }
 
@@ -4794,6 +4812,8 @@ function toggleQuotaPopover(force?: boolean): void {
     els.teleCtxWrap.classList.remove("active");
     els.speedPopover.classList.add("hidden");
     els.teleSpeedWrap.classList.remove("active");
+    els.routeTargetPopover.classList.add("hidden");
+    els.routeSummaryBtn.classList.remove("active");
   }
   els.quotaPopover.classList.toggle("hidden", !nextOpen);
   els.teleQuotaWrap.classList.toggle("active", nextOpen);
@@ -4818,6 +4838,8 @@ function toggleTelemetryPopover(force?: boolean): void {
     els.teleCtxWrap.classList.remove("active");
     els.speedPopover.classList.add("hidden");
     els.teleSpeedWrap.classList.remove("active");
+    els.routeTargetPopover.classList.add("hidden");
+    els.routeSummaryBtn.classList.remove("active");
   }
   els.telemetryPopover.classList.toggle("hidden", !nextOpen);
   els.teleToggleBtn.classList.toggle("active", nextOpen);
@@ -4825,6 +4847,154 @@ function toggleTelemetryPopover(force?: boolean): void {
     renderTelemetry();
     els.telemetryPopover.scrollTop = 0;
   }
+}
+
+function renderRouteTargetPopover(): void {
+  const eff = getEffectiveTarget();
+  const isClaudeSolo = mode === "claude";
+  const isBridgeSolo = mode === "bridge";
+  const items: Array<{
+    target: "antigravity" | "claude" | "codex" | "dot" | "gemini";
+    name: string;
+    desc: string;
+    tone: "online" | "standby" | "offline";
+    configField?: HTMLElement | null;
+    hidden?: boolean;
+  }> = [
+    {
+      target: "antigravity",
+      name: "Antigravity · 总指挥",
+      desc: `${agEngine === "ide_chat" ? "IDE 同步" : "CLI"} · ${effectiveAgModelLabel()}`,
+      tone: agHealth.ready ? "online" : "standby",
+    },
+    {
+      target: "claude",
+      name: claudePermMode === "full_access" || agExecutor === "claude" ? "Claude · 执行" : "Claude · 规划",
+      desc: `${claudeEngine === "cli" ? "CLI" : "Desktop"} · ${effectiveClaudeModelLabel()}`,
+      tone: claudeHealth.online ? "online" : "offline",
+      hidden: isBridgeSolo,
+    },
+    {
+      target: "codex",
+      name: "Codex · 实施",
+      desc: `${codexEngine === "cli" ? "CLI" : "App-Server"} · ${effectiveCodexModelLabel()}`,
+      tone: codexHealth.ready || codexEngine === "cli" ? "online" : "offline",
+      hidden: isClaudeSolo,
+    },
+    {
+      target: "dot",
+      name: "Dot · 云端常驻",
+      desc: dotHealth.ready
+        ? `已订阅 (${dotHealth.channel || "default"})${dotHealth.expiresInSec ? ` · 余 ${formatDotRemaining(dotHealth.expiresInSec)}` : ""}`
+        : dotHealth.online
+          ? "网关在线 · 待订阅或隧道断"
+          : "未连接本机网关",
+      tone: dotHealth.ready ? "online" : dotHealth.online ? "standby" : "offline",
+      configField: els.dotBridgeField,
+    },
+    {
+      target: "gemini",
+      name: "Gemini · 网页直连",
+      desc: geminiHealth.ready
+        ? `已登录就绪 · CDP :${geminiHealth.cdpPort || 9225}`
+        : geminiHealth.browserRunning
+          ? "专用窗口已开 · 待登录"
+          : "专用浏览器未启动",
+      tone: geminiHealth.ready ? "online" : geminiHealth.browserRunning ? "standby" : "offline",
+      configField: els.geminiWebField,
+    },
+  ];
+
+  els.routeTargetList.innerHTML = "";
+  for (const it of items) {
+    if (it.hidden) continue;
+    const isActive = eff === it.target;
+    const row = document.createElement("div");
+    row.className = `route-target-opt${isActive ? " active" : ""}`;
+    row.setAttribute("role", "button");
+    row.tabIndex = 0;
+
+    const left = document.createElement("div");
+    left.className = "route-target-opt-left";
+    const dot = document.createElement("span");
+    dot.className = `route-target-dot ${it.tone}`;
+    const meta = document.createElement("div");
+    meta.className = "route-target-opt-meta";
+    const nm = document.createElement("span");
+    nm.className = "route-target-opt-name";
+    nm.textContent = it.name;
+    const ds = document.createElement("span");
+    ds.className = "route-target-opt-desc";
+    ds.textContent = it.desc;
+    meta.append(nm, ds);
+    left.append(dot, meta);
+
+    const right = document.createElement("div");
+    right.className = "route-target-opt-right";
+    if (it.configField && it.tone !== "online") {
+      const cfgBtn = document.createElement("button");
+      cfgBtn.type = "button";
+      cfgBtn.className = "route-target-cfg-link";
+      cfgBtn.textContent = "去配置";
+      cfgBtn.onclick = (ev) => {
+        ev.stopPropagation();
+        toggleRouteTargetPopover(false);
+        openEngineFieldSettings(els.routeSummaryBtn, it.configField || null);
+      };
+      right.appendChild(cfgBtn);
+    }
+    if (isActive) {
+      const chk = document.createElement("span");
+      chk.className = "route-target-check";
+      chk.textContent = "✓";
+      right.appendChild(chk);
+    }
+
+    const pick = () => {
+      toggleRouteTargetPopover(false);
+      selectCommanderTarget(it.target, true);
+    };
+    row.onclick = pick;
+    row.onkeydown = (ev) => {
+      if (ev.key === "Enter" || ev.key === " ") {
+        ev.preventDefault();
+        pick();
+      }
+    };
+    row.append(left, right);
+    els.routeTargetList.appendChild(row);
+  }
+}
+
+function toggleRouteTargetPopover(force?: boolean): void {
+  if (mode === "rollout") {
+    els.routeTargetPopover.classList.add("hidden");
+    els.routeSummaryBtn.classList.remove("active");
+    return;
+  }
+  const isHidden = els.routeTargetPopover.classList.contains("hidden");
+  const nextOpen = force !== undefined ? force : isHidden;
+  if (nextOpen) {
+    const tip = document.getElementById("uiTooltip");
+    if (tip) {
+      tip.classList.remove("visible");
+      tip.classList.add("hidden");
+    }
+    toggleQuotaPopover(false);
+    toggleTelemetryPopover(false);
+    toggleContextPopover(false);
+    toggleSpeedPopover(false);
+    renderRouteTargetPopover();
+  }
+  els.routeTargetPopover.classList.toggle("hidden", !nextOpen);
+  els.routeSummaryBtn.classList.toggle("active", nextOpen);
+}
+
+function openCollabDefaultTargetSettings(opener: HTMLElement): void {
+  openSettings(opener);
+  const collabTab = document.getElementById("settingsTabCollab") as HTMLButtonElement | null;
+  if (collabTab) collabTab.click();
+  els.defaultTargetField?.scrollIntoView({ behavior: "smooth", block: "nearest" });
 }
 
 function normalizeTsMs(raw: unknown, fallback?: number): number {
@@ -11688,6 +11858,14 @@ document.addEventListener("click", (ev) => {
   ) {
     toggleSpeedPopover(false);
   }
+  if (
+    !els.routeTargetPopover.classList.contains("hidden") &&
+    target &&
+    !els.routeTargetPopover.contains(target) &&
+    !els.routeSummaryBtn.contains(target)
+  ) {
+    toggleRouteTargetPopover(false);
+  }
 });
 
 // Header & Settings open/close
@@ -11696,14 +11874,19 @@ els.openSettingsBtn.onclick = () => {
   toggleTelemetryPopover(false);
   toggleContextPopover(false);
   toggleSpeedPopover(false);
+  toggleRouteTargetPopover(false);
   openSettings(els.openSettingsBtn);
 };
 els.routeSummaryBtn.onclick = () => {
-  toggleQuotaPopover(false);
-  toggleTelemetryPopover(false);
-  toggleContextPopover(false);
-  toggleSpeedPopover(false);
-  openSettings(els.routeSummaryBtn);
+  if (mode === "rollout") {
+    openSettings(els.routeSummaryBtn);
+    return;
+  }
+  toggleRouteTargetPopover();
+};
+els.routeOpenCollabSettingsBtn.onclick = () => {
+  toggleRouteTargetPopover(false);
+  openCollabDefaultTargetSettings(els.routeSummaryBtn);
 };
 els.settingsModal.addEventListener("keydown", trapDialogTab);
 els.personaModal.addEventListener("keydown", trapDialogTab);
@@ -11783,6 +11966,8 @@ window.addEventListener("keydown", (ev) => {
       toggleContextPopover(false);
     } else if (!els.speedPopover.classList.contains("hidden")) {
       toggleSpeedPopover(false);
+    } else if (!els.routeTargetPopover.classList.contains("hidden")) {
+      toggleRouteTargetPopover(false);
     } else if (els.appShell.dataset.swarmWide === "true") {
       setSwarmWide(false);
     } else if (els.appShell.dataset.dockOverlay === "open") {
@@ -12781,25 +12966,31 @@ els.dotCopySubPromptBtn.onclick = async () => {
 };
 
 els.agTopBadge.onclick = () => {
-  if (els.agTopBadge.matches(".sw-service-running, .sw-service-warning")) {
-    swarmUi?.openVendor("antigravity", els.agTopBadge);
-    return;
-  }
   if (mode !== "rollout") selectCommanderTarget("antigravity", true);
 };
-els.claudeTopBadge.onclick = () => {
-  if (els.claudeTopBadge.matches(".sw-service-running, .sw-service-warning")) {
-    swarmUi?.openVendor("claude", els.claudeTopBadge);
-    return;
+els.agTopBadge.oncontextmenu = (ev) => {
+  if (els.agTopBadge.matches(".sw-service-running, .sw-service-warning")) {
+    ev.preventDefault();
+    swarmUi?.openVendor("antigravity", els.agTopBadge);
   }
+};
+els.claudeTopBadge.onclick = () => {
   if (mode === "collab" || mode === "claude") selectCommanderTarget("claude", true);
 };
-els.codexTopBadge.onclick = () => {
-  if (els.codexTopBadge.matches(".sw-service-running, .sw-service-warning")) {
-    swarmUi?.openVendor("codex", els.codexTopBadge);
-    return;
+els.claudeTopBadge.oncontextmenu = (ev) => {
+  if (els.claudeTopBadge.matches(".sw-service-running, .sw-service-warning")) {
+    ev.preventDefault();
+    swarmUi?.openVendor("claude", els.claudeTopBadge);
   }
+};
+els.codexTopBadge.onclick = () => {
   if (mode === "collab" || mode === "bridge") selectCommanderTarget("codex", true);
+};
+els.codexTopBadge.oncontextmenu = (ev) => {
+  if (els.codexTopBadge.matches(".sw-service-running, .sw-service-warning")) {
+    ev.preventDefault();
+    swarmUi?.openVendor("codex", els.codexTopBadge);
+  }
 };
 
 els.agExecCodexBtn.onclick = () => {

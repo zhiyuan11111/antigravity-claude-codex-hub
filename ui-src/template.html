@@ -14,7 +14,7 @@
       <div class="boot-splash-card">
         <div class="boot-splash-heading">
           <h1 id="bootSplashTitle">多端协同台</h1>
-          <span class="boot-splash-version">v3.9.1</span>
+          <span class="boot-splash-version">v3.9.2</span>
         </div>
         <p class="boot-splash-subtitle">Antigravity · Claude · Codex · Dot</p>
         <div class="boot-splash-progress" aria-hidden="true"></div>
@@ -367,6 +367,19 @@
           <div class="ctx-footnote">统计方式：输出 Token ÷ 模型响应时长；会话 TPS 按总时长加权。</div>
         </div>
 
+        <div id="routeTargetPopover" class="telemetry-popover route-target-popover hidden" role="dialog" aria-label="快捷切换默认发送对象">
+          <div class="tele-pop-head route-pop-head">
+            <span>快捷切换默认发送对象</span>
+            <span class="route-pop-sub">或输入框 @点名</span>
+          </div>
+          <div id="routeTargetList" class="route-target-list"></div>
+          <div class="route-pop-foot">
+            <button id="routeOpenCollabSettingsBtn" class="icon-btn compact-btn route-open-settings-btn" type="button">
+              ⚙ 打开「默认发送对象」与协作模型设置
+            </button>
+          </div>
+        </div>
+
         <div id="composerCard" class="composer-card">
           <div id="composerAttachBar" class="composer-attach-bar hidden" aria-label="待发送图片"></div>
           <textarea
@@ -378,7 +391,7 @@
           <input id="imageFileInput" class="hidden" type="file" accept="image/*" multiple />
           <div class="composer-toolbar">
             <div class="composer-hints">
-              <button id="routeSummaryBtn" class="route-chip" type="button" title="点击打开设置调整默认对象、流程与模型" aria-haspopup="dialog">
+              <button id="routeSummaryBtn" class="route-chip" type="button" title="点击快捷切换默认发送对象，或直达协作与模型设置" aria-haspopup="dialog">
                 Antigravity · Neon (High) → 全自动总包
               </button>
               <span id="footerInfo" class="footer-hint"></span>
@@ -899,12 +912,12 @@
 
               <div id="defaultTargetField" class="settings-field">
                 <div class="settings-label">默认发送对象</div>
-                <div class="segmented full">
-                  <button id="targetAgBtn" class="seg-btn active" type="button" title="Antigravity · 总指挥">AG · 指挥</button>
-                  <button id="targetClaudeBtn" class="seg-btn" type="button" title="Claude · 规划">Claude · 规划</button>
-                  <button id="targetCodexBtn" class="seg-btn" type="button" title="Codex · 实施">Codex · 实施</button>
-                  <button id="targetDotBtn" class="seg-btn" type="button" title="OpenAI Dot · 云端常驻">Dot · 云端</button>
-                  <button id="targetGeminiBtn" class="seg-btn" type="button" title="Gemini · 网页端直连">Gemini · 网页</button>
+                <div class="segmented full target-card-seg">
+                  <button id="targetAgBtn" class="seg-btn target-card-btn active" type="button" title="Antigravity · 总指挥"><span class="target-card-main">AG</span><span class="target-card-sub">指挥</span></button>
+                  <button id="targetClaudeBtn" class="seg-btn target-card-btn" type="button" title="Claude · 规划 / 执行"><span class="target-card-main">Claude</span><span class="target-card-sub">规划</span></button>
+                  <button id="targetCodexBtn" class="seg-btn target-card-btn" type="button" title="Codex · 实施"><span class="target-card-main">Codex</span><span class="target-card-sub">实施</span></button>
+                  <button id="targetDotBtn" class="seg-btn target-card-btn" type="button" title="OpenAI Dot · 云端常驻"><span class="target-card-main">Dot</span><span class="target-card-sub">云端</span></button>
+                  <button id="targetGeminiBtn" class="seg-btn target-card-btn" type="button" title="Gemini · 网页端直连"><span class="target-card-main">Gemini</span><span class="target-card-sub">网页</span></button>
                 </div>
                 <div class="settings-desc">输入框以 @ag / @claude / @codex / @dot / @gemini 或 @成员名 开头可单次覆盖。</div>
               </div>
@@ -1266,7 +1279,7 @@
           </div>
         </div>
         <div class="settings-foot">
-          <span id="settingsVersionLabel" class="settings-ver">多端协同台 v3.9.1</span>
+          <span id="settingsVersionLabel" class="settings-ver">多端协同台 v3.9.2</span>
           <button id="forceReloadBtn" class="ghost-link-btn" type="button" title="强制重新拉取完整会话、消息与统计数据">↻ 强制重载数据</button>
         </div>
       </section>

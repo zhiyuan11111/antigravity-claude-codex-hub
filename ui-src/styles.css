@@ -653,6 +653,32 @@ body[data-persona-style="anime"] .status-pill.running .pill-avatar {
   min-width: 0;
   padding: 5px 5px;
 }
+.segmented.full.target-card-seg {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(66px, 1fr));
+  gap: 4px;
+  padding: 3px;
+}
+.target-card-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  padding: 6px 4px !important;
+  line-height: 1.15;
+  white-space: nowrap;
+}
+.target-card-main {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: inherit;
+}
+.target-card-sub {
+  font-size: 9.5px;
+  opacity: 0.72;
+  color: inherit;
+}
 
 .seg-btn {
   border: none;
@@ -2969,6 +2995,148 @@ html[data-theme="light"] .quota-hover-card {
   max-height: min(520px, calc(100vh - 110px));
   padding: 12px 13px;
   gap: 9px;
+}
+.telemetry-popover.route-target-popover {
+  left: 10px;
+  right: auto;
+  transform: none;
+  width: min(348px, calc(100vw - 20px));
+  padding: 10px 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.route-pop-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-1);
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--border);
+}
+.route-pop-sub {
+  font-size: 10.5px;
+  font-weight: 400;
+  color: var(--text-3);
+}
+.route-target-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.route-target-opt {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  padding: 7px 9px;
+  border-radius: 9px;
+  border: 1px solid transparent;
+  background: rgba(255, 255, 255, 0.03);
+  color: var(--text-1);
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease;
+}
+.route-target-opt:hover {
+  background: rgba(255, 255, 255, 0.07);
+  border-color: var(--border);
+}
+.route-target-opt.active {
+  background: rgba(99, 102, 241, 0.15);
+  border-color: rgba(129, 140, 248, 0.5);
+}
+:root[data-theme="light"] .route-target-opt,
+body[data-theme="light"] .route-target-opt {
+  background: rgba(15, 23, 42, 0.03);
+}
+:root[data-theme="light"] .route-target-opt:hover,
+body[data-theme="light"] .route-target-opt:hover {
+  background: rgba(15, 23, 42, 0.06);
+}
+:root[data-theme="light"] .route-target-opt.active,
+body[data-theme="light"] .route-target-opt.active {
+  background: rgba(99, 102, 241, 0.11);
+  border-color: rgba(99, 102, 241, 0.42);
+}
+.route-target-opt-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+}
+.route-target-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: #64748b;
+}
+.route-target-dot.online {
+  background: #34d399;
+  box-shadow: 0 0 7px rgba(52, 211, 153, 0.6);
+}
+.route-target-dot.standby {
+  background: #fbbf24;
+  box-shadow: 0 0 6px rgba(251, 191, 36, 0.55);
+}
+.route-target-opt-meta {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.route-target-opt-name {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-1);
+  line-height: 1.2;
+}
+.route-target-opt-desc {
+  font-size: 10.5px;
+  color: var(--text-3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.route-target-opt-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.route-target-check {
+  font-size: 11px;
+  font-weight: 700;
+  color: #818cf8;
+}
+.route-target-cfg-link {
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--text-2);
+  cursor: pointer;
+}
+.route-target-cfg-link:hover {
+  border-color: rgba(129, 140, 248, 0.5);
+  color: var(--text-1);
+}
+.route-pop-foot {
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
+}
+.route-open-settings-btn {
+  width: 100%;
+  justify-content: center;
+}
+.route-chip.active {
+  border-color: rgba(129, 140, 248, 0.6);
+  background: rgba(99, 102, 241, 0.14);
 }
 
 .quota-pop-head {

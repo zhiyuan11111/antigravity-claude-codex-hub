@@ -490,6 +490,7 @@ class AppServerBridge:
         self._recent_started_threads: dict[str, dict[str, Any]] = {}
         self._last_ext_check_mono: float = 0.0
         self._handoff_orphan_since: float = 0.0
+        self._gateway_boot_started: bool = False
         self._handoff_stop = threading.Event()
         self._handoff_thread: threading.Thread | None = None
 
@@ -503,6 +504,28 @@ class AppServerBridge:
             self.swarm.start_background_loop()
         except Exception:
             pass
+        if not self._gateway_boot_started:
+            with self._lock:
+                if not self._gateway_boot_started:
+                    self._gateway_boot_started = True
+                    threading.Thread(
+                        target=self._auto_start_gateway_bg,
+                        name="hub-gateway-autostart",
+                        daemon=True,
+                    ).start()
+
+    def _auto_start_gateway_bg(self) -> None:
+        try:
+            rm_cfg = self.remote_mcp.engine.get_config()
+            self.dot.ensure_gateway_running(
+                remote_mcp_enabled=bool(rm_cfg.get("enabled", True)),
+                remote_mcp_port=int(rm_cfg.get("port") or 8766),
+            )
+            # Warm cached health states once gateway is up so first UI poll stays instant
+            self.dot.get_health(force=True)
+            self.remote_mcp.get_status(force=True)
+        except Exception as exc:
+            log_err(f"Auto-start merged gateway skipped/failed: {exc}")
 
     def record_started_thread(self, thread_obj: Any, fallback_cwd: str = "") -> None:
         """Remember newly started (still-empty) Codex threads so thread/list shows them immediately."""

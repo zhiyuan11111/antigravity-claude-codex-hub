@@ -780,6 +780,41 @@ class DotBridgeManager:
             self._public_probe_ts = 0.0
         return {"ok": True, "health": self.get_health(force=True)}
 
+    def ensure_gateway_running(
+        self,
+        *,
+        remote_mcp_enabled: bool = True,
+        remote_mcp_port: int = 8766,
+    ) -> dict[str, Any]:
+        """Idempotently auto-start the silent merged gateway (8765 + 8766 + SSH tunnel) when plugin/app boots."""
+        cfg = self.get_effective_config()
+        need_dot = bool(cfg.get("enabled", True))
+        need_remote = bool(remote_mcp_enabled)
+        if not need_dot and not need_remote:
+            return {"ok": True, "skipped": True, "reason": "disabled"}
+
+        def _loopback_ok(url: str) -> bool:
+            req = urllib.request.Request(url, method="GET")
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            try:
+                with opener.open(req, timeout=0.8) as resp:
+                    return 200 <= int(getattr(resp, "status", 200)) < 300
+            except Exception:
+                return False
+
+        dot_ok = (not need_dot) or _loopback_ok(f"{cfg['bridgeUrl'].rstrip('/')}/health")
+        rm_ok = (not need_remote) or _loopback_ok(f"http://127.0.0.1:{int(remote_mcp_port)}/health")
+        if dot_ok and rm_ok:
+            pub_url = str(cfg.get("publicUrl") or "").strip()
+            if not pub_url:
+                return {"ok": True, "alreadyRunning": True}
+            pub_ok, _ = self._probe_public_health(pub_url, force=True)
+            if pub_ok:
+                return {"ok": True, "alreadyRunning": True}
+
+        res = self.start_gateway()
+        return {**res, "autoStarted": True}
+
     # ── Background Receiver Poll Loop ─────────────────────────────────────────
 
     def _ensure_cursor(self, cfg: dict[str, Any]) -> int:

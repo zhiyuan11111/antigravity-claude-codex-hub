@@ -366,7 +366,7 @@ function drawMentions(
 ) {
   const { roster, names, authored, interacting, edges, broadcasts } = collectMentions(data, posts, expandAll);
   const others = [...names].filter(name => name !== "coordinator" && (!hideInactive || authored.has(name) || interacting.has(name)));
-  const width = layout.narrow ? Math.max(140, Math.min(460, layout.width)) : Math.max(710, Math.min(1040, others.length * 114));
+  const width = layout.narrow ? Math.max(140, Math.min(460, layout.width)) : Math.max(660, Math.min(920, others.length * 98));
   const padding = layout.narrow ? 9 : 24;
   const gap = layout.narrow ? 18 : 20;
   const capsuleHeight = layout.narrow ? narrowMentionHeight : 36;
@@ -394,12 +394,16 @@ function drawMentions(
     });
     height = Math.max(220, ...[...nodes.values()].map(node => node.y + halfHeight + 18));
   } else {
-    if (showCoordinator) addNode(sizeMentionCapsule("coordinator", context), width / 2, 42);
+    if (showCoordinator) addNode(sizeMentionCapsule("coordinator", context), width / 2, 48);
     const capsules = others.map(name => sizeMentionCapsule(name, context));
     const widest = Math.max(mentionMinWidth, ...capsules.map(capsule => capsule.width));
-    const rowCapacity = Math.floor((width - 2 * padding + gap) / (widest + gap));
+    const maxPerRow = others.length >= 7 ? 4 : 3;
+    const rowCapacity = Math.max(2, Math.min(maxPerRow, Math.floor((width - 2 * padding + gap) / (widest + gap))));
     const bands = Math.max(1, Math.ceil(capsules.length / rowCapacity));
-    height = 109 + bands * 132;
+    const bandStart = 158;
+    const bandStep = 148;
+    const arcDepth = 30;
+    height = bandStart + (bands - 1) * bandStep + arcDepth + halfHeight + 36;
     let offset = 0;
     for (let band = 0; band < bands; band++) {
       const size = Math.ceil((capsules.length - offset) / (bands - band));
@@ -409,7 +413,7 @@ function drawMentions(
       let left = size === 1 ? (width - occupied) / 2 : padding;
       row.forEach((capsule, i) => {
         const curve = size > 1 ? Math.sin(Math.PI * i / (size - 1)) : 1;
-        addNode(capsule, left + capsule.width / 2, 143 + band * 132 + 27 * curve);
+        addNode(capsule, left + capsule.width / 2, bandStart + band * bandStep + arcDepth * curve);
         left += capsule.width + spacing;
       });
       offset += size;

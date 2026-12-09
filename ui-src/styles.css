@@ -937,6 +937,12 @@ body[data-persona-style="anime"] .status-pill.running .pill-avatar {
   color: #9da5ff;
   border-color: rgba(129, 140, 248, 0.25);
 }
+.wx-avatar.dot {
+  background: radial-gradient(circle at 32% 30%, #34d399, #0f766e 68%, #0b2926);
+  color: #ecfdf5;
+  border-color: rgba(52, 211, 153, 0.45);
+  box-shadow: 0 0 10px rgba(16, 185, 129, 0.28);
+}
 .wx-avatar.desktop,
 .wx-avatar.cli,
 .wx-avatar.exec {
@@ -968,6 +974,12 @@ body[data-theme="light"] .wx-avatar.codex {
   background: #eef2ff;
   color: #4f46e5;
   border-color: rgba(99, 102, 241, 0.22);
+}
+:root[data-theme="light"] .wx-avatar.dot,
+body[data-theme="light"] .wx-avatar.dot {
+  background: radial-gradient(circle at 32% 30%, #6ee7b7, #10b981 62%, #047857);
+  color: #ffffff;
+  border-color: rgba(16, 185, 129, 0.35);
 }
 :root[data-theme="light"] .wx-avatar.desktop,
 :root[data-theme="light"] .wx-avatar.cli,
@@ -3279,6 +3291,18 @@ html[data-theme="light"] .ui-toast.warn {
   border-color: rgba(99, 102, 241, 0.35);
 }
 
+.route-chip.override-dot {
+  background: rgba(16, 185, 129, 0.16);
+  color: #34d399;
+  border-color: rgba(52, 211, 153, 0.38);
+}
+:root[data-theme="light"] .route-chip.override-dot,
+body[data-theme="light"] .route-chip.override-dot {
+  background: rgba(16, 185, 129, 0.12);
+  color: #047857;
+  border-color: rgba(16, 185, 129, 0.32);
+}
+
 .footer-hint {
   font-size: 11px;
   color: var(--text-3);
@@ -3388,6 +3412,116 @@ html[data-theme="light"] .ui-toast.warn {
 .vendor-dot.ag { background: var(--ag-tint); }
 .vendor-dot.claude { background: var(--claude-tint); }
 .vendor-dot.codex { background: var(--codex-tint); }
+.vendor-dot.dot {
+  background: #10b981;
+  box-shadow: 0 0 6px rgba(16, 185, 129, 0.55);
+}
+
+.pill-orb-dot {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: radial-gradient(circle at 32% 30%, #6ee7b7, #10b981 58%, #065f46);
+  box-shadow: 0 0 8px rgba(16, 185, 129, 0.48);
+  border: 1px solid rgba(167, 243, 208, 0.55);
+}
+
+.dock-dot-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  margin-top: 6px;
+  padding: 7px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.03);
+  color: var(--text-1);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 0.16s ease, background 0.16s ease;
+}
+.dock-dot-row:hover {
+  border-color: rgba(52, 211, 153, 0.45);
+  background: rgba(16, 185, 129, 0.08);
+}
+:root[data-theme="light"] .dock-dot-row,
+body[data-theme="light"] .dock-dot-row {
+  background: rgba(255, 255, 255, 0.58);
+}
+.dock-dot-row.is-commander {
+  border-color: rgba(52, 211, 153, 0.55);
+  box-shadow: 0 0 0 1px rgba(52, 211, 153, 0.2);
+}
+.dock-dot-orb {
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: radial-gradient(circle at 32% 30%, #6ee7b7, #10b981 60%, #065f46);
+  box-shadow: 0 0 8px rgba(16, 185, 129, 0.45);
+}
+.dock-dot-row.offline .dock-dot-orb {
+  filter: grayscale(0.85) opacity(0.55);
+  box-shadow: none;
+}
+.dock-dot-meta {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex: 1;
+}
+.dock-dot-name {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-1);
+  line-height: 1.2;
+}
+.dock-dot-sub {
+  font-size: 10.5px;
+  color: var(--text-3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.dock-dot-pill {
+  font-size: 10px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.14);
+  color: var(--text-2);
+  flex-shrink: 0;
+}
+.dock-dot-row.ready .dock-dot-pill,
+.dock-dot-row.running .dock-dot-pill {
+  background: rgba(16, 185, 129, 0.18);
+  color: #34d399;
+}
+:root[data-theme="light"] .dock-dot-row.ready .dock-dot-pill,
+:root[data-theme="light"] .dock-dot-row.running .dock-dot-pill,
+body[data-theme="light"] .dock-dot-row.ready .dock-dot-pill,
+body[data-theme="light"] .dock-dot-row.running .dock-dot-pill {
+  color: #047857;
+}
+.dock-dot-row.warn .dock-dot-pill {
+  background: rgba(245, 158, 11, 0.18);
+  color: #fbbf24;
+}
+.dot-config-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr);
+  gap: 8px;
+}
+.dot-config-grid > div {
+  min-width: 0;
+}
+.dot-config-grid .input-sm,
+#dotPublicUrlInput {
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+}
 
 .model-pair-grid {
   display: grid;

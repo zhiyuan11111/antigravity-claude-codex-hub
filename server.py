@@ -42,6 +42,7 @@ from hub_store import (  # noqa: E402
 )
 from ide_bridge import IdeConversationBridge  # noqa: E402
 from codex_cli_bridge import CodexCliBridge  # noqa: E402
+from dot_bridge import DotBridgeManager  # noqa: E402
 from swarm_engine import SwarmEngine  # noqa: E402
 from token_telemetry import TokenTelemetryCollector  # noqa: E402
 
@@ -466,6 +467,7 @@ class AppServerBridge:
         self.claude_cli = ClaudeCliBridgeManager(self.hub)
         self.codex_cli = CodexCliBridge(self.hub, codex_home=CODEX_HOME)
         self._is_ui_host = False
+        self.dot = DotBridgeManager(self.hub, is_ui_host_fn=lambda: self._is_ui_host)
         self.swarm = SwarmEngine(self.hub, self.codex_cli, is_ui_host_fn=lambda: self._is_ui_host)
         self.ide = IdeConversationBridge()
         self.telemetry = TokenTelemetryCollector(CODEX_HOME)
@@ -869,6 +871,12 @@ class AppServerBridge:
                         running_agents.append("codex")
                         if int(ext.get("startedAtMs") or 0) > 0:
                             start_candidates.append(int(ext["startedAtMs"]))
+            dot_live = self.dot.get_live_state(rid)
+            if dot_live and dot_live.get("running"):
+                running_agents.append("dot")
+                dot_start = int(dot_live.get("activeStartedAtMs") or 0)
+                if dot_start > 0:
+                    start_candidates.append(dot_start)
             pending_app = (
                 bool(m.get("hasPendingApproval"))
                 or (bool(ctid) and (rid, ctid) in pending_scopes)
@@ -1553,6 +1561,10 @@ class AppServerBridge:
             pass
         try:
             self.claude_cli.close_all()
+        except Exception:
+            pass
+        try:
+            self.dot.close()
         except Exception:
             pass
         with self._connect_lock, self._lock:
@@ -3091,7 +3103,7 @@ TOOLS: list[dict[str, Any]] = [
             "properties": {
                 "target": {
                     "type": "string",
-                    "enum": ["antigravity", "claude", "codex"],
+                    "enum": ["antigravity", "claude", "codex", "dot"],
                     "description": "Which agent should handle this task.",
                 },
                 "prompt": {"type": "string", "description": "Task requirements or instructions."},
@@ -3138,7 +3150,7 @@ TOOLS: list[dict[str, Any]] = [
             "properties": {
                 "roomId": {"type": "string", "description": "Optional room ID. Omit or pass 'auto' to auto-match the room bound to the current IDE conversation."},
                 "ideConversationId": {"type": "string", "description": "Optional Antigravity IDE conversation UUID to match its bound room."},
-                "target": {"type": "string", "enum": ["claude", "codex"], "description": "Subordinate AI to command. If omitted, follows the room's agExecutor setting (codex or claude)."},
+                "target": {"type": "string", "enum": ["claude", "codex", "dot"], "description": "Subordinate AI to command. If omitted, follows the room's agExecutor setting (codex or claude)."},
                 "prompt": {"type": "string", "description": "Concrete instructions, acceptance criteria, or planning brief."},
                 "kind": {"type": "string", "enum": ["plan", "review", "implement", "custom"], "default": "implement"},
                 "contextFiles": {
@@ -3206,6 +3218,10 @@ TOOLS: list[dict[str, Any]] = [
                         "get_plugin_service_info",
                         "reload_ui_bundle",
                         "restart_plugin_server",
+                        "dot_get_status",
+                        "dot_update_config",
+                        "dot_start_gateway",
+                        "dot_test_ping",
                         "new_ag_session",
                         "interrupt_ag",
                         "resume_relay",
@@ -3267,7 +3283,8 @@ TOOLS: list[dict[str, Any]] = [
                 "newClaudeChat": {"type": "boolean", "default": True},
                 "syncClaudeWindow": {"type": "boolean", "default": False},
                 "pipelineMode": {"type": "string", "enum": ["free", "plan_then_exec", "auto_relay", "plan_then_ag", "auto_relay_ag"]},
-                "defaultTarget": {"type": "string", "enum": ["antigravity", "claude", "codex"]},
+                "defaultTarget": {"type": "string", "enum": ["antigravity", "claude", "codex", "dot"]},
+                "dotConfig": {"type": "object"},
                 "agModel": {"type": "string"},
                 "agEffort": {"type": "string", "enum": ["", "low", "medium", "high", "xhigh", "max"]},
                 "agConversationId": {"type": "string"},
@@ -3606,6 +3623,7 @@ def _build_collab_room_state(
             "antigravity": bridge.get_effective_ag_health(room_id),
             "claude": bridge.get_claude_health(room_id),
             "codex": codex_health_obj,
+            "dot": bridge.dot.get_health(room_id),
         },
         "threadPermissions": bridge.get_thread_permissions(codex_tid, room),
         "telemetry": bridge.get_telemetry_summary(codex_tid, room_id, tz_mode=tz_mode),
@@ -3619,6 +3637,7 @@ def _build_collab_room_state(
         } if codex_engine == "cli" else {"running": False, "liveItems": []},
         "agEvents": bridge.agy.get_live_state(room_id) if ag_engine == "agy_cli" else {"running": False, "liveItems": []},
         "claudeEvents": bridge.claude_cli.get_live_state(room_id) if str(room.get("claudeEngine") or "desktop") == "cli" else {"running": False, "liveItems": []},
+        "dotEvents": bridge.dot.get_live_state(room_id),
         "swarm": {
             **swarm_status,
             "posts": swarm_posts["posts"],
@@ -3954,11 +3973,51 @@ def _dispatch_director_task(bridge: AppServerBridge, room_id: str, args: dict[st
     room = bridge.hub.get_or_create_room(room_id)
     roles = _team_roles(room)
     target = str(args.get("target") or "").strip().lower() or roles["defaultExecutor"]
-    if target not in ("claude", "codex"):
-        raise ValueError(f"director_dispatch_task target must be claude or codex, got {target!r}")
+    if target not in ("claude", "codex", "dot"):
+        raise ValueError(f"director_dispatch_task target must be claude, codex, or dot, got {target!r}")
     prompt = str(args["prompt"]).strip()
     if not prompt:
         raise ValueError("prompt cannot be empty")
+    if target == "dot":
+        task = bridge.hub.create_task(
+            room_id=room_id,
+            target="dot",
+            kind=str(args.get("kind") or "custom").strip().lower(),
+            sender="antigravity_director",
+            prompt=prompt,
+            status="running",
+        )
+        bridge.hub.add_message(
+            room_id,
+            "antigravity",
+            "Antigravity",
+            "user",
+            "总指挥派单 → Dot (云端常驻)",
+            f"@Dot {prompt}",
+            meta=task["id"],
+            task_id=task["id"],
+        )
+        dot_res = bridge.dot.send_prompt(room_id=room_id, prompt=prompt, task_id=task["id"], sender="antigravity_director")
+        wait = bool(args.get("wait", False))
+        timeout_sec = max(10, min(int(args.get("timeoutSec", 300)), 1800))
+        if not wait or not dot_res.get("ok"):
+            return {
+                "ok": bool(dot_res.get("ok")),
+                "status": "dispatched_to_dot" if dot_res.get("ok") else "failed",
+                "target": "dot",
+                "taskId": task["id"],
+                "dot": dot_res,
+                "error": dot_res.get("error"),
+            }
+        done = bridge.hub.wait_for_task(task["id"], timeout_sec=float(timeout_sec), stop_event=bridge._handoff_stop)
+        return {
+            "ok": bool(done and done.get("status") == "completed"),
+            "status": done.get("status") if done else "timeout",
+            "target": "dot",
+            "taskId": task["id"],
+            "resultText": done.get("resultText", "") if done else "",
+            "dot": dot_res,
+        }
     kind = str(args.get("kind") or default_task_kind(room, target)).strip().lower()
     blocked = _role_block(room, target, kind)
     if blocked:
@@ -4423,6 +4482,62 @@ def dispatch_tool(
                 "ag": ag_res,
             }
 
+        if target == "dot":
+            task = bridge.hub.create_task(
+                room_id=room_id,
+                target="dot",
+                kind=kind,
+                sender=sender,
+                prompt=prompt,
+                context_files=context_files,
+                relay_round=relay_round,
+                status="running",
+            )
+            dot_display_base = prompt if prompt.lower().startswith("@dot") else f"@Dot {prompt}"
+            dot_display = f"{dot_display_base}\n{img_md_block}" if img_md_block else dot_display_base
+            bridge.hub.add_message(
+                room_id,
+                sender,
+                sender_name,
+                "user",
+                sender_name,
+                dot_display,
+                meta=task["id"],
+                task_id=task["id"],
+            )
+            dot_res = bridge.dot.send_prompt(
+                room_id=room_id,
+                prompt=prompt,
+                task_id=task["id"],
+                sender=sender,
+            )
+            if not dot_res.get("ok"):
+                return {
+                    "ok": False,
+                    "target": "dot",
+                    "room": bridge.hub.get_or_create_room(room_id),
+                    "task": task,
+                    "dot": dot_res,
+                    "error": dot_res.get("error") or "Dot 发送失败",
+                }
+            wait_ms = int(args.get("wait_ms", 0))
+            if wait_ms > 0:
+                done = bridge.hub.wait_for_task(task["id"], timeout_sec=wait_ms / 1000.0, stop_event=bridge._handoff_stop)
+                return {
+                    "ok": bool(done and done.get("status") == "completed"),
+                    "target": "dot",
+                    "room": bridge.hub.get_or_create_room(room_id),
+                    "task": done or task,
+                    "dot": dot_res,
+                }
+            return {
+                "ok": True,
+                "target": "dot",
+                "room": bridge.hub.get_or_create_room(room_id),
+                "task": task,
+                "dot": dot_res,
+            }
+
         prefix = "@Claude " if target == "claude" else "@Codex "
         display_base = prompt if prompt.lower().startswith(("@claude", "@codex")) else f"{prefix}{prompt}"
         display_text = f"{display_base}\n{img_md_block}" if img_md_block else display_base
@@ -4636,6 +4751,7 @@ def dispatch_tool(
                 "antigravity": bridge.get_effective_ag_health(room_id),
                 "claude": bridge.get_claude_health(room_id),
                 "codex": bridge.get_codex_health(),
+                "dot": bridge.dot.get_health(room_id),
             },
             "recentTasks": bridge.hub.list_recent_tasks(room_id, limit=12),
             "recentMessages": clean_recent,
@@ -5052,6 +5168,41 @@ def dispatch_tool(
                 "threadPermissions": bridge.get_thread_permissions(tid, updated),
             }
 
+        if action == "dot_get_status":
+            return {"ok": True, "dot": bridge.dot.get_health(room_id, force=True)}
+
+        if action == "dot_update_config":
+            dot_cfg = args.get("dotConfig") if isinstance(args.get("dotConfig"), dict) else {}
+            health_dot = bridge.dot.update_config(dot_cfg)
+            return {"ok": True, "dot": health_dot}
+
+        if action == "dot_start_gateway":
+            gw_res = bridge.dot.start_gateway()
+            return {**gw_res, "dot": gw_res.get("health") or bridge.dot.get_health(room_id, force=True)}
+
+        if action == "dot_test_ping":
+            ping_text = str(args.get("prompt") or "你好 Dot！这是来自多端协同台的连通性测试，请简短回复确认。").strip()
+            task = bridge.hub.create_task(
+                room_id=room_id,
+                target="dot",
+                kind="custom",
+                sender="panel",
+                prompt=ping_text,
+                status="running",
+            )
+            bridge.hub.add_message(
+                room_id,
+                "panel",
+                "我",
+                "user",
+                "我",
+                f"@Dot {ping_text}",
+                meta=task["id"],
+                task_id=task["id"],
+            )
+            ping_res = bridge.dot.send_prompt(room_id=room_id, prompt=ping_text, task_id=task["id"], sender="panel")
+            return {"ok": bool(ping_res.get("ok")), "dot": bridge.dot.get_health(room_id, force=True), "result": ping_res, "error": ping_res.get("error")}
+
         if action == "get_plugin_service_info":
             active_items = _collect_active_work(bridge)
             return {
@@ -5304,6 +5455,7 @@ def dispatch_tool(
                 "antigravity": bridge.get_effective_ag_health(room_id),
                 "claude": bridge.get_claude_health(room_id),
                 "codex": bridge.get_codex_health(),
+                "dot": bridge.dot.get_health(room_id),
             },
         }
         if bool(args.get("syncClaudeWindow")) and (args.get("claudeModel") or args.get("claudeEffort")):
@@ -5366,6 +5518,7 @@ def dispatch_tool(
                 "taskTokenMap": bridge.hub.get_task_token_map(rid),
                 "agEvents": bridge.agy.get_live_state(rid) if ag_eng == "agy_cli" else {"running": False, "liveItems": []},
                 "claudeEvents": bridge.claude_cli.get_live_state(rid) if str(rm.get("claudeEngine") or "desktop") == "cli" else {"running": False, "liveItems": []},
+                "dotEvents": bridge.dot.get_live_state(rid),
                 "agHealth": bridge.get_effective_ag_health(rid),
             }
         ide_convs_split = bridge.ide.list_conversations(limit=25)

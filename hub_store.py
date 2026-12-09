@@ -34,7 +34,7 @@ PENDING_WAKE_STATUSES = (
 DEFAULT_CWD = os.environ.get("CODEX_HUB_DEFAULT_CWD", "").strip() or os.getcwd()
 DEFAULT_AG_MODEL = "gemini-4-neon-high"
 VALID_PIPELINE_MODES = {"free", "plan_then_exec", "auto_relay", "plan_then_ag", "auto_relay_ag"}
-VALID_TARGETS = {"antigravity", "claude", "codex"}
+VALID_TARGETS = {"antigravity", "claude", "codex", "dot"}
 VALID_AG_ORCH_MODES = {"auto_orchestrate", "confirm_before_dispatch"}
 VALID_AG_PERM_MODES = {"readonly_commander", "full_access"}
 VALID_AG_ENGINES = {"ide_chat", "agy_cli"}
@@ -607,6 +607,7 @@ class HubStore:
                 ("layout_mode", "TEXT NOT NULL DEFAULT 'auto'"),
                 ("plan_expiry_json", "TEXT NOT NULL DEFAULT '{}'"),
                 ("swarm_global_blueprint_json", "TEXT NOT NULL DEFAULT ''"),
+                ("dot_config_json", "TEXT NOT NULL DEFAULT ''"),
             ):
                 if col_name not in rt_cols:
                     conn.execute(f"ALTER TABLE runtime_state ADD COLUMN {col_name} {col_def}")
@@ -1434,6 +1435,52 @@ class HubStore:
                 (payload,),
             )
         return cleaned
+
+    def get_dot_config(self) -> dict[str, Any]:
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT dot_config_json FROM runtime_state WHERE id = 1"
+            ).fetchone()
+            raw_str = str(row["dot_config_json"] or "") if row is not None and "dot_config_json" in row.keys() else ""
+            if not raw_str.strip():
+                return {}
+            try:
+                parsed = json.loads(raw_str)
+                return parsed if isinstance(parsed, dict) else {}
+            except Exception:
+                return {}
+
+    def set_dot_config(self, updates: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(updates, dict):
+            return self.get_dot_config()
+        allowed_keys = {
+            "enabled",
+            "bridgeUrl",
+            "publicUrl",
+            "apiKey",
+            "channel",
+            "consumerId",
+            "sshTarget",
+            "sshKeyPath",
+            "defaultPushRoomId",
+            "bridgeTomlPath",
+        }
+        cur = self.get_dot_config()
+        for k, v in updates.items():
+            if k not in allowed_keys or v is None:
+                continue
+            if k == "enabled":
+                cur[k] = bool(v)
+            else:
+                cur[k] = str(v).strip()
+        payload = json.dumps(cur, ensure_ascii=False)
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                "UPDATE runtime_state SET dot_config_json = ? WHERE id = 1",
+                (payload,),
+            )
+        return cur
 
     def resolve_room_swarm_blueprint(self, room_id: str = DEFAULT_ROOM_ID) -> dict[str, Any]:
         room = self.get_or_create_room(room_id)

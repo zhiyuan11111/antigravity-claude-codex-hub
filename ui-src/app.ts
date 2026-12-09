@@ -12,7 +12,7 @@ type Mode = "collab" | "bridge" | "claude" | "rollout";
 type LayoutMode = "auto" | "portrait" | "landscape";
 type ShellLayout = "portrait" | "landscape" | "short";
 type ShellTier = "m" | "l" | "xl";
-type SenderKind = "panel" | "antigravity" | "claude" | "codex" | "desktop" | "cli" | "exec";
+type SenderKind = "panel" | "antigravity" | "claude" | "codex" | "dot" | "desktop" | "cli" | "exec";
 type BadgeTone = "ready" | "running" | "warn" | "offline";
 
 interface TurnUsage {
@@ -256,6 +256,7 @@ interface RoomPaneCache {
   liveCodexIndex: Map<string, number>;
   liveAgItems: FeedItem[];
   liveClaudeItems: FeedItem[];
+  liveDotItems: FeedItem[];
   taskTokenMap: Record<string, TurnUsage>;
   turnUsageByTurnId: Map<string, TurnUsage>;
   codexTurnModels: Record<string, { model?: string; effort?: string }>;
@@ -365,6 +366,27 @@ interface CodexHealth {
   activeTurns: number;
 }
 
+interface DotHealth {
+  enabled: boolean;
+  configured: boolean;
+  online: boolean;
+  subscribed: boolean;
+  ready: boolean;
+  running: boolean;
+  activeTaskId: string | null;
+  activeStartedAtMs: number | null;
+  bridgeUrl: string;
+  publicUrl: string;
+  channel: string;
+  subscriptionsCount: number;
+  expiresAt: string;
+  expiresInSec: number;
+  expiringSoon: boolean;
+  lastError: string;
+  subscriptionPrompt: string;
+  gatewayScriptExists: boolean;
+}
+
 const DEFAULT_AG_MODEL = "gemini-4-neon-high";
 
 const FALLBACK_AG_MODELS: ModelInfo[] = [
@@ -457,6 +479,12 @@ const els = {
   codexTopAvatar: document.getElementById("codexTopAvatar") as HTMLImageElement,
   codexTopText: document.getElementById("codexTopText") as HTMLElement,
   timerLabel: document.getElementById("timerLabel") as HTMLElement,
+  dotTopBadge: document.getElementById("dotTopBadge") as HTMLButtonElement,
+  dotTopText: document.getElementById("dotTopText") as HTMLElement,
+  dotTimerLabel: document.getElementById("dotTimerLabel") as HTMLElement,
+  shellDockDotRow: document.getElementById("shellDockDotRow") as HTMLButtonElement,
+  shellDockDotSub: document.getElementById("shellDockDotSub") as HTMLElement,
+  shellDockDotPill: document.getElementById("shellDockDotPill") as HTMLElement,
   liveBar: document.getElementById("liveBar") as HTMLElement,
   headerRefreshBtn: document.getElementById("headerRefreshBtn") as HTMLButtonElement,
   shareSummaryBtn: document.getElementById("shareSummaryBtn") as HTMLButtonElement,
@@ -609,6 +637,18 @@ const els = {
   targetAgBtn: document.getElementById("targetAgBtn") as HTMLButtonElement,
   targetClaudeBtn: document.getElementById("targetClaudeBtn") as HTMLButtonElement,
   targetCodexBtn: document.getElementById("targetCodexBtn") as HTMLButtonElement,
+  targetDotBtn: document.getElementById("targetDotBtn") as HTMLButtonElement,
+  dotBridgeField: document.getElementById("dotBridgeField") as HTMLElement,
+  dotBridgeDot: document.getElementById("dotBridgeDot") as HTMLElement,
+  dotBridgeStatusInfo: document.getElementById("dotBridgeStatusInfo") as HTMLElement,
+  dotStartGatewayBtn: document.getElementById("dotStartGatewayBtn") as HTMLButtonElement,
+  dotTestPingBtn: document.getElementById("dotTestPingBtn") as HTMLButtonElement,
+  dotCopySubPromptBtn: document.getElementById("dotCopySubPromptBtn") as HTMLButtonElement,
+  dotBridgeUrlInput: document.getElementById("dotBridgeUrlInput") as HTMLInputElement,
+  dotChannelInput: document.getElementById("dotChannelInput") as HTMLInputElement,
+  dotPublicUrlInput: document.getElementById("dotPublicUrlInput") as HTMLInputElement,
+  dotSaveConfigBtn: document.getElementById("dotSaveConfigBtn") as HTMLButtonElement,
+  dotBridgeHint: document.getElementById("dotBridgeHint") as HTMLElement,
   agExecutorField: document.getElementById("agExecutorField") as HTMLElement,
   agExecCodexBtn: document.getElementById("agExecCodexBtn") as HTMLButtonElement,
   agExecClaudeBtn: document.getElementById("agExecClaudeBtn") as HTMLButtonElement,
@@ -712,7 +752,7 @@ const els = {
 };
 
 let mode: Mode = "collab";
-let collabTarget: "antigravity" | "claude" | "codex" = "antigravity";
+let collabTarget: "antigravity" | "claude" | "codex" | "dot" = "antigravity";
 let agEngine: "ide_chat" | "agy_cli" = "ide_chat";
 let agExecutor: "codex" | "claude" | "auto" = "codex";
 let claudeEngine: "desktop" | "cli" = "desktop";
@@ -898,6 +938,30 @@ let hasPendingClaudeTask = false;
 let activeClaudeTaskKind = "";
 let claudeTaskStartedAtMs: number | null = null;
 let codexBridgeError = false;
+let dotHealth: DotHealth = {
+  enabled: true,
+  configured: false,
+  online: false,
+  subscribed: false,
+  ready: false,
+  running: false,
+  activeTaskId: null,
+  activeStartedAtMs: null,
+  bridgeUrl: "http://127.0.0.1:8765",
+  publicUrl: "",
+  channel: "default",
+  subscriptionsCount: 0,
+  expiresAt: "",
+  expiresInSec: 0,
+  expiringSoon: false,
+  lastError: "",
+  subscriptionPrompt: "",
+  gatewayScriptExists: false,
+};
+let dotConfigInputsHydrated = false;
+let collabLiveDotItems: FeedItem[] = [];
+let dotLiveRunning = false;
+let dotLiveStartedAtMs = 0;
 
 // Collab room state
 let collabRoomId = "default";
@@ -1031,14 +1095,100 @@ function setBadge(
   el.title = title;
 }
 
-function getEffectiveTarget(): "antigravity" | "claude" | "codex" {
+function getEffectiveTarget(): "antigravity" | "claude" | "codex" | "dot" {
   if (mode === "claude") {
+    if (collabTarget === "dot") return "dot";
     return collabTarget === "antigravity" ? "antigravity" : "claude";
   }
   if (mode === "bridge") {
+    if (collabTarget === "dot") return "dot";
     return collabTarget === "antigravity" ? "antigravity" : "codex";
   }
   return collabTarget;
+}
+
+function formatDotRemaining(sec: number): string {
+  if (!sec || sec <= 0) return "";
+  const h = Math.floor(sec / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  if (h >= 1) return `${h}h${m > 0 ? `${m}m` : ""}`;
+  return `${Math.max(1, m)}m`;
+}
+
+function syncDotBridgeControls(): void {
+  const isRunning = Boolean(dotHealth.running || dotLiveRunning);
+  const tone: BadgeTone = isRunning
+    ? "running"
+    : dotHealth.ready
+      ? (dotHealth.expiringSoon ? "warn" : "ready")
+      : dotHealth.online
+        ? "warn"
+        : "offline";
+  const remText = formatDotRemaining(dotHealth.expiresInSec);
+  const shortLabel = isRunning
+    ? "Dot 处理中"
+    : dotHealth.ready
+      ? (dotHealth.expiringSoon ? "Dot 将过期" : "Dot")
+      : dotHealth.online
+        ? "Dot 待订阅"
+        : "Dot 离线";
+  const tipParts = [
+    `OpenAI Dot（MCP Events 云端常驻）`,
+    `网关：${dotHealth.bridgeUrl || "http://127.0.0.1:8765"} · 频道：${dotHealth.channel || "default"}`,
+    dotHealth.publicUrl ? `公网入口：${dotHealth.publicUrl}` : "",
+    dotHealth.ready
+      ? `状态：已订阅在线${remText ? `（剩余 ${remText}）` : ""}`
+      : dotHealth.online
+        ? "状态：本地网关在线，但未检测到活跃订阅（请复制订阅词发给 Dot）"
+        : `状态：未连接${dotHealth.lastError ? ` · ${dotHealth.lastError}` : ""}`,
+    dotHealth.ready ? "点击切换默认发送对象为 Dot（也可随时输入 @dot）" : "点击打开「设置 → 引擎」启动或配置 Dot 网关",
+  ].filter(Boolean);
+  const dotIsCmd = mode !== "rollout" && getEffectiveTarget() === "dot";
+  const showDotTop = mode !== "rollout";
+  els.dotTopBadge.classList.toggle("hidden", !showDotTop);
+  if (showDotTop) {
+    const extra = `clickable${dotIsCmd ? " is-commander" : ""}`;
+    setBadge(els.dotTopBadge, els.dotTopText, tone, shortLabel, tipParts.join("\n"), extra);
+    els.dotTopBadge.disabled = false;
+  }
+
+  // Right dock compact Dot status card
+  els.shellDockDotRow.className = `dock-dot-row ${tone}${dotIsCmd ? " is-commander" : ""}`;
+  els.shellDockDotRow.title = tipParts.join("\n");
+  els.shellDockDotPill.textContent = isRunning
+    ? "处理中"
+    : dotHealth.ready
+      ? (dotHealth.expiringSoon ? `余${remText}` : "在线")
+      : dotHealth.online
+        ? "待订阅"
+        : "离线";
+  els.shellDockDotSub.textContent = isRunning
+    ? "云端 Dot 正在回复…"
+    : dotHealth.ready
+      ? `${dotHealth.channel || "default"}${remText ? ` · 订阅余 ${remText}` : " · 已订阅"}`
+      : dotHealth.online
+        ? "网关在线 · 请发送订阅词给 Dot"
+        : "点击前往设置启动本机网关";
+
+  // Settings -> Engine -> Dot bridge panel
+  els.dotBridgeDot.className = `peer-dot ${tone === "ready" || tone === "running" ? "online" : tone === "warn" ? "standby" : "offline"}`;
+  els.dotBridgeStatusInfo.textContent = isRunning
+    ? `处理中 · ${dotHealth.channel || "default"}`
+    : dotHealth.ready
+      ? `已连通 · 订阅 ${dotHealth.channel || "default"}${remText ? `（余 ${remText}）` : ""}`
+      : dotHealth.online
+        ? `本地网关在线，未发现活跃订阅`
+        : `未连接${dotHealth.lastError ? ` · ${dotHealth.lastError}` : ""}`;
+  if (!dotConfigInputsHydrated || document.activeElement !== els.dotBridgeUrlInput) {
+    if (dotHealth.bridgeUrl) els.dotBridgeUrlInput.value = dotHealth.bridgeUrl;
+  }
+  if (!dotConfigInputsHydrated || document.activeElement !== els.dotChannelInput) {
+    if (dotHealth.channel) els.dotChannelInput.value = dotHealth.channel;
+  }
+  if (!dotConfigInputsHydrated || document.activeElement !== els.dotPublicUrlInput) {
+    if (dotHealth.publicUrl) els.dotPublicUrlInput.value = dotHealth.publicUrl;
+  }
+  dotConfigInputsHydrated = true;
 }
 
 function updateTopBadges(): void {
@@ -1222,8 +1372,9 @@ function updateTopBadges(): void {
     const cxDockTone = activeTurnId || codexCliRunning ? "running" : codexTone;
     setDockAgentStatus("codex", cxDockTone, codexIdleRole, cxIsCmd, codexShort);
   }
+  syncDotBridgeControls();
   updateSwarmTopBadges();
-  els.liveBar.classList.toggle("active", Boolean(activeTurnId || isClaudeRunning || agHealth.running));
+  els.liveBar.classList.toggle("active", Boolean(activeTurnId || isClaudeRunning || agHealth.running || dotHealth.running || dotLiveRunning));
 }
 
 function swarmVendorSignal(key: PersonaKey) {
@@ -1363,6 +1514,29 @@ function applyHealthBundle(health: unknown): void {
       ready: Boolean(x.ready),
       connected: Boolean(x.connected),
       activeTurns: typeof x.activeTurns === "number" ? x.activeTurns : 0,
+    };
+  }
+  if (h.dot && typeof h.dot === "object") {
+    const d = h.dot as Record<string, unknown>;
+    dotHealth = {
+      enabled: d.enabled !== false,
+      configured: Boolean(d.configured),
+      online: Boolean(d.online),
+      subscribed: Boolean(d.subscribed),
+      ready: Boolean(d.ready),
+      running: Boolean(d.running),
+      activeTaskId: typeof d.activeTaskId === "string" ? d.activeTaskId : null,
+      activeStartedAtMs: typeof d.activeStartedAtMs === "number" ? d.activeStartedAtMs : null,
+      bridgeUrl: typeof d.bridgeUrl === "string" && d.bridgeUrl ? d.bridgeUrl : dotHealth.bridgeUrl,
+      publicUrl: typeof d.publicUrl === "string" ? d.publicUrl : dotHealth.publicUrl,
+      channel: typeof d.channel === "string" && d.channel ? d.channel : dotHealth.channel,
+      subscriptionsCount: typeof d.subscriptionsCount === "number" ? d.subscriptionsCount : 0,
+      expiresAt: typeof d.expiresAt === "string" ? d.expiresAt : "",
+      expiresInSec: typeof d.expiresInSec === "number" ? d.expiresInSec : 0,
+      expiringSoon: Boolean(d.expiringSoon),
+      lastError: typeof d.lastError === "string" ? d.lastError : "",
+      subscriptionPrompt: typeof d.subscriptionPrompt === "string" ? d.subscriptionPrompt : dotHealth.subscriptionPrompt,
+      gatewayScriptExists: Boolean(d.gatewayScriptExists),
     };
   }
   updateTopBadges();
@@ -1888,6 +2062,9 @@ function syncSettingsControls(): void {
   els.targetAgBtn.classList.toggle("active", effTarget === "antigravity");
   els.targetClaudeBtn.classList.toggle("active", effTarget === "claude");
   els.targetCodexBtn.classList.toggle("active", effTarget === "codex");
+  els.targetDotBtn.classList.toggle("active", effTarget === "dot");
+  els.targetDotBtn.classList.toggle("hidden", isRollout);
+  els.dotBridgeField.classList.toggle("hidden", isRollout);
   els.agExecCodexBtn.classList.toggle("active", agExecutor === "codex");
   els.agExecClaudeBtn.classList.toggle("active", agExecutor === "claude");
   els.agExecAutoBtn.classList.toggle("active", agExecutor === "auto");
@@ -1956,15 +2133,17 @@ function getActiveRoomName(): string {
 const AG_MENTION_PREFIX_RE = /^@(?:ag|antigravity)(?![a-zA-Z_])/i;
 const CLAUDE_MENTION_PREFIX_RE = /^@claude(?![a-zA-Z_])/i;
 const CODEX_MENTION_PREFIX_RE = /^@codex(?![a-zA-Z_])/i;
+const DOT_MENTION_PREFIX_RE = /^@dot(?![a-zA-Z_])/i;
 const AG_MENTION_STRIP_RE = /^@(?:ag|antigravity)(?![a-zA-Z_])[:：\s]*/i;
 const CLAUDE_MENTION_STRIP_RE = /^@claude(?![a-zA-Z_])[:：\s]*/i;
 const CODEX_MENTION_STRIP_RE = /^@codex(?![a-zA-Z_])[:：\s]*/i;
+const DOT_MENTION_STRIP_RE = /^@dot(?![a-zA-Z_])[:：\s]*/i;
 
 function matchDirectSwarmMention(rawText: string): string {
   const m = rawText.trimStart().match(/^@([a-z0-9][a-z0-9_-]{0,23}|all|#[a-z0-9_-]+)(?![a-zA-Z0-9_-])/i);
   if (!m) return "";
   const tok = m[1].toLowerCase();
-  if (["ag", "antigravity", "claude", "codex"].includes(tok)) return "";
+  if (["ag", "antigravity", "claude", "codex", "dot"].includes(tok)) return "";
   const swarmNames = new Set((swarmUi?.getLiveMemberNames() || []).map((n) => n.toLowerCase()));
   if (tok === "all" || tok.startsWith("#") || swarmNames.has(tok)) {
     return m[1];
@@ -1973,7 +2152,7 @@ function matchDirectSwarmMention(rawText: string): string {
 }
 
 function updateRouteChip(): void {
-  els.routeSummaryBtn.classList.remove("override-ag", "override-claude", "override-codex");
+  els.routeSummaryBtn.classList.remove("override-ag", "override-claude", "override-codex", "override-dot");
   const raw = els.promptInput.value.trimStart().toLowerCase();
   const agLbl = effectiveAgModelLabel();
   const claudeLbl = effectiveClaudeModelLabel();
@@ -2006,6 +2185,12 @@ function updateRouteChip(): void {
     } else if (CODEX_MENTION_PREFIX_RE.test(raw)) {
       els.routeSummaryBtn.textContent = `${roomPrefix}本次 → @${codexEngine === "cli" ? "Codex (CLI)" : "Codex"} · ${effectiveCodexModelLabel()}`;
       els.routeSummaryBtn.classList.add("override-codex");
+    } else if (DOT_MENTION_PREFIX_RE.test(raw)) {
+      els.routeSummaryBtn.textContent = `${roomPrefix}本次 → @Dot · 云端常驻`;
+      els.routeSummaryBtn.classList.add("override-dot");
+    } else if (collabTarget === "dot") {
+      els.routeSummaryBtn.textContent = `${roomPrefix}Dot · 云端常驻 (${dotHealth.channel || "default"})`;
+      els.routeSummaryBtn.classList.add("override-dot");
     } else if (collabTarget === "antigravity") {
       if (agEngine === "ide_chat") {
         els.routeSummaryBtn.textContent = `${roomPrefix}AG (IDE) → ${execTag} · ${modeShort}`;
@@ -2027,7 +2212,7 @@ function updateRouteChip(): void {
     }
     els.promptInput.placeholder = inSplit
       ? `发送给【${getActiveRoomName()}】（Ctrl+Enter 发送，点击任意分屏栏即可切换焦点）...`
-      : "输入消息（Ctrl+Enter 发送，@ag / @claude / @codex 可临时点名）...";
+      : "输入消息（Ctrl+Enter 发送，@ag / @claude / @codex / @dot 可临时点名）...";
   } else if (mode === "claude") {
     const effTarget = getEffectiveTarget();
     const agModeTag = agEngine === "ide_chat" ? `AG (IDE) · ${agLbl}` : `AG · ${agLbl}`;
@@ -2648,6 +2833,8 @@ function updateProgressStrip(): void {
 
   const codexStart = activeTurnId ? turnStartedAtMs : codexCliRunning ? codexCliStartedAtMs : null;
   const claudeStart = claudeHealth.activeStartedAtMs || claudeTaskStartedAtMs;
+  const dotRunningNow = Boolean(dotHealth.running || dotLiveRunning);
+  const dotStart = dotHealth.activeStartedAtMs || dotLiveStartedAtMs || null;
   const now = Date.now();
   for (const [key, label, start] of [
     ["antigravity", els.agTimerLabel, agHealth.running ? agHealth.activeStartedAtMs : null],
@@ -2660,6 +2847,7 @@ function updateProgressStrip(): void {
     const agent = dockAgents.get(key);
     if (agent) agent.timer.textContent = label.textContent;
   }
+  els.dotTimerLabel.textContent = dotRunningNow && dotStart ? formatElapsedDuration(Math.max(0, (now - dotStart) / 1000)) : "";
 }
 
 function resetRollout(): void {
@@ -3000,7 +3188,7 @@ function applyRoomFields(room: Record<string, unknown>, allowViewSwitch: boolean
     }
   }
   if (typeof room.pipelineMode === "string") collabPipelineMode = room.pipelineMode;
-  if (room.defaultTarget === "antigravity" || room.defaultTarget === "claude" || room.defaultTarget === "codex") {
+  if (room.defaultTarget === "antigravity" || room.defaultTarget === "claude" || room.defaultTarget === "codex" || room.defaultTarget === "dot") {
     collabTarget = room.defaultTarget;
   }
   if (room.agEngine === "ide_chat" || room.agEngine === "agy_cli") {
@@ -4298,6 +4486,7 @@ function avatarLabel(sender: SenderKind): string {
     case "antigravity": return "AG";
     case "claude": return "CL";
     case "codex": return "CX";
+    case "dot": return "DT";
     case "cli": return "CLI";
     case "exec": return "EX";
     case "desktop":
@@ -4311,6 +4500,7 @@ function normalizeSender(raw: unknown, kind: FeedItem["kind"]): SenderKind {
     raw === "antigravity" ||
     raw === "claude" ||
     raw === "codex" ||
+    raw === "dot" ||
     raw === "desktop" ||
     raw === "cli" ||
     raw === "exec"
@@ -5656,7 +5846,7 @@ function applyCollabRoomState(
     const senderName =
       sender === "codex"
         ? "Codex"
-        : String(m.senderName || (sender === "claude" ? "Claude" : sender));
+        : String(m.senderName || (sender === "claude" ? "Claude" : sender === "dot" ? "Dot" : sender));
     upsertItemInStore(
       collabItems,
       collabItemIndex,
@@ -5853,6 +6043,40 @@ function applyCollabRoomState(
   } else {
     codexCliRunning = false;
     codexCliStartedAtMs = 0;
+  }
+
+  const dotEv = (data.dotEvents && typeof data.dotEvents === "object"
+    ? data.dotEvents
+    : null) as Record<string, unknown> | null;
+  if (dotEv && dotEv.running && Array.isArray(dotEv.liveItems)) {
+    dotLiveRunning = true;
+    dotLiveStartedAtMs =
+      typeof dotEv.activeStartedAtMs === "number" && dotEv.activeStartedAtMs > 0
+        ? dotEv.activeStartedAtMs
+        : dotHealth.activeStartedAtMs || dotLiveStartedAtMs || Date.now();
+    const parsedDotLive: FeedItem[] = [];
+    for (const raw of dotEv.liveItems as Array<Record<string, unknown>>) {
+      const kRaw = String(raw.kind || "reasoning");
+      const k: FeedItem["kind"] =
+        kRaw === "tool" || kRaw === "reasoning" || kRaw === "error" ? kRaw : "assistant";
+      parsedDotLive.push({
+        key: String(raw.id || raw.key || `dotlive:${parsedDotLive.length}`),
+        kind: k,
+        sender: "dot",
+        senderName: "Dot",
+        title: String(raw.title || "Dot 处理中"),
+        meta: String(raw.meta || "dot"),
+        ...readFeedItemIds(raw),
+        tsMs: normalizeTsMs(raw.tsMs),
+        text: String(raw.text || ""),
+        running: raw.running !== false,
+      });
+    }
+    collabLiveDotItems = parsedDotLive;
+  } else {
+    dotLiveRunning = false;
+    dotLiveStartedAtMs = 0;
+    collabLiveDotItems = [];
   }
 
   if (data.swarm && typeof data.swarm === "object") {
@@ -6113,12 +6337,14 @@ function buildMergedCollabItems(
   liveAgList: FeedItem[],
   ideList: FeedItem[] = [],
   liveClaudeList: FeedItem[] = [],
-  roomId = ""
+  roomId = "",
+  liveDotList: FeedItem[] = []
 ): FeedItem[] {
   const merged: Array<{ item: FeedItem; order: number; ts: number }> = [];
   const seenKeys = new Set<string>();
   const completedAgTaskIds = new Set<string>();
   const completedClaudeTaskIds = new Set<string>();
+  const completedDotTaskIds = new Set<string>();
   let ord = 0;
   for (const bi of bridgeList) {
     if (bi.fromHub) continue;
@@ -6144,6 +6370,8 @@ function buildMergedCollabItems(
         completedAgTaskIds.add(ci.taskId);
       } else if (ci.sender === "claude" && ci.kind === "assistant") {
         completedClaudeTaskIds.add(ci.taskId);
+      } else if (ci.sender === "dot" && ci.kind === "assistant") {
+        completedDotTaskIds.add(ci.taskId);
       }
     }
     merged.push({ item: ci, order: ord++, ts: ci.tsMs });
@@ -6161,6 +6389,10 @@ function buildMergedCollabItems(
   for (const cli of liveClaudeList) {
     if (cli.taskId && completedClaudeTaskIds.has(cli.taskId)) continue;
     merged.push({ item: cli, order: ord++, ts: cli.tsMs });
+  }
+  for (const di of liveDotList) {
+    if (di.taskId && completedDotTaskIds.has(di.taskId)) continue;
+    merged.push({ item: di, order: ord++, ts: di.tsMs });
   }
   const optList = roomId ? optimisticUsersByRoom.get(roomId) : undefined;
   if (optList && optList.length) {
@@ -6237,7 +6469,8 @@ function activeFeedItems(): FeedItem[] {
       collabLiveAgItems,
       agEngine === "ide_chat" ? ideItems : [],
       collabLiveClaudeItems,
-      collabRoomId
+      collabRoomId,
+      collabLiveDotItems
     );
   }
   if (mode === "claude") {
@@ -6250,7 +6483,8 @@ function activeFeedItems(): FeedItem[] {
       collabLiveAgItems,
       agEngine === "ide_chat" ? ideItems : [],
       collabLiveClaudeItems,
-      collabRoomId
+      collabRoomId,
+      collabLiveDotItems
     );
   }
   if (mode === "bridge") {
@@ -6263,7 +6497,8 @@ function activeFeedItems(): FeedItem[] {
       collabLiveAgItems,
       agEngine === "ide_chat" ? ideItems : [],
       [],
-      collabRoomId
+      collabRoomId,
+      collabLiveDotItems
     );
   }
   return rolloutItems;
@@ -6295,7 +6530,7 @@ function computeDigest(items: FeedItem[]): string {
   const clTokSig = clActive
     ? `${claudeLiveTaskId}:${claudeLiveTurnUsage?.totalTokens || 0}:${telemetryData?.session?.totalTokens || 0}:${telemetryData?.currentTokPerSec || 0}`
     : "";
-  const liveSig = `${lt ? `${lt.turnId || ""}:${lt.totalTokens}:${lt.tokPerSec}:${lt.model || ""}:${lt.effort || ""}` : ""}/${alt ? `${alt.turnId || ""}:${alt.totalTokens}:${alt.tokPerSec}` : ""}/${clTokSig}/${activeTurnId ? 1 : 0}/${codexCliRunning ? 1 : 0}/${agHealth.running ? 1 : 0}/${clActive ? 1 : 0}`;
+  const liveSig = `${lt ? `${lt.turnId || ""}:${lt.totalTokens}:${lt.tokPerSec}:${lt.model || ""}:${lt.effort || ""}` : ""}/${alt ? `${alt.turnId || ""}:${alt.totalTokens}:${alt.tokPerSec}` : ""}/${clTokSig}/${activeTurnId ? 1 : 0}/${codexCliRunning ? 1 : 0}/${agHealth.running ? 1 : 0}/${clActive ? 1 : 0}/${dotHealth.running || dotLiveRunning ? 1 : 0}`;
   const modelSig = `${agEngine}:${agExecutor}:${claudeEngine}:${claudePermMode}:${codexEngine}:${agIdeConversationId}:${Object.keys(codexTurnModels).length}:${configDefaults.model}:${configDefaults.effort}:${personaStyle}:${personaWatermark ? 1 : 0}`;
   return `${mode}:${collabRoomId}:${timeZoneMode}:${items.length}:${dispatchedTaskIds.size}:${approvedTaskIds.size}:${Object.keys(taskTokenMap).length}:${liveSig}:${modelSig}:${items
     .map(feedItemDigest)
@@ -7668,6 +7903,7 @@ function getOrCreatePaneCache(roomId: string): RoomPaneCache {
       liveCodexIndex: new Map<string, number>(),
       liveAgItems: [],
       liveClaudeItems: [],
+      liveDotItems: [],
       taskTokenMap: {},
       turnUsageByTurnId: new Map<string, TurnUsage>(),
       codexTurnModels: {},
@@ -7697,6 +7933,7 @@ function syncActiveRoomToCache(): void {
   c.liveCodexIndex = collabLiveCodexIndex;
   c.liveAgItems = collabLiveAgItems;
   c.liveClaudeItems = collabLiveClaudeItems;
+  c.liveDotItems = collabLiveDotItems;
   c.taskTokenMap = taskTokenMap;
   c.turnUsageByTurnId = turnUsageByTurnId;
   c.codexTurnModels = codexTurnModels;
@@ -7729,6 +7966,7 @@ function restoreRoomFromCache(roomId: string): boolean {
     collabLiveCodexIndex = new Map<string, number>();
     collabLiveAgItems = [];
     collabLiveClaudeItems = [];
+    collabLiveDotItems = [];
     taskTokenMap = {};
     turnUsageByTurnId = new Map<string, TurnUsage>();
     codexTurnModels = {};
@@ -7746,6 +7984,7 @@ function restoreRoomFromCache(roomId: string): boolean {
   collabLiveCodexIndex = c.liveCodexIndex;
   collabLiveAgItems = c.liveAgItems;
   collabLiveClaudeItems = c.liveClaudeItems;
+  collabLiveDotItems = c.liveDotItems || [];
   taskTokenMap = c.taskTokenMap;
   turnUsageByTurnId = c.turnUsageByTurnId;
   codexTurnModels = c.codexTurnModels;
@@ -9763,6 +10002,7 @@ async function handleSend(): Promise<void> {
   const isAgMention = AG_MENTION_PREFIX_RE.test(rawText);
   const isClaudeMention = CLAUDE_MENTION_PREFIX_RE.test(rawText);
   const isCodexMention = CODEX_MENTION_PREFIX_RE.test(rawText);
+  const isDotMention = DOT_MENTION_PREFIX_RE.test(rawText);
   const sendContext = viewGeneration;
   const targetRoomId = collabRoomId;
   const effTarget = getEffectiveTarget();
@@ -9814,6 +10054,8 @@ async function handleSend(): Promise<void> {
   const routeViaCollabHub =
     mode === "collab" ||
     mode === "claude" ||
+    isDotMention ||
+    effTarget === "dot" ||
     (mode === "bridge" &&
       (codexEngine === "cli" || isAgMention || isClaudeMention || (effTarget === "antigravity" && !isCodexMention)));
 
@@ -9829,7 +10071,7 @@ async function handleSend(): Promise<void> {
   };
 
   if (routeViaCollabHub) {
-    let target: "antigravity" | "claude" | "codex" = effTarget;
+    let target: "antigravity" | "claude" | "codex" | "dot" = effTarget;
     let prompt = rawText;
     if (isAgMention) {
       target = "antigravity";
@@ -9840,13 +10082,19 @@ async function handleSend(): Promise<void> {
     } else if (isCodexMention) {
       target = "codex";
       prompt = rawText.replace(CODEX_MENTION_STRIP_RE, "").trim() || rawText;
+    } else if (isDotMention) {
+      target = "dot";
+      prompt = rawText.replace(DOT_MENTION_STRIP_RE, "").trim() || rawText;
     }
     if (!prompt && attachments.length) {
       prompt = "请查看附带的图片。";
     }
-    const prefix = target === "claude" ? "@Claude " : target === "codex" ? "@Codex " : "";
+    const prefix = target === "claude" ? "@Claude " : target === "codex" ? "@Codex " : target === "dot" ? "@Dot " : "";
     const optDisplayText =
-      target === "antigravity" || CLAUDE_MENTION_PREFIX_RE.test(prompt) || CODEX_MENTION_PREFIX_RE.test(prompt)
+      target === "antigravity" ||
+      CLAUDE_MENTION_PREFIX_RE.test(prompt) ||
+      CODEX_MENTION_PREFIX_RE.test(prompt) ||
+      DOT_MENTION_PREFIX_RE.test(prompt)
         ? prompt
         : `${prefix}${prompt}`;
     const optKey = `opt:${Date.now()}:${Math.random().toString(36).slice(2, 6)}`;
@@ -11221,7 +11469,7 @@ els.newAgSessionBtn.onclick = async () => {
   }
 };
 
-function selectCommanderTarget(nextTarget: "antigravity" | "claude" | "codex", fromTopPill = false): void {
+function selectCommanderTarget(nextTarget: "antigravity" | "claude" | "codex" | "dot", fromTopPill = false): void {
   if (mode === "rollout") return;
   if (mode === "claude" && nextTarget === "codex") return;
   if (mode === "bridge" && nextTarget === "claude") return;
@@ -11292,6 +11540,8 @@ function selectCommanderTarget(nextTarget: "antigravity" | "claude" | "codex", f
     } else {
       hint = "已切换默认发送对象：Codex";
     }
+  } else if (nextTarget === "dot") {
+    hint = "已切换默认发送对象：OpenAI Dot（云端常驻）";
   }
 
   updateModeChrome();
@@ -11300,9 +11550,127 @@ function selectCommanderTarget(nextTarget: "antigravity" | "claude" | "codex", f
   });
 }
 
+function openDotEngineSettings(opener: HTMLElement): void {
+  openSettings(opener);
+  const engTab = document.getElementById("settingsTabEngine") as HTMLButtonElement | null;
+  if (engTab) engTab.click();
+  els.dotBridgeField?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+}
+
 els.targetAgBtn.onclick = () => selectCommanderTarget("antigravity", false);
 els.targetClaudeBtn.onclick = () => selectCommanderTarget("claude", false);
 els.targetCodexBtn.onclick = () => selectCommanderTarget("codex", false);
+els.targetDotBtn.onclick = () => selectCommanderTarget("dot", false);
+
+els.dotTopBadge.onclick = () => {
+  if (mode === "rollout") return;
+  if (!dotHealth.ready) {
+    openDotEngineSettings(els.dotTopBadge);
+    return;
+  }
+  selectCommanderTarget("dot", true);
+};
+els.shellDockDotRow.onclick = () => {
+  if (mode === "rollout") return;
+  if (!dotHealth.ready) {
+    openDotEngineSettings(els.shellDockDotRow);
+    return;
+  }
+  selectCommanderTarget("dot", true);
+};
+
+els.dotSaveConfigBtn.onclick = async () => {
+  els.dotSaveConfigBtn.disabled = true;
+  els.dotBridgeHint.textContent = "正在保存配置并检测 Dot 网关连通性…";
+  try {
+    const res = await callTool("collab_set_pipeline", {
+      action: "dot_update_config",
+      roomId: collabRoomId,
+      dotConfig: {
+        enabled: true,
+        bridgeUrl: els.dotBridgeUrlInput.value.trim() || "http://127.0.0.1:8765",
+        channel: els.dotChannelInput.value.trim() || "default",
+        publicUrl: els.dotPublicUrlInput.value.trim(),
+      },
+    });
+    if (res.dot && typeof res.dot === "object") {
+      applyHealthBundle({ dot: res.dot });
+    }
+    els.dotBridgeHint.textContent = dotHealth.ready
+      ? `✓ 已连通 Dot（频道 ${dotHealth.channel} 订阅正常）`
+      : dotHealth.online
+        ? "本地网关已通，请点击「📋 订阅词」发给 Dot 激活订阅。"
+        : `未连通本地网关：${dotHealth.lastError || "请先点击「▶ 启动网关」"}`;
+  } catch (err) {
+    els.dotBridgeHint.textContent = `保存失败：${String(err)}`;
+  } finally {
+    els.dotSaveConfigBtn.disabled = false;
+  }
+};
+
+els.dotStartGatewayBtn.onclick = async () => {
+  els.dotStartGatewayBtn.disabled = true;
+  els.dotBridgeHint.textContent = "正在后台拉起 dots-bridge 与 VPS SSH 反向隧道…";
+  try {
+    const res = await callTool("collab_set_pipeline", {
+      action: "dot_start_gateway",
+      roomId: collabRoomId,
+    });
+    if (res.dot && typeof res.dot === "object") {
+      applyHealthBundle({ dot: res.dot });
+    }
+    if (res.ok === false) {
+      els.dotBridgeHint.textContent = `启动失败：${String(res.error || "未知错误")}`;
+    } else {
+      els.dotBridgeHint.textContent = dotHealth.ready
+        ? "✓ 网关与隧道在线，Dot 已就绪！"
+        : dotHealth.online
+          ? "✓ 网关已启动（待 Dot 订阅频道）。"
+          : "已触发启动脚本，约 3 秒后点「保存并检测」复核状态。";
+    }
+  } catch (err) {
+    els.dotBridgeHint.textContent = `启动失败：${String(err)}`;
+  } finally {
+    els.dotStartGatewayBtn.disabled = false;
+  }
+};
+
+els.dotTestPingBtn.onclick = async () => {
+  els.dotTestPingBtn.disabled = true;
+  els.dotBridgeHint.textContent = "正在向 Dot 发送测试消息…";
+  try {
+    const res = await callTool("collab_set_pipeline", {
+      action: "dot_test_ping",
+      roomId: collabRoomId,
+    });
+    if (res.dot && typeof res.dot === "object") {
+      applyHealthBundle({ dot: res.dot });
+    }
+    if (res.ok === false) {
+      els.dotBridgeHint.textContent = `测试失败：${String(res.error || "请先确认网关在线")}`;
+    } else {
+      els.dotBridgeHint.textContent = "✓ 测试消息已发往 Dot，关闭设置后即可在当前频道看到实时回复。";
+      await pollCollabOnce(false);
+    }
+  } catch (err) {
+    els.dotBridgeHint.textContent = `测试失败：${String(err)}`;
+  } finally {
+    els.dotTestPingBtn.disabled = false;
+  }
+};
+
+els.dotCopySubPromptBtn.onclick = async () => {
+  const txt =
+    dotHealth.subscriptionPrompt ||
+    `请先调用 dots-bridge 的 get_current_user 检查连接，然后订阅 app.message.created 事件（channel="${dotHealth.channel || "default"}"）。`;
+  try {
+    await navigator.clipboard.writeText(txt);
+    els.dotBridgeHint.textContent = "✓ 已复制订阅/续订指令，直接粘贴发给你的 Dot 即可。";
+    showTransientHint("已复制 Dot 订阅指令", 2200);
+  } catch {
+    els.dotBridgeHint.textContent = txt;
+  }
+};
 
 els.agTopBadge.onclick = () => {
   if (els.agTopBadge.matches(".sw-service-running, .sw-service-warning")) {

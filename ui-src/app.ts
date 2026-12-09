@@ -420,6 +420,8 @@ const app = new App({ name: "多端协同台", version: pluginVersion }, {});
 
 const els = {
   appShell: document.querySelector(".app-shell") as HTMLElement,
+  bootSplash: document.getElementById("bootSplash") as HTMLElement,
+  bootSplashStatus: document.getElementById("bootSplashStatus") as HTMLElement,
   shellRailToggle: document.getElementById("shellRailToggle") as HTMLButtonElement,
   shellDock: document.getElementById("shellDock") as HTMLElement,
   shellDockCompact: document.getElementById("shellDockCompact") as HTMLElement,
@@ -2333,6 +2335,27 @@ function syncPersonaChrome(hasFeedMessages = true): void {
       }, trioChip);
     };
     els.personaGalleryStrip.appendChild(trioChip);
+
+    // Reuse the artwork already embedded in the startup screen.
+    const bootArt = els.bootSplash.style.getPropertyValue("--boot-art").trim().slice(4, -1);
+    const bootChip = document.createElement("button");
+    bootChip.type = "button";
+    bootChip.className = "persona-mini-chip";
+    bootChip.title = "查看启动启幕合影";
+    bootChip.setAttribute("aria-haspopup", "dialog");
+    const bootImage = document.createElement("img");
+    bootImage.src = bootArt;
+    bootImage.alt = "";
+    const bootLabel = document.createElement("span");
+    bootLabel.textContent = "启幕合影";
+    bootChip.append(bootImage, bootLabel);
+    bootChip.onclick = () => openImageLightbox("启动启幕合影 · 星暮迎晨", "", {
+      dataUrl: bootArt,
+      width: 1280,
+      height: 720,
+      name: "Antigravity × Claude × Codex",
+    }, bootChip);
+    els.personaGalleryStrip.appendChild(bootChip);
   }
 }
 
@@ -12245,6 +12268,7 @@ async function boot(): Promise<void> {
   });
   updateShellLayout(els.appShell.clientWidth, els.appShell.clientHeight);
   updateModeChrome();
+  els.bootSplashStatus.textContent = "正在连接协同宿主…";
   await app.connect();
   const ctx = app.getHostContext();
   if (ctx?.theme) {
@@ -12260,6 +12284,7 @@ async function boot(): Promise<void> {
   }
 
   applyHostConversationContext(ctx);
+  els.bootSplashStatus.textContent = "正在同步频道实况…";
 
   if (!hydratedFromToolResult) {
     const context = viewGeneration;
@@ -12311,4 +12336,44 @@ async function boot(): Promise<void> {
   schedulePolling();
 }
 
-void boot();
+const bootFadeMs = 320;
+const bootDeadlineMs = 4200;
+
+function dismissBootSplash(): void {
+  const splash = els.bootSplash;
+  if (splash.hidden || splash.classList.contains("is-leaving")) return;
+  splash.setAttribute("aria-hidden", "true");
+  splash.classList.add("is-leaving");
+  delete document.documentElement.dataset.booting;
+  els.appShell.inert = false;
+  if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+    splash.hidden = true;
+  } else {
+    window.setTimeout(() => { splash.hidden = true; }, bootFadeMs);
+  }
+}
+
+async function startMonitor(): Promise<void> {
+  // The deadline is independent of the host handshake and the initial room read.
+  const timeUntilFade = Math.max(0, bootDeadlineMs - bootFadeMs - performance.now());
+  const fallback = window.setTimeout(dismissBootSplash, timeUntilFade);
+  try {
+    await new Promise<void>(resolve => {
+      // Let the static splash paint before starting sync. An offscreen iframe may not get a frame.
+      const frameFallback = window.setTimeout(resolve, 120);
+      window.requestAnimationFrame(() => window.requestAnimationFrame(() => {
+        window.clearTimeout(frameFallback);
+        resolve();
+      }));
+    });
+    await boot();
+  } catch (error) {
+    console.warn("协同台启动失败", error);
+    showTransientHint("协同台启动失败，请刷新重试");
+  } finally {
+    window.clearTimeout(fallback);
+    dismissBootSplash();
+  }
+}
+
+void startMonitor();

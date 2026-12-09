@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-booting>
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -9,7 +9,19 @@
     </style>
   </head>
   <body>
-    <div class="app-shell">
+    <section id="bootSplash" class="boot-splash" aria-labelledby="bootSplashTitle" style="--boot-art: url(__BOOT_SPLASH_ART__)">
+      <div class="boot-splash-art" aria-hidden="true"></div>
+      <div class="boot-splash-card">
+        <div class="boot-splash-heading">
+          <h1 id="bootSplashTitle">多端协同台</h1>
+          <span class="boot-splash-version">v3.6.0</span>
+        </div>
+        <p class="boot-splash-subtitle">Antigravity · Claude · Codex</p>
+        <div class="boot-splash-progress" aria-hidden="true"></div>
+        <p id="bootSplashStatus" class="boot-splash-status" role="status">正在唤醒画室工作区…</p>
+      </div>
+    </section>
+    <div class="app-shell" inert>
       <div id="personaWatermark" class="persona-watermark hidden" aria-hidden="true">
         <img id="personaWatermarkImg" alt="" />
       </div>
@@ -1064,7 +1076,7 @@
           </div>
         </div>
         <div class="settings-foot">
-          <span id="settingsVersionLabel" class="settings-ver">多端协同台 v3.5.5</span>
+          <span id="settingsVersionLabel" class="settings-ver">多端协同台 v3.6.0</span>
           <button id="forceReloadBtn" class="ghost-link-btn" type="button" title="强制重新拉取完整会话、消息与统计数据">↻ 强制重载数据</button>
         </div>
       </section>
@@ -1160,7 +1172,7 @@
 
     <div id="uiToast" class="ui-toast hidden" role="status" aria-live="polite"></div>
 
-    <script>
+    <script type="module">
       /* INJECT_JS */
     </script>
   </body>

@@ -18,8 +18,10 @@ const bundle = await esbuild.build({
 const jsCode = bundle.outputFiles[0].text;
 const cssCode = fs.readFileSync(path.join(rootDir, "styles.css"), "utf8");
 const template = fs.readFileSync(path.join(rootDir, "template.html"), "utf8");
+const bootSplashArt = fs.readFileSync(path.join(rootDir, "assets", "personas", "atelier-opening.webp"));
 
 const finalHtml = template
+  .replace("__BOOT_SPLASH_ART__", () => `data:image/webp;base64,${bootSplashArt.toString("base64")}`)
   .replace("/* INJECT_CSS */", () => cssCode)
   .replace("/* INJECT_JS */", () => jsCode);
 

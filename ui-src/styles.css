@@ -94,6 +94,170 @@ body {
   -moz-osx-font-smoothing: grayscale;
 }
 
+:root {
+  --boot-ground:
+    radial-gradient(ellipse at 68% 28%, light-dark(#fae2d4, #624a72), transparent 65%),
+    linear-gradient(155deg, light-dark(#d6dcef, #252043), light-dark(#f5eaf1, #161329));
+}
+
+/* Tint the page even while the inline image is arriving. */
+:root[data-booting] { color-scheme: dark; background: var(--boot-ground); }
+:root[data-booting] body { background: transparent; }
+
+.boot-splash {
+  position: fixed;
+  z-index: 11000;
+  inset: 0;
+  isolation: isolate;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  overflow: hidden;
+  padding: 14px clamp(12px, 4vw, 28px) clamp(18px, 6vh, 72px);
+  color-scheme: dark;
+  color: light-dark(#29223c, #fff6ff);
+  background: var(--boot-ground);
+  transition: opacity 320ms ease, transform 320ms ease;
+}
+
+:root[data-theme="light"][data-booting],
+:root[data-theme="light"] .boot-splash { color-scheme: light; }
+@media (prefers-color-scheme: light) {
+  :root[data-booting]:not([data-theme]),
+  :root:not([data-theme]) .boot-splash { color-scheme: light; }
+}
+
+.boot-splash-art {
+  position: absolute;
+  inset: 0;
+  z-index: -2;
+  background: var(--boot-art) center 34% / cover no-repeat;
+}
+
+.boot-splash::after {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  inset: 0;
+  background:
+    radial-gradient(ellipse at 50% 30%, transparent 36%, light-dark(#e9dcf23d, #18133350) 100%),
+    linear-gradient(180deg, light-dark(#f8eff32b, #211b4d33), transparent 43%, light-dark(#ede4f1b8, #170f2cbd) 100%);
+}
+
+.boot-splash-card {
+  width: min(100%, 372px);
+  padding: 16px 22px 13px;
+  border: 1px solid light-dark(#ffffffcd, #f2dfff4a);
+  border-radius: 16px;
+  background: linear-gradient(155deg, light-dark(#fffcf0e3, #342847e6), light-dark(#f7effce3, #201932ed));
+  box-shadow: 0 12px 45px light-dark(#55437343, #110c25a3), inset 0 1px light-dark(#fff, #fff3);
+  backdrop-filter: blur(18px);
+  text-align: center;
+}
+
+.boot-splash-heading {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+}
+
+.boot-splash-heading h1 {
+  margin: 0;
+  font-size: clamp(22px, 4vw, 29px);
+  line-height: 1.25;
+  font-weight: 710;
+  letter-spacing: .04em;
+}
+
+.boot-splash-version {
+  padding: 2px 6px;
+  border: 1px solid light-dark(#78659345, #cfb6fa59);
+  border-radius: 5px;
+  color: light-dark(#604b7e, #dcc8fa);
+  font: 10px/1.4 var(--font-mono);
+  white-space: nowrap;
+}
+
+.boot-splash-subtitle {
+  margin: 4px 0 12px;
+  color: light-dark(#4b4059, #e0d4ed);
+  font-size: clamp(11px, 3vw, 13px);
+}
+
+.boot-splash-progress {
+  height: 3px;
+  overflow: hidden;
+  border-radius: 4px;
+  background: linear-gradient(90deg, #a48af3, #efae79 51%, #acd7fb);
+  box-shadow: 0 0 10px light-dark(#a585db4d, #d2b8fd75);
+}
+
+.boot-splash-progress::after {
+  content: "";
+  display: block;
+  width: 40%;
+  height: 100%;
+  background: linear-gradient(90deg, transparent, #ffffffe6, transparent);
+  animation: boot-splash-flow 1.75s ease-in-out infinite;
+}
+
+.boot-splash-status {
+  margin: 9px 0 0;
+  color: light-dark(#514660, #decfec);
+  font-size: 11px;
+}
+
+.boot-splash.is-leaving {
+  opacity: 0;
+  transform: scale(1.015);
+  pointer-events: none;
+}
+
+.boot-splash[hidden] { display: none; }
+
+@keyframes boot-splash-flow {
+  from { transform: translateX(-100%); }
+  to { transform: translateX(250%); }
+}
+
+@media (max-aspect-ratio: 1/1) {
+  .boot-splash-art { background-position: 55% 34%; }
+}
+
+@media (max-aspect-ratio: 3/4) {
+  .boot-splash::before {
+    content: "";
+    position: absolute;
+    z-index: -3;
+    inset: 0;
+    background: var(--boot-art) center top / auto 138% no-repeat;
+    filter: blur(24px) saturate(.86);
+    opacity: .68;
+    transform: scale(1.14);
+  }
+
+  /* Fit the entire group into a tall viewport over the full-bleed artwork. */
+  .boot-splash-art {
+    inset-block: 17% auto;
+    height: min(76vh, 118vw);
+    mask-image: linear-gradient(transparent, #000 8% 87%, transparent);
+  }
+}
+
+@media (min-aspect-ratio: 5/2) {
+  .boot-splash { padding-bottom: clamp(8px, 4vh, 16px); }
+  .boot-splash-art { background-position: center 10%; }
+  .boot-splash-card { padding-block: 9px 8px; }
+  .boot-splash-subtitle { margin: 2px 0 7px; }
+  .boot-splash-status { margin-top: 6px; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .boot-splash { transition: none; }
+  .boot-splash-progress::after { animation: none; }
+}
+
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;
@@ -5250,7 +5414,7 @@ body[data-theme="light"] .persona-roster-card {
 /* Settings Mini Gallery Strip */
 .persona-gallery-strip {
   display: grid;
-  grid-template-columns: repeat(4, 1fr);
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 92px), 1fr));
   gap: 6px;
   margin-top: 8px;
 }

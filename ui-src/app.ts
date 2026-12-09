@@ -2805,8 +2805,16 @@ function initDockAgents(): void {
     avatar.src = asset.avatar;
     mini.append(avatar, letter.cloneNode(true), dot.cloneNode(true));
     mini.onclick = () => {
+      if (els.appShell.dataset.dockOverlay === "open" && swarmUi?.getTab() === "chat") {
+        closeDockOverlay();
+        return;
+      }
       swarmUi?.setTab("chat");
       openDockOverlay(mini, portrait);
+    };
+    mini.ondblclick = (ev) => {
+      ev.preventDefault();
+      closeDockOverlay();
     };
     els.shellDockMiniAgents.appendChild(mini);
 
@@ -6406,12 +6414,18 @@ async function copyTextToClipboard(text: string): Promise<boolean> {
     ta.style.top = "-9999px";
     ta.style.left = "-9999px";
     ta.style.opacity = "0";
-    document.body.appendChild(ta);
+    const mountTarget =
+      !els.settingsModal.classList.contains("hidden")
+        ? els.settingsModal
+        : !els.fileViewerModal.classList.contains("hidden")
+          ? els.fileViewerModal
+          : document.body;
+    mountTarget.appendChild(ta);
     ta.focus();
     ta.select();
     ta.setSelectionRange(0, text.length);
     const ok = document.execCommand("copy");
-    document.body.removeChild(ta);
+    mountTarget.removeChild(ta);
     return Boolean(ok);
   } catch {
     return false;
@@ -11722,6 +11736,45 @@ els.shellDockExpandBtn.onclick = () => {
   els.shellDockToggle.focus();
 };
 els.shellDockClose.onclick = () => closeDockOverlay();
+els.shellDockCompact.addEventListener(
+  "click",
+  (ev) => {
+    const target = ev.target instanceof Element ? ev.target.closest<HTMLButtonElement>("[data-dock-tab]") : null;
+    if (!target || target.id === "shellDockExpandBtn") return;
+    const tab = target.dataset.dockTab;
+    if (tab && els.appShell.dataset.dockOverlay === "open" && swarmUi?.getTab() === tab) {
+      ev.stopImmediatePropagation();
+      ev.preventDefault();
+      closeDockOverlay();
+    }
+  },
+  true
+);
+els.shellDockCompact.addEventListener("dblclick", (ev) => {
+  const target = ev.target instanceof Element ? ev.target.closest<HTMLButtonElement>(".shell-dock-mini-btn") : null;
+  if (!target || target.id === "shellDockExpandBtn") return;
+  ev.preventDefault();
+  closeDockOverlay();
+});
+const shellDockHeadEl = els.shellDock.querySelector<HTMLElement>(".shell-dock-head");
+if (shellDockHeadEl) {
+  shellDockHeadEl.title = "双击顶栏收起右侧栏";
+  shellDockHeadEl.addEventListener("dblclick", (ev) => {
+    const t = ev.target instanceof Element ? ev.target : null;
+    if (t && t.closest(".tab-action-btn")) return;
+    ev.preventDefault();
+    if (els.appShell.dataset.dockOverlay === "open") {
+      closeDockOverlay();
+      return;
+    }
+    if (shellLayout === "landscape" && !isDockCollapsed()) {
+      dockCollapsedByUser = true;
+      writeShellPreference("hub.dockCollapsed", "true");
+      syncShellDock();
+      els.shellDockMiniAgents.querySelector("button")?.focus();
+    }
+  });
+}
 for (const button of layoutButtons) {
   button.onclick = () => {
     const value = button.dataset.layoutMode;
@@ -12813,24 +12866,34 @@ els.remoteMcpRefreshBtn.onclick = async () => {
   }
 };
 
+function flashCopyButton(btn: HTMLButtonElement, idleLabel: string, ok: boolean): void {
+  btn.textContent = ok ? "✓ 已复制" : "复制受限";
+  window.setTimeout(() => {
+    btn.textContent = idleLabel;
+  }, 1600);
+}
+
 els.remoteMcpCopyUrlBtn.onclick = async () => {
   const url = remoteMcpHealth.mcpEndpoint || `${(els.remoteMcpPublicUrlInput.value || "https://mcp.example.com").replace(/\/+$/, "")}/mcp`;
-  try {
-    await navigator.clipboard.writeText(url);
-    showTransientHint(`已复制 MCP URL: ${url}`, 2400);
-    els.remoteMcpHint.textContent = `✓ 已复制 ${url}，粘贴到 Gemini「设置 → 已关联应用 → 添加自定义应用」即可。`;
-  } catch {
-    els.remoteMcpHint.textContent = url;
+  const ok = await copyTextToClipboard(url);
+  flashCopyButton(els.remoteMcpCopyUrlBtn, "📋 复制 URL", ok);
+  if (ok) {
+    showTransientHint(`✓ 已复制 MCP URL: ${url}`, 2400);
+    els.remoteMcpHint.textContent = `✓ 已复制 ${url}，粘贴到 Gemini「个性化智能服务 → 已关联应用 → 添加自定义应用」即可。`;
+  } else {
+    els.remoteMcpHint.textContent = `请手动复制 MCP URL：${url}`;
   }
 };
 
 els.remoteMcpCopyCodeBtn.onclick = async () => {
   const code = remoteMcpHealth.pairing.code || "";
   if (!code || code === "------") return;
-  try {
-    await navigator.clipboard.writeText(code);
-    showTransientHint(`已复制 6 位配对码: ${code}`, 2200);
-  } catch {
+  const ok = await copyTextToClipboard(code);
+  flashCopyButton(els.remoteMcpCopyCodeBtn, "📋 复制码", ok);
+  if (ok) {
+    showTransientHint(`✓ 已复制 6 位配对码: ${code}`, 2200);
+    els.remoteMcpHint.textContent = `✓ 已复制 6 位一次性配对码：${code}`;
+  } else {
     els.remoteMcpHint.textContent = `当前 6 位配对码：${code}`;
   }
 };
@@ -12956,11 +13019,12 @@ els.dotCopySubPromptBtn.onclick = async () => {
   const txt =
     dotHealth.subscriptionPrompt ||
     `请先调用 dots-bridge 的 get_current_user 检查连接，然后订阅 app.message.created 事件（channel="${dotHealth.channel || "default"}"）。`;
-  try {
-    await navigator.clipboard.writeText(txt);
-    els.dotBridgeHint.textContent = "✓ 已复制订阅/续订指令，直接粘贴发给你的 Dot 即可。";
-    showTransientHint("已复制 Dot 订阅指令", 2200);
-  } catch {
+  const ok = await copyTextToClipboard(txt);
+  flashCopyButton(els.dotCopySubPromptBtn, "📋 订阅词", ok);
+  if (ok) {
+    els.dotBridgeHint.textContent = "✓ 已复制新版订阅/续订指令，直接粘贴发给你的 Dot 即可。";
+    showTransientHint("✓ 已复制 Dot 订阅指令", 2200);
+  } else {
     els.dotBridgeHint.textContent = txt;
   }
 };

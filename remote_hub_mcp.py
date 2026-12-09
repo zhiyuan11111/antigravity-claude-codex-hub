@@ -1766,9 +1766,16 @@ class RemoteHubMcpHTTPServer(ThreadingHTTPServer):
 
 class RemoteHubMcpHandler(BaseHTTPRequestHandler):
     server: RemoteHubMcpHTTPServer
+    protocol_version = "HTTP/1.1"
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         return
+
+    def _trace(self, detail: str) -> None:
+        try:
+            print(f"[remote-hub-mcp] {self.command} {self.path} {detail}", flush=True)
+        except Exception:
+            pass
 
     def _public_base(self) -> str:
         cfg = self.server.engine.get_config()
@@ -1787,11 +1794,33 @@ class RemoteHubMcpHandler(BaseHTTPRequestHandler):
         self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
         self.send_header("Access-Control-Expose-Headers", "Mcp-Session-Id, WWW-Authenticate")
 
+    def _send_empty(self, code: int, extra_headers: dict[str, str] | None = None) -> None:
+        self.send_response(code)
+        self._send_cors_headers()
+        self.send_header("Content-Length", "0")
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
+        self.end_headers()
+
     def _send_json(self, code: int, payload: Any, extra_headers: dict[str, str] | None = None) -> None:
         raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self.send_response(code)
         self._send_cors_headers()
         self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def _send_sse_json(self, payload: Any, extra_headers: dict[str, str] | None = None) -> None:
+        raw = (f"event: message\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n").encode("utf-8")
+        self.send_response(200)
+        self._send_cors_headers()
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
         self.send_header("Content-Length", str(len(raw)))
         if extra_headers:
             for k, v in extra_headers.items():
@@ -1808,8 +1837,43 @@ class RemoteHubMcpHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _read_body(self) -> bytes:
-        length = int(self.headers.get("Content-Length") or 0)
-        if length <= 0 or length > 4 * 1024 * 1024:
+        max_bytes = 4 * 1024 * 1024
+        te = str(self.headers.get("Transfer-Encoding") or "").lower()
+        if "chunked" in te:
+            out = bytearray()
+            while True:
+                line = self.rfile.readline(65536)
+                if not line:
+                    break
+                size_str = line.strip().split(b";", 1)[0]
+                if not size_str:
+                    continue
+                try:
+                    chunk_size = int(size_str, 16)
+                except ValueError:
+                    break
+                if chunk_size <= 0:
+                    # Consume trailing headers / empty line
+                    while True:
+                        trailer = self.rfile.readline(65536)
+                        if not trailer or trailer in (b"\r\n", b"\n"):
+                            break
+                    break
+                if len(out) + chunk_size > max_bytes:
+                    break
+                chunk = self.rfile.read(chunk_size)
+                out.extend(chunk)
+                # Consume trailing CRLF after chunk data
+                self.rfile.readline(4)
+            return bytes(out)
+        raw_len = self.headers.get("Content-Length")
+        if raw_len is None:
+            return b""
+        try:
+            length = int(raw_len)
+        except ValueError:
+            return b""
+        if length <= 0 or length > max_bytes:
             return b""
         return self.rfile.read(length)
 
@@ -1820,16 +1884,13 @@ class RemoteHubMcpHandler(BaseHTTPRequestHandler):
         return ""
 
     def do_OPTIONS(self) -> None:
-        self.send_response(204)
-        self._send_cors_headers()
-        self.end_headers()
+        self._send_empty(204)
 
     def do_DELETE(self) -> None:
         parsed = urllib.parse.urlsplit(self.path)
         if parsed.path == "/mcp":
-            self.send_response(204)
-            self._send_cors_headers()
-            self.end_headers()
+            self._trace("status=204")
+            self._send_empty(204)
             return
         self._send_json(404, {"error": "not_found"})
 
@@ -1845,7 +1906,7 @@ class RemoteHubMcpHandler(BaseHTTPRequestHandler):
                 {
                     "ok": True,
                     "service": "codex-app-bridge-remote-mcp",
-                    "version": "3.9.0",
+                    "version": "3.9.3",
                     "permissionLevel": cfg["permissionLevel"],
                     "emergencyStop": cfg["emergencyStop"],
                     "clientsCount": len(self.server.oauth.list_clients()),
@@ -1988,10 +2049,8 @@ class RemoteHubMcpHandler(BaseHTTPRequestHandler):
             if form.get("state"):
                 q_parts["state"] = form["state"]
             location = f"{redirect_uri}{sep}{urllib.parse.urlencode(q_parts)}"
-            self.send_response(302)
-            self._send_cors_headers()
-            self.send_header("Location", location)
-            self.end_headers()
+            self._trace(f"authorize_ok client={cid}")
+            self._send_empty(302, {"Location": location})
             return
 
         if path == "/token":
@@ -2053,6 +2112,7 @@ class RemoteHubMcpHandler(BaseHTTPRequestHandler):
             tok = self._extract_bearer()
             token_info = self.server.oauth.validate_access_token(tok)
             if not token_info:
+                self._trace("status=401")
                 self._send_json(
                     401,
                     {"error": "unauthorized"},
@@ -2063,29 +2123,37 @@ class RemoteHubMcpHandler(BaseHTTPRequestHandler):
             try:
                 payload = json.loads(raw.decode("utf-8")) if raw else {}
             except Exception:
+                self._trace(f"status=400 parse_error bytes={len(raw)}")
                 self._send_json(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}})
                 return
 
             session_id = str(self.headers.get("Mcp-Session-Id") or f"hubs_{uuid.uuid4().hex[:16]}")
+            accept_hdr = str(self.headers.get("Accept") or "").lower()
+            prefer_sse = ("text/event-stream" in accept_hdr) and ("application/json" not in accept_hdr) and ("*/*" not in accept_hdr)
+            te_hdr = str(self.headers.get("Transfer-Encoding") or "")
             if isinstance(payload, list):
+                methods = [str(x.get("method") or "") for x in payload if isinstance(x, dict)]
                 replies = [r for r in (self._handle_jsonrpc(item, token_info) for item in payload) if r is not None]
+                self._trace(f"batch={methods} bytes={len(raw)} te={te_hdr!r} replies={len(replies)}")
                 if not replies:
-                    self.send_response(202)
-                    self._send_cors_headers()
-                    self.send_header("Mcp-Session-Id", session_id)
-                    self.end_headers()
+                    self._send_empty(202, {"Mcp-Session-Id": session_id})
                     return
-                self._send_json(200, replies, {"Mcp-Session-Id": session_id})
+                if prefer_sse:
+                    self._send_sse_json(replies, {"Mcp-Session-Id": session_id})
+                else:
+                    self._send_json(200, replies, {"Mcp-Session-Id": session_id})
                 return
 
+            m_name = str(payload.get("method") or "") if isinstance(payload, dict) else ""
             reply = self._handle_jsonrpc(payload, token_info)
+            self._trace(f"method={m_name!r} bytes={len(raw)} te={te_hdr!r} reply={'none(202)' if reply is None else '200'}")
             if reply is None:
-                self.send_response(202)
-                self._send_cors_headers()
-                self.send_header("Mcp-Session-Id", session_id)
-                self.end_headers()
+                self._send_empty(202, {"Mcp-Session-Id": session_id})
                 return
-            self._send_json(200, reply, {"Mcp-Session-Id": session_id})
+            if prefer_sse:
+                self._send_sse_json(reply, {"Mcp-Session-Id": session_id})
+            else:
+                self._send_json(200, reply, {"Mcp-Session-Id": session_id})
             return
 
         self._send_json(404, {"error": "not_found"})
@@ -2110,8 +2178,8 @@ class RemoteHubMcpHandler(BaseHTTPRequestHandler):
                 "id": req_id,
                 "result": {
                     "protocolVersion": proto,
-                    "capabilities": {"tools": {"listChanged": True}},
-                    "serverInfo": {"name": "codex-app-bridge-remote-hub", "version": "3.9.0"},
+                    "capabilities": {"tools": {"listChanged": True}, "resources": {}, "prompts": {}},
+                    "serverInfo": {"name": "codex-app-bridge-remote-hub", "version": "3.9.3"},
                 },
             }
 
@@ -2121,6 +2189,15 @@ class RemoteHubMcpHandler(BaseHTTPRequestHandler):
                 "id": req_id,
                 "result": {"tools": self.server.engine.list_tools()},
             }
+
+        if method == "resources/list":
+            return {"jsonrpc": "2.0", "id": req_id, "result": {"resources": []}}
+
+        if method == "resources/templates/list":
+            return {"jsonrpc": "2.0", "id": req_id, "result": {"resourceTemplates": []}}
+
+        if method == "prompts/list":
+            return {"jsonrpc": "2.0", "id": req_id, "result": {"prompts": []}}
 
         if method == "tools/call":
             tool_name = str(params.get("name") or "")

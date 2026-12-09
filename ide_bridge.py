@@ -917,23 +917,32 @@ while ($q.Count -gt 0 -and $visited -lt 450) {
 $results | ConvertTo-Json -Compress
 """
         try:
-            creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            run_kwargs: dict[str, Any] = {
+                "capture_output": True,
+                "text": True,
+                "encoding": "utf-8",
+                "errors": "replace",
+                "timeout": 1.6,
+            }
+            if os.name == "nt":
+                run_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                si = subprocess.STARTUPINFO()
+                si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+                si.wShowWindow = 0
+                run_kwargs["startupinfo"] = si
             res = subprocess.run(
                 [
                     "powershell",
                     "-NoProfile",
                     "-NonInteractive",
+                    "-WindowStyle",
+                    "Hidden",
                     "-ExecutionPolicy",
                     "Bypass",
                     "-Command",
                     ps_script,
                 ],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=1.6,
-                creationflags=creation_flags,
+                **run_kwargs,
             )
             raw = (res.stdout or "").strip()
             if not raw:

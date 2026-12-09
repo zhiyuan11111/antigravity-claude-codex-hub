@@ -399,12 +399,17 @@ class DotBridgeManager:
             "-SshKey",
             str(cfg["sshKeyPath"]),
         ]
-        creationflags = 0
+        popen_extra: dict[str, Any] = {}
         if os.name == "nt":
-            creationflags = (
+            # Never combine DETACHED_PROCESS with CREATE_NO_WINDOW (Win32 conflict causes console flash).
+            popen_extra["creationflags"] = (
                 getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
-                | getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+                | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
             )
+            si = subprocess.STARTUPINFO()
+            si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+            si.wShowWindow = 0
+            popen_extra["startupinfo"] = si
         try:
             subprocess.Popen(
                 cmd,
@@ -412,8 +417,8 @@ class DotBridgeManager:
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
-                creationflags=creationflags,
                 close_fds=True,
+                **popen_extra,
             )
         except Exception as exc:
             return {"ok": False, "error": f"拉起网关失败: {exc}"}

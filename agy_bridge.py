@@ -120,6 +120,10 @@ def _fetch_agy_quota_sync() -> dict[str, Any] | None:
         }
         if os.name == "nt":
             kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            si = subprocess.STARTUPINFO()
+            si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+            si.wShowWindow = 0
+            kwargs["startupinfo"] = si
         res = subprocess.run(
             [binary, "--settings", json.dumps({"modelProvider": None}), "usage", "--json"],
             **kwargs,
@@ -225,6 +229,10 @@ def _fetch_agy_models_sync() -> list[dict[str, Any]] | None:
         }
         if os.name == "nt":
             kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            si = subprocess.STARTUPINFO()
+            si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+            si.wShowWindow = 0
+            kwargs["startupinfo"] = si
         res = subprocess.run(
             [binary, "--settings", '{"modelProvider": null}', "models"],
             **kwargs,
@@ -602,6 +610,10 @@ class AgyRoomRunner:
         }
         if os.name == "nt":
             popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            si = subprocess.STARTUPINFO()
+            si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+            si.wShowWindow = 0
+            popen_kwargs["startupinfo"] = si
 
         proc = subprocess.Popen(cmd, **popen_kwargs)
         self._proc = proc

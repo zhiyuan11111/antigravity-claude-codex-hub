@@ -1513,6 +1513,10 @@ class AppServerBridge:
                 }
                 if os.name == "nt":
                     popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                    si = subprocess.STARTUPINFO()
+                    si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+                    si.wShowWindow = 0
+                    popen_kwargs["startupinfo"] = si
                 proc = self._proc = subprocess.Popen(cmd, **popen_kwargs)
                 self._conn_gen += 1
                 conn_gen = self._conn_gen
@@ -4402,7 +4406,7 @@ def dispatch_tool(
         cwd = args.get("cwd")
         sender = str(args.get("sender") or "antigravity")
         sender_name = "我" if sender == "panel" else "Antigravity"
-        if target not in ("antigravity", "claude", "codex"):
+        if target not in ("antigravity", "claude", "codex", "dot"):
             raise ValueError(f"Invalid target: {target}")
         room = bridge.hub.get_or_create_room(room_id)
         kind = str(args.get("kind") or default_task_kind(room, target)).strip().lower()
@@ -4414,7 +4418,7 @@ def dispatch_tool(
             if img_p not in context_files:
                 context_files.append(img_p)
         img_md_block = _format_images_markdown(valid_images) if valid_images else ""
-        if sender != "panel" and target != "antigravity" and room["agOrchestrateMode"] == "confirm_before_dispatch":
+        if sender != "panel" and target not in ("antigravity", "dot") and room["agOrchestrateMode"] == "confirm_before_dispatch":
             return _create_dispatch_gate(bridge, room, target, kind, prompt, context_files)
         relay_round = bridge.hub.begin_relay_round(room_id) if sender == "panel" else int(room["relayRound"])
         if cwd:

@@ -452,14 +452,18 @@ if ($null -ne $target) {{
 }}
 """
     try:
+        si = subprocess.STARTUPINFO()
+        si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        si.wShowWindow = 0
         proc = subprocess.run(
-            ["powershell", "-NoProfile", "-Command", ps_script],
+            ["powershell", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", ps_script],
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
             timeout=3,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            startupinfo=si,
         )
         return "FOCUSED" in (proc.stdout or "")
     except Exception:
@@ -507,14 +511,18 @@ Write-Output ("MODEL=" + $model)
 Write-Output ("EFFORT=" + $effort)
 """
     try:
+        si = subprocess.STARTUPINFO()
+        si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        si.wShowWindow = 0
         proc = subprocess.run(
-            ["powershell", "-NoProfile", "-Command", ps_script],
+            ["powershell", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", ps_script],
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
             timeout=3,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            startupinfo=si,
         )
         model_val = ""
         effort_val = ""
@@ -605,14 +613,18 @@ $r2 = Select-From-Menu '^(Off|Low|Medium|High|Extended)$' '{ps_effort}'
 Write-Output ("MODEL_RES=" + $r1)
 Write-Output ("EFFORT_RES=" + $r2)
 """
+        si = subprocess.STARTUPINFO()
+        si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        si.wShowWindow = 0
         proc = subprocess.run(
-            ["powershell", "-NoProfile", "-Command", ps_script],
+            ["powershell", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", ps_script],
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
             timeout=5,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            startupinfo=si,
         )
         m_res = "SKIP"
         e_res = "SKIP"

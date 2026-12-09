@@ -354,6 +354,8 @@ def room_roles(room: dict[str, Any]) -> tuple[str, str]:
 
 def default_task_kind(room: dict[str, Any], target: str) -> str:
     commander, executor = room_roles(room)
+    if target == "dot":
+        return "custom"
     if target == "antigravity":
         return "implement" if executor == "antigravity" else "orchestrate"
     if target == commander or (target == "claude" and room.get("claudePermMode") != "full_access"):
@@ -362,6 +364,8 @@ def default_task_kind(room: dict[str, Any], target: str) -> str:
 
 
 def dispatch_role_error(room: dict[str, Any], target: str, kind: str) -> str:
+    if target == "dot":
+        return ""
     commander, executor = room_roles(room)
     if executor == "antigravity" and target != "antigravity" and kind not in ("plan", "review"):
         return (

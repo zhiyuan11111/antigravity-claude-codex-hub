@@ -101,12 +101,16 @@ def _check_wfp_lock_installed(claude_exe: str, host: str, port: int) -> bool:
         cmd = [str(helper), "verify", "--app", claude_exe, "--port", str(port)]
         if script.stat().st_mtime_ns > helper.stat().st_mtime_ns:
             cmd = [
-                "powershell.exe", "-NoProfile", "-NonInteractive", "-File", str(script),
+                "powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-File", str(script),
                 "-Action", "verify", "-ClaudeExe", claude_exe, "-GatewayPort", str(port),
             ]
+        si = subprocess.STARTUPINFO()
+        si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        si.wShowWindow = 0
         proc = subprocess.run(
             cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=6.0,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            startupinfo=si,
         )
         if proc.returncode != 0:
             return False
@@ -267,6 +271,10 @@ def _detect_claude_code_ua() -> str:
             }
             if os.name == "nt":
                 kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                si = subprocess.STARTUPINFO()
+                si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+                si.wShowWindow = 0
+                kwargs["startupinfo"] = si
             proc = subprocess.run([binary, "--version"], **kwargs)
             m = re.search(r"(\d+\.\d+\.\d+)", (proc.stdout or "") + " " + (proc.stderr or ""))
             if m:

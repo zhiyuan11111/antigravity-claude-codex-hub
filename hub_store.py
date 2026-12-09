@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from contextlib import closing
+import datetime as _dt
 import json
 import os
 from pathlib import Path
@@ -13,6 +14,10 @@ from threading import Event
 import time
 from typing import Any
 import uuid
+try:
+    from zoneinfo import ZoneInfo as _ZoneInfo
+except Exception:
+    _ZoneInfo = None  # type: ignore[assignment]
 
 
 DEFAULT_DB_PATH = (
@@ -43,6 +48,91 @@ VALID_CLAUDE_ENGINES = {"desktop", "cli"}
 VALID_CLAUDE_PERM_MODES = {"readonly_plan", "full_access"}
 VALID_CODEX_ENGINES = {"app_server", "cli"}
 VALID_SWARM_ROLES = {"coordinator", "worker", "verifier", "narrator", "monitor"}
+
+_WARN_MONTH_MAP = {
+    "jan": 1, "january": 1, "feb": 2, "february": 2, "mar": 3, "march": 3, "apr": 4, "april": 4,
+    "may": 5, "jun": 6, "june": 6, "jul": 7, "july": 7, "aug": 8, "august": 8,
+    "sep": 9, "sept": 9, "september": 9, "oct": 10, "october": 10, "nov": 11, "november": 11,
+    "dec": 12, "december": 12,
+}
+_WARN_RESET_RE = re.compile(
+    r"\bresets?\s+(?:at\s+)?(?:([A-Za-z]{3,9})\s+(\d{1,2})(?:,|\s+at)?\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)?(?:\s*\(([^)]+)\))?",
+    re.IGNORECASE,
+)
+_WARN_REL_RE = re.compile(
+    r"\b(?:resets?|try again|retry|wait)\s+in\s+(?:(\d+)\s*h(?:ours?|rs?)?\s*)?(?:(\d+)\s*m(?:in(?:ute)?s?)?\s*)?(?:(\d+)\s*s(?:ec(?:ond)?s?)?)?",
+    re.IGNORECASE,
+)
+_WARN_QUOTA_RE = re.compile(r"5-hour limit|rate[\s_-]?limit|quota|429|too many requests|usage limit", re.IGNORECASE)
+_WARN_FALLBACK_TZ_HOURS = {
+    "utc": 0, "gmt": 0, "etc/utc": 0, "etc/gmt": 0,
+    "asia/shanghai": 8, "asia/hong_kong": 8, "asia/taipei": 8, "asia/singapore": 8, "asia/tokyo": 9, "asia/seoul": 9,
+}
+
+
+def _resolve_warn_tz(tz_name: str | None) -> _dt.tzinfo:
+    name = str(tz_name or "").strip()
+    if name and _ZoneInfo is not None:
+        try:
+            return _ZoneInfo(name)
+        except Exception:
+            pass
+    low = name.lower()
+    if low in _WARN_FALLBACK_TZ_HOURS:
+        return _dt.timezone(_dt.timedelta(hours=_WARN_FALLBACK_TZ_HOURS[low]))
+    return _dt.datetime.now().astimezone().tzinfo or _dt.timezone.utc
+
+
+def is_swarm_warning_expired(msg: str, updated_at_ms: int, now_ts_ms: int | None = None) -> bool:
+    text = str(msg or "").strip()
+    if not text:
+        return True
+    cur_ms = now_ms() if now_ts_ms is None else int(now_ts_ms)
+    anchor_ms = int(updated_at_ms or 0)
+
+    m = _WARN_RESET_RE.search(text)
+    if m:
+        mon_raw = (m.group(1) or "").lower()
+        day_raw = int(m.group(2)) if m.group(2) else 0
+        hour = int(m.group(3))
+        minute = int(m.group(4)) if m.group(4) else 0
+        ampm = (m.group(5) or "").lower()
+        tz_raw = (m.group(6) or "").strip()
+        if ampm == "pm" and hour < 12:
+            hour += 12
+        elif ampm == "am" and hour == 12:
+            hour = 0
+        if 0 <= hour <= 23 and 0 <= minute <= 59:
+            tz = _resolve_warn_tz(tz_raw)
+            base_dt = _dt.datetime.fromtimestamp((anchor_ms or cur_ms) / 1000.0, tz=tz)
+            try:
+                if mon_raw and mon_raw in _WARN_MONTH_MAP and 1 <= day_raw <= 31:
+                    t_month = _WARN_MONTH_MAP[mon_raw]
+                    t_year = base_dt.year + (1 if t_month < base_dt.month - 6 else 0)
+                    reset_dt = _dt.datetime(t_year, t_month, day_raw, hour, minute, tzinfo=tz)
+                else:
+                    reset_dt = base_dt.replace(hour=hour, minute=minute, second=0, microsecond=0)
+                    if anchor_ms > 0 and reset_dt <= base_dt:
+                        reset_dt = reset_dt + _dt.timedelta(days=1)
+                reset_ms = int(reset_dt.timestamp() * 1000)
+                if cur_ms >= reset_ms + 60_000:
+                    return True
+            except Exception:
+                pass
+
+    if anchor_ms > 0:
+        rel = _WARN_REL_RE.search(text)
+        if rel and (rel.group(1) or rel.group(2) or rel.group(3)):
+            dur_ms = (
+                int(rel.group(1) or 0) * 3600
+                + int(rel.group(2) or 0) * 60
+                + int(rel.group(3) or 0)
+            ) * 1000
+            if dur_ms > 0 and cur_ms >= anchor_ms + dur_ms + 60_000:
+                return True
+        if _WARN_QUOTA_RE.search(text) and (cur_ms - anchor_ms) >= 5 * 3600 * 1000:
+            return True
+    return False
 VALID_SWARM_STATES = {"waiting", "working", "stopped", "killed"}
 VALID_SWARM_WORKSPACES = {"inherit", "share", "branch"}
 SWARM_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,23}$")
@@ -3296,7 +3386,27 @@ class HubStore:
                     "SELECT * FROM swarm_members WHERE room_id = ? AND state != 'killed' ORDER BY CASE WHEN name = 'coordinator' THEN 0 ELSE 1 END, created_at_ms ASC, name ASC",
                     (room_id,),
                 ).fetchall()
-            return [self._row_to_swarm_member(r) for r in rows]
+            members = [self._row_to_swarm_member(r) for r in rows]
+            cur_ms = now_ms()
+            expired_names: list[str] = []
+            for mem in members:
+                if mem["state"] in ("waiting", "stopped"):
+                    w_txt = mem["quotaError"] or mem["lastError"]
+                    if w_txt and is_swarm_warning_expired(w_txt, mem["updatedAtMs"], cur_ms):
+                        expired_names.append(mem["name"])
+                        mem["quotaError"] = ""
+                        mem["lastError"] = ""
+                        mem["retryAfterMs"] = 0
+            if expired_names:
+                try:
+                    with conn:
+                        conn.executemany(
+                            "UPDATE swarm_members SET last_error = '', quota_error = '', retry_after_ms = 0, updated_at_ms = ? WHERE room_id = ? AND name = ? AND state IN ('waiting', 'stopped')",
+                            [(cur_ms, room_id, nm) for nm in expired_names],
+                        )
+                except Exception:
+                    pass
+            return members
 
     def update_swarm_member(self, room_id: str, name: str, **fields: Any) -> dict[str, Any] | None:
         clean_name = (name or "").strip().lower()
@@ -3379,21 +3489,60 @@ class HubStore:
                 (started_ms, read_seq, started_ms, room_id, name, started_ms),
             ).rowcount == 1
 
-    def clear_stale_swarm_warnings(self) -> int:
-        """Clear legacy transient Reconnecting... and pre-v3.6.1 Broken pipe errors left on idle waiting members."""
+    def clear_swarm_member_warning(self, room_id: str, name: str) -> dict[str, Any] | None:
+        clean_name = (name or "").strip().lower()
+        if not clean_name:
+            return None
         ts = now_ms()
-        with closing(self._connect()) as conn:
-            return conn.execute(
+        with closing(self._connect()) as conn, conn:
+            conn.execute(
+                """
+                UPDATE swarm_members
+                SET last_error = '', quota_error = '', retry_after_ms = 0, updated_at_ms = ?
+                WHERE room_id = ? AND name = ?
+                """,
+                (ts, room_id, clean_name),
+            )
+            row = conn.execute(
+                "SELECT * FROM swarm_members WHERE room_id = ? AND name = ?",
+                (room_id, clean_name),
+            ).fetchone()
+            return self._row_to_swarm_member(row) if row else None
+
+    def clear_stale_swarm_warnings(self) -> int:
+        """Clear legacy transient errors and expired quota/rate-limit warnings left on idle members."""
+        ts = now_ms()
+        with closing(self._connect()) as conn, conn:
+            cleared = conn.execute(
                 """
                 UPDATE swarm_members
                 SET last_error = '', retry_after_ms = 0, updated_at_ms = ?
-                WHERE state = 'waiting' AND (
+                WHERE state IN ('waiting', 'stopped') AND (
                     last_error LIKE 'Reconnecting...%'
                     OR last_error = '[Errno 32] Broken pipe'
                 )
                 """,
                 (ts,),
             ).rowcount
+            rows = conn.execute(
+                """
+                SELECT room_id, name, quota_error, last_error, updated_at_ms
+                FROM swarm_members
+                WHERE state IN ('waiting', 'stopped') AND (quota_error != '' OR last_error != '')
+                """
+            ).fetchall()
+            expired = [
+                (ts, r["room_id"], r["name"])
+                for r in rows
+                if is_swarm_warning_expired(str(r["quota_error"] or r["last_error"] or ""), int(r["updated_at_ms"] or 0), ts)
+            ]
+            if expired:
+                conn.executemany(
+                    "UPDATE swarm_members SET last_error = '', quota_error = '', retry_after_ms = 0, updated_at_ms = ? WHERE room_id = ? AND name = ?",
+                    expired,
+                )
+                cleared += len(expired)
+            return int(cleared)
 
     @staticmethod
     def _insert_swarm_command(

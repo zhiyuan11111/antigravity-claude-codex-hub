@@ -167,7 +167,7 @@ export function threadsFrom(
       if (m.state === "killed" && !completed.has(m.name) && !m.lastPostSeq) continue;
       work.push(streamFrom({
         id: m.name, title: m.name, note: m.brief, owners: [m.name],
-        state: completed.has(m.name) ? "done" : m.quotaError || m.lastError ? "blocked" : m.state === "working" ? "active" : "queued",
+        state: completed.has(m.name) ? "done" : hasMemberWarning(m) ? "blocked" : m.state === "working" ? "active" : "queued",
       }, work.length));
     }
   }
@@ -217,8 +217,109 @@ export function swarmWorking(members: SwarmMember[]): SwarmMember[] {
   return members.filter(m => m.state === "working" && ["worker", "verifier", "narrator", "monitor"].includes(m.role));
 }
 
-export function hasMemberWarning(m: SwarmMember): boolean {
-  return m.state !== "killed" && Boolean(m.quotaError || m.lastError);
+const MONTH_MAP: Record<string, number> = {
+  jan: 1, january: 1, feb: 2, february: 2, mar: 3, march: 3, apr: 4, april: 4,
+  may: 5, jun: 6, june: 6, jul: 7, july: 7, aug: 8, august: 8,
+  sep: 9, sept: 9, september: 9, oct: 10, october: 10, nov: 11, november: 11, dec: 12, december: 12,
+};
+
+function tzWallParts(ms: number, timeZone?: string): { y: number; m: number; d: number; h: number; min: number } | null {
+  try {
+    const fmt = new Intl.DateTimeFormat("en-US", {
+      ...(timeZone ? { timeZone } : {}),
+      year: "numeric", month: "numeric", day: "numeric",
+      hour: "numeric", minute: "numeric", hourCycle: "h23",
+    });
+    const out: Record<string, number> = {};
+    for (const part of fmt.formatToParts(new Date(ms))) {
+      if (part.type !== "literal") out[part.type] = Number(part.value);
+    }
+    if (!out.year || !out.month || !out.day) return null;
+    return { y: out.year, m: out.month, d: out.day, h: (out.hour || 0) % 24, min: out.minute || 0 };
+  } catch {
+    return null;
+  }
+}
+
+function wallPartsToUtcMs(y: number, m: number, d: number, h: number, min: number, timeZone?: string): number | null {
+  let guess = Date.UTC(y, m - 1, d, h, min, 0, 0);
+  for (let i = 0; i < 2; i++) {
+    const got = tzWallParts(guess, timeZone);
+    if (!got) return null;
+    const desired = Date.UTC(y, m - 1, d, h, min, 0, 0);
+    const actual = Date.UTC(got.y, got.m - 1, got.d, got.h, got.min, 0, 0);
+    const diff = desired - actual;
+    if (diff === 0) break;
+    guess += diff;
+  }
+  return guess;
+}
+
+export function isWarningExpired(msg: string, updatedAtMs?: number, nowMs = Date.now()): boolean {
+  const text = String(msg || "").trim();
+  if (!text) return true;
+  const anchorMs = updatedAtMs && updatedAtMs > 0 ? updatedAtMs : 0;
+
+  // 1) Explicit reset clock time, e.g. "resets 1:40pm (America/New_York)" or "resets Dec 10, 1:40pm (UTC)"
+  const resetMatch = text.match(
+    /\bresets?\s+(?:at\s+)?(?:([A-Za-z]{3,9})\s+(\d{1,2})(?:,|\s+at)?\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)?(?:\s*\(([^)]+)\))?/i,
+  );
+  if (resetMatch) {
+    const monRaw = resetMatch[1]?.toLowerCase();
+    const dayRaw = resetMatch[2] ? Number(resetMatch[2]) : 0;
+    let hour = Number(resetMatch[3]);
+    const minute = resetMatch[4] ? Number(resetMatch[4]) : 0;
+    const ampm = resetMatch[5]?.toLowerCase();
+    const tzRaw = resetMatch[6]?.trim() || undefined;
+    if (ampm === "pm" && hour < 12) hour += 12;
+    else if (ampm === "am" && hour === 12) hour = 0;
+    if (hour >= 0 && hour <= 23 && minute >= 0 && minute <= 59) {
+      const tz = tzRaw && tzWallParts(nowMs, tzRaw) ? tzRaw : undefined;
+      const baseMs = anchorMs || nowMs;
+      const base = tzWallParts(baseMs, tz);
+      if (base) {
+        let tY = base.y;
+        let tM = base.m;
+        let tD = base.d;
+        if (monRaw && MONTH_MAP[monRaw] && dayRaw >= 1 && dayRaw <= 31) {
+          tM = MONTH_MAP[monRaw];
+          tD = dayRaw;
+          if (tM < base.m - 6) tY += 1;
+        } else if (hour * 60 + minute <= base.h * 60 + base.min && anchorMs > 0) {
+          const nextDay = new Date(Date.UTC(tY, tM - 1, tD + 1));
+          tY = nextDay.getUTCFullYear();
+          tM = nextDay.getUTCMonth() + 1;
+          tD = nextDay.getUTCDate();
+        }
+        const resetUtc = wallPartsToUtcMs(tY, tM, tD, hour, minute, tz);
+        if (resetUtc !== null && nowMs >= resetUtc + 60_000) return true;
+      }
+    }
+  }
+
+  // 2) Relative duration, e.g. "try again in 45 minutes" or "resets in 2h 15m"
+  if (anchorMs > 0) {
+    const rel = text.match(
+      /\b(?:resets?|try again|retry|wait)\s+in\s+(?:(\d+)\s*h(?:ours?|rs?)?\s*)?(?:(\d+)\s*m(?:in(?:ute)?s?)?\s*)?(?:(\d+)\s*s(?:ec(?:ond)?s?)?)?/i,
+    );
+    if (rel && (rel[1] || rel[2] || rel[3])) {
+      const durMs = ((Number(rel[1] || 0) * 3600) + (Number(rel[2] || 0) * 60) + Number(rel[3] || 0)) * 1000;
+      if (durMs > 0 && nowMs >= anchorMs + durMs + 60_000) return true;
+    }
+    // 3) Fallback 5-hour TTL for generic quota / rate-limit errors without parseable timestamp
+    if (/5-hour limit|rate[\s_-]?limit|quota|429|too many requests|usage limit/i.test(text) && nowMs - anchorMs >= 5 * 3600 * 1000) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function hasMemberWarning(m: SwarmMember, nowMs = Date.now()): boolean {
+  if (m.state === "killed") return false;
+  const msg = String(m.quotaError || m.lastError || "").trim();
+  if (!msg) return false;
+  if (m.state !== "working" && isWarningExpired(msg, m.updatedAtMs, nowMs)) return false;
+  return true;
 }
 
 export function earliestStart(members: SwarmMember[]): number {

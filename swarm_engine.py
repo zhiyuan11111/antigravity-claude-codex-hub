@@ -944,6 +944,13 @@ class SwarmEngine:
             return {"ok": True, "member": updated}
         raise ValueError(f"Unknown channel op: {op!r}")
 
+    def clear_member_warning(self, room_id: str, name: str) -> dict[str, Any]:
+        clean = sanitize_worker_name(name)
+        if not clean:
+            raise ValueError("Invalid member name")
+        mem = self._hub.clear_swarm_member_warning(room_id, clean)
+        return {"ok": mem is not None, "member": mem, "name": clean}
+
     def interrupt_member(self, room_id: str, name: str) -> bool:
         clean = (name or "").strip().lower()
         if not clean or self._hub.get_swarm_member(room_id, clean) is None:
@@ -1437,6 +1444,9 @@ class SwarmEngine:
                     patch["sessionRef"] = str(res["sessionId"]).strip()
                 if is_quota and not interrupted:
                     patch["quotaError"] = err_msg or "Model quota exhausted"
+                elif not failure and not interrupted:
+                    patch["quotaError"] = ""
+                    patch["lastError"] = ""
                 self._hub.update_swarm_member(room_id, member_name, **patch)
                 if failure:
                     _log(f"[{room_id}/{member_name}] Worker failed: {failure[:1000]}")

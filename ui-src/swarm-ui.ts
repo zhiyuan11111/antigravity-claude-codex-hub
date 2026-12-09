@@ -28,6 +28,8 @@ export interface SwarmMember {
   activeStartedMs: number;
   quotaError?: string;
   lastError?: string;
+  updatedAtMs?: number;
+  createdAtMs?: number;
   createdAtMs?: number;
   updatedAtMs?: number;
   worktreeStatus?: {
@@ -318,6 +320,14 @@ export class SwarmUiController {
     this.scrollToMember(name);
   }
 
+  public refreshWarnings(): void {
+    if (!this.state) return;
+    const all = [...this.members.values()];
+    this.workspaceStatus.dataset.tone = all.some(m => hasMemberWarning(m)) ? "warning" : this.state.swarmDone ? "done" : "live";
+    this.renderLiveStrip();
+    this.renderActive(false);
+  }
+
   public openVendor(vendor: string, opener: HTMLButtonElement): void {
     const matches = [...this.members.values()].filter(m => m.vendor === vendor && m.state !== "killed" &&
       (m.state === "working" || hasMemberWarning(m)));
@@ -471,7 +481,7 @@ export class SwarmUiController {
     const digest = JSON.stringify([
       selected, this.postsRevision, this.boardHead(), this.state.swarmDone,
       [...this.members.values()].map(m => [m.name,m.role,m.vendor,m.state,m.model,m.brief,m.lastPostSeq,m.activeStartedMs,
-        m.groupName,m.quotaError,m.lastError,m.worktreeStatus?.dirtyCount,m.worktreeStatus?.unmergedCount]),
+        m.groupName,m.quotaError,m.lastError,hasMemberWarning(m),m.worktreeStatus?.dirtyCount,m.worktreeStatus?.unmergedCount]),
       selected === "roster" ? this.state.liveItems : null,
       selected === "overview" || selected === "graph" ? view : null,
     ]);
@@ -1203,6 +1213,16 @@ export class SwarmUiController {
         stop.onclick = () => void this.runMemberAction(m,stop,{action:"interrupt"},
           r => r.interrupted ? "已中断 " + m.name : "当前没有运行中的任务","中断失败");
         actions.append(stop);
+      }
+      if (hasMemberWarning(m) && m.state !== "working") {
+        const clearWarn = button("清除告警");
+        clearWarn.dataset.rosterControl = "clear-warning";
+        clearWarn.onclick = () => {
+          m.quotaError = "";
+          m.lastError = "";
+          void this.runMemberAction(m, clearWarn, { action: "clear_warning" }, () => "已清除 " + m.name + " 的历史告警", "清除告警失败");
+        };
+        actions.append(clearWarn);
       }
       if (!isCoordinator) {
         const kill = button("退场","sw-control sw-danger");

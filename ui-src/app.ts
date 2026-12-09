@@ -1811,8 +1811,25 @@ function cacheSwarmRoomSignal(roomId: string, raw: unknown): void {
   if (!Array.isArray(raw)) return;
   const members = raw as SwarmMember[];
   const working = swarmWorking(members);
-  swarmRoomSignals.set(roomId, { working, warnings: members.filter(hasMemberWarning), start: earliestStart(working) });
+  swarmRoomSignals.set(roomId, { working, warnings: members.filter(m => hasMemberWarning(m)), start: earliestStart(working) });
   swarmRoomPolls.set(roomId, Date.now());
+}
+
+function pruneExpiredSwarmWarnings(): void {
+  const now = Date.now();
+  let changed = false;
+  for (const [, sig] of swarmRoomSignals) {
+    if (!sig.warnings.length) continue;
+    const stillActive = sig.warnings.filter(m => hasMemberWarning(m, now));
+    if (stillActive.length !== sig.warnings.length) {
+      sig.warnings = stillActive;
+      changed = true;
+    }
+  }
+  if (changed) {
+    updateTopBadges();
+    swarmUi.refreshWarnings();
+  }
 }
 
 async function pollInactiveSwarmRooms(): Promise<void> {
@@ -14308,6 +14325,7 @@ async function boot(): Promise<void> {
 
   window.setInterval(() => {
     const now = Date.now();
+    if (Math.floor(now / 1000) % 15 === 0) pruneExpiredSwarmWarnings();
     const liveNodes = document.querySelectorAll<HTMLElement>(".wx-live-dur[data-live-start-ms]");
     for (const el of liveNodes) {
       const startMs = Number(el.dataset.liveStartMs || 0);

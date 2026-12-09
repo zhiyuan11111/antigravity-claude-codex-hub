@@ -3424,7 +3424,7 @@ TOOLS: list[dict[str, Any]] = [
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["status", "models", "add", "model", "kill", "title", "channel", "merge", "interrupt", "blueprint", "kickoff"],
+                    "enum": ["status", "models", "add", "model", "kill", "title", "channel", "merge", "interrupt", "clear_warning", "blueprint", "kickoff"],
                 },
                 "roomId": {"type": "string", "default": DEFAULT_ROOM_ID},
                 "name": {"type": "string", "description": "Lowercase worker/group name (e.g. 'codex-map', 'claude-review', 'verifier')."},
@@ -5869,6 +5869,8 @@ def dispatch_tool(
         if act == "interrupt":
             ok_int = bridge.swarm.interrupt_member(rid, str(args.get("name") or ""))
             return {"ok": True, "interrupted": ok_int, "name": str(args.get("name") or "")}
+        if act == "clear_warning":
+            return bridge.swarm.clear_member_warning(rid, str(args.get("name") or ""))
         raise ValueError(f"Unknown hub_swarm action: {act!r}")
 
     if name == "hub_post_message":

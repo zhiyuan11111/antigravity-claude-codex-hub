@@ -297,7 +297,15 @@ class DotBridgeManager:
             task_id = str(info.get("taskId") or req_id)
             started_ms = int(info.get("startedAtMs") or _now_ms())
             if steps:
-                latest_text = "\n\n".join(str(st.get("text") or "").strip() for st in steps if str(st.get("text") or "").strip())
+                formatted_steps: list[str] = []
+                for st in steps:
+                    txt = str(st.get("text") or "").strip()
+                    if not txt:
+                        continue
+                    ts_val = int(st.get("tsMs") or started_ms)
+                    clock = time.strftime("%H:%M:%S", time.localtime(ts_val / 1000.0))
+                    formatted_steps.append(f"[{clock}] {txt}")
+                latest_text = "\n\n".join(formatted_steps)
             else:
                 latest_text = "已送达云端 Dot，正在处理中…"
             live_items.append(
@@ -488,7 +496,28 @@ class DotBridgeManager:
 
         if kind == "reply":
             with self._lock:
-                self._pending.pop(req_id, None)
+                finished_info = self._pending.pop(req_id, None)
+            if finished_info and finished_info.get("steps"):
+                steps = list(finished_info.get("steps") or [])
+                formatted_steps: list[str] = []
+                for st in steps:
+                    st_txt = str(st.get("text") or "").strip()
+                    if not st_txt:
+                        continue
+                    st_ts = int(st.get("tsMs") or _now_ms())
+                    clock = time.strftime("%H:%M:%S", time.localtime(st_ts / 1000.0))
+                    formatted_steps.append(f"[{clock}] {st_txt}")
+                if formatted_steps:
+                    self.hub.add_message(
+                        room_id,
+                        "dot",
+                        "Dot",
+                        "reasoning",
+                        f"Dot 阶段进展 ({len(formatted_steps)} 条)",
+                        "\n\n".join(formatted_steps),
+                        meta=req_id or "dot",
+                        task_id=task_id,
+                    )
             if text:
                 self.hub.add_message(
                     room_id,

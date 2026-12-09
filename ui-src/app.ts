@@ -4494,6 +4494,123 @@ function avatarLabel(sender: SenderKind): string {
   }
 }
 
+function createDotCloudSvg(): SVGSVGElement {
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("class", "dot-cloud-svg");
+  svg.setAttribute("aria-hidden", "true");
+  const cloud = document.createElementNS(ns, "path");
+  cloud.setAttribute(
+    "d",
+    "M8.4 17.5h7.4a4.1 4.1 0 0 0 .55-8.16A5.3 5.3 0 0 0 6.2 10.6a3.6 3.6 0 0 0 2.2 6.9Z"
+  );
+  cloud.setAttribute("fill", "currentColor");
+  const eyeL = document.createElementNS(ns, "circle");
+  eyeL.setAttribute("cx", "10.3");
+  eyeL.setAttribute("cy", "12.9");
+  eyeL.setAttribute("r", "1.05");
+  eyeL.setAttribute("fill", "#064e3b");
+  const eyeR = document.createElementNS(ns, "circle");
+  eyeR.setAttribute("cx", "14.1");
+  eyeR.setAttribute("cy", "12.9");
+  eyeR.setAttribute("r", "1.05");
+  eyeR.setAttribute("fill", "#064e3b");
+  svg.append(cloud, eyeL, eyeR);
+  return svg;
+}
+
+const collapsedDotProgressKeys = new Set<string>();
+
+function buildDotProgressCard(item: FeedItem): HTMLElement {
+  const card = document.createElement("div");
+  const isRunning = Boolean(item.running);
+  const rawChunks = (item.text || "")
+    .split(/\n{2,}/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const entries = rawChunks.length ? rawChunks : ["已送达云端 Dot，正在处理中…"];
+  const isWaitingOnly = rawChunks.length <= 1 && /正在处理中/.test(entries[0]);
+  const key = item.key || item.meta || "dot-progress";
+  const collapsed = !isRunning && collapsedDotProgressKeys.has(key);
+
+  card.className = `dot-progress-card${isRunning ? " is-running" : " is-done"}${collapsed ? " is-collapsed" : ""}`;
+  if (item.meta) card.title = `请求 ID: ${item.meta}`;
+
+  const head = document.createElement("button");
+  head.type = "button";
+  head.className = "dot-prog-head";
+
+  const left = document.createElement("span");
+  left.className = "dot-prog-head-left";
+  const indicator = document.createElement("span");
+  indicator.className = `dot-prog-pulse${isRunning ? " live" : ""}`;
+  const titleEl = document.createElement("span");
+  titleEl.className = "dot-prog-title";
+  titleEl.textContent = isWaitingOnly
+    ? "Dot 思考中…"
+    : isRunning
+      ? `Dot 实时进展 · ${entries.length} 条更新`
+      : `Dot 阶段记录 · ${entries.length} 条更新`;
+  left.append(indicator, titleEl);
+
+  const right = document.createElement("span");
+  right.className = "dot-prog-head-right";
+  if (item.tsMs) {
+    const timeEl = document.createElement("span");
+    timeEl.className = "dot-prog-time";
+    timeEl.textContent = formatTimeClock(item.tsMs);
+    right.appendChild(timeEl);
+  }
+  const toggleEl = document.createElement("span");
+  toggleEl.className = "dot-prog-toggle";
+  toggleEl.textContent = collapsed ? "展开 ▸" : "收起 ▾";
+  right.appendChild(toggleEl);
+
+  head.append(left, right);
+  head.onclick = () => {
+    const nextCollapsed = !card.classList.contains("is-collapsed");
+    card.classList.toggle("is-collapsed", nextCollapsed);
+    toggleEl.textContent = nextCollapsed ? "展开 ▸" : "收起 ▾";
+    if (nextCollapsed) collapsedDotProgressKeys.add(key);
+    else collapsedDotProgressKeys.delete(key);
+  };
+  card.appendChild(head);
+
+  const list = document.createElement("div");
+  list.className = "dot-prog-timeline";
+  entries.forEach((rawEntry, idx) => {
+    const row = document.createElement("div");
+    row.className = `dot-tl-item${idx === entries.length - 1 && isRunning ? " is-latest" : ""}`;
+
+    const rail = document.createElement("span");
+    rail.className = "dot-tl-rail";
+    const node = document.createElement("span");
+    node.className = "dot-tl-node";
+    rail.appendChild(node);
+    row.appendChild(rail);
+
+    const body = document.createElement("div");
+    body.className = "dot-tl-body";
+    const tsMatch = rawEntry.match(/^\[(\d{2}:\d{2}:\d{2})\]\s*([\s\S]*)$/);
+    const cleanText = tsMatch ? tsMatch[2].trim() : rawEntry;
+    if (tsMatch) {
+      const tsTag = document.createElement("span");
+      tsTag.className = "dot-tl-ts";
+      tsTag.textContent = tsMatch[1];
+      body.appendChild(tsTag);
+    }
+    const md = renderMarkdown(cleanText);
+    md.root.classList.add("dot-tl-md");
+    body.appendChild(md.root);
+
+    row.appendChild(body);
+    list.appendChild(row);
+  });
+  card.appendChild(list);
+  return card;
+}
+
 function normalizeSender(raw: unknown, kind: FeedItem["kind"]): SenderKind {
   if (
     raw === "panel" ||
@@ -7636,6 +7753,10 @@ function renderFeedItemsToEl(
       avatar.appendChild(img);
       avatar.title = `${baseTip} · 点击查看角色立绘与三视图设定图`;
       avatar.onclick = () => openPersonaModal(personaKey, avatar);
+    } else if (grp.sender === "dot") {
+      avatar.className = `wx-avatar dot${grpHasLive ? " is-live" : ""}`;
+      avatar.appendChild(createDotCloudSvg());
+      avatar.title = "OpenAI Dot · 云端常驻智能体 (MCP Events)";
     } else {
       avatar.className = `wx-avatar ${grp.sender}`;
       avatar.textContent = avatarLabel(grp.sender);
@@ -7654,6 +7775,12 @@ function renderFeedItemsToEl(
       motif.textContent = grp.sender === "antigravity" ? "✦" : grp.sender === "claude" ? "✳" : "❖";
       motif.setAttribute("aria-hidden", "true");
       metaRow.appendChild(motif);
+    } else if (grp.sender === "dot") {
+      const motif = document.createElement("span");
+      motif.className = "wx-motif dot";
+      motif.textContent = "☁";
+      motif.setAttribute("aria-hidden", "true");
+      metaRow.appendChild(motif);
     }
     const nameSpan = document.createElement("span");
     nameSpan.className = "wx-name";
@@ -7661,7 +7788,15 @@ function renderFeedItemsToEl(
     if (grp.sender === "codex") nameSpan.title = effectiveCodexTooltip();
     else if (grp.sender === "antigravity") nameSpan.title = effectiveAgTooltip();
     else if (grp.sender === "claude") nameSpan.title = effectiveClaudeTooltip();
+    else if (grp.sender === "dot") nameSpan.title = "OpenAI Dot · 云端常驻智能体";
     metaRow.appendChild(nameSpan);
+    if (grp.sender === "dot") {
+      const isPush = grp.items.some((i) => i.meta === "push" || /主动推送/.test(i.title || ""));
+      const dotBadge = document.createElement("span");
+      dotBadge.className = `wx-model-badge dot${isPush ? " is-push" : ""}`;
+      dotBadge.textContent = isPush ? "主动推送" : "云端常驻";
+      metaRow.appendChild(dotBadge);
+    }
 
     const grpUsage = resolveGroupUsage(grp, grpIdx, lastIdxByCodexTurn, lastIdxByTask, ctx);
     const codexTid = grp.sender === "codex" ? grp.turnId : "";
@@ -7798,7 +7933,10 @@ function renderFeedItemsToEl(
     };
 
     for (const item of grp.items) {
-      if (item.kind === "tool" || item.kind === "reasoning") {
+      if (item.sender === "dot" && item.kind === "reasoning") {
+        flushSteps();
+        col.appendChild(buildDotProgressCard(item));
+      } else if (item.kind === "tool" || item.kind === "reasoning") {
         stepBuffer.push(item);
       } else if (item.kind === "approval_gate") {
         flushSteps();

@@ -988,22 +988,39 @@ class AgyRoomRunner:
             stderr_copy = list(self._stderr_tail)
             started_wall_ms = self._started_wall_ms
 
-            # Compute per-turn usage delta from session-cumulative result.usage
+            # Compute per-turn usage delta from session-cumulative result.usage (persisted across child restarts)
             u = res.get("usage") if isinstance(res.get("usage"), dict) else {}
             cum_in = int(u.get("input_tokens") or 0)
             cum_cache = int(u.get("cache_read_tokens") or 0)
             cum_out = int(u.get("output_tokens") or 0)
+            conv_id = str(res.get("conversation_id") or self._resume_id or "").strip()
 
-            d_in = max(0, cum_in - self._cum_usage["input_tokens"])
-            d_cache = max(0, cum_cache - self._cum_usage["cache_read_tokens"])
-            d_out = max(0, cum_out - self._cum_usage["output_tokens"])
+            if conv_id and (cum_in + cum_cache + cum_out) > 0:
+                try:
+                    gross_in, d_cache, d_out = self._hub.consume_ag_usage_delta(
+                        conv_id,
+                        room_id=self._room_id,
+                        model=model,
+                        cum_uncached_in=cum_in,
+                        cum_cache_read=cum_cache,
+                        cum_out=cum_out,
+                    )
+                except Exception:
+                    d_in = max(0, cum_in - self._cum_usage["input_tokens"])
+                    d_cache = max(0, cum_cache - self._cum_usage["cache_read_tokens"])
+                    d_out = max(0, cum_out - self._cum_usage["output_tokens"])
+                    gross_in = d_in + d_cache
+            else:
+                d_in = max(0, cum_in - self._cum_usage["input_tokens"])
+                d_cache = max(0, cum_cache - self._cum_usage["cache_read_tokens"])
+                d_out = max(0, cum_out - self._cum_usage["output_tokens"])
+                gross_in = d_in + d_cache
 
             self._cum_usage = {
                 "input_tokens": max(self._cum_usage["input_tokens"], cum_in),
                 "cache_read_tokens": max(self._cum_usage["cache_read_tokens"], cum_cache),
                 "output_tokens": max(self._cum_usage["output_tokens"], cum_out),
             }
-            gross_in = d_in + d_cache
             self._last_step_cum_gross = max(self._last_step_cum_gross, cum_in + cum_cache)
 
             remaining_parts: list[str] = []
@@ -1026,7 +1043,6 @@ class AgyRoomRunner:
             if not task_id:
                 return
 
-            conv_id = str(res.get("conversation_id") or "").strip()
             if conv_id:
                 try:
                     self._hub.update_room(self._room_id, agConversationId=conv_id)
@@ -1053,6 +1069,7 @@ class AgyRoomRunner:
                         cached_input_tokens=d_cache,
                         output_tokens=d_out,
                         duration_ms=dur_ms,
+                        session_id=conv_id,
                     )
                 except Exception as exc:
                     _log(f"record_token_ledger failed: {exc}")

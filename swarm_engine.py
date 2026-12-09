@@ -1865,18 +1865,26 @@ class SwarmEngine:
                 u_in = int(result_usage.get("input_tokens") or 0)
                 u_cache = int(result_usage.get("cache_read_tokens") or 0)
                 u_out = int(result_usage.get("output_tokens") or 0)
-                gross_in = u_in + u_cache
-                if gross_in + u_out > 0:
+                rid_val = str(mem.get("roomId") or DEFAULT_ROOM_ID)
+                gross_in, d_cache, d_out = self._hub.consume_ag_usage_delta(
+                    cid,
+                    room_id=rid_val,
+                    model=eff_model,
+                    cum_uncached_in=u_in,
+                    cum_cache_read=u_cache,
+                    cum_out=u_out,
+                )
+                if gross_in + d_out > 0:
                     eff_sec = result_duration_sec if result_duration_sec > 0.05 else (time.monotonic() - started_mono)
                     dur_ms = max(250, int(eff_sec * 1000))
                     self._hub.record_token_ledger(
-                        room_id=str(mem.get("roomId") or DEFAULT_ROOM_ID),
+                        room_id=rid_val,
                         task_id=f"swarm:{mem['name']}:{handle.started_ms}",
                         provider="antigravity",
                         model=eff_model,
                         input_tokens=gross_in,
-                        cached_input_tokens=u_cache,
-                        output_tokens=u_out,
+                        cached_input_tokens=d_cache,
+                        output_tokens=d_out,
                         duration_ms=dur_ms,
                         session_id=cid,
                     )

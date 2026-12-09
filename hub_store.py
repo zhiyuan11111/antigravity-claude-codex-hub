@@ -500,6 +500,16 @@ class HubStore:
                 );
                 CREATE INDEX IF NOT EXISTS idx_ag_sessions_updated ON ag_sessions(updated_at_ms DESC);
 
+                CREATE TABLE IF NOT EXISTS ag_session_usage (
+                    session_id TEXT PRIMARY KEY,
+                    room_id TEXT NOT NULL DEFAULT 'default',
+                    model TEXT NOT NULL DEFAULT '',
+                    uncached_input_tokens INTEGER NOT NULL DEFAULT 0,
+                    cached_input_tokens INTEGER NOT NULL DEFAULT 0,
+                    output_tokens INTEGER NOT NULL DEFAULT 0,
+                    updated_at_ms INTEGER NOT NULL DEFAULT 0
+                );
+
                 CREATE TABLE IF NOT EXISTS wake_events (
                     id TEXT PRIMARY KEY,
                     room_id TEXT NOT NULL,
@@ -1849,36 +1859,163 @@ class HubStore:
                 "tsMs": ts,
             }
 
+    def consume_ag_usage_delta(
+        self,
+        session_id: str,
+        *,
+        room_id: str,
+        model: str,
+        cum_uncached_in: int,
+        cum_cache_read: int,
+        cum_out: int,
+    ) -> tuple[int, int, int]:
+        """Convert agy.exe session-cumulative usage into exact per-turn (gross_in, cache_read, out) deltas."""
+        c_in = max(0, int(cum_uncached_in))
+        c_cache = max(0, int(cum_cache_read))
+        c_out = max(0, int(cum_out))
+        sid = (session_id or "").strip()
+        if not sid:
+            return (c_in + c_cache, c_cache, c_out)
+
+        ts = now_ms()
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT uncached_input_tokens, cached_input_tokens, output_tokens FROM ag_session_usage WHERE session_id = ?",
+                (sid,),
+            ).fetchone()
+            prev_in = prev_cache = prev_out = 0
+            has_prev = False
+            if row is not None:
+                prev_in = int(row["uncached_input_tokens"] or 0)
+                prev_cache = int(row["cached_input_tokens"] or 0)
+                prev_out = int(row["output_tokens"] or 0)
+                has_prev = True
+            else:
+                # Seed baseline from the latest legacy pre-v3.6.4 cumulative row (session_id='') if compatible.
+                legacy = conn.execute(
+                    """
+                    SELECT input_tokens, cached_input_tokens, output_tokens
+                    FROM token_ledger
+                    WHERE provider = 'antigravity' AND session_id = '' AND room_id = ? AND model = ?
+                    ORDER BY ts_ms DESC, id DESC LIMIT 1
+                    """,
+                    (room_id or DEFAULT_ROOM_ID, model or ""),
+                ).fetchone()
+                if legacy is not None:
+                    leg_gross = max(0, int(legacy["input_tokens"] or 0))
+                    leg_cache = max(0, min(leg_gross, int(legacy["cached_input_tokens"] or 0)))
+                    leg_uncached = max(0, leg_gross - leg_cache)
+                    leg_out = max(0, int(legacy["output_tokens"] or 0))
+                    if c_in >= leg_uncached and c_cache >= leg_cache and c_out >= leg_out:
+                        prev_in, prev_cache, prev_out = leg_uncached, leg_cache, leg_out
+                        has_prev = True
+
+            if has_prev and c_in >= prev_in and c_cache >= prev_cache and c_out >= prev_out:
+                d_in = c_in - prev_in
+                d_cache = c_cache - prev_cache
+                d_out = c_out - prev_out
+            else:
+                d_in, d_cache, d_out = c_in, c_cache, c_out
+
+            conn.execute(
+                """
+                INSERT INTO ag_session_usage
+                    (session_id, room_id, model, uncached_input_tokens, cached_input_tokens, output_tokens, updated_at_ms)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(session_id) DO UPDATE SET
+                    room_id = excluded.room_id,
+                    model = excluded.model,
+                    uncached_input_tokens = excluded.uncached_input_tokens,
+                    cached_input_tokens = excluded.cached_input_tokens,
+                    output_tokens = excluded.output_tokens,
+                    updated_at_ms = excluded.updated_at_ms
+                """,
+                (sid, room_id or DEFAULT_ROOM_ID, model or "", c_in, c_cache, c_out, ts),
+            )
+            return (d_in + d_cache, d_cache, d_out)
+
     def list_token_ledger(self, since_ms: int = 0, room_id: str | None = None) -> list[dict[str, Any]]:
+        since = int(since_ms)
         with closing(self._connect()) as conn, conn:
             if room_id:
                 rows = conn.execute(
-                    "SELECT * FROM token_ledger WHERE room_id = ? AND ts_ms >= ? ORDER BY ts_ms ASC",
-                    (room_id, int(since_ms)),
+                    "SELECT * FROM token_ledger WHERE room_id = ? AND ts_ms >= ? ORDER BY ts_ms ASC, id ASC",
+                    (room_id, since),
                 ).fetchall()
+                legacy_ag_rows = (
+                    conn.execute(
+                        "SELECT * FROM token_ledger WHERE room_id = ? AND provider = 'antigravity' AND session_id = '' ORDER BY ts_ms ASC, id ASC",
+                        (room_id,),
+                    ).fetchall()
+                    if since > 0
+                    else None
+                )
             else:
                 rows = conn.execute(
-                    "SELECT * FROM token_ledger WHERE ts_ms >= ? ORDER BY ts_ms ASC",
-                    (int(since_ms),),
+                    "SELECT * FROM token_ledger WHERE ts_ms >= ? ORDER BY ts_ms ASC, id ASC",
+                    (since,),
                 ).fetchall()
-            return [
+                legacy_ag_rows = (
+                    conn.execute(
+                        "SELECT * FROM token_ledger WHERE provider = 'antigravity' AND session_id = '' ORDER BY ts_ms ASC, id ASC"
+                    ).fetchall()
+                    if since > 0
+                    else None
+                )
+
+        # Reconstruct exact per-turn deltas for legacy pre-v3.6.4 Antigravity rows (session_id='')
+        # that stored cumulative session totals on every turn.
+        ag_source = legacy_ag_rows if legacy_ag_rows is not None else [
+            r for r in rows if r["provider"] == "antigravity" and not (r["session_id"] or "")
+        ]
+        legacy_deltas: dict[int, tuple[int, int, int, int, float]] = {}
+        prev_by_key: dict[tuple[str, str], tuple[int, int, int]] = {}
+        for r in ag_source:
+            k = (str(r["room_id"] or ""), str(r["model"] or ""))
+            inp = max(0, int(r["input_tokens"] or 0))
+            cache = max(0, min(inp, int(r["cached_input_tokens"] or 0)))
+            out = max(0, int(r["output_tokens"] or 0))
+            dur = max(1, int(r["duration_ms"] or 0))
+            prev = prev_by_key.get(k)
+            if prev is not None and inp >= prev[0] and cache >= prev[1] and out >= prev[2]:
+                di, dc, do = inp - prev[0], cache - prev[1], out - prev[2]
+            else:
+                di, dc, do = inp, cache, out
+            prev_by_key[k] = (inp, cache, out)
+            dc = min(di, dc)
+            tps = round(do / max(0.25, dur / 1000.0), 1) if do > 0 else 0.0
+            legacy_deltas[int(r["id"])] = (di, dc, do, di + do, tps)
+
+        out_list: list[dict[str, Any]] = []
+        for r in rows:
+            rid_int = int(r["id"])
+            if rid_int in legacy_deltas:
+                di, dc, do, dt, tps = legacy_deltas[rid_int]
+            else:
+                di = int(r["input_tokens"])
+                dc = int(r["cached_input_tokens"])
+                do = int(r["output_tokens"])
+                dt = int(r["total_tokens"])
+                tps = float(r["tok_per_sec"])
+            out_list.append(
                 {
-                    "id": r["id"],
+                    "id": rid_int,
                     "roomId": r["room_id"],
                     "taskId": r["task_id"],
                     "provider": r["provider"],
                     "sessionId": r["session_id"],
                     "model": r["model"],
-                    "inputTokens": int(r["input_tokens"]),
-                    "cachedInputTokens": int(r["cached_input_tokens"]),
-                    "outputTokens": int(r["output_tokens"]),
-                    "totalTokens": int(r["total_tokens"]),
+                    "inputTokens": di,
+                    "cachedInputTokens": dc,
+                    "outputTokens": do,
+                    "totalTokens": dt,
                     "durationMs": int(r["duration_ms"]),
-                    "tokPerSec": float(r["tok_per_sec"]),
+                    "tokPerSec": tps,
                     "tsMs": int(r["ts_ms"]),
                 }
-                for r in rows
-            ]
+            )
+        return out_list
 
     def get_task_token_map(self, room_id: str = DEFAULT_ROOM_ID) -> dict[str, dict[str, Any]]:
         rows = self.list_token_ledger(since_ms=0, room_id=room_id)

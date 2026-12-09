@@ -10385,11 +10385,15 @@ app.ontoolinput = ({ arguments: args }) => {
 app.ontoolresult = (result) => {
   if (userSwitchedRoom || (toolInputViewGeneration >= 0 && toolInputViewGeneration !== viewGeneration)) return;
   const payload = parseToolPayload(result);
-  if (payload) {
-    hydratedFromToolResult = true;
-    snapshotGeneration++;
-    hydrateFromSnapshot(payload);
+  if (!payload) return;
+  if (payload.fastBoot === true) {
+    // Fast-boot ack from codex_open_monitor: keep the opening splash visible while boot() loads codex_ui_snapshot.
+    els.bootSplashStatus.textContent = "正在同步频道实况…";
+    return;
   }
+  hydratedFromToolResult = true;
+  snapshotGeneration++;
+  hydrateFromSnapshot(payload);
 };
 
 app.ontoolcancelled = () => {
@@ -12337,7 +12341,7 @@ async function boot(): Promise<void> {
 }
 
 const bootFadeMs = 320;
-const bootDeadlineMs = 4200;
+const bootDeadlineMs = 7000;
 
 function dismissBootSplash(): void {
   const splash = els.bootSplash;

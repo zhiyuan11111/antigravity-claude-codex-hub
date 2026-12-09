@@ -3683,6 +3683,99 @@ def _create_dispatch_gate(
     }
 
 
+def _build_fast_boot_payload(
+    bridge: AppServerBridge,
+    *,
+    thread_id: str | None = None,
+    room_id: str | None = None,
+    ide_conv_id: str | None = None,
+    request_meta: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Return an instant (<10ms) boot payload for codex_open_monitor so the iframe splash mounts immediately."""
+    bridge.mark_ui_host()
+    rooms = bridge.hub.list_rooms()
+    open_rooms = [r for r in rooms if r.get("tabOpen") is not False]
+    ordered_rooms = open_rooms + [r for r in rooms if r.get("tabOpen") is False]
+    explicit_rid = str(room_id or "").strip()
+    if explicit_rid.lower() == "auto":
+        explicit_rid = ""
+    explicit_cid = str(ide_conv_id or "").strip()
+
+    def find_ide(cid: str, restrict_room: str = "") -> str:
+        return next((
+            str(room["id"]) for room in ordered_rooms
+            if cid and room.get("agIdeConversationId") == cid and (not restrict_room or room["id"] == restrict_room)
+        ), "")
+
+    if explicit_cid:
+        rid = find_ide(explicit_cid, explicit_rid)
+        if not rid:
+            return {
+                "ok": False,
+                "fastBoot": False,
+                "resolvedRoomId": "",
+                "matchedIdeConvId": "",
+                "requestedIdeConvId": explicit_cid,
+                "matchSource": "ideConversationId",
+                "reason": "ide_conversation_not_bound",
+                "error": "指定的 IDE 对话未绑定到请求的协同频道。",
+            }
+        resolved_rid, matched_cid, match_source = rid, explicit_cid, "ideConversationId"
+    elif explicit_rid:
+        resolved_rid, matched_cid, match_source = explicit_rid, "", "roomId"
+    else:
+        resolved_rid, matched_cid, match_source = "", "", ""
+        for source, cid in (
+            ("_meta", _extract_meta_conv_id(request_meta)),
+            ("environment", bridge.ide.get_current_env_conv_id()),
+        ):
+            rid = find_ide(cid)
+            if rid:
+                resolved_rid, matched_cid, match_source = rid, cid, source
+                break
+        if not resolved_rid and thread_id:
+            for room in ordered_rooms:
+                if room.get("codexThreadId") == thread_id:
+                    resolved_rid, match_source = str(room["id"]), "threadId"
+                    break
+        if not resolved_rid:
+            last_rid = bridge.hub.get_last_active_room_id()
+            if any(r["id"] == last_rid for r in open_rooms):
+                resolved_rid, match_source = last_rid, "lastActiveRoom"
+            elif open_rooms:
+                resolved_rid, match_source = str(open_rooms[0]["id"]), "firstOpenRoom"
+            else:
+                resolved_rid, match_source = DEFAULT_ROOM_ID, "default"
+
+    # Prewarm slow subsystems asynchronously while the iframe paints the opening splash screen.
+    def _prewarm() -> None:
+        try:
+            list_agy_models(blocking=False)
+        except Exception:
+            pass
+        try:
+            import agy_bridge as _ab
+            _ab.get_agy_quota_cached(force_refresh=False)
+        except Exception:
+            pass
+        try:
+            bridge.telemetry._list_codex_threads()
+        except Exception:
+            pass
+
+    threading.Thread(target=_prewarm, daemon=True, name="monitor-prewarm").start()
+
+    return {
+        "ok": True,
+        "fastBoot": True,
+        "resolvedRoomId": resolved_rid,
+        "matchedIdeConvId": matched_cid,
+        "matchSource": match_source,
+        "selectedThreadId": str(thread_id or ""),
+        "uiPrefs": bridge.hub.get_ui_prefs(),
+    }
+
+
 def _build_snapshot(
     bridge: AppServerBridge,
     thread_id: str | None = None,
@@ -3915,15 +4008,12 @@ def dispatch_tool(
     _check_service_tier(args)
 
     if name == "codex_open_monitor":
-        return _build_snapshot(
+        return _build_fast_boot_payload(
             bridge,
             thread_id=args.get("threadId"),
             room_id=args.get("roomId"),
             ide_conv_id=args.get("ideConversationId"),
             request_meta=request_meta,
-            cursor=int(args.get("cursor", 0)),
-            turn_limit=int(args.get("turnLimit", DEFAULT_MONITOR_TURN_LIMIT)),
-            max_items=150,
         )
 
     if name == "codex_ui_snapshot":
@@ -5418,11 +5508,16 @@ class McpStdioServer:
             try:
                 output = dispatch_tool(self._bridge, tool_name, tool_args, request_meta=req_meta)
                 if tool_name == "codex_open_monitor":
-                    summary_text = str(output.get("error") or "") or (
-                        f"Codex Monitor opened (selectedThreadId={output.get('selectedThreadId')}, "
-                        f"threads={len(output.get('threads', []))}, "
-                        f"historyItems={len(output.get('historyItems', []))})."
-                    )
+                    if output.get("fastBoot"):
+                        summary_text = (
+                            f"Codex Monitor opened (fastBoot, room={output.get('resolvedRoomId') or 'default'})."
+                        )
+                    else:
+                        summary_text = str(output.get("error") or "") or (
+                            f"Codex Monitor opened (selectedThreadId={output.get('selectedThreadId')}, "
+                            f"threads={len(output.get('threads', []))}, "
+                            f"historyItems={len(output.get('historyItems', []))})."
+                        )
                     res_payload: dict[str, Any] = {
                         "content": [{"type": "text", "text": summary_text}],
                         "structuredContent": output,

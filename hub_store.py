@@ -3089,6 +3089,22 @@ class HubStore:
                 (started_ms, read_seq, started_ms, room_id, name, started_ms),
             ).rowcount == 1
 
+    def clear_stale_swarm_warnings(self) -> int:
+        """Clear legacy transient Reconnecting... and pre-v3.6.1 Broken pipe errors left on idle waiting members."""
+        ts = now_ms()
+        with closing(self._connect()) as conn:
+            return conn.execute(
+                """
+                UPDATE swarm_members
+                SET last_error = '', retry_after_ms = 0, updated_at_ms = ?
+                WHERE state = 'waiting' AND (
+                    last_error LIKE 'Reconnecting...%'
+                    OR last_error = '[Errno 32] Broken pipe'
+                )
+                """,
+                (ts,),
+            ).rowcount
+
     @staticmethod
     def _insert_swarm_command(
         conn: sqlite3.Connection, room_id: str, action: str, member_name: str, payload: dict[str, Any],

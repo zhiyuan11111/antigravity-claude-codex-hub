@@ -217,6 +217,10 @@ class SwarmEngine:
         with self._lock:
             if self._loop_thread is not None and self._loop_thread.is_alive():
                 return
+            try:
+                self._hub.clear_stale_swarm_warnings()
+            except Exception:
+                pass
             self._stop.clear()
             self._loop_thread = threading.Thread(
                 target=self._scheduler_loop,
@@ -1394,6 +1398,7 @@ class SwarmEngine:
             )
 
         vendor = mem["vendor"]
+        prev_read_seq = int(mem["lastReadSeq"] or 0)
         handle = _WorkerProcHandle(member_name, vendor)
         if not self._hub.start_swarm_member_turn(room_id, member_name, handle.started_ms, read_seq):
             return False
@@ -1424,7 +1429,9 @@ class SwarmEngine:
                     "lastError": failure[:2000],
                     "retryAfterMs": now_ms() + _HELPER_FAILURE_BACKOFF_MS if helper and failure else 0,
                 }
-                if not helper:
+                if helper and failure:
+                    patch["lastReadSeq"] = prev_read_seq
+                elif not helper:
                     patch["lastReadSeq"] = max(int(cur["lastReadSeq"]), self._hub.get_swarm_board_head(room_id))
                 if res.get("sessionId"):
                     patch["sessionRef"] = str(res["sessionId"]).strip()

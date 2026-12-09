@@ -48,6 +48,7 @@ FALLBACK_AG_MODELS: list[dict[str, Any]] = [
 
 _MODELS_LOCK = threading.Lock()
 _CACHED_AG_MODELS: list[dict[str, Any]] | None = None
+_AG_MODELS_IN_FLIGHT = False
 
 _QUOTA_LOCK = threading.Lock()
 _CACHED_AG_QUOTA: dict[str, Any] | None = None
@@ -212,12 +213,7 @@ def encode_agy_user_prompt(prompt: str) -> str:
     return json.dumps({"event": "user", "message": {"content": prompt}}, ensure_ascii=False) + "\n"
 
 
-def list_agy_models(force_refresh: bool = False) -> list[dict[str, Any]]:
-    global _CACHED_AG_MODELS
-    with _MODELS_LOCK:
-        if _CACHED_AG_MODELS is not None and not force_refresh:
-            return [dict(m) for m in _CACHED_AG_MODELS]
-
+def _fetch_agy_models_sync() -> list[dict[str, Any]] | None:
     try:
         binary = resolve_agy_binary()
         kwargs: dict[str, Any] = {
@@ -257,13 +253,47 @@ def list_agy_models(force_refresh: bool = False) -> list[dict[str, Any]]:
         if parsed:
             # Always keep locked default model first for UX clarity.
             parsed.sort(key=lambda item: (0 if item["id"] == DEFAULT_AG_MODEL else 1))
-            with _MODELS_LOCK:
-                _CACHED_AG_MODELS = parsed
-            return [dict(m) for m in parsed]
+            return parsed
     except Exception as exc:
         _log(f"list_agy_models failed, using static fallback: {exc}")
+    return None
 
-    return [dict(m) for m in FALLBACK_AG_MODELS]
+
+def list_agy_models(force_refresh: bool = False, blocking: bool = False) -> list[dict[str, Any]]:
+    global _CACHED_AG_MODELS, _AG_MODELS_IN_FLIGHT
+    need_fetch = False
+    with _MODELS_LOCK:
+        if _CACHED_AG_MODELS is not None and not force_refresh:
+            return [dict(m) for m in _CACHED_AG_MODELS]
+        cached_snap = [dict(m) for m in _CACHED_AG_MODELS] if _CACHED_AG_MODELS is not None else None
+        if not blocking:
+            if not _AG_MODELS_IN_FLIGHT:
+                _AG_MODELS_IN_FLIGHT = True
+                need_fetch = True
+            if not need_fetch:
+                return cached_snap if cached_snap is not None else [dict(m) for m in FALLBACK_AG_MODELS]
+
+    if not blocking:
+        def _bg_refresh() -> None:
+            global _CACHED_AG_MODELS, _AG_MODELS_IN_FLIGHT
+            try:
+                fresh = _fetch_agy_models_sync()
+                if fresh:
+                    with _MODELS_LOCK:
+                        _CACHED_AG_MODELS = fresh
+            finally:
+                with _MODELS_LOCK:
+                    _AG_MODELS_IN_FLIGHT = False
+
+        threading.Thread(target=_bg_refresh, daemon=True, name="agy-models-refresh").start()
+        return cached_snap if cached_snap is not None else [dict(m) for m in FALLBACK_AG_MODELS]
+
+    fresh = _fetch_agy_models_sync()
+    if fresh:
+        with _MODELS_LOCK:
+            _CACHED_AG_MODELS = fresh
+        return [dict(m) for m in fresh]
+    return cached_snap if cached_snap is not None else [dict(m) for m in FALLBACK_AG_MODELS]
 
 
 def _build_session_settings_json(perm_mode: str) -> tuple[str, bool]:

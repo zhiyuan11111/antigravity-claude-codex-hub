@@ -1,0 +1,782 @@
+#!/usr/bin/env python3
+"""Direct Gemini Web Chat Bridge via Dedicated Chrome/Edge Profile & CDP WebSocket.
+
+Zero external dependencies: uses Python stdlib urllib + socket + RFC 6455 WebSocket.
+Launches an isolated Chrome/Edge user-data-dir (`~/.codex-hub-gemini-profile`) on a
+dedicated CDP port (default 9225) without touching the user's daily browser profile.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+from pathlib import Path
+import secrets
+import shutil
+import socket
+import struct
+import subprocess
+import threading
+import time
+from typing import Any
+import urllib.error
+import urllib.parse
+import urllib.request
+
+DEFAULT_GEMINI_URL = "https://gemini.google.com/app"
+DEFAULT_GEMINI_CDP_PORT = 9225
+DEFAULT_GEMINI_PROFILE_DIR = Path.home() / ".codex-hub-gemini-profile"
+
+
+def _now_ms() -> int:
+    return int(time.time() * 1000)
+
+
+def _detect_browser_executable(preferred: str = "") -> str:
+    pref = str(preferred or "").strip()
+    if pref and Path(pref).is_file():
+        return pref
+    candidates: list[Path] = []
+    if os.name == "nt":
+        pf = Path(os.environ.get("ProgramFiles", r"C:\Program Files"))
+        pf86 = Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"))
+        local_app = Path(os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData" / "Local")))
+        candidates.extend(
+            [
+                pf / "Google" / "Chrome" / "Application" / "chrome.exe",
+                pf86 / "Google" / "Chrome" / "Application" / "chrome.exe",
+                local_app / "Google" / "Chrome" / "Application" / "chrome.exe",
+                pf86 / "Microsoft" / "Edge" / "Application" / "msedge.exe",
+                pf / "Microsoft" / "Edge" / "Application" / "msedge.exe",
+                local_app / "Microsoft" / "Edge" / "Application" / "msedge.exe",
+            ]
+        )
+    else:
+        for bin_name in ("google-chrome", "chromium", "chromium-browser", "microsoft-edge"):
+            found = shutil.which(bin_name)
+            if found:
+                return found
+    for c in candidates:
+        if c.is_file():
+            return str(c)
+    return ""
+
+
+# ── Pure-Python RFC 6455 Minimal CDP WebSocket Client ─────────────────────────
+
+
+class _CdpWebSocket:
+    """Minimal synchronous RFC 6455 WebSocket client for localhost Chrome DevTools Protocol."""
+
+    def __init__(self, ws_url: str, timeout: float = 10.0) -> None:
+        parsed = urllib.parse.urlsplit(ws_url)
+        if parsed.scheme not in ("ws", "http"):
+            raise ValueError(f"Unsupported CDP scheme: {parsed.scheme}")
+        host = parsed.hostname or "127.0.0.1"
+        port = parsed.port or 80
+        path = parsed.path or "/"
+        if parsed.query:
+            path = f"{path}?{parsed.query}"
+
+        self._sock = socket.create_connection((host, port), timeout=timeout)
+        self._sock.settimeout(timeout)
+        self._buf = bytearray()
+        self._next_id = 1
+
+        ws_key = base64.b64encode(secrets.token_bytes(16)).decode("ascii")
+        handshake = (
+            f"GET {path} HTTP/1.1\r\n"
+            f"Host: {host}:{port}\r\n"
+            f"Upgrade: websocket\r\n"
+            f"Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {ws_key}\r\n"
+            f"Sec-WebSocket-Version: 13\r\n\r\n"
+        ).encode("ascii")
+        self._sock.sendall(handshake)
+
+        header_raw = bytearray()
+        while b"\r\n\r\n" not in header_raw:
+            chunk = self._sock.recv(4096)
+            if not chunk:
+                self.close()
+                raise RuntimeError("CDP WebSocket handshake closed unexpectedly")
+            header_raw.extend(chunk)
+            if len(header_raw) > 65536:
+                self.close()
+                raise RuntimeError("CDP WebSocket handshake header too large")
+
+        idx = header_raw.index(b"\r\n\r\n")
+        head = header_raw[:idx].decode("utf-8", errors="replace")
+        rest = header_raw[idx + 4 :]
+        if rest:
+            self._buf.extend(rest)
+        first_line = head.splitlines()[0] if head else ""
+        if " 101 " not in first_line:
+            self.close()
+            raise RuntimeError(f"CDP WebSocket handshake failed: {first_line}")
+
+    def _read_exact(self, n: int) -> bytes:
+        while len(self._buf) < n:
+            chunk = self._sock.recv(max(4096, n - len(self._buf)))
+            if not chunk:
+                raise RuntimeError("CDP WebSocket closed")
+            self._buf.extend(chunk)
+        out = bytes(self._buf[:n])
+        del self._buf[:n]
+        return out
+
+    def _send_frame(self, opcode: int, payload: bytes) -> None:
+        mask_key = secrets.token_bytes(4)
+        length = len(payload)
+        header = bytearray([0x80 | (opcode & 0x0F)])
+        if length < 126:
+            header.append(0x80 | length)
+        elif length < 65536:
+            header.append(0x80 | 126)
+            header.extend(struct.pack("!H", length))
+        else:
+            header.append(0x80 | 127)
+            header.extend(struct.pack("!Q", length))
+        header.extend(mask_key)
+        masked = bytes(b ^ mask_key[i & 3] for i, b in enumerate(payload))
+        self._sock.sendall(bytes(header) + masked)
+
+    def send_text(self, text: str) -> None:
+        self._send_frame(0x1, text.encode("utf-8"))
+
+    def recv_text(self) -> str:
+        fragments = bytearray()
+        while True:
+            b1, b2 = self._read_exact(2)
+            fin = (b1 & 0x80) != 0
+            opcode = b1 & 0x0F
+            masked = (b2 & 0x80) != 0
+            length = b2 & 0x7F
+            if length == 126:
+                length = struct.unpack("!H", self._read_exact(2))[0]
+            elif length == 127:
+                length = struct.unpack("!Q", self._read_exact(8))[0]
+            mask_key = self._read_exact(4) if masked else b""
+            payload = self._read_exact(length) if length else b""
+            if masked:
+                payload = bytes(b ^ mask_key[i & 3] for i, b in enumerate(payload))
+
+            if opcode == 0x8:  # close
+                raise RuntimeError("CDP WebSocket closed by peer")
+            if opcode == 0x9:  # ping -> pong
+                self._send_frame(0xA, payload)
+                continue
+            if opcode == 0xA:  # pong
+                continue
+            fragments.extend(payload)
+            if fin:
+                return fragments.decode("utf-8", errors="replace")
+
+    def call(self, method: str, params: dict[str, Any] | None = None, timeout: float = 15.0) -> dict[str, Any]:
+        req_id = self._next_id
+        self._next_id += 1
+        self._sock.settimeout(timeout)
+        self.send_text(json.dumps({"id": req_id, "method": method, "params": params or {}}, ensure_ascii=False))
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            raw = self.recv_text()
+            try:
+                msg = json.loads(raw)
+            except Exception:
+                continue
+            if isinstance(msg, dict) and msg.get("id") == req_id:
+                if "error" in msg:
+                    raise RuntimeError(f"CDP {method} error: {msg['error']}")
+                return msg.get("result") if isinstance(msg.get("result"), dict) else {}
+        raise TimeoutError(f"CDP {method} timed out")
+
+    def eval_js(self, expression: str, *, await_promise: bool = True, timeout: float = 15.0) -> Any:
+        res = self.call(
+            "Runtime.evaluate",
+            {
+                "expression": expression,
+                "returnByValue": True,
+                "awaitPromise": await_promise,
+                "userGesture": True,
+            },
+            timeout=timeout,
+        )
+        if res.get("exceptionDetails"):
+            ex = res["exceptionDetails"]
+            desc = ex.get("exception", {}).get("description") or ex.get("text") or "JS evaluation error"
+            raise RuntimeError(str(desc)[:300])
+        return res.get("result", {}).get("value")
+
+    def close(self) -> None:
+        try:
+            self._sock.close()
+        except Exception:
+            pass
+
+    def __enter__(self) -> "_CdpWebSocket":
+        return self
+
+    def __exit__(self, *_args: Any) -> None:
+        self.close()
+
+
+# ── Gemini Web DOM JavaScript Snippets ────────────────────────────────────────
+
+_JS_PROBE_STATE = r"""
+(() => {
+  const url = String(location.href || '');
+  const title = String(document.title || '');
+  const onAccounts = /accounts\.google\.com/i.test(url);
+  const editor =
+    document.querySelector('rich-textarea div.ql-editor[contenteditable="true"]') ||
+    document.querySelector('div.ql-editor[contenteditable="true"]') ||
+    document.querySelector('[role="textbox"][contenteditable="true"]') ||
+    document.querySelector('textarea[aria-label*="Gemini" i], textarea[placeholder]');
+  const signInBtn = Array.from(document.querySelectorAll('a, button')).find((el) => {
+    const t = (el.textContent || '').trim();
+    return /^(Sign in|登录|登入)$/i.test(t);
+  });
+  const stopBtn =
+    document.querySelector('button[aria-label*="Stop" i]') ||
+    document.querySelector('button[aria-label*="停止"]') ||
+    document.querySelector('[data-mat-icon-name="stop"], .stop-icon');
+  const responses = document.querySelectorAll('model-response, .model-response-text, message-content.model-response-text');
+  const loggedIn = !onAccounts && Boolean(editor) && !signInBtn;
+  return {
+    url,
+    title,
+    onAccounts,
+    hasEditor: Boolean(editor),
+    loggedIn,
+    generating: Boolean(stopBtn && stopBtn.offsetParent !== null),
+    responseCount: responses.length,
+  };
+})()
+"""
+
+
+def _build_js_send_prompt(prompt: str) -> str:
+    encoded = json.dumps(prompt, ensure_ascii=False)
+    return f"""
+(async () => {{
+  const promptText = {encoded};
+  const editor =
+    document.querySelector('rich-textarea div.ql-editor[contenteditable="true"]') ||
+    document.querySelector('div.ql-editor[contenteditable="true"]') ||
+    document.querySelector('[role="textbox"][contenteditable="true"]') ||
+    document.querySelector('textarea');
+  if (!editor) {{
+    return {{ ok: false, error: '未找到 Gemini 输入框，请确认已在专用浏览器中登录 https://gemini.google.com/app' }};
+  }}
+  const countNodes = () => document.querySelectorAll('model-response, message-content').length;
+  const getLastText = () => {{
+    const nodes = document.querySelectorAll('model-response, .model-response-text, message-content');
+    if (!nodes.length) return '';
+    return String(nodes[nodes.length - 1].innerText || '').trim();
+  }};
+  const prevCount = countNodes();
+  const prevLastText = getLastText();
+
+  editor.focus();
+  if (editor.tagName === 'TEXTAREA' || editor.tagName === 'INPUT') {{
+    editor.value = promptText;
+    editor.dispatchEvent(new Event('input', {{ bubbles: true }}));
+  }} else {{
+    try {{
+      const sel = window.getSelection();
+      const range = document.createRange();
+      range.selectNodeContents(editor);
+      sel.removeAllRanges();
+      sel.addRange(range);
+      document.execCommand('delete', false);
+      const inserted = document.execCommand('insertText', false, promptText);
+      if (!inserted || !(editor.innerText || '').trim()) {{
+        editor.textContent = promptText;
+        editor.dispatchEvent(new InputEvent('input', {{ bubbles: true, data: promptText, inputType: 'insertText' }}));
+      }}
+    }} catch (_e) {{
+      editor.textContent = promptText;
+      editor.dispatchEvent(new Event('input', {{ bubbles: true }}));
+    }}
+  }}
+
+  await new Promise((r) => setTimeout(r, 180));
+  const findSendBtn = () => {{
+    const sels = [
+      'button[aria-label*="Send" i]',
+      'button[aria-label*="发送"]',
+      'button.send-button',
+      '.send-button-container button',
+      'button[mattooltip*="Send" i]',
+      'button[mattooltip*="发送"]',
+    ];
+    for (const s of sels) {{
+      const b = document.querySelector(s);
+      if (b && !b.disabled && b.getAttribute('aria-disabled') !== 'true') return b;
+    }}
+    return null;
+  }};
+  const btn = findSendBtn();
+  if (btn) {{
+    btn.click();
+  }} else {{
+    editor.dispatchEvent(new KeyboardEvent('keydown', {{ key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }}));
+    editor.dispatchEvent(new KeyboardEvent('keyup', {{ key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }}));
+  }}
+  return {{ ok: true, prevCount, prevLastText }};
+}})()
+"""
+
+
+_JS_READ_LATEST_RESPONSE = r"""
+(() => {
+  const stopBtn =
+    document.querySelector('button[aria-label*="Stop" i]') ||
+    document.querySelector('button[aria-label*="停止"]') ||
+    document.querySelector('[data-mat-icon-name="stop"], .stop-icon');
+  const generating = Boolean(
+    (stopBtn && stopBtn.offsetParent !== null) ||
+    document.querySelector('model-response .avatar_spinner_animation, .pending-response, mat-progress-bar')
+  );
+  const containers = Array.from(document.querySelectorAll('model-response'));
+  let target = containers.length ? containers[containers.length - 1] : null;
+  if (target) {
+    const contentEl =
+      target.querySelector('message-content .markdown') ||
+      target.querySelector('.markdown') ||
+      target.querySelector('message-content') ||
+      target.querySelector('.model-response-text') ||
+      target;
+    target = contentEl;
+  } else {
+    const fallback = document.querySelectorAll('.model-response-text, message-content');
+    target = fallback.length ? fallback[fallback.length - 1] : null;
+  }
+
+  const extractClean = (root) => {
+    if (!root) return '';
+    const clone = root.cloneNode(true);
+    clone.querySelectorAll('button, .code-block-decoration, .response-footer, .tts-button, mat-icon, .feedback-buttons').forEach((n) => n.remove());
+    return String(clone.innerText || clone.textContent || '').replace(/\n{3,}/g, '\n\n').trim();
+  };
+
+  const count = document.querySelectorAll('model-response, message-content').length;
+  return {
+    count,
+    generating,
+    text: extractClean(target),
+  };
+})()
+"""
+
+
+# ── Gemini Web Bridge Manager ─────────────────────────────────────────────────
+
+
+class GeminiWebBridgeManager:
+    """Manages isolated Chrome/Edge CDP connection and async chat turns with Gemini Web."""
+
+    def __init__(self, hub: Any) -> None:
+        self.hub = hub
+        self._lock = threading.RLock()
+        self._health_cache_ts: float = 0.0
+        self._health_cache: dict[str, Any] = {}
+        # task_id -> {roomId, taskId, startedAtMs, prompt, liveText, updatedAtMs, status}
+        self._active: dict[str, dict[str, Any]] = {}
+        self._send_lock = threading.Lock()
+
+    # ── Config ────────────────────────────────────────────────────────────────
+
+    def get_effective_config(self) -> dict[str, Any]:
+        stored = self.hub.get_gemini_config() if hasattr(self.hub, "get_gemini_config") else {}
+        if not isinstance(stored, dict):
+            stored = {}
+        enabled = bool(stored.get("enabled", True))
+        try:
+            port = int(stored.get("cdpPort") or DEFAULT_GEMINI_CDP_PORT)
+        except Exception:
+            port = DEFAULT_GEMINI_CDP_PORT
+        port = max(1024, min(65535, port))
+        profile_dir = str(stored.get("profileDir") or "").strip() or str(DEFAULT_GEMINI_PROFILE_DIR)
+        browser_path = _detect_browser_executable(str(stored.get("browserPath") or ""))
+        app_url = str(stored.get("appUrl") or "").strip() or DEFAULT_GEMINI_URL
+        return {
+            "enabled": enabled,
+            "cdpPort": port,
+            "cdpHost": "127.0.0.1",
+            "profileDir": profile_dir,
+            "browserPath": browser_path,
+            "browserAvailable": bool(browser_path),
+            "appUrl": app_url,
+        }
+
+    def update_config(self, updates: dict[str, Any]) -> dict[str, Any]:
+        if hasattr(self.hub, "set_gemini_config"):
+            self.hub.set_gemini_config(updates)
+        with self._lock:
+            self._health_cache_ts = 0.0
+        return self.get_health(force=True)
+
+    # ── CDP HTTP Target Discovery ─────────────────────────────────────────────
+
+    def _cdp_http_json(self, port: int, path: str, timeout: float = 1.5, method: str = "GET") -> Any:
+        url = f"http://127.0.0.1:{port}{path}"
+        req = urllib.request.Request(url, method=method)
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            return json.loads(raw) if raw.strip() else {}
+
+    def _find_gemini_target(self, port: int) -> dict[str, Any] | None:
+        targets = self._cdp_http_json(port, "/json/list", timeout=1.5)
+        if not isinstance(targets, list):
+            return None
+        pages = [t for t in targets if isinstance(t, dict) and t.get("type") == "page" and t.get("webSocketDebuggerUrl")]
+        for t in pages:
+            u = str(t.get("url") or "").lower()
+            if "gemini.google.com" in u:
+                return t
+        for t in pages:
+            u = str(t.get("url") or "").lower()
+            if "accounts.google.com" in u:
+                return t
+        return pages[0] if pages else None
+
+    # ── Health Check ──────────────────────────────────────────────────────────
+
+    def get_health(self, room_id: str | None = None, *, force: bool = False) -> dict[str, Any]:
+        now = time.monotonic()
+        with self._lock:
+            cached = dict(self._health_cache) if self._health_cache else None
+            age = now - self._health_cache_ts
+        if cached is not None and not force and age < 5.0:
+            return self._attach_runtime_fields(cached, room_id)
+
+        cfg = self.get_effective_config()
+        base: dict[str, Any] = {
+            **cfg,
+            "configured": bool(cfg["enabled"] and cfg["browserAvailable"]),
+            "browserRunning": False,
+            "tabOpen": False,
+            "loggedIn": False,
+            "ready": False,
+            "tabUrl": "",
+            "tabTitle": "",
+            "lastError": "",
+        }
+        if not cfg["enabled"]:
+            base["lastError"] = "已在设置中关闭 Gemini 网页直连"
+        else:
+            try:
+                self._cdp_http_json(cfg["cdpPort"], "/json/version", timeout=1.0)
+                base["browserRunning"] = True
+                target = self._find_gemini_target(cfg["cdpPort"])
+                if target and target.get("webSocketDebuggerUrl"):
+                    base["tabUrl"] = str(target.get("url") or "")
+                    base["tabTitle"] = str(target.get("title") or "")
+                    is_gem = "gemini.google.com" in base["tabUrl"].lower()
+                    base["tabOpen"] = is_gem
+                    if is_gem:
+                        try:
+                            with _CdpWebSocket(str(target["webSocketDebuggerUrl"]), timeout=2.5) as ws:
+                                probe = ws.eval_js(_JS_PROBE_STATE, await_promise=False, timeout=2.5)
+                            if isinstance(probe, dict):
+                                base["loggedIn"] = bool(probe.get("loggedIn"))
+                                base["tabTitle"] = str(probe.get("title") or base["tabTitle"])
+                                if not base["loggedIn"]:
+                                    base["lastError"] = "专用窗口已打开，请完成 Google 登录"
+                        except Exception as exc:
+                            base["lastError"] = f"CDP 探测失败: {str(exc)[:140]}"
+                    else:
+                        base["lastError"] = "专用窗口未停留在 gemini.google.com，点击「打开专用窗口」跳转"
+                else:
+                    base["lastError"] = "专用浏览器无可用标签页"
+                base["ready"] = bool(base["browserRunning"] and base["tabOpen"] and base["loggedIn"])
+            except Exception:
+                base["lastError"] = "专用 Gemini 浏览器未启动（点击「启动专用登录窗口」）"
+
+        with self._lock:
+            self._health_cache = dict(base)
+            self._health_cache_ts = time.monotonic()
+        return self._attach_runtime_fields(base, room_id)
+
+    def _attach_runtime_fields(self, base: dict[str, Any], room_id: str | None) -> dict[str, Any]:
+        out = dict(base)
+        with self._lock:
+            items = list(self._active.values())
+            room_items = [x for x in items if x.get("roomId") == room_id] if room_id else items
+            earliest = min((int(x.get("startedAtMs") or 0) for x in room_items if x.get("startedAtMs")), default=0)
+            out["running"] = len(room_items) > 0
+            out["activeTaskId"] = str(room_items[0].get("taskId") or "") if room_items else None
+            out["activeStartedAtMs"] = earliest or None
+            out["pendingCount"] = len(room_items)
+        return out
+
+    def get_live_state(self, room_id: str) -> dict[str, Any]:
+        with self._lock:
+            room_items = [dict(x) for x in self._active.values() if x.get("roomId") == room_id]
+        if not room_items:
+            return {"running": False, "liveItems": []}
+        live_items: list[dict[str, Any]] = []
+        for info in room_items:
+            tid = str(info.get("taskId") or "gemini")
+            live_txt = str(info.get("liveText") or "").strip() or "已发送至 Gemini 网页端，正在生成回复…"
+            live_items.append(
+                {
+                    "id": f"gemini_live_{tid}",
+                    "kind": "reasoning",
+                    "sender": "gemini",
+                    "senderName": "Gemini",
+                    "title": "Gemini · 网页端生成中",
+                    "meta": tid,
+                    "text": live_txt,
+                    "taskId": tid,
+                    "tsMs": int(info.get("updatedAtMs") or info.get("startedAtMs") or _now_ms()),
+                    "running": True,
+                }
+            )
+        return {
+            "running": True,
+            "activeTaskId": str(room_items[0].get("taskId") or ""),
+            "activeStartedAtMs": min(int(x.get("startedAtMs") or 0) for x in room_items) or None,
+            "liveItems": live_items,
+        }
+
+    # ── Browser Lifecycle & Chat Control ──────────────────────────────────────
+
+    def launch_browser(self, open_url: str | None = None) -> dict[str, Any]:
+        cfg = self.get_effective_config()
+        target_url = str(open_url or cfg["appUrl"] or DEFAULT_GEMINI_URL).strip()
+
+        # If already running on CDP port, focus or navigate to Gemini tab
+        try:
+            self._cdp_http_json(cfg["cdpPort"], "/json/version", timeout=0.8)
+            existing = self._find_gemini_target(cfg["cdpPort"])
+            if existing and existing.get("webSocketDebuggerUrl"):
+                with _CdpWebSocket(str(existing["webSocketDebuggerUrl"]), timeout=4.0) as ws:
+                    ws.call("Page.bringToFront", {})
+                    if "gemini.google.com" not in str(existing.get("url") or "").lower():
+                        ws.call("Page.navigate", {"url": target_url})
+            else:
+                q = urllib.parse.quote(target_url, safe=":/?=&")
+                self._cdp_http_json(cfg["cdpPort"], f"/json/new?{q}", timeout=2.0, method="PUT")
+            with self._lock:
+                self._health_cache_ts = 0.0
+            return {"ok": True, "alreadyRunning": True, "health": self.get_health(force=True)}
+        except Exception:
+            pass
+
+        exe = cfg["browserPath"]
+        if not exe:
+            return {"ok": False, "error": "未在本机找到 Chrome 或 Edge 可执行文件，请在设置中指定浏览器路径。"}
+
+        profile_dir = Path(cfg["profileDir"])
+        profile_dir.mkdir(parents=True, exist_ok=True)
+        cmd = [
+            exe,
+            f"--remote-debugging-port={cfg['cdpPort']}",
+            f"--user-data-dir={profile_dir}",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-background-timer-throttling",
+            "--disable-renderer-backgrounding",
+            target_url,
+        ]
+        try:
+            subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                close_fds=True,
+            )
+        except Exception as exc:
+            return {"ok": False, "error": f"启动专用浏览器失败: {exc}"}
+
+        for _ in range(12):
+            time.sleep(0.35)
+            try:
+                self._cdp_http_json(cfg["cdpPort"], "/json/version", timeout=0.8)
+                break
+            except Exception:
+                continue
+
+        with self._lock:
+            self._health_cache_ts = 0.0
+        return {"ok": True, "alreadyRunning": False, "health": self.get_health(force=True)}
+
+    def new_chat(self) -> dict[str, Any]:
+        cfg = self.get_effective_config()
+        try:
+            target = self._find_gemini_target(cfg["cdpPort"])
+            if not target or not target.get("webSocketDebuggerUrl"):
+                return {"ok": False, "error": "专用 Gemini 浏览器未运行"}
+            with _CdpWebSocket(str(target["webSocketDebuggerUrl"]), timeout=6.0) as ws:
+                ws.call("Page.navigate", {"url": cfg["appUrl"]})
+            with self._lock:
+                self._health_cache_ts = 0.0
+            return {"ok": True, "health": self.get_health(force=True)}
+        except Exception as exc:
+            return {"ok": False, "error": f"新建 Gemini 对话失败: {exc}"}
+
+    # ── Async Prompt Send & Stream Capture ────────────────────────────────────
+
+    def send_prompt(
+        self,
+        *,
+        room_id: str,
+        prompt: str,
+        task_id: str = "",
+        sender: str = "panel",
+    ) -> dict[str, Any]:
+        cfg = self.get_effective_config()
+        if not cfg["enabled"]:
+            return {"ok": False, "error": "Gemini 网页直连已禁用，请在设置中开启。"}
+
+        target = None
+        try:
+            target = self._find_gemini_target(cfg["cdpPort"])
+        except Exception:
+            target = None
+        if not target or not target.get("webSocketDebuggerUrl"):
+            err = "专用 Gemini 浏览器未运行，请先在「设置 → 引擎 → Gemini 网页端」点击「启动专用登录窗口」。"
+            if task_id and hasattr(self.hub, "fail_task"):
+                try:
+                    self.hub.fail_task(task_id, err)
+                except Exception:
+                    pass
+            return {"ok": False, "error": err}
+
+        tid = task_id or f"gem_{_now_ms()}"
+        with self._lock:
+            self._active[tid] = {
+                "roomId": room_id,
+                "taskId": tid,
+                "startedAtMs": _now_ms(),
+                "updatedAtMs": _now_ms(),
+                "prompt": prompt[:200],
+                "liveText": "正在将消息送入 Gemini 网页端…",
+                "status": "running",
+            }
+            self._health_cache_ts = 0.0
+
+        worker = threading.Thread(
+            target=self._run_turn_worker,
+            kwargs={
+                "room_id": room_id,
+                "task_id": tid,
+                "prompt": prompt,
+                "ws_url": str(target["webSocketDebuggerUrl"]),
+            },
+            name=f"gemini-web-{tid[:8]}",
+            daemon=True,
+        )
+        worker.start()
+        return {"ok": True, "taskId": tid, "sender": sender}
+
+    def _run_turn_worker(self, *, room_id: str, task_id: str, prompt: str, ws_url: str) -> None:
+        with self._send_lock:
+            try:
+                reply = self._execute_cdp_turn(ws_url=ws_url, prompt=prompt, task_id=task_id)
+                if reply:
+                    self.hub.add_message(
+                        room_id,
+                        "gemini",
+                        "Gemini",
+                        "assistant",
+                        "Gemini · 网页",
+                        reply,
+                        meta="gemini_web",
+                        task_id=task_id,
+                    )
+                    if hasattr(self.hub, "complete_task"):
+                        try:
+                            self.hub.complete_task(task_id, reply)
+                        except Exception:
+                            pass
+                else:
+                    err = "Gemini 网页端未返回有效正文，请检查专用浏览器是否仍处于登录状态。"
+                    self.hub.add_message(
+                        room_id,
+                        "gemini",
+                        "Gemini",
+                        "relay_notice",
+                        "Gemini 状态",
+                        err,
+                        meta="gemini_web_error",
+                        task_id=task_id,
+                    )
+                    if hasattr(self.hub, "fail_task"):
+                        try:
+                            self.hub.fail_task(task_id, err)
+                        except Exception:
+                            pass
+            except Exception as exc:
+                err = f"Gemini 网页端调用失败: {exc}"
+                try:
+                    self.hub.add_message(
+                        room_id,
+                        "gemini",
+                        "Gemini",
+                        "relay_notice",
+                        "Gemini 状态",
+                        err,
+                        meta="gemini_web_error",
+                        task_id=task_id,
+                    )
+                except Exception:
+                    pass
+                if hasattr(self.hub, "fail_task"):
+                    try:
+                        self.hub.fail_task(task_id, err)
+                    except Exception:
+                        pass
+            finally:
+                with self._lock:
+                    self._active.pop(task_id, None)
+                    self._health_cache_ts = 0.0
+
+    def _execute_cdp_turn(self, *, ws_url: str, prompt: str, task_id: str, timeout_sec: float = 180.0) -> str:
+        with _CdpWebSocket(ws_url, timeout=15.0) as ws:
+            send_res = ws.eval_js(_build_js_send_prompt(prompt), await_promise=True, timeout=15.0)
+            if not isinstance(send_res, dict) or not send_res.get("ok"):
+                raise RuntimeError(str((send_res or {}).get("error") or "无法向 Gemini 页面注入消息"))
+            prev_count = int(send_res.get("prevCount") or 0)
+            prev_last = str(send_res.get("prevLastText") or "")
+
+            deadline = time.monotonic() + timeout_sec
+            last_text = ""
+            stable_ticks = 0
+            saw_new = False
+
+            while time.monotonic() < deadline:
+                time.sleep(0.8)
+                snap = ws.eval_js(_JS_READ_LATEST_RESPONSE, await_promise=False, timeout=10.0)
+                if not isinstance(snap, dict):
+                    continue
+                cur_count = int(snap.get("count") or 0)
+                cur_text = str(snap.get("text") or "").strip()
+                generating = bool(snap.get("generating"))
+
+                if cur_count > prev_count or (cur_text and cur_text != prev_last):
+                    saw_new = True
+
+                if saw_new and cur_text:
+                    if cur_text != last_text:
+                        last_text = cur_text
+                        stable_ticks = 0
+                        with self._lock:
+                            if task_id in self._active:
+                                self._active[task_id]["liveText"] = cur_text[-1800:]
+                                self._active[task_id]["updatedAtMs"] = _now_ms()
+                    elif not generating:
+                        stable_ticks += 1
+                        if stable_ticks >= 2:
+                            return cur_text
+                elif saw_new and not generating and last_text:
+                    stable_ticks += 1
+                    if stable_ticks >= 2:
+                        return last_text
+
+            return last_text

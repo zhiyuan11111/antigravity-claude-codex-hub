@@ -27,6 +27,8 @@ DEFAULT_CHANNEL = "default"
 DEFAULT_CONSUMER_ID = "codex-app-bridge-hub"
 DEFAULT_SSH_TARGET = "user@your-vps-ip"
 DEFAULT_SSH_KEY = str(Path.home() / ".ssh" / "id_ed25519")
+AUTOSTART_REG_SUBKEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+AUTOSTART_REG_VALUE = "CodexHubGateway"
 
 SUBSCRIPTION_PROMPT_TEMPLATE = (
     '请先调用 dots-bridge 的 get_current_user 检查连接，然后订阅 app.message.created 事件（channel="{channel}"）。\n'
@@ -35,6 +37,11 @@ SUBSCRIPTION_PROMPT_TEMPLATE = (
     "- 最终答复务必通过 reply_to_app 发回（带上同一个 data.request_id）；\n"
     "- 仅当更新的请求明确替代未完成请求时才调用 cancel_request；\n"
     "- 完成后请确认订阅是否成功。"
+)
+
+RENEWAL_PROMPT_TEMPLATE = (
+    '请立即续订 dots-bridge 的 app.message.created 事件（channel="{channel}"），避免 24 小时订阅到期断开。'
+    "完成后请通过 reply_to_app（带上同一个 data.request_id）简短回复「已续订」。"
 )
 
 
@@ -68,28 +75,39 @@ class DotBridgeManager:
         *,
         is_ui_host_fn: Callable[[], bool] | None = None,
         bridge_dir: Path | None = None,
+        start_poller: bool = True,
+        autostart_reg_subkey: str = AUTOSTART_REG_SUBKEY,
     ) -> None:
         self.hub = hub
         self._is_ui_host_fn = is_ui_host_fn or (lambda: True)
         self._bridge_dir = Path(bridge_dir) if bridge_dir else DEFAULT_DOT_BRIDGE_DIR
+        self._autostart_reg_subkey = autostart_reg_subkey
         self._lock = threading.RLock()
         self._stop_event = threading.Event()
         self._wake_event = threading.Event()
 
-        # request_id -> {roomId, taskId, startedAtMs, prompt, steps: [{seq, text, tsMs}]}
+        # request_id -> {roomId, taskId, startedAtMs, prompt, steps: [{seq, text, tsMs}], isAutoRenew?: bool}
         self._pending: dict[str, dict[str, Any]] = {}
         self._cursor: int | None = None
         self._cursor_channel: str = ""
         self._health_cache_ts: float = 0.0
         self._health_cache: dict[str, Any] = {}
+        self._public_probe_ts: float = 0.0
+        self._public_probe_ok: bool = False
+        self._public_probe_err: str = ""
         self._last_poll_error: str = ""
+        self._last_renew_check_ts: float = 0.0
+        self._last_auto_renew_ts: float = 0.0
+        self._last_auto_renew_at_ms: int = 0
 
-        self._poll_thread = threading.Thread(
-            target=self._poll_loop,
-            name="dot-bridge-poller",
-            daemon=True,
-        )
-        self._poll_thread.start()
+        self._poll_thread: threading.Thread | None = None
+        if start_poller:
+            self._poll_thread = threading.Thread(
+                target=self._poll_loop,
+                name="dot-bridge-poller",
+                daemon=True,
+            )
+            self._poll_thread.start()
 
     # ── Configuration resolution ──────────────────────────────────────────────
 
@@ -125,10 +143,13 @@ class DotBridgeManager:
         ssh_key = str(stored.get("sshKeyPath") or "").strip() or DEFAULT_SSH_KEY
         default_push_room = str(stored.get("defaultPushRoomId") or "").strip()
         enabled = bool(stored.get("enabled", True))
+        auto_renew = bool(stored.get("autoRenew", True))
         gateway_script = self._bridge_dir / "start_dot_gateway.ps1"
+        silent_launcher = self._bridge_dir / "start_gateway_silent.vbs"
 
         return {
             "enabled": enabled,
+            "autoRenew": auto_renew,
             "bridgeUrl": bridge_url,
             "publicUrl": public_url,
             "apiKey": api_key,
@@ -142,6 +163,8 @@ class DotBridgeManager:
             "bridgeTomlExists": toml_path.is_file(),
             "gatewayScriptPath": str(gateway_script),
             "gatewayScriptExists": gateway_script.is_file(),
+            "silentLauncherPath": str(silent_launcher),
+            "silentLauncherExists": silent_launcher.is_file(),
         }
 
     def get_public_config(self) -> dict[str, Any]:
@@ -157,6 +180,7 @@ class DotBridgeManager:
             self.hub.set_dot_config(updates)
         with self._lock:
             self._health_cache_ts = 0.0
+            self._public_probe_ts = 0.0
             self._cursor = None
         self._wake_event.set()
         return self.get_health(force=True)
@@ -201,6 +225,53 @@ class DotBridgeManager:
         except urllib.error.URLError as exc:
             raise RuntimeError(f"连接失败: {exc.reason}") from exc
 
+    def _probe_public_health(self, public_url: str, *, force: bool = False) -> tuple[bool, str]:
+        url_base = str(public_url or "").strip().rstrip("/")
+        if not url_base:
+            return True, ""
+        now = time.monotonic()
+        with self._lock:
+            if not force and self._public_probe_ts > 0 and (now - self._public_probe_ts) < 15.0:
+                return self._public_probe_ok, self._public_probe_err
+
+        target = f"{url_base}/health"
+        req = urllib.request.Request(
+            target,
+            headers={"Accept": "application/json", "User-Agent": "codex-app-bridge/3.9"},
+            method="GET",
+        )
+        ok = False
+        err = ""
+        # Try direct first (avoids proxy loops to own VPS), fallback to system opener on URL error.
+        for use_direct in (True, False):
+            opener = (
+                urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                if use_direct
+                else urllib.request.build_opener()
+            )
+            try:
+                with opener.open(req, timeout=2.5) as resp:
+                    status = int(getattr(resp, "status", 200))
+                    if 200 <= status < 300:
+                        ok = True
+                        err = ""
+                        break
+                    err = f"公网反代返回 HTTP {status}"
+                    break
+            except urllib.error.HTTPError as exc:
+                err = f"公网隧道未打通 (HTTP {exc.code})"
+                break
+            except Exception as exc:
+                err = f"公网不可达: {exc}"
+                if not use_direct:
+                    break
+
+        with self._lock:
+            self._public_probe_ts = time.monotonic()
+            self._public_probe_ok = ok
+            self._public_probe_err = err[:200]
+        return ok, err[:200]
+
     # ── Health & Subscription Status ──────────────────────────────────────────
 
     def get_health(self, room_id: str | None = None, *, force: bool = False) -> dict[str, Any]:
@@ -214,10 +285,16 @@ class DotBridgeManager:
 
         cfg = self.get_effective_config()
         pub_cfg = self.get_public_config()
+        has_public_url = bool(cfg.get("publicUrl"))
         base: dict[str, Any] = {
             **pub_cfg,
             "configured": bool(cfg["enabled"] and cfg["hasApiKey"] and cfg["bridgeUrl"]),
             "online": False,
+            "localOnline": False,
+            "publicOnline": False,
+            "publicChecked": has_public_url,
+            "publicError": "",
+            "tunnelStatus": "disabled" if not cfg["enabled"] else "local_down",
             "subscribed": False,
             "ready": False,
             "subscriptions": [],
@@ -225,6 +302,9 @@ class DotBridgeManager:
             "expiresAt": "",
             "expiresInSec": 0,
             "expiringSoon": False,
+            "autoRenewEnabled": bool(cfg.get("autoRenew", True)),
+            "lastAutoRenewAtMs": self._last_auto_renew_at_ms,
+            "autostartEnabled": self.get_autostart_enabled(),
             "lastError": "",
             "subscriptionPrompt": SUBSCRIPTION_PROMPT_TEMPLATE.format(channel=cfg["channel"]),
         }
@@ -234,6 +314,18 @@ class DotBridgeManager:
             try:
                 self._http_json("GET", "/health", timeout=1.2, auth=False, cfg=cfg)
                 base["online"] = True
+                base["localOnline"] = True
+                if has_public_url:
+                    pub_ok, pub_err = self._probe_public_health(cfg["publicUrl"], force=force)
+                    base["publicOnline"] = pub_ok
+                    base["publicError"] = pub_err
+                    base["tunnelStatus"] = "ok" if pub_ok else "tunnel_down"
+                    if not pub_ok:
+                        base["lastError"] = pub_err or "SSH 反向隧道未连通（公网 502/超时）"
+                else:
+                    base["publicOnline"] = True
+                    base["tunnelStatus"] = "ok"
+
                 if cfg["hasApiKey"]:
                     sub_res = self._http_json("GET", "/api/subscriptions", timeout=1.5, auth=True, cfg=cfg)
                     subs = sub_res.get("subscriptions") if isinstance(sub_res.get("subscriptions"), list) else []
@@ -249,10 +341,11 @@ class DotBridgeManager:
                         base["expiresAt"] = exp_str
                         base["expiresInSec"] = rem_sec
                         base["expiringSoon"] = bool(base["subscribed"] and exp_ts is not None and rem_sec < 7200)
-                    base["ready"] = bool(base["online"] and base["subscribed"])
+                    base["ready"] = bool(base["online"] and base["publicOnline"] and base["subscribed"])
                 else:
                     base["lastError"] = "未找到 bridge.toml 中的 api_key"
             except Exception as exc:
+                base["tunnelStatus"] = "local_down"
                 base["lastError"] = str(exc)[:200]
 
         with self._lock:
@@ -339,6 +432,7 @@ class DotBridgeManager:
         task_id: str = "",
         sender: str = "panel",
         channel: str | None = None,
+        is_auto_renew: bool = False,
     ) -> dict[str, Any]:
         cfg = self.get_effective_config()
         if not cfg["enabled"]:
@@ -355,6 +449,7 @@ class DotBridgeManager:
                 "taskId": task_id,
                 "sender": sender,
                 "source": "codex-app-bridge",
+                "autoRenew": bool(is_auto_renew),
             },
         }
         try:
@@ -379,34 +474,114 @@ class DotBridgeManager:
                 "startedAtMs": _now_ms(),
                 "prompt": prompt[:200],
                 "steps": [],
+                "isAutoRenew": bool(is_auto_renew),
             }
             self._health_cache_ts = 0.0
         self._wake_event.set()
         return {"ok": True, "requestId": req_id, "channel": ch, "response": res}
 
-    # ── Local Persistent Gateway Control ──────────────────────────────────────
+    def renew_subscription(self, room_id: str | None = None, *, auto: bool = False) -> dict[str, Any]:
+        cfg = self.get_effective_config()
+        rid = str(room_id or "").strip()
+        if not rid:
+            rid, _ = self._resolve_target_room(cfg, None)
+        prompt = RENEWAL_PROMPT_TEMPLATE.format(channel=cfg["channel"])
+        res = self.send_prompt(
+            room_id=rid,
+            prompt=prompt,
+            sender="auto_renew" if auto else "panel",
+            channel=cfg["channel"],
+            is_auto_renew=auto,
+        )
+        if res.get("ok"):
+            with self._lock:
+                self._last_auto_renew_ts = time.monotonic()
+                self._last_auto_renew_at_ms = _now_ms()
+        return res
+
+    # ── Local Persistent Gateway & Windows Autostart Control ──────────────────
+
+    def _build_autostart_command(self) -> str:
+        cfg = self.get_effective_config()
+        vbs = Path(cfg["silentLauncherPath"])
+        if vbs.is_file():
+            return f'wscript.exe //B "{vbs}"'
+        script = Path(cfg["gatewayScriptPath"])
+        return (
+            f'powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden '
+            f'-File "{script}" -BridgeDir "{self._bridge_dir}" '
+            f'-SshTarget "{cfg["sshTarget"]}" -SshKey "{cfg["sshKeyPath"]}"'
+        )
+
+    def get_autostart_enabled(self) -> bool:
+        if os.name != "nt":
+            return False
+        try:
+            import winreg
+
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, self._autostart_reg_subkey, 0, winreg.KEY_READ) as key:
+                val, _ = winreg.QueryValueEx(key, AUTOSTART_REG_VALUE)
+                return bool(str(val or "").strip())
+        except Exception:
+            return False
+
+    def set_autostart_enabled(self, enabled: bool) -> dict[str, Any]:
+        if os.name != "nt":
+            return {"ok": False, "enabled": False, "error": "仅支持 Windows 登录自启"}
+        try:
+            import winreg
+
+            if enabled:
+                cmd_str = self._build_autostart_command()
+                with winreg.CreateKeyEx(
+                    winreg.HKEY_CURRENT_USER,
+                    self._autostart_reg_subkey,
+                    0,
+                    winreg.KEY_SET_VALUE,
+                ) as key:
+                    winreg.SetValueEx(key, AUTOSTART_REG_VALUE, 0, winreg.REG_SZ, cmd_str)
+            else:
+                try:
+                    with winreg.OpenKey(
+                        winreg.HKEY_CURRENT_USER,
+                        self._autostart_reg_subkey,
+                        0,
+                        winreg.KEY_SET_VALUE,
+                    ) as key:
+                        winreg.DeleteValue(key, AUTOSTART_REG_VALUE)
+                except FileNotFoundError:
+                    pass
+            with self._lock:
+                self._health_cache_ts = 0.0
+            return {"ok": True, "enabled": self.get_autostart_enabled()}
+        except Exception as exc:
+            return {"ok": False, "enabled": self.get_autostart_enabled(), "error": str(exc)}
 
     def start_gateway(self) -> dict[str, Any]:
         cfg = self.get_effective_config()
+        vbs = Path(cfg["silentLauncherPath"])
         script = Path(cfg["gatewayScriptPath"])
-        if not script.is_file():
+        if os.name == "nt" and vbs.is_file():
+            cmd = ["wscript.exe", "//B", str(vbs)]
+        elif script.is_file():
+            cmd = [
+                "powershell.exe",
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-WindowStyle",
+                "Hidden",
+                "-File",
+                str(script),
+                "-BridgeDir",
+                str(self._bridge_dir),
+                "-SshTarget",
+                str(cfg["sshTarget"]),
+                "-SshKey",
+                str(cfg["sshKeyPath"]),
+            ]
+        else:
             return {"ok": False, "error": f"未找到网关脚本: {script}"}
-        cmd = [
-            "powershell.exe",
-            "-NoProfile",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-WindowStyle",
-            "Hidden",
-            "-File",
-            str(script),
-            "-BridgeDir",
-            str(self._bridge_dir),
-            "-SshTarget",
-            str(cfg["sshTarget"]),
-            "-SshKey",
-            str(cfg["sshKeyPath"]),
-        ]
         popen_extra: dict[str, Any] = {}
         if os.name == "nt":
             # Never combine DETACHED_PROCESS with CREATE_NO_WINDOW (Win32 conflict causes console flash).
@@ -433,6 +608,7 @@ class DotBridgeManager:
         time.sleep(1.2)
         with self._lock:
             self._health_cache_ts = 0.0
+            self._public_probe_ts = 0.0
         return {"ok": True, "health": self.get_health(force=True)}
 
     # ── Background Receiver Poll Loop ─────────────────────────────────────────
@@ -497,6 +673,20 @@ class DotBridgeManager:
         if kind == "reply":
             with self._lock:
                 finished_info = self._pending.pop(req_id, None)
+                self._health_cache_ts = 0.0
+            is_auto_renew = bool(finished_info and finished_info.get("isAutoRenew"))
+            if is_auto_renew:
+                self.hub.add_message(
+                    room_id,
+                    "dot",
+                    "Dot",
+                    "relay_notice",
+                    "Dot 自动续订",
+                    f"Dot 已响应 24h 自动续订：{text or '已续订'}",
+                    meta=req_id or "auto_renew",
+                    task_id=task_id,
+                )
+                return
             if finished_info and finished_info.get("steps"):
                 steps = list(finished_info.get("steps") or [])
                 formatted_steps: list[str] = []
@@ -593,6 +783,26 @@ class DotBridgeManager:
             self._ack_cursor(cfg, max_seq)
         return processed
 
+    def maybe_auto_renew(self, *, force_check: bool = False) -> bool:
+        """Check subscription expiry and trigger silent auto-renewal if < 2h remaining."""
+        now = time.monotonic()
+        with self._lock:
+            if not force_check and (now - self._last_renew_check_ts) < 60.0:
+                return False
+            self._last_renew_check_ts = now
+            if self._last_auto_renew_ts > 0 and (now - self._last_auto_renew_ts) < 1800.0:
+                return False
+
+        cfg = self.get_effective_config()
+        if not cfg["enabled"] or not cfg.get("autoRenew", True) or not cfg["hasApiKey"]:
+            return False
+        health = self.get_health(force=force_check)
+        rem_sec = int(health.get("expiresInSec") or 0)
+        if not (health.get("online") and health.get("publicOnline") and health.get("subscribed") and 0 < rem_sec < 7200):
+            return False
+        res = self.renew_subscription(auto=True)
+        return bool(res.get("ok"))
+
     def _poll_loop(self) -> None:
         backoff = 1.5
         while not self._stop_event.is_set():
@@ -606,6 +816,7 @@ class DotBridgeManager:
                 continue
             try:
                 count = self.poll_once()
+                self.maybe_auto_renew(force_check=False)
                 self._last_poll_error = ""
                 with self._lock:
                     has_pending = bool(self._pending)

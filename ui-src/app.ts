@@ -12,7 +12,7 @@ type Mode = "collab" | "bridge" | "claude" | "rollout";
 type LayoutMode = "auto" | "portrait" | "landscape";
 type ShellLayout = "portrait" | "landscape" | "short";
 type ShellTier = "m" | "l" | "xl";
-type SenderKind = "panel" | "antigravity" | "claude" | "codex" | "dot" | "desktop" | "cli" | "exec";
+type SenderKind = "panel" | "antigravity" | "claude" | "codex" | "dot" | "gemini" | "desktop" | "cli" | "exec";
 type BadgeTone = "ready" | "running" | "warn" | "offline";
 
 interface TurnUsage {
@@ -257,6 +257,7 @@ interface RoomPaneCache {
   liveAgItems: FeedItem[];
   liveClaudeItems: FeedItem[];
   liveDotItems: FeedItem[];
+  liveGeminiItems: FeedItem[];
   taskTokenMap: Record<string, TurnUsage>;
   turnUsageByTurnId: Map<string, TurnUsage>;
   codexTurnModels: Record<string, { model?: string; effort?: string }>;
@@ -370,6 +371,11 @@ interface DotHealth {
   enabled: boolean;
   configured: boolean;
   online: boolean;
+  localOnline: boolean;
+  publicOnline: boolean;
+  publicChecked: boolean;
+  publicError: string;
+  tunnelStatus: string;
   subscribed: boolean;
   ready: boolean;
   running: boolean;
@@ -382,9 +388,73 @@ interface DotHealth {
   expiresAt: string;
   expiresInSec: number;
   expiringSoon: boolean;
+  autoRenewEnabled: boolean;
+  autostartEnabled: boolean;
   lastError: string;
   subscriptionPrompt: string;
   gatewayScriptExists: boolean;
+}
+
+interface GeminiWebHealth {
+  enabled: boolean;
+  configured: boolean;
+  browserRunning: boolean;
+  tabOpen: boolean;
+  loggedIn: boolean;
+  ready: boolean;
+  running: boolean;
+  activeTaskId: string | null;
+  activeStartedAtMs: number | null;
+  cdpPort: number;
+  profileDir: string;
+  browserAvailable: boolean;
+  tabUrl: string;
+  tabTitle: string;
+  lastError: string;
+}
+
+interface RemoteMcpClientInfo {
+  clientId: string;
+  clientName: string;
+  createdAtMs: number;
+  lastUsedAtMs: number;
+  activeTokens: number;
+}
+
+interface RemoteApprovalItem {
+  approvalId: string;
+  roomId: string;
+  clientId: string;
+  clientName: string;
+  toolName: string;
+  summary: string;
+  status: string;
+  createdAtMs: number;
+}
+
+interface RemoteMcpHealth {
+  enabled: boolean;
+  ready: boolean;
+  localOnline: boolean;
+  localError: string;
+  publicOnline: boolean;
+  publicError: string;
+  publicUrl: string;
+  mcpEndpoint: string;
+  port: number;
+  permissionLevel: "collab_only" | "collab_readonly" | "collab_workspace" | "full_computer_use";
+  strictApprovals: boolean;
+  emergencyStop: boolean;
+  deskuseExePath: string;
+  deskuseAvailable: boolean;
+  pairing: {
+    code: string;
+    expiresInSec: number;
+    failedAttempts: number;
+    lockedSec: number;
+  };
+  clients: RemoteMcpClientInfo[];
+  clientsCount: number;
 }
 
 const DEFAULT_AG_MODEL = "gemini-4-neon-high";
@@ -482,9 +552,15 @@ const els = {
   dotTopBadge: document.getElementById("dotTopBadge") as HTMLButtonElement,
   dotTopText: document.getElementById("dotTopText") as HTMLElement,
   dotTimerLabel: document.getElementById("dotTimerLabel") as HTMLElement,
+  geminiTopBadge: document.getElementById("geminiTopBadge") as HTMLButtonElement,
+  geminiTopText: document.getElementById("geminiTopText") as HTMLElement,
+  geminiTimerLabel: document.getElementById("geminiTimerLabel") as HTMLElement,
   shellDockDotRow: document.getElementById("shellDockDotRow") as HTMLButtonElement,
   shellDockDotSub: document.getElementById("shellDockDotSub") as HTMLElement,
   shellDockDotPill: document.getElementById("shellDockDotPill") as HTMLElement,
+  shellDockGeminiRow: document.getElementById("shellDockGeminiRow") as HTMLButtonElement,
+  shellDockGeminiSub: document.getElementById("shellDockGeminiSub") as HTMLElement,
+  shellDockGeminiPill: document.getElementById("shellDockGeminiPill") as HTMLElement,
   liveBar: document.getElementById("liveBar") as HTMLElement,
   headerRefreshBtn: document.getElementById("headerRefreshBtn") as HTMLButtonElement,
   shareSummaryBtn: document.getElementById("shareSummaryBtn") as HTMLButtonElement,
@@ -638,17 +714,47 @@ const els = {
   targetClaudeBtn: document.getElementById("targetClaudeBtn") as HTMLButtonElement,
   targetCodexBtn: document.getElementById("targetCodexBtn") as HTMLButtonElement,
   targetDotBtn: document.getElementById("targetDotBtn") as HTMLButtonElement,
+  targetGeminiBtn: document.getElementById("targetGeminiBtn") as HTMLButtonElement,
   dotBridgeField: document.getElementById("dotBridgeField") as HTMLElement,
   dotBridgeDot: document.getElementById("dotBridgeDot") as HTMLElement,
   dotBridgeStatusInfo: document.getElementById("dotBridgeStatusInfo") as HTMLElement,
   dotStartGatewayBtn: document.getElementById("dotStartGatewayBtn") as HTMLButtonElement,
+  dotRenewSubBtn: document.getElementById("dotRenewSubBtn") as HTMLButtonElement,
   dotTestPingBtn: document.getElementById("dotTestPingBtn") as HTMLButtonElement,
   dotCopySubPromptBtn: document.getElementById("dotCopySubPromptBtn") as HTMLButtonElement,
+  dotAutostartToggleBtn: document.getElementById("dotAutostartToggleBtn") as HTMLButtonElement,
   dotBridgeUrlInput: document.getElementById("dotBridgeUrlInput") as HTMLInputElement,
   dotChannelInput: document.getElementById("dotChannelInput") as HTMLInputElement,
   dotPublicUrlInput: document.getElementById("dotPublicUrlInput") as HTMLInputElement,
   dotSaveConfigBtn: document.getElementById("dotSaveConfigBtn") as HTMLButtonElement,
   dotBridgeHint: document.getElementById("dotBridgeHint") as HTMLElement,
+  geminiWebField: document.getElementById("geminiWebField") as HTMLElement,
+  geminiWebDot: document.getElementById("geminiWebDot") as HTMLElement,
+  geminiWebStatusInfo: document.getElementById("geminiWebStatusInfo") as HTMLElement,
+  geminiLaunchBtn: document.getElementById("geminiLaunchBtn") as HTMLButtonElement,
+  geminiNewChatBtn: document.getElementById("geminiNewChatBtn") as HTMLButtonElement,
+  geminiRefreshBtn: document.getElementById("geminiRefreshBtn") as HTMLButtonElement,
+  geminiCdpPortInput: document.getElementById("geminiCdpPortInput") as HTMLInputElement,
+  geminiSaveConfigBtn: document.getElementById("geminiSaveConfigBtn") as HTMLButtonElement,
+  geminiWebHint: document.getElementById("geminiWebHint") as HTMLElement,
+  remoteMcpField: document.getElementById("remoteMcpField") as HTMLElement,
+  remoteMcpDot: document.getElementById("remoteMcpDot") as HTMLElement,
+  remoteMcpStatusInfo: document.getElementById("remoteMcpStatusInfo") as HTMLElement,
+  remoteMcpEmergencyStopBtn: document.getElementById("remoteMcpEmergencyStopBtn") as HTMLButtonElement,
+  remoteMcpRefreshBtn: document.getElementById("remoteMcpRefreshBtn") as HTMLButtonElement,
+  remoteMcpPairCode: document.getElementById("remoteMcpPairCode") as HTMLElement,
+  remoteMcpPairTtl: document.getElementById("remoteMcpPairTtl") as HTMLElement,
+  remoteMcpCopyUrlBtn: document.getElementById("remoteMcpCopyUrlBtn") as HTMLButtonElement,
+  remoteMcpCopyCodeBtn: document.getElementById("remoteMcpCopyCodeBtn") as HTMLButtonElement,
+  remoteMcpRotateCodeBtn: document.getElementById("remoteMcpRotateCodeBtn") as HTMLButtonElement,
+  remoteMcpPermSeg: document.getElementById("remoteMcpPermSeg") as HTMLElement,
+  remoteMcpStrictApprovalBtn: document.getElementById("remoteMcpStrictApprovalBtn") as HTMLButtonElement,
+  remoteMcpPublicUrlInput: document.getElementById("remoteMcpPublicUrlInput") as HTMLInputElement,
+  remoteMcpDeskusePathInput: document.getElementById("remoteMcpDeskusePathInput") as HTMLInputElement,
+  remoteMcpClientsSummary: document.getElementById("remoteMcpClientsSummary") as HTMLElement,
+  remoteMcpSaveBtn: document.getElementById("remoteMcpSaveBtn") as HTMLButtonElement,
+  remoteMcpClientsList: document.getElementById("remoteMcpClientsList") as HTMLElement,
+  remoteMcpHint: document.getElementById("remoteMcpHint") as HTMLElement,
   agExecutorField: document.getElementById("agExecutorField") as HTMLElement,
   agExecCodexBtn: document.getElementById("agExecCodexBtn") as HTMLButtonElement,
   agExecClaudeBtn: document.getElementById("agExecClaudeBtn") as HTMLButtonElement,
@@ -752,7 +858,7 @@ const els = {
 };
 
 let mode: Mode = "collab";
-let collabTarget: "antigravity" | "claude" | "codex" | "dot" = "antigravity";
+let collabTarget: "antigravity" | "claude" | "codex" | "dot" | "gemini" = "antigravity";
 let agEngine: "ide_chat" | "agy_cli" = "ide_chat";
 let agExecutor: "codex" | "claude" | "auto" = "codex";
 let claudeEngine: "desktop" | "cli" = "desktop";
@@ -942,6 +1048,11 @@ let dotHealth: DotHealth = {
   enabled: true,
   configured: false,
   online: false,
+  localOnline: false,
+  publicOnline: false,
+  publicChecked: false,
+  publicError: "",
+  tunnelStatus: "local_down",
   subscribed: false,
   ready: false,
   running: false,
@@ -954,6 +1065,8 @@ let dotHealth: DotHealth = {
   expiresAt: "",
   expiresInSec: 0,
   expiringSoon: false,
+  autoRenewEnabled: true,
+  autostartEnabled: false,
   lastError: "",
   subscriptionPrompt: "",
   gatewayScriptExists: false,
@@ -962,6 +1075,50 @@ let dotConfigInputsHydrated = false;
 let collabLiveDotItems: FeedItem[] = [];
 let dotLiveRunning = false;
 let dotLiveStartedAtMs = 0;
+
+let geminiHealth: GeminiWebHealth = {
+  enabled: true,
+  configured: false,
+  browserRunning: false,
+  tabOpen: false,
+  loggedIn: false,
+  ready: false,
+  running: false,
+  activeTaskId: null,
+  activeStartedAtMs: null,
+  cdpPort: 9225,
+  profileDir: "",
+  browserAvailable: false,
+  tabUrl: "",
+  tabTitle: "",
+  lastError: "",
+};
+let geminiInputsHydrated = false;
+let collabLiveGeminiItems: FeedItem[] = [];
+let geminiLiveRunning = false;
+let geminiLiveStartedAtMs = 0;
+
+let remoteMcpHealth: RemoteMcpHealth = {
+  enabled: true,
+  ready: false,
+  localOnline: false,
+  localError: "",
+  publicOnline: false,
+  publicError: "",
+  publicUrl: "https://mcp.example.com",
+  mcpEndpoint: "https://mcp.example.com/mcp",
+  port: 8766,
+  permissionLevel: "collab_only",
+  strictApprovals: true,
+  emergencyStop: false,
+  deskuseExePath: "",
+  deskuseAvailable: false,
+  pairing: { code: "------", expiresInSec: 0, failedAttempts: 0, lockedSec: 0 },
+  clients: [],
+  clientsCount: 0,
+};
+let remoteMcpInputsHydrated = false;
+let pendingRemoteApprovals: RemoteApprovalItem[] = [];
 
 // Collab room state
 let collabRoomId = "default";
@@ -1095,13 +1252,15 @@ function setBadge(
   el.title = title;
 }
 
-function getEffectiveTarget(): "antigravity" | "claude" | "codex" | "dot" {
+function getEffectiveTarget(): "antigravity" | "claude" | "codex" | "dot" | "gemini" {
   if (mode === "claude") {
     if (collabTarget === "dot") return "dot";
+    if (collabTarget === "gemini") return "gemini";
     return collabTarget === "antigravity" ? "antigravity" : "claude";
   }
   if (mode === "bridge") {
     if (collabTarget === "dot") return "dot";
+    if (collabTarget === "gemini") return "gemini";
     return collabTarget === "antigravity" ? "antigravity" : "codex";
   }
   return collabTarget;
@@ -1117,30 +1276,37 @@ function formatDotRemaining(sec: number): string {
 
 function syncDotBridgeControls(): void {
   const isRunning = Boolean(dotHealth.running || dotLiveRunning);
+  const tunnelDown = dotHealth.online && dotHealth.tunnelStatus === "tunnel_down";
   const tone: BadgeTone = isRunning
     ? "running"
-    : dotHealth.ready
-      ? (dotHealth.expiringSoon ? "warn" : "ready")
-      : dotHealth.online
-        ? "warn"
-        : "offline";
+    : tunnelDown
+      ? "warn"
+      : dotHealth.ready
+        ? (dotHealth.expiringSoon ? "warn" : "ready")
+        : dotHealth.online
+          ? "warn"
+          : "offline";
   const remText = formatDotRemaining(dotHealth.expiresInSec);
   const shortLabel = isRunning
     ? "Dot 处理中"
-    : dotHealth.ready
-      ? (dotHealth.expiringSoon ? "Dot 将过期" : "Dot")
-      : dotHealth.online
-        ? "Dot 待订阅"
-        : "Dot 离线";
+    : tunnelDown
+      ? "Dot 隧道断"
+      : dotHealth.ready
+        ? (dotHealth.expiringSoon ? "Dot 将过期" : "Dot")
+        : dotHealth.online
+          ? "Dot 待订阅"
+          : "Dot 离线";
   const tipParts = [
     `OpenAI Dot（MCP Events 云端常驻）`,
     `网关：${dotHealth.bridgeUrl || "http://127.0.0.1:8765"} · 频道：${dotHealth.channel || "default"}`,
-    dotHealth.publicUrl ? `公网入口：${dotHealth.publicUrl}` : "",
-    dotHealth.ready
-      ? `状态：已订阅在线${remText ? `（剩余 ${remText}）` : ""}`
-      : dotHealth.online
-        ? "状态：本地网关在线，但未检测到活跃订阅（请复制订阅词发给 Dot）"
-        : `状态：未连接${dotHealth.lastError ? ` · ${dotHealth.lastError}` : ""}`,
+    dotHealth.publicUrl ? `公网入口：${dotHealth.publicUrl}${dotHealth.publicChecked ? (dotHealth.publicOnline ? "（已打通）" : "（隧道断开）") : ""}` : "",
+    tunnelDown
+      ? `状态：本地网关在线，但公网隧道不通（${dotHealth.publicError || "502/超时"}），请点「▶ 启动网关」恢复`
+      : dotHealth.ready
+        ? `状态：公网+本地已订阅在线${remText ? `（剩余 ${remText}，不足 2h 自动续订）` : ""}`
+        : dotHealth.online
+          ? "状态：网关在线，但未检测到活跃订阅（请复制订阅词发给 Dot）"
+          : `状态：未连接${dotHealth.lastError ? ` · ${dotHealth.lastError}` : ""}`,
     dotHealth.ready ? "点击切换默认发送对象为 Dot（也可随时输入 @dot）" : "点击打开「设置 → 引擎」启动或配置 Dot 网关",
   ].filter(Boolean);
   const dotIsCmd = mode !== "rollout" && getEffectiveTarget() === "dot";
@@ -1157,28 +1323,36 @@ function syncDotBridgeControls(): void {
   els.shellDockDotRow.title = tipParts.join("\n");
   els.shellDockDotPill.textContent = isRunning
     ? "处理中"
-    : dotHealth.ready
-      ? (dotHealth.expiringSoon ? `余${remText}` : "在线")
-      : dotHealth.online
-        ? "待订阅"
-        : "离线";
+    : tunnelDown
+      ? "隧道断"
+      : dotHealth.ready
+        ? (dotHealth.expiringSoon ? `余${remText}` : "在线")
+        : dotHealth.online
+          ? "待订阅"
+          : "离线";
   els.shellDockDotSub.textContent = isRunning
-    ? "云端 Dot 正在回复…"
-    : dotHealth.ready
-      ? `${dotHealth.channel || "default"}${remText ? ` · 订阅余 ${remText}` : " · 已订阅"}`
-      : dotHealth.online
-        ? "网关在线 · 请发送订阅词给 Dot"
-        : "点击前往设置启动本机网关";
+    ? "回复中…"
+    : tunnelDown
+      ? "公网不通"
+      : dotHealth.ready
+        ? (remText ? `余 ${remText}` : "已订阅")
+        : dotHealth.online
+          ? "待订阅"
+          : "未启动";
 
   // Settings -> Engine -> Dot bridge panel
   els.dotBridgeDot.className = `peer-dot ${tone === "ready" || tone === "running" ? "online" : tone === "warn" ? "standby" : "offline"}`;
   els.dotBridgeStatusInfo.textContent = isRunning
     ? `处理中 · ${dotHealth.channel || "default"}`
-    : dotHealth.ready
-      ? `已连通 · 订阅 ${dotHealth.channel || "default"}${remText ? `（余 ${remText}）` : ""}`
-      : dotHealth.online
-        ? `本地网关在线，未发现活跃订阅`
-        : `未连接${dotHealth.lastError ? ` · ${dotHealth.lastError}` : ""}`;
+    : tunnelDown
+      ? `本地在线但公网隧道断开（${dotHealth.publicError || "502"}）`
+      : dotHealth.ready
+        ? `公网已通 · 订阅 ${dotHealth.channel || "default"}${remText ? `（余 ${remText}）` : ""}`
+        : dotHealth.online
+          ? `本地网关在线，未发现活跃订阅`
+          : `未连接${dotHealth.lastError ? ` · ${dotHealth.lastError}` : ""}`;
+  els.dotAutostartToggleBtn.classList.toggle("active", dotHealth.autostartEnabled);
+  els.dotAutostartToggleBtn.textContent = dotHealth.autostartEnabled ? "已开启" : "关闭";
   if (!dotConfigInputsHydrated || document.activeElement !== els.dotBridgeUrlInput) {
     if (dotHealth.bridgeUrl) els.dotBridgeUrlInput.value = dotHealth.bridgeUrl;
   }
@@ -1189,6 +1363,160 @@ function syncDotBridgeControls(): void {
     if (dotHealth.publicUrl) els.dotPublicUrlInput.value = dotHealth.publicUrl;
   }
   dotConfigInputsHydrated = true;
+}
+
+function syncGeminiWebControls(): void {
+  const isRunning = Boolean(geminiHealth.running || geminiLiveRunning);
+  const tone: BadgeTone = isRunning
+    ? "running"
+    : geminiHealth.ready
+      ? "ready"
+      : geminiHealth.browserRunning
+        ? "warn"
+        : "offline";
+  const shortLabel = isRunning
+    ? "Gemini 处理中"
+    : geminiHealth.ready
+      ? "Gemini"
+      : geminiHealth.browserRunning
+        ? "Gemini 待登录"
+        : "Gemini 离线";
+  const tipParts = [
+    "Gemini 网页端直连（独立专用 Chrome/Edge Profile CDP）",
+    `CDP 端口：127.0.0.1:${geminiHealth.cdpPort || 9225}`,
+    geminiHealth.ready
+      ? `状态：已登录就绪${geminiHealth.tabTitle ? ` · ${geminiHealth.tabTitle}` : ""}`
+      : geminiHealth.browserRunning
+        ? `状态：${geminiHealth.lastError || "请在专用窗口完成 Google 登录"}`
+        : "状态：专用浏览器未启动（点击打开设置启动）",
+    geminiHealth.ready ? "点击切换默认发送对象为 Gemini（也可随时输入 @gemini）" : "点击打开「设置 → 引擎」启动专用 Gemini 浏览器",
+  ].filter(Boolean);
+
+  const gemIsCmd = mode !== "rollout" && getEffectiveTarget() === "gemini";
+  const showGemTop = mode !== "rollout";
+  els.geminiTopBadge.classList.toggle("hidden", !showGemTop);
+  if (showGemTop) {
+    const extra = `clickable${gemIsCmd ? " is-commander" : ""}`;
+    setBadge(els.geminiTopBadge, els.geminiTopText, tone, shortLabel, tipParts.join("\n"), extra);
+    els.geminiTopBadge.disabled = false;
+  }
+
+  els.shellDockGeminiRow.className = `dock-dot-row dock-gemini-row ${tone}${gemIsCmd ? " is-commander" : ""}`;
+  els.shellDockGeminiRow.title = tipParts.join("\n");
+  els.shellDockGeminiPill.textContent = isRunning
+    ? "处理中"
+    : geminiHealth.ready
+      ? "在线"
+      : geminiHealth.browserRunning
+        ? "待登录"
+        : "离线";
+  els.shellDockGeminiSub.textContent = isRunning
+    ? "生成中…"
+    : geminiHealth.ready
+      ? `CDP:${geminiHealth.cdpPort}`
+      : geminiHealth.browserRunning
+        ? "请登录"
+        : "未启动";
+
+  els.geminiWebDot.className = `peer-dot ${tone === "ready" || tone === "running" ? "online" : tone === "warn" ? "standby" : "offline"}`;
+  els.geminiWebStatusInfo.textContent = isRunning
+    ? "Gemini 网页端正在生成回复…"
+    : geminiHealth.ready
+      ? `已登录就绪 · CDP :${geminiHealth.cdpPort}`
+      : geminiHealth.browserRunning
+        ? geminiHealth.lastError || "专用窗口已开，等待登录 Gemini"
+        : geminiHealth.lastError || "专用浏览器未启动";
+
+  if (!geminiInputsHydrated || document.activeElement !== els.geminiCdpPortInput) {
+    els.geminiCdpPortInput.value = String(geminiHealth.cdpPort || 9225);
+  }
+  geminiInputsHydrated = true;
+}
+
+function syncRemoteMcpControls(): void {
+  const rm = remoteMcpHealth;
+  const dotCls = rm.emergencyStop
+    ? "offline"
+    : rm.localOnline && rm.publicOnline
+      ? "online"
+      : rm.localOnline
+        ? "standby"
+        : "offline";
+  els.remoteMcpDot.className = `peer-dot ${dotCls}`;
+  els.remoteMcpStatusInfo.textContent = rm.emergencyStop
+    ? "⛔ 已开启一键急停（拦截所有外部调用）"
+    : rm.localOnline && rm.publicOnline
+      ? `公网在线 · ${rm.mcpEndpoint}`
+      : rm.localOnline
+        ? `本地 :${rm.port} 已通，等待公网隧道（点 Dot 卡片▶启动网关）`
+        : `本地 :${rm.port} 未启动（点上方 Dot「▶ 启动网关」一键拉起）`;
+
+  els.remoteMcpEmergencyStopBtn.classList.toggle("active", rm.emergencyStop);
+  els.remoteMcpEmergencyStopBtn.textContent = rm.emergencyStop ? "▶ 解除急停" : "⛔ 一键急停";
+
+  els.remoteMcpPairCode.textContent = rm.pairing.code || "------";
+  const ttlSec = Math.max(0, rm.pairing.expiresInSec || 0);
+  const ttlMin = Math.floor(ttlSec / 60);
+  const ttlRem = ttlSec % 60;
+  els.remoteMcpPairTtl.textContent =
+    rm.pairing.lockedSec > 0
+      ? `冷却 ${rm.pairing.lockedSec}s`
+      : ttlSec > 0
+        ? `剩余 ${ttlMin}m${ttlRem < 10 ? "0" : ""}${ttlRem}s`
+        : "自动刷新中";
+
+  els.remoteMcpPermSeg.querySelectorAll<HTMLButtonElement>("[data-remote-perm]").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.remotePerm === rm.permissionLevel);
+  });
+
+  els.remoteMcpStrictApprovalBtn.classList.toggle("active", rm.strictApprovals);
+  els.remoteMcpStrictApprovalBtn.textContent = rm.strictApprovals ? "开启" : "关闭";
+
+  if (!remoteMcpInputsHydrated || document.activeElement !== els.remoteMcpPublicUrlInput) {
+    els.remoteMcpPublicUrlInput.value = rm.publicUrl || "https://mcp.example.com";
+  }
+  if (!remoteMcpInputsHydrated || document.activeElement !== els.remoteMcpDeskusePathInput) {
+    els.remoteMcpDeskusePathInput.value = rm.deskuseExePath || "";
+  }
+  remoteMcpInputsHydrated = true;
+
+  els.remoteMcpClientsSummary.textContent = `已授权外部客户端：${rm.clientsCount} 个${rm.deskuseAvailable ? " · deskuse.exe 已接管" : ""}`;
+  if (rm.clients.length > 0) {
+    els.remoteMcpClientsList.classList.remove("hidden");
+    els.remoteMcpClientsList.innerHTML = "";
+    for (const cli of rm.clients) {
+      const row = document.createElement("div");
+      row.className = "remote-client-item";
+      const meta = document.createElement("span");
+      meta.className = "remote-client-meta";
+      meta.textContent = `${cli.clientName} (${cli.clientId.slice(0, 12)}…) · ${cli.activeTokens} 个令牌`;
+      const revBtn = document.createElement("button");
+      revBtn.type = "button";
+      revBtn.className = "icon-btn compact-btn danger-outline";
+      revBtn.textContent = "撤销";
+      revBtn.onclick = async () => {
+        revBtn.disabled = true;
+        try {
+          const res = await callTool("collab_set_pipeline", {
+            action: "remote_mcp_revoke_client",
+            roomId: collabRoomId,
+            clientId: cli.clientId,
+          });
+          if (res.remoteMcp) applyHealthBundle({ remoteMcp: res.remoteMcp });
+          showTransientHint(`已撤销客户端：${cli.clientName}`, 2200);
+        } catch (err) {
+          showTransientHint(`撤销失败：${String(err)}`, 3000);
+        } finally {
+          revBtn.disabled = false;
+        }
+      };
+      row.append(meta, revBtn);
+      els.remoteMcpClientsList.appendChild(row);
+    }
+  } else {
+    els.remoteMcpClientsList.classList.add("hidden");
+    els.remoteMcpClientsList.innerHTML = "";
+  }
 }
 
 function updateTopBadges(): void {
@@ -1373,8 +1701,10 @@ function updateTopBadges(): void {
     setDockAgentStatus("codex", cxDockTone, codexIdleRole, cxIsCmd, codexShort);
   }
   syncDotBridgeControls();
+  syncGeminiWebControls();
+  syncRemoteMcpControls();
   updateSwarmTopBadges();
-  els.liveBar.classList.toggle("active", Boolean(activeTurnId || isClaudeRunning || agHealth.running || dotHealth.running || dotLiveRunning));
+  els.liveBar.classList.toggle("active", Boolean(activeTurnId || isClaudeRunning || agHealth.running || dotHealth.running || dotLiveRunning || geminiHealth.running || geminiLiveRunning));
 }
 
 function swarmVendorSignal(key: PersonaKey) {
@@ -1522,6 +1852,11 @@ function applyHealthBundle(health: unknown): void {
       enabled: d.enabled !== false,
       configured: Boolean(d.configured),
       online: Boolean(d.online),
+      localOnline: d.localOnline !== undefined ? Boolean(d.localOnline) : Boolean(d.online),
+      publicOnline: d.publicOnline !== undefined ? Boolean(d.publicOnline) : Boolean(d.online),
+      publicChecked: Boolean(d.publicChecked),
+      publicError: typeof d.publicError === "string" ? d.publicError : "",
+      tunnelStatus: typeof d.tunnelStatus === "string" ? d.tunnelStatus : (d.online ? "ok" : "local_down"),
       subscribed: Boolean(d.subscribed),
       ready: Boolean(d.ready),
       running: Boolean(d.running),
@@ -1534,9 +1869,63 @@ function applyHealthBundle(health: unknown): void {
       expiresAt: typeof d.expiresAt === "string" ? d.expiresAt : "",
       expiresInSec: typeof d.expiresInSec === "number" ? d.expiresInSec : 0,
       expiringSoon: Boolean(d.expiringSoon),
+      autoRenewEnabled: d.autoRenewEnabled !== false,
+      autostartEnabled: Boolean(d.autostartEnabled),
       lastError: typeof d.lastError === "string" ? d.lastError : "",
       subscriptionPrompt: typeof d.subscriptionPrompt === "string" ? d.subscriptionPrompt : dotHealth.subscriptionPrompt,
       gatewayScriptExists: Boolean(d.gatewayScriptExists),
+    };
+  }
+  if (h.gemini && typeof h.gemini === "object") {
+    const g = h.gemini as Record<string, unknown>;
+    geminiHealth = {
+      enabled: g.enabled !== false,
+      configured: Boolean(g.configured),
+      browserRunning: Boolean(g.browserRunning),
+      tabOpen: Boolean(g.tabOpen),
+      loggedIn: Boolean(g.loggedIn),
+      ready: Boolean(g.ready),
+      running: Boolean(g.running),
+      activeTaskId: typeof g.activeTaskId === "string" ? g.activeTaskId : null,
+      activeStartedAtMs: typeof g.activeStartedAtMs === "number" ? g.activeStartedAtMs : null,
+      cdpPort: typeof g.cdpPort === "number" && g.cdpPort > 0 ? g.cdpPort : geminiHealth.cdpPort,
+      profileDir: typeof g.profileDir === "string" ? g.profileDir : geminiHealth.profileDir,
+      browserAvailable: Boolean(g.browserAvailable),
+      tabUrl: typeof g.tabUrl === "string" ? g.tabUrl : "",
+      tabTitle: typeof g.tabTitle === "string" ? g.tabTitle : "",
+      lastError: typeof g.lastError === "string" ? g.lastError : "",
+    };
+  }
+  if (h.remoteMcp && typeof h.remoteMcp === "object") {
+    const r = h.remoteMcp as Record<string, unknown>;
+    const pr = (r.pairing && typeof r.pairing === "object" ? r.pairing : {}) as Record<string, unknown>;
+    const pLvl = String(r.permissionLevel || remoteMcpHealth.permissionLevel);
+    remoteMcpHealth = {
+      enabled: r.enabled !== false,
+      ready: Boolean(r.ready),
+      localOnline: Boolean(r.localOnline),
+      localError: typeof r.localError === "string" ? r.localError : "",
+      publicOnline: Boolean(r.publicOnline),
+      publicError: typeof r.publicError === "string" ? r.publicError : "",
+      publicUrl: typeof r.publicUrl === "string" && r.publicUrl ? r.publicUrl : remoteMcpHealth.publicUrl,
+      mcpEndpoint: typeof r.mcpEndpoint === "string" && r.mcpEndpoint ? r.mcpEndpoint : `${remoteMcpHealth.publicUrl}/mcp`,
+      port: typeof r.port === "number" && r.port > 0 ? r.port : remoteMcpHealth.port,
+      permissionLevel:
+        pLvl === "collab_only" || pLvl === "collab_readonly" || pLvl === "collab_workspace" || pLvl === "full_computer_use"
+          ? pLvl
+          : remoteMcpHealth.permissionLevel,
+      strictApprovals: r.strictApprovals !== false,
+      emergencyStop: Boolean(r.emergencyStop),
+      deskuseExePath: typeof r.deskuseExePath === "string" ? r.deskuseExePath : remoteMcpHealth.deskuseExePath,
+      deskuseAvailable: Boolean(r.deskuseAvailable),
+      pairing: {
+        code: typeof pr.code === "string" ? pr.code : remoteMcpHealth.pairing.code,
+        expiresInSec: typeof pr.expiresInSec === "number" ? pr.expiresInSec : 0,
+        failedAttempts: typeof pr.failedAttempts === "number" ? pr.failedAttempts : 0,
+        lockedSec: typeof pr.lockedSec === "number" ? pr.lockedSec : 0,
+      },
+      clients: Array.isArray(r.clients) ? (r.clients as RemoteMcpClientInfo[]) : [],
+      clientsCount: typeof r.clientsCount === "number" ? r.clientsCount : 0,
     };
   }
   updateTopBadges();
@@ -2064,7 +2453,11 @@ function syncSettingsControls(): void {
   els.targetCodexBtn.classList.toggle("active", effTarget === "codex");
   els.targetDotBtn.classList.toggle("active", effTarget === "dot");
   els.targetDotBtn.classList.toggle("hidden", isRollout);
+  els.targetGeminiBtn.classList.toggle("active", effTarget === "gemini");
+  els.targetGeminiBtn.classList.toggle("hidden", isRollout);
   els.dotBridgeField.classList.toggle("hidden", isRollout);
+  els.geminiWebField.classList.toggle("hidden", isRollout);
+  els.remoteMcpField.classList.toggle("hidden", isRollout);
   els.agExecCodexBtn.classList.toggle("active", agExecutor === "codex");
   els.agExecClaudeBtn.classList.toggle("active", agExecutor === "claude");
   els.agExecAutoBtn.classList.toggle("active", agExecutor === "auto");
@@ -2134,16 +2527,18 @@ const AG_MENTION_PREFIX_RE = /^@(?:ag|antigravity)(?![a-zA-Z_])/i;
 const CLAUDE_MENTION_PREFIX_RE = /^@claude(?![a-zA-Z_])/i;
 const CODEX_MENTION_PREFIX_RE = /^@codex(?![a-zA-Z_])/i;
 const DOT_MENTION_PREFIX_RE = /^@dot(?![a-zA-Z_])/i;
+const GEMINI_MENTION_PREFIX_RE = /^@gemini(?![a-zA-Z_])/i;
 const AG_MENTION_STRIP_RE = /^@(?:ag|antigravity)(?![a-zA-Z_])[:：\s]*/i;
 const CLAUDE_MENTION_STRIP_RE = /^@claude(?![a-zA-Z_])[:：\s]*/i;
 const CODEX_MENTION_STRIP_RE = /^@codex(?![a-zA-Z_])[:：\s]*/i;
 const DOT_MENTION_STRIP_RE = /^@dot(?![a-zA-Z_])[:：\s]*/i;
+const GEMINI_MENTION_STRIP_RE = /^@gemini(?![a-zA-Z_])[:：\s]*/i;
 
 function matchDirectSwarmMention(rawText: string): string {
   const m = rawText.trimStart().match(/^@([a-z0-9][a-z0-9_-]{0,23}|all|#[a-z0-9_-]+)(?![a-zA-Z0-9_-])/i);
   if (!m) return "";
   const tok = m[1].toLowerCase();
-  if (["ag", "antigravity", "claude", "codex", "dot"].includes(tok)) return "";
+  if (["ag", "antigravity", "claude", "codex", "dot", "gemini"].includes(tok)) return "";
   const swarmNames = new Set((swarmUi?.getLiveMemberNames() || []).map((n) => n.toLowerCase()));
   if (tok === "all" || tok.startsWith("#") || swarmNames.has(tok)) {
     return m[1];
@@ -2152,7 +2547,7 @@ function matchDirectSwarmMention(rawText: string): string {
 }
 
 function updateRouteChip(): void {
-  els.routeSummaryBtn.classList.remove("override-ag", "override-claude", "override-codex", "override-dot");
+  els.routeSummaryBtn.classList.remove("override-ag", "override-claude", "override-codex", "override-dot", "override-gemini");
   const raw = els.promptInput.value.trimStart().toLowerCase();
   const agLbl = effectiveAgModelLabel();
   const claudeLbl = effectiveClaudeModelLabel();
@@ -2188,9 +2583,15 @@ function updateRouteChip(): void {
     } else if (DOT_MENTION_PREFIX_RE.test(raw)) {
       els.routeSummaryBtn.textContent = `${roomPrefix}本次 → @Dot · 云端常驻`;
       els.routeSummaryBtn.classList.add("override-dot");
+    } else if (GEMINI_MENTION_PREFIX_RE.test(raw)) {
+      els.routeSummaryBtn.textContent = `${roomPrefix}本次 → @Gemini · 网页直连`;
+      els.routeSummaryBtn.classList.add("override-gemini");
     } else if (collabTarget === "dot") {
       els.routeSummaryBtn.textContent = `${roomPrefix}Dot · 云端常驻 (${dotHealth.channel || "default"})`;
       els.routeSummaryBtn.classList.add("override-dot");
+    } else if (collabTarget === "gemini") {
+      els.routeSummaryBtn.textContent = `${roomPrefix}Gemini · 网页直连 (CDP:${geminiHealth.cdpPort || 9225})`;
+      els.routeSummaryBtn.classList.add("override-gemini");
     } else if (collabTarget === "antigravity") {
       if (agEngine === "ide_chat") {
         els.routeSummaryBtn.textContent = `${roomPrefix}AG (IDE) → ${execTag} · ${modeShort}`;
@@ -2212,7 +2613,7 @@ function updateRouteChip(): void {
     }
     els.promptInput.placeholder = inSplit
       ? `发送给【${getActiveRoomName()}】（Ctrl+Enter 发送，点击任意分屏栏即可切换焦点）...`
-      : "输入消息（Ctrl+Enter 发送，@ag / @claude / @codex / @dot 可临时点名）...";
+      : "输入消息（Ctrl+Enter 发送，@ag/@claude/@codex/@dot/@gemini 点名）...";
   } else if (mode === "claude") {
     const effTarget = getEffectiveTarget();
     const agModeTag = agEngine === "ide_chat" ? `AG (IDE) · ${agLbl}` : `AG · ${agLbl}`;
@@ -2848,6 +3249,9 @@ function updateProgressStrip(): void {
     if (agent) agent.timer.textContent = label.textContent;
   }
   els.dotTimerLabel.textContent = dotRunningNow && dotStart ? formatElapsedDuration(Math.max(0, (now - dotStart) / 1000)) : "";
+  const gemRunningNow = Boolean(geminiHealth.running || geminiLiveRunning);
+  const gemStart = geminiHealth.activeStartedAtMs || geminiLiveStartedAtMs || null;
+  els.geminiTimerLabel.textContent = gemRunningNow && gemStart ? formatElapsedDuration(Math.max(0, (now - gemStart) / 1000)) : "";
 }
 
 function resetRollout(): void {
@@ -3188,7 +3592,7 @@ function applyRoomFields(room: Record<string, unknown>, allowViewSwitch: boolean
     }
   }
   if (typeof room.pipelineMode === "string") collabPipelineMode = room.pipelineMode;
-  if (room.defaultTarget === "antigravity" || room.defaultTarget === "claude" || room.defaultTarget === "codex" || room.defaultTarget === "dot") {
+  if (room.defaultTarget === "antigravity" || room.defaultTarget === "claude" || room.defaultTarget === "codex" || room.defaultTarget === "dot" || room.defaultTarget === "gemini") {
     collabTarget = room.defaultTarget;
   }
   if (room.agEngine === "ide_chat" || room.agEngine === "agy_cli") {
@@ -4487,6 +4891,7 @@ function avatarLabel(sender: SenderKind): string {
     case "claude": return "CL";
     case "codex": return "CX";
     case "dot": return "DT";
+    case "gemini": return "GM";
     case "cli": return "CLI";
     case "exec": return "EX";
     case "desktop":
@@ -4517,6 +4922,22 @@ function createDotCloudSvg(): SVGSVGElement {
   eyeR.setAttribute("r", "1.05");
   eyeR.setAttribute("fill", "#064e3b");
   svg.append(cloud, eyeL, eyeR);
+  return svg;
+}
+
+function createGeminiStarSvg(): SVGSVGElement {
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("class", "gemini-star-svg");
+  svg.setAttribute("aria-hidden", "true");
+  const star = document.createElementNS(ns, "path");
+  star.setAttribute(
+    "d",
+    "M12 2.4c.5 4.9 4.7 9.1 9.6 9.6-4.9.5-9.1 4.7-9.6 9.6-.5-4.9-4.7-9.1-9.6-9.6 4.9-.5 9.1-4.7 9.6-9.6Z"
+  );
+  star.setAttribute("fill", "currentColor");
+  svg.appendChild(star);
   return svg;
 }
 
@@ -4618,6 +5039,7 @@ function normalizeSender(raw: unknown, kind: FeedItem["kind"]): SenderKind {
     raw === "claude" ||
     raw === "codex" ||
     raw === "dot" ||
+    raw === "gemini" ||
     raw === "desktop" ||
     raw === "cli" ||
     raw === "exec"
@@ -6196,6 +6618,41 @@ function applyCollabRoomState(
     collabLiveDotItems = [];
   }
 
+  const gemEv = (data.geminiEvents && typeof data.geminiEvents === "object"
+    ? data.geminiEvents
+    : null) as Record<string, unknown> | null;
+  if (gemEv && gemEv.running && Array.isArray(gemEv.liveItems)) {
+    geminiLiveRunning = true;
+    geminiLiveStartedAtMs =
+      typeof gemEv.activeStartedAtMs === "number" && gemEv.activeStartedAtMs > 0
+        ? gemEv.activeStartedAtMs
+        : geminiHealth.activeStartedAtMs || geminiLiveStartedAtMs || Date.now();
+    const parsedGemLive: FeedItem[] = [];
+    for (const raw of gemEv.liveItems as Array<Record<string, unknown>>) {
+      parsedGemLive.push({
+        key: String(raw.id || raw.key || `gemlive:${parsedGemLive.length}`),
+        kind: "reasoning",
+        sender: "gemini",
+        senderName: "Gemini",
+        title: String(raw.title || "Gemini · 网页端生成中"),
+        meta: String(raw.meta || "gemini"),
+        ...readFeedItemIds(raw),
+        tsMs: normalizeTsMs(raw.tsMs),
+        text: String(raw.text || ""),
+        running: raw.running !== false,
+      });
+    }
+    collabLiveGeminiItems = parsedGemLive;
+  } else {
+    geminiLiveRunning = false;
+    geminiLiveStartedAtMs = 0;
+    collabLiveGeminiItems = [];
+  }
+
+  pendingRemoteApprovals = Array.isArray(data.remoteApprovals)
+    ? (data.remoteApprovals as RemoteApprovalItem[])
+    : [];
+
   if (data.swarm && typeof data.swarm === "object") {
     swarmUi?.applyState(data.swarm);
     const swObj = data.swarm as Record<string, unknown>;
@@ -6226,7 +6683,7 @@ function renderApprovals(): void {
       !deliveredIdeWakeIds.has(w.id) &&
       !isSafeToAutoDeliverIdeWake(w)
   );
-  if (!pendingApprovals.length && !manualIdeWakes.length) {
+  if (!pendingApprovals.length && !manualIdeWakes.length && !pendingRemoteApprovals.length) {
     els.approvalsArea.classList.add("empty");
     els.approvalsArea.innerHTML = "";
     updateTopBadges();
@@ -6236,6 +6693,53 @@ function renderApprovals(): void {
   els.approvalsArea.classList.remove("empty");
   els.approvalsArea.innerHTML = "";
   updateTopBadges();
+
+  for (const ra of pendingRemoteApprovals) {
+    const card = document.createElement("div");
+    card.className = "approval-card remote-approval-card";
+    const title = document.createElement("div");
+    title.className = "approval-title";
+    title.textContent = `🛡 远程高风险操作审批 · ${ra.clientName} (${ra.toolName})`;
+    const body = document.createElement("div");
+    body.className = "approval-body";
+    body.textContent = ra.summary || ra.toolName;
+    const actions = document.createElement("div");
+    actions.className = "approval-actions";
+    const allowBtn = document.createElement("button");
+    allowBtn.type = "button";
+    allowBtn.className = "icon-btn primary compact-btn";
+    allowBtn.textContent = "✓ 允许一次";
+    const denyBtn = document.createElement("button");
+    denyBtn.type = "button";
+    denyBtn.className = "icon-btn compact-btn danger-outline";
+    denyBtn.textContent = "✕ 拒绝";
+    const resolveIt = async (allow: boolean) => {
+      allowBtn.disabled = true;
+      denyBtn.disabled = true;
+      try {
+        const res = await callTool("collab_set_pipeline", {
+          action: "remote_mcp_resolve_approval",
+          roomId: collabRoomId,
+          approvalId: ra.approvalId,
+          allow,
+        });
+        pendingRemoteApprovals = Array.isArray(res.remoteApprovals)
+          ? (res.remoteApprovals as RemoteApprovalItem[])
+          : pendingRemoteApprovals.filter((x) => x.approvalId !== ra.approvalId);
+        renderApprovals();
+        showTransientHint(allow ? "已放行该次远程操作" : "已拒绝该次远程操作", 2200);
+      } catch (err) {
+        showTransientHint(`审批提交失败：${String(err)}`, 3000);
+        allowBtn.disabled = false;
+        denyBtn.disabled = false;
+      }
+    };
+    allowBtn.onclick = () => void resolveIt(true);
+    denyBtn.onclick = () => void resolveIt(false);
+    actions.append(allowBtn, denyBtn);
+    card.append(title, body, actions);
+    els.approvalsArea.appendChild(card);
+  }
 
   for (const w of manualIdeWakes) {
     const card = document.createElement("div");
@@ -6455,13 +6959,15 @@ function buildMergedCollabItems(
   ideList: FeedItem[] = [],
   liveClaudeList: FeedItem[] = [],
   roomId = "",
-  liveDotList: FeedItem[] = []
+  liveDotList: FeedItem[] = [],
+  liveGeminiList: FeedItem[] = []
 ): FeedItem[] {
   const merged: Array<{ item: FeedItem; order: number; ts: number }> = [];
   const seenKeys = new Set<string>();
   const completedAgTaskIds = new Set<string>();
   const completedClaudeTaskIds = new Set<string>();
   const completedDotTaskIds = new Set<string>();
+  const completedGeminiTaskIds = new Set<string>();
   let ord = 0;
   for (const bi of bridgeList) {
     if (bi.fromHub) continue;
@@ -6489,6 +6995,8 @@ function buildMergedCollabItems(
         completedClaudeTaskIds.add(ci.taskId);
       } else if (ci.sender === "dot" && ci.kind === "assistant") {
         completedDotTaskIds.add(ci.taskId);
+      } else if (ci.sender === "gemini" && ci.kind === "assistant") {
+        completedGeminiTaskIds.add(ci.taskId);
       }
     }
     merged.push({ item: ci, order: ord++, ts: ci.tsMs });
@@ -6510,6 +7018,10 @@ function buildMergedCollabItems(
   for (const di of liveDotList) {
     if (di.taskId && completedDotTaskIds.has(di.taskId)) continue;
     merged.push({ item: di, order: ord++, ts: di.tsMs });
+  }
+  for (const gi of liveGeminiList) {
+    if (gi.taskId && completedGeminiTaskIds.has(gi.taskId)) continue;
+    merged.push({ item: gi, order: ord++, ts: gi.tsMs });
   }
   const optList = roomId ? optimisticUsersByRoom.get(roomId) : undefined;
   if (optList && optList.length) {
@@ -6587,7 +7099,8 @@ function activeFeedItems(): FeedItem[] {
       agEngine === "ide_chat" ? ideItems : [],
       collabLiveClaudeItems,
       collabRoomId,
-      collabLiveDotItems
+      collabLiveDotItems,
+      collabLiveGeminiItems
     );
   }
   if (mode === "claude") {
@@ -6601,7 +7114,8 @@ function activeFeedItems(): FeedItem[] {
       agEngine === "ide_chat" ? ideItems : [],
       collabLiveClaudeItems,
       collabRoomId,
-      collabLiveDotItems
+      collabLiveDotItems,
+      collabLiveGeminiItems
     );
   }
   if (mode === "bridge") {
@@ -6615,7 +7129,8 @@ function activeFeedItems(): FeedItem[] {
       agEngine === "ide_chat" ? ideItems : [],
       [],
       collabRoomId,
-      collabLiveDotItems
+      collabLiveDotItems,
+      collabLiveGeminiItems
     );
   }
   return rolloutItems;
@@ -7757,6 +8272,10 @@ function renderFeedItemsToEl(
       avatar.className = `wx-avatar dot${grpHasLive ? " is-live" : ""}`;
       avatar.appendChild(createDotCloudSvg());
       avatar.title = "OpenAI Dot · 云端常驻智能体 (MCP Events)";
+    } else if (grp.sender === "gemini") {
+      avatar.className = `wx-avatar gemini${grpHasLive ? " is-live" : ""}`;
+      avatar.appendChild(createGeminiStarSvg());
+      avatar.title = "Gemini · 网页端直连 (CDP)";
     } else {
       avatar.className = `wx-avatar ${grp.sender}`;
       avatar.textContent = avatarLabel(grp.sender);
@@ -8042,6 +8561,7 @@ function getOrCreatePaneCache(roomId: string): RoomPaneCache {
       liveAgItems: [],
       liveClaudeItems: [],
       liveDotItems: [],
+      liveGeminiItems: [],
       taskTokenMap: {},
       turnUsageByTurnId: new Map<string, TurnUsage>(),
       codexTurnModels: {},
@@ -8072,6 +8592,7 @@ function syncActiveRoomToCache(): void {
   c.liveAgItems = collabLiveAgItems;
   c.liveClaudeItems = collabLiveClaudeItems;
   c.liveDotItems = collabLiveDotItems;
+  c.liveGeminiItems = collabLiveGeminiItems;
   c.taskTokenMap = taskTokenMap;
   c.turnUsageByTurnId = turnUsageByTurnId;
   c.codexTurnModels = codexTurnModels;
@@ -8105,6 +8626,7 @@ function restoreRoomFromCache(roomId: string): boolean {
     collabLiveAgItems = [];
     collabLiveClaudeItems = [];
     collabLiveDotItems = [];
+    collabLiveGeminiItems = [];
     taskTokenMap = {};
     turnUsageByTurnId = new Map<string, TurnUsage>();
     codexTurnModels = {};
@@ -8123,6 +8645,7 @@ function restoreRoomFromCache(roomId: string): boolean {
   collabLiveAgItems = c.liveAgItems;
   collabLiveClaudeItems = c.liveClaudeItems;
   collabLiveDotItems = c.liveDotItems || [];
+  collabLiveGeminiItems = c.liveGeminiItems || [];
   taskTokenMap = c.taskTokenMap;
   turnUsageByTurnId = c.turnUsageByTurnId;
   codexTurnModels = c.codexTurnModels;
@@ -10141,6 +10664,7 @@ async function handleSend(): Promise<void> {
   const isClaudeMention = CLAUDE_MENTION_PREFIX_RE.test(rawText);
   const isCodexMention = CODEX_MENTION_PREFIX_RE.test(rawText);
   const isDotMention = DOT_MENTION_PREFIX_RE.test(rawText);
+  const isGeminiMention = GEMINI_MENTION_PREFIX_RE.test(rawText);
   const sendContext = viewGeneration;
   const targetRoomId = collabRoomId;
   const effTarget = getEffectiveTarget();
@@ -10193,7 +10717,9 @@ async function handleSend(): Promise<void> {
     mode === "collab" ||
     mode === "claude" ||
     isDotMention ||
+    isGeminiMention ||
     effTarget === "dot" ||
+    effTarget === "gemini" ||
     (mode === "bridge" &&
       (codexEngine === "cli" || isAgMention || isClaudeMention || (effTarget === "antigravity" && !isCodexMention)));
 
@@ -10209,7 +10735,7 @@ async function handleSend(): Promise<void> {
   };
 
   if (routeViaCollabHub) {
-    let target: "antigravity" | "claude" | "codex" | "dot" = effTarget;
+    let target: "antigravity" | "claude" | "codex" | "dot" | "gemini" = effTarget;
     let prompt = rawText;
     if (isAgMention) {
       target = "antigravity";
@@ -10223,16 +10749,29 @@ async function handleSend(): Promise<void> {
     } else if (isDotMention) {
       target = "dot";
       prompt = rawText.replace(DOT_MENTION_STRIP_RE, "").trim() || rawText;
+    } else if (isGeminiMention) {
+      target = "gemini";
+      prompt = rawText.replace(GEMINI_MENTION_STRIP_RE, "").trim() || rawText;
     }
     if (!prompt && attachments.length) {
       prompt = "请查看附带的图片。";
     }
-    const prefix = target === "claude" ? "@Claude " : target === "codex" ? "@Codex " : target === "dot" ? "@Dot " : "";
+    const prefix =
+      target === "claude"
+        ? "@Claude "
+        : target === "codex"
+          ? "@Codex "
+          : target === "dot"
+            ? "@Dot "
+            : target === "gemini"
+              ? "@Gemini "
+              : "";
     const optDisplayText =
       target === "antigravity" ||
       CLAUDE_MENTION_PREFIX_RE.test(prompt) ||
       CODEX_MENTION_PREFIX_RE.test(prompt) ||
-      DOT_MENTION_PREFIX_RE.test(prompt)
+      DOT_MENTION_PREFIX_RE.test(prompt) ||
+      GEMINI_MENTION_PREFIX_RE.test(prompt)
         ? prompt
         : `${prefix}${prompt}`;
     const optKey = `opt:${Date.now()}:${Math.random().toString(36).slice(2, 6)}`;
@@ -11607,7 +12146,7 @@ els.newAgSessionBtn.onclick = async () => {
   }
 };
 
-function selectCommanderTarget(nextTarget: "antigravity" | "claude" | "codex" | "dot", fromTopPill = false): void {
+function selectCommanderTarget(nextTarget: "antigravity" | "claude" | "codex" | "dot" | "gemini", fromTopPill = false): void {
   if (mode === "rollout") return;
   if (mode === "claude" && nextTarget === "codex") return;
   if (mode === "bridge" && nextTarget === "claude") return;
@@ -11680,6 +12219,8 @@ function selectCommanderTarget(nextTarget: "antigravity" | "claude" | "codex" | 
     }
   } else if (nextTarget === "dot") {
     hint = "已切换默认发送对象：OpenAI Dot（云端常驻）";
+  } else if (nextTarget === "gemini") {
+    hint = "已切换默认发送对象：Gemini（网页端直连）";
   }
 
   updateModeChrome();
@@ -11688,17 +12229,22 @@ function selectCommanderTarget(nextTarget: "antigravity" | "claude" | "codex" | 
   });
 }
 
-function openDotEngineSettings(opener: HTMLElement): void {
+function openEngineFieldSettings(opener: HTMLElement, fieldEl: HTMLElement | null): void {
   openSettings(opener);
   const engTab = document.getElementById("settingsTabEngine") as HTMLButtonElement | null;
   if (engTab) engTab.click();
-  els.dotBridgeField?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  fieldEl?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+}
+
+function openDotEngineSettings(opener: HTMLElement): void {
+  openEngineFieldSettings(opener, els.dotBridgeField);
 }
 
 els.targetAgBtn.onclick = () => selectCommanderTarget("antigravity", false);
 els.targetClaudeBtn.onclick = () => selectCommanderTarget("claude", false);
 els.targetCodexBtn.onclick = () => selectCommanderTarget("codex", false);
 els.targetDotBtn.onclick = () => selectCommanderTarget("dot", false);
+els.targetGeminiBtn.onclick = () => selectCommanderTarget("gemini", false);
 
 els.dotTopBadge.onclick = () => {
   if (mode === "rollout") return;
@@ -11715,6 +12261,264 @@ els.shellDockDotRow.onclick = () => {
     return;
   }
   selectCommanderTarget("dot", true);
+};
+els.geminiTopBadge.onclick = () => {
+  if (mode === "rollout") return;
+  if (!geminiHealth.ready) {
+    openEngineFieldSettings(els.geminiTopBadge, els.geminiWebField);
+    return;
+  }
+  selectCommanderTarget("gemini", true);
+};
+els.shellDockGeminiRow.onclick = () => {
+  if (mode === "rollout") return;
+  if (!geminiHealth.ready) {
+    openEngineFieldSettings(els.shellDockGeminiRow, els.geminiWebField);
+    return;
+  }
+  selectCommanderTarget("gemini", true);
+};
+
+els.dotRenewSubBtn.onclick = async () => {
+  els.dotRenewSubBtn.disabled = true;
+  els.dotBridgeHint.textContent = "正在向 Dot 发送 24h 订阅续订指令…";
+  try {
+    const res = await callTool("collab_set_pipeline", {
+      action: "dot_renew_subscription",
+      roomId: collabRoomId,
+    });
+    if (res.dot) applyHealthBundle({ dot: res.dot });
+    els.dotBridgeHint.textContent =
+      res.ok === false
+        ? `续订失败：${String(res.error || "请先确认网关与公网隧道在线")}`
+        : "✓ 已发送 24h 续订指令给 Dot，稍后订阅倒计时将自动刷新。";
+  } catch (err) {
+    els.dotBridgeHint.textContent = `续订失败：${String(err)}`;
+  } finally {
+    els.dotRenewSubBtn.disabled = false;
+  }
+};
+
+els.dotAutostartToggleBtn.onclick = async () => {
+  els.dotAutostartToggleBtn.disabled = true;
+  const nextEn = !dotHealth.autostartEnabled;
+  try {
+    const res = await callTool("collab_set_pipeline", {
+      action: "dot_set_autostart",
+      roomId: collabRoomId,
+      autostartEnabled: nextEn,
+    });
+    if (res.dot) applyHealthBundle({ dot: res.dot });
+    els.dotBridgeHint.textContent =
+      res.ok === false
+        ? `设置开机自启失败：${String(res.error || "未知错误")}`
+        : nextEn
+          ? "✓ 已写入当前用户 Windows 登录自启（WScript 静默零黑框，无需管理员权限）。"
+          : "已关闭 Windows 登录静默自启。";
+  } catch (err) {
+    els.dotBridgeHint.textContent = `设置开机自启失败：${String(err)}`;
+  } finally {
+    els.dotAutostartToggleBtn.disabled = false;
+  }
+};
+
+els.geminiLaunchBtn.onclick = async () => {
+  els.geminiLaunchBtn.disabled = true;
+  els.geminiWebHint.textContent = "正在启动或唤起独立专用 Gemini 浏览器窗口…";
+  try {
+    const res = await callTool("collab_set_pipeline", {
+      action: "gemini_launch_browser",
+      roomId: collabRoomId,
+    });
+    if (res.gemini) applyHealthBundle({ gemini: res.gemini });
+    els.geminiWebHint.textContent =
+      res.ok === false
+        ? `启动失败：${String(res.error || "未知错误")}`
+        : geminiHealth.ready
+          ? "✓ 专用 Gemini 窗口已登录就绪，可直接输入 @gemini 对话！"
+          : "✓ 专用窗口已打开，请在窗口内登录一次 Google 账号，随后点「↻ 检测」。";
+  } catch (err) {
+    els.geminiWebHint.textContent = `启动失败：${String(err)}`;
+  } finally {
+    els.geminiLaunchBtn.disabled = false;
+  }
+};
+
+els.geminiNewChatBtn.onclick = async () => {
+  els.geminiNewChatBtn.disabled = true;
+  try {
+    const res = await callTool("collab_set_pipeline", {
+      action: "gemini_new_chat",
+      roomId: collabRoomId,
+    });
+    if (res.gemini) applyHealthBundle({ gemini: res.gemini });
+    els.geminiWebHint.textContent =
+      res.ok === false ? `新建对话失败：${String(res.error || "")}` : "✓ 已在专用浏览器新开 Gemini 对话。";
+  } catch (err) {
+    els.geminiWebHint.textContent = `新建对话失败：${String(err)}`;
+  } finally {
+    els.geminiNewChatBtn.disabled = false;
+  }
+};
+
+els.geminiRefreshBtn.onclick = async () => {
+  els.geminiRefreshBtn.disabled = true;
+  try {
+    const res = await callTool("collab_set_pipeline", {
+      action: "gemini_get_status",
+      roomId: collabRoomId,
+    });
+    if (res.gemini) applyHealthBundle({ gemini: res.gemini });
+    els.geminiWebHint.textContent = geminiHealth.ready
+      ? "✓ Gemini 网页端已登录就绪！"
+      : geminiHealth.lastError || "请先启动专用窗口并完成登录。";
+  } catch (err) {
+    els.geminiWebHint.textContent = `检测失败：${String(err)}`;
+  } finally {
+    els.geminiRefreshBtn.disabled = false;
+  }
+};
+
+els.geminiSaveConfigBtn.onclick = async () => {
+  els.geminiSaveConfigBtn.disabled = true;
+  const p = Number(els.geminiCdpPortInput.value) || 9225;
+  try {
+    const res = await callTool("collab_set_pipeline", {
+      action: "gemini_update_config",
+      roomId: collabRoomId,
+      geminiConfig: { enabled: true, cdpPort: p },
+    });
+    if (res.gemini) applyHealthBundle({ gemini: res.gemini });
+    els.geminiWebHint.textContent = `✓ 已保存专用 CDP 端口 ${geminiHealth.cdpPort}。`;
+  } catch (err) {
+    els.geminiWebHint.textContent = `保存失败：${String(err)}`;
+  } finally {
+    els.geminiSaveConfigBtn.disabled = false;
+  }
+};
+
+els.remoteMcpPermSeg.querySelectorAll<HTMLButtonElement>("[data-remote-perm]").forEach((btn) => {
+  btn.onclick = async () => {
+    const nextPerm = btn.dataset.remotePerm;
+    if (!nextPerm) return;
+    try {
+      const res = await callTool("collab_set_pipeline", {
+        action: "remote_mcp_update_config",
+        roomId: collabRoomId,
+        remoteMcpConfig: { permissionLevel: nextPerm },
+      });
+      if (res.remoteMcp) applyHealthBundle({ remoteMcp: res.remoteMcp });
+      els.remoteMcpHint.textContent = `✓ 已实时切换远程权限档位为「${btn.textContent}」，无需重新配对。`;
+    } catch (err) {
+      els.remoteMcpHint.textContent = `切换权限失败：${String(err)}`;
+    }
+  };
+});
+
+els.remoteMcpStrictApprovalBtn.onclick = async () => {
+  const nextVal = !remoteMcpHealth.strictApprovals;
+  try {
+    const res = await callTool("collab_set_pipeline", {
+      action: "remote_mcp_update_config",
+      roomId: collabRoomId,
+      remoteMcpConfig: { strictApprovals: nextVal },
+    });
+    if (res.remoteMcp) applyHealthBundle({ remoteMcp: res.remoteMcp });
+    els.remoteMcpHint.textContent = nextVal
+      ? "✓ 已开启高风险操作本机审批卡（60s 超时自动拒绝）。"
+      : "已关闭高风险操作审批卡（远程写入/命令将直接执行，请谨慎）。";
+  } catch (err) {
+    els.remoteMcpHint.textContent = `更新失败：${String(err)}`;
+  }
+};
+
+els.remoteMcpEmergencyStopBtn.onclick = async () => {
+  const nextStop = !remoteMcpHealth.emergencyStop;
+  try {
+    const res = await callTool("collab_set_pipeline", {
+      action: "remote_mcp_toggle_stop",
+      roomId: collabRoomId,
+      emergencyStop: nextStop,
+    });
+    if (res.remoteMcp) applyHealthBundle({ remoteMcp: res.remoteMcp });
+    showTransientHint(nextStop ? "⛔ 远程聚合 MCP 已急停" : "✓ 已解除远程急停", 2200);
+  } catch (err) {
+    els.remoteMcpHint.textContent = `操作失败：${String(err)}`;
+  }
+};
+
+els.remoteMcpRefreshBtn.onclick = async () => {
+  els.remoteMcpRefreshBtn.disabled = true;
+  try {
+    const res = await callTool("collab_set_pipeline", {
+      action: "remote_mcp_get_status",
+      roomId: collabRoomId,
+    });
+    if (res.remoteMcp) applyHealthBundle({ remoteMcp: res.remoteMcp });
+  } catch (err) {
+    els.remoteMcpHint.textContent = `刷新失败：${String(err)}`;
+  } finally {
+    els.remoteMcpRefreshBtn.disabled = false;
+  }
+};
+
+els.remoteMcpCopyUrlBtn.onclick = async () => {
+  const url = remoteMcpHealth.mcpEndpoint || `${(els.remoteMcpPublicUrlInput.value || "https://mcp.example.com").replace(/\/+$/, "")}/mcp`;
+  try {
+    await navigator.clipboard.writeText(url);
+    showTransientHint(`已复制 MCP URL: ${url}`, 2400);
+    els.remoteMcpHint.textContent = `✓ 已复制 ${url}，粘贴到 Gemini「设置 → 已关联应用 → 添加自定义应用」即可。`;
+  } catch {
+    els.remoteMcpHint.textContent = url;
+  }
+};
+
+els.remoteMcpCopyCodeBtn.onclick = async () => {
+  const code = remoteMcpHealth.pairing.code || "";
+  if (!code || code === "------") return;
+  try {
+    await navigator.clipboard.writeText(code);
+    showTransientHint(`已复制 6 位配对码: ${code}`, 2200);
+  } catch {
+    els.remoteMcpHint.textContent = `当前 6 位配对码：${code}`;
+  }
+};
+
+els.remoteMcpRotateCodeBtn.onclick = async () => {
+  els.remoteMcpRotateCodeBtn.disabled = true;
+  try {
+    const res = await callTool("collab_set_pipeline", {
+      action: "remote_mcp_rotate_code",
+      roomId: collabRoomId,
+    });
+    if (res.remoteMcp) applyHealthBundle({ remoteMcp: res.remoteMcp });
+    showTransientHint(`已生成新配对码: ${remoteMcpHealth.pairing.code}`, 2200);
+  } catch (err) {
+    els.remoteMcpHint.textContent = `换码失败：${String(err)}`;
+  } finally {
+    els.remoteMcpRotateCodeBtn.disabled = false;
+  }
+};
+
+els.remoteMcpSaveBtn.onclick = async () => {
+  els.remoteMcpSaveBtn.disabled = true;
+  try {
+    const res = await callTool("collab_set_pipeline", {
+      action: "remote_mcp_update_config",
+      roomId: collabRoomId,
+      remoteMcpConfig: {
+        enabled: true,
+        publicUrl: els.remoteMcpPublicUrlInput.value.trim() || "https://mcp.example.com",
+        deskuseExePath: els.remoteMcpDeskusePathInput.value.trim(),
+      },
+    });
+    if (res.remoteMcp) applyHealthBundle({ remoteMcp: res.remoteMcp });
+    els.remoteMcpHint.textContent = `✓ 已保存远程 MCP 设置（入口：${remoteMcpHealth.mcpEndpoint}）。`;
+  } catch (err) {
+    els.remoteMcpHint.textContent = `保存失败：${String(err)}`;
+  } finally {
+    els.remoteMcpSaveBtn.disabled = false;
+  }
 };
 
 els.dotSaveConfigBtn.onclick = async () => {

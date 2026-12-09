@@ -43,6 +43,8 @@ from hub_store import (  # noqa: E402
 from ide_bridge import IdeConversationBridge  # noqa: E402
 from codex_cli_bridge import CodexCliBridge  # noqa: E402
 from dot_bridge import DotBridgeManager  # noqa: E402
+from gemini_web_bridge import GeminiWebBridgeManager  # noqa: E402
+from remote_hub_mcp import RemoteMcpManager  # noqa: E402
 from swarm_engine import SwarmEngine  # noqa: E402
 from token_telemetry import TokenTelemetryCollector  # noqa: E402
 
@@ -468,6 +470,8 @@ class AppServerBridge:
         self.codex_cli = CodexCliBridge(self.hub, codex_home=CODEX_HOME)
         self._is_ui_host = False
         self.dot = DotBridgeManager(self.hub, is_ui_host_fn=lambda: self._is_ui_host)
+        self.gemini_web = GeminiWebBridgeManager(self.hub)
+        self.remote_mcp = RemoteMcpManager(self.hub)
         self.swarm = SwarmEngine(self.hub, self.codex_cli, is_ui_host_fn=lambda: self._is_ui_host)
         self.ide = IdeConversationBridge()
         self.telemetry = TokenTelemetryCollector(CODEX_HOME)
@@ -877,9 +881,16 @@ class AppServerBridge:
                 dot_start = int(dot_live.get("activeStartedAtMs") or 0)
                 if dot_start > 0:
                     start_candidates.append(dot_start)
+            gem_live = self.gemini_web.get_live_state(rid)
+            if gem_live and gem_live.get("running"):
+                running_agents.append("gemini")
+                gem_start = int(gem_live.get("activeStartedAtMs") or 0)
+                if gem_start > 0:
+                    start_candidates.append(gem_start)
             pending_app = (
                 bool(m.get("hasPendingApproval"))
                 or (bool(ctid) and (rid, ctid) in pending_scopes)
+                or any(a.get("roomId") == rid for a in self.remote_mcp.list_pending_approvals())
             )
             out[rid] = {
                 "latestSeq": int(m.get("latestSeq") or 0),
@@ -3107,7 +3118,7 @@ TOOLS: list[dict[str, Any]] = [
             "properties": {
                 "target": {
                     "type": "string",
-                    "enum": ["antigravity", "claude", "codex", "dot"],
+                    "enum": ["antigravity", "claude", "codex", "dot", "gemini"],
                     "description": "Which agent should handle this task.",
                 },
                 "prompt": {"type": "string", "description": "Task requirements or instructions."},
@@ -3154,7 +3165,7 @@ TOOLS: list[dict[str, Any]] = [
             "properties": {
                 "roomId": {"type": "string", "description": "Optional room ID. Omit or pass 'auto' to auto-match the room bound to the current IDE conversation."},
                 "ideConversationId": {"type": "string", "description": "Optional Antigravity IDE conversation UUID to match its bound room."},
-                "target": {"type": "string", "enum": ["claude", "codex", "dot"], "description": "Subordinate AI to command. If omitted, follows the room's agExecutor setting (codex or claude)."},
+                "target": {"type": "string", "enum": ["claude", "codex", "dot", "gemini"], "description": "Subordinate AI to command. If omitted, follows the room's agExecutor setting (codex or claude)."},
                 "prompt": {"type": "string", "description": "Concrete instructions, acceptance criteria, or planning brief."},
                 "kind": {"type": "string", "enum": ["plan", "review", "implement", "custom"], "default": "implement"},
                 "contextFiles": {
@@ -3226,6 +3237,18 @@ TOOLS: list[dict[str, Any]] = [
                         "dot_update_config",
                         "dot_start_gateway",
                         "dot_test_ping",
+                        "dot_renew_subscription",
+                        "dot_set_autostart",
+                        "gemini_get_status",
+                        "gemini_launch_browser",
+                        "gemini_new_chat",
+                        "gemini_update_config",
+                        "remote_mcp_get_status",
+                        "remote_mcp_update_config",
+                        "remote_mcp_rotate_code",
+                        "remote_mcp_revoke_client",
+                        "remote_mcp_toggle_stop",
+                        "remote_mcp_resolve_approval",
                         "new_ag_session",
                         "interrupt_ag",
                         "resume_relay",
@@ -3287,8 +3310,15 @@ TOOLS: list[dict[str, Any]] = [
                 "newClaudeChat": {"type": "boolean", "default": True},
                 "syncClaudeWindow": {"type": "boolean", "default": False},
                 "pipelineMode": {"type": "string", "enum": ["free", "plan_then_exec", "auto_relay", "plan_then_ag", "auto_relay_ag"]},
-                "defaultTarget": {"type": "string", "enum": ["antigravity", "claude", "codex", "dot"]},
+                "defaultTarget": {"type": "string", "enum": ["antigravity", "claude", "codex", "dot", "gemini"]},
                 "dotConfig": {"type": "object"},
+                "geminiConfig": {"type": "object"},
+                "remoteMcpConfig": {"type": "object"},
+                "autostartEnabled": {"type": "boolean"},
+                "clientId": {"type": "string"},
+                "approvalId": {"type": "string"},
+                "allow": {"type": "boolean"},
+                "emergencyStop": {"type": "boolean"},
                 "agModel": {"type": "string"},
                 "agEffort": {"type": "string", "enum": ["", "low", "medium", "high", "xhigh", "max"]},
                 "agConversationId": {"type": "string"},
@@ -3628,7 +3658,10 @@ def _build_collab_room_state(
             "claude": bridge.get_claude_health(room_id),
             "codex": codex_health_obj,
             "dot": bridge.dot.get_health(room_id),
+            "gemini": bridge.gemini_web.get_health(room_id),
+            "remoteMcp": bridge.remote_mcp.get_status(force=False),
         },
+        "remoteApprovals": bridge.remote_mcp.list_pending_approvals(),
         "threadPermissions": bridge.get_thread_permissions(codex_tid, room),
         "telemetry": bridge.get_telemetry_summary(codex_tid, room_id, tz_mode=tz_mode),
         "taskTokenMap": bridge.hub.get_task_token_map(room_id),
@@ -3642,6 +3675,7 @@ def _build_collab_room_state(
         "agEvents": bridge.agy.get_live_state(room_id) if ag_engine == "agy_cli" else {"running": False, "liveItems": []},
         "claudeEvents": bridge.claude_cli.get_live_state(room_id) if str(room.get("claudeEngine") or "desktop") == "cli" else {"running": False, "liveItems": []},
         "dotEvents": bridge.dot.get_live_state(room_id),
+        "geminiEvents": bridge.gemini_web.get_live_state(room_id),
         "swarm": {
             **swarm_status,
             "posts": swarm_posts["posts"],
@@ -3977,11 +4011,51 @@ def _dispatch_director_task(bridge: AppServerBridge, room_id: str, args: dict[st
     room = bridge.hub.get_or_create_room(room_id)
     roles = _team_roles(room)
     target = str(args.get("target") or "").strip().lower() or roles["defaultExecutor"]
-    if target not in ("claude", "codex", "dot"):
-        raise ValueError(f"director_dispatch_task target must be claude, codex, or dot, got {target!r}")
+    if target not in ("claude", "codex", "dot", "gemini"):
+        raise ValueError(f"director_dispatch_task target must be claude, codex, dot, or gemini, got {target!r}")
     prompt = str(args["prompt"]).strip()
     if not prompt:
         raise ValueError("prompt cannot be empty")
+    if target == "gemini":
+        task = bridge.hub.create_task(
+            room_id=room_id,
+            target="gemini",
+            kind=str(args.get("kind") or "custom").strip().lower(),
+            sender="antigravity_director",
+            prompt=prompt,
+            status="running",
+        )
+        bridge.hub.add_message(
+            room_id,
+            "antigravity",
+            "Antigravity",
+            "user",
+            "总指挥派单 → Gemini (网页直连)",
+            f"@Gemini {prompt}",
+            meta=task["id"],
+            task_id=task["id"],
+        )
+        gem_res = bridge.gemini_web.send_prompt(room_id=room_id, prompt=prompt, task_id=task["id"], sender="antigravity_director")
+        wait = bool(args.get("wait", False))
+        timeout_sec = max(10, min(int(args.get("timeoutSec", 300)), 1800))
+        if not wait or not gem_res.get("ok"):
+            return {
+                "ok": bool(gem_res.get("ok")),
+                "status": "dispatched_to_gemini" if gem_res.get("ok") else "failed",
+                "target": "gemini",
+                "taskId": task["id"],
+                "gemini": gem_res,
+                "error": gem_res.get("error"),
+            }
+        done = bridge.hub.wait_for_task(task["id"], timeout_sec=float(timeout_sec), stop_event=bridge._handoff_stop)
+        return {
+            "ok": bool(done and done.get("status") == "completed"),
+            "status": done.get("status") if done else "timeout",
+            "target": "gemini",
+            "taskId": task["id"],
+            "resultText": done.get("resultText", "") if done else "",
+            "gemini": gem_res,
+        }
     if target == "dot":
         task = bridge.hub.create_task(
             room_id=room_id,
@@ -4406,7 +4480,7 @@ def dispatch_tool(
         cwd = args.get("cwd")
         sender = str(args.get("sender") or "antigravity")
         sender_name = "我" if sender == "panel" else "Antigravity"
-        if target not in ("antigravity", "claude", "codex", "dot"):
+        if target not in ("antigravity", "claude", "codex", "dot", "gemini"):
             raise ValueError(f"Invalid target: {target}")
         room = bridge.hub.get_or_create_room(room_id)
         kind = str(args.get("kind") or default_task_kind(room, target)).strip().lower()
@@ -4418,7 +4492,7 @@ def dispatch_tool(
             if img_p not in context_files:
                 context_files.append(img_p)
         img_md_block = _format_images_markdown(valid_images) if valid_images else ""
-        if sender != "panel" and target not in ("antigravity", "dot") and room["agOrchestrateMode"] == "confirm_before_dispatch":
+        if sender != "panel" and target not in ("antigravity", "dot", "gemini") and room["agOrchestrateMode"] == "confirm_before_dispatch":
             return _create_dispatch_gate(bridge, room, target, kind, prompt, context_files)
         relay_round = bridge.hub.begin_relay_round(room_id) if sender == "panel" else int(room["relayRound"])
         if cwd:
@@ -4540,6 +4614,62 @@ def dispatch_tool(
                 "room": bridge.hub.get_or_create_room(room_id),
                 "task": task,
                 "dot": dot_res,
+            }
+
+        if target == "gemini":
+            task = bridge.hub.create_task(
+                room_id=room_id,
+                target="gemini",
+                kind=kind,
+                sender=sender,
+                prompt=prompt,
+                context_files=context_files,
+                relay_round=relay_round,
+                status="running",
+            )
+            gem_display_base = prompt if prompt.lower().startswith("@gemini") else f"@Gemini {prompt}"
+            gem_display = f"{gem_display_base}\n{img_md_block}" if img_md_block else gem_display_base
+            bridge.hub.add_message(
+                room_id,
+                sender,
+                sender_name,
+                "user",
+                sender_name,
+                gem_display,
+                meta=task["id"],
+                task_id=task["id"],
+            )
+            gem_res = bridge.gemini_web.send_prompt(
+                room_id=room_id,
+                prompt=prompt,
+                task_id=task["id"],
+                sender=sender,
+            )
+            if not gem_res.get("ok"):
+                return {
+                    "ok": False,
+                    "target": "gemini",
+                    "room": bridge.hub.get_or_create_room(room_id),
+                    "task": task,
+                    "gemini": gem_res,
+                    "error": gem_res.get("error") or "Gemini 网页端发送失败",
+                }
+            wait_ms = int(args.get("wait_ms", 0))
+            if wait_ms > 0:
+                done = bridge.hub.wait_for_task(task["id"], timeout_sec=wait_ms / 1000.0, stop_event=bridge._handoff_stop)
+                return {
+                    "ok": bool(done and done.get("status") == "completed"),
+                    "target": "gemini",
+                    "room": bridge.hub.get_or_create_room(room_id),
+                    "task": done or task,
+                    "gemini": gem_res,
+                }
+            return {
+                "ok": True,
+                "target": "gemini",
+                "room": bridge.hub.get_or_create_room(room_id),
+                "task": task,
+                "gemini": gem_res,
             }
 
         prefix = "@Claude " if target == "claude" else "@Codex "
@@ -4756,6 +4886,8 @@ def dispatch_tool(
                 "claude": bridge.get_claude_health(room_id),
                 "codex": bridge.get_codex_health(),
                 "dot": bridge.dot.get_health(room_id),
+                "gemini": bridge.gemini_web.get_health(room_id),
+                "remoteMcp": bridge.remote_mcp.get_status(force=False),
             },
             "recentTasks": bridge.hub.list_recent_tasks(room_id, limit=12),
             "recentMessages": clean_recent,
@@ -5207,6 +5339,54 @@ def dispatch_tool(
             ping_res = bridge.dot.send_prompt(room_id=room_id, prompt=ping_text, task_id=task["id"], sender="panel")
             return {"ok": bool(ping_res.get("ok")), "dot": bridge.dot.get_health(room_id, force=True), "result": ping_res, "error": ping_res.get("error")}
 
+        if action == "dot_renew_subscription":
+            ren_res = bridge.dot.renew_subscription(room_id=room_id, auto=False)
+            return {"ok": bool(ren_res.get("ok")), "dot": bridge.dot.get_health(room_id, force=True), "result": ren_res, "error": ren_res.get("error")}
+
+        if action == "dot_set_autostart":
+            en = bool(args.get("autostartEnabled", False))
+            as_res = bridge.dot.set_autostart_enabled(en)
+            return {**as_res, "dot": bridge.dot.get_health(room_id, force=True)}
+
+        if action == "gemini_get_status":
+            return {"ok": True, "gemini": bridge.gemini_web.get_health(room_id, force=True)}
+
+        if action == "gemini_launch_browser":
+            gl_res = bridge.gemini_web.launch_browser()
+            return {**gl_res, "gemini": gl_res.get("health") or bridge.gemini_web.get_health(room_id, force=True)}
+
+        if action == "gemini_new_chat":
+            gn_res = bridge.gemini_web.new_chat()
+            return {**gn_res, "gemini": gn_res.get("health") or bridge.gemini_web.get_health(room_id, force=True)}
+
+        if action == "gemini_update_config":
+            g_cfg = args.get("geminiConfig") if isinstance(args.get("geminiConfig"), dict) else {}
+            return {"ok": True, "gemini": bridge.gemini_web.update_config(g_cfg)}
+
+        if action == "remote_mcp_get_status":
+            return {"ok": True, "remoteMcp": bridge.remote_mcp.get_status(force=True)}
+
+        if action == "remote_mcp_update_config":
+            rm_cfg = args.get("remoteMcpConfig") if isinstance(args.get("remoteMcpConfig"), dict) else {}
+            return {"ok": True, "remoteMcp": bridge.remote_mcp.update_config(rm_cfg)}
+
+        if action == "remote_mcp_rotate_code":
+            return {"ok": True, "remoteMcp": bridge.remote_mcp.rotate_pairing_code()}
+
+        if action == "remote_mcp_revoke_client":
+            cid = str(args.get("clientId") or "").strip()
+            return {"ok": True, "remoteMcp": bridge.remote_mcp.revoke_client(cid)}
+
+        if action == "remote_mcp_toggle_stop":
+            active = bool(args.get("emergencyStop", False))
+            return {"ok": True, "remoteMcp": bridge.remote_mcp.toggle_emergency_stop(active)}
+
+        if action == "remote_mcp_resolve_approval":
+            aid = str(args.get("approvalId") or "").strip()
+            allow = bool(args.get("allow", False))
+            res_ap = bridge.remote_mcp.resolve_approval(aid, allow=allow)
+            return {**res_ap, "remoteMcp": res_ap.get("status"), "remoteApprovals": bridge.remote_mcp.list_pending_approvals()}
+
         if action == "get_plugin_service_info":
             active_items = _collect_active_work(bridge)
             return {
@@ -5460,6 +5640,8 @@ def dispatch_tool(
                 "claude": bridge.get_claude_health(room_id),
                 "codex": bridge.get_codex_health(),
                 "dot": bridge.dot.get_health(room_id),
+                "gemini": bridge.gemini_web.get_health(room_id),
+                "remoteMcp": bridge.remote_mcp.get_status(force=False),
             },
         }
         if bool(args.get("syncClaudeWindow")) and (args.get("claudeModel") or args.get("claudeEffort")):
@@ -5523,6 +5705,7 @@ def dispatch_tool(
                 "agEvents": bridge.agy.get_live_state(rid) if ag_eng == "agy_cli" else {"running": False, "liveItems": []},
                 "claudeEvents": bridge.claude_cli.get_live_state(rid) if str(rm.get("claudeEngine") or "desktop") == "cli" else {"running": False, "liveItems": []},
                 "dotEvents": bridge.dot.get_live_state(rid),
+                "geminiEvents": bridge.gemini_web.get_live_state(rid),
                 "agHealth": bridge.get_effective_ag_health(rid),
             }
         ide_convs_split = bridge.ide.list_conversations(limit=25)

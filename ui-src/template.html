@@ -14,7 +14,7 @@
       <div class="boot-splash-card">
         <div class="boot-splash-heading">
           <h1 id="bootSplashTitle">多端协同台</h1>
-          <span class="boot-splash-version">v3.8.2</span>
+          <span class="boot-splash-version">v3.9.0</span>
         </div>
         <p class="boot-splash-subtitle">Antigravity · Claude · Codex · Dot</p>
         <div class="boot-splash-progress" aria-hidden="true"></div>
@@ -74,6 +74,13 @@
             <span class="service-mini-label" aria-hidden="true">DT</span>
             <span id="dotTopText">Dot</span>
             <span id="dotTimerLabel"></span>
+          </button>
+          <button id="geminiTopBadge" class="status-pill offline" type="button" data-persona="gemini" title="Gemini 网页端（专用浏览器 CDP 直连）">
+            <span class="pill-orb-gemini" aria-hidden="true"></span>
+            <span class="status-dot"></span>
+            <span class="service-mini-label" aria-hidden="true">GM</span>
+            <span id="geminiTopText">Gemini</span>
+            <span id="geminiTimerLabel"></span>
           </button>
         </div>
 
@@ -462,14 +469,24 @@
             <section id="shellDockStatus" class="shell-dock-status" role="tabpanel" aria-labelledby="dockTabStatus">
               <div id="shellDockPortraits" class="shell-dock-portraits"></div>
               <div id="shellDockMetrics" class="shell-dock-metrics"></div>
-              <button id="shellDockDotRow" class="dock-dot-row offline" type="button" title="点击切换默认发给 Dot，离线时打开 Dot 桥接设置">
-                <span class="dock-dot-orb" aria-hidden="true"></span>
-                <span class="dock-dot-meta">
-                  <span class="dock-dot-name">Dot · 云端常驻</span>
-                  <span id="shellDockDotSub" class="dock-dot-sub">检测中…</span>
-                </span>
-                <span id="shellDockDotPill" class="dock-dot-pill">离线</span>
-              </button>
+              <div id="shellDockCloudGrid" class="shell-dock-cloud-grid">
+                <button id="shellDockDotRow" class="dock-dot-row offline" type="button" title="点击切换默认发给 Dot，离线时打开 Dot 桥接设置">
+                  <span class="dock-dot-orb" aria-hidden="true"></span>
+                  <span class="dock-dot-meta">
+                    <span class="dock-dot-name">Dot · 云端</span>
+                    <span id="shellDockDotSub" class="dock-dot-sub">检测中…</span>
+                  </span>
+                  <span id="shellDockDotPill" class="dock-dot-pill">离线</span>
+                </button>
+                <button id="shellDockGeminiRow" class="dock-dot-row dock-gemini-row offline" type="button" title="点击切换默认发给 Gemini 网页端，未就绪时打开专用登录设置">
+                  <span class="dock-gemini-orb" aria-hidden="true"></span>
+                  <span class="dock-dot-meta">
+                    <span class="dock-dot-name">Gemini · 网页</span>
+                    <span id="shellDockGeminiSub" class="dock-dot-sub">未启动</span>
+                  </span>
+                  <span id="shellDockGeminiPill" class="dock-dot-pill">离线</span>
+                </button>
+              </div>
             </section>
           </div>
         </div>
@@ -752,10 +769,15 @@
                     <span id="dotBridgeStatusInfo" class="peer-session-text">未检测到本地 dots-bridge</span>
                   </div>
                   <div class="peer-session-actions">
-                    <button id="dotStartGatewayBtn" class="icon-btn compact-btn" type="button" title="后台拉起 dots-bridge 与 VPS SSH 反向隧道">▶ 启动网关</button>
+                    <button id="dotStartGatewayBtn" class="icon-btn compact-btn" type="button" title="无黑框后台拉起合并网关（Dot + 远程 MCP + 双端口隧道）">▶ 启动网关</button>
+                    <button id="dotRenewSubBtn" class="icon-btn compact-btn" type="button" title="立即向 Dot 发送 24h 订阅续订指令">🔄 续订</button>
                     <button id="dotTestPingBtn" class="icon-btn compact-btn" type="button" title="向当前频道发送一条 @Dot 连通测试">✓ 测通</button>
                     <button id="dotCopySubPromptBtn" class="icon-btn compact-btn" type="button" title="复制给 Dot 的订阅/续订指令">📋 订阅词</button>
                   </div>
+                </div>
+                <div class="settings-inline-row" style="margin-top: 6px;">
+                  <span class="settings-label" style="margin:0;">Windows 登录静默自启合并网关（零黑框，无需管理员）</span>
+                  <button id="dotAutostartToggleBtn" class="icon-btn compact-btn" type="button">关闭</button>
                 </div>
                 <div class="dot-config-grid" style="margin-top: 6px;">
                   <div>
@@ -771,7 +793,97 @@
                   <input id="dotPublicUrlInput" class="input-sm" type="text" placeholder="公网 HTTPS 入口，如 https://dot.example.com" />
                   <button id="dotSaveConfigBtn" class="icon-btn primary" type="button">保存并检测</button>
                 </div>
-                <div id="dotBridgeHint" class="settings-desc">在输入框以 @dot 开头即可在任意频道与云端 Dot 直接对话；Dot 主动推送也会实时落入频道。</div>
+                <div id="dotBridgeHint" class="settings-desc">含公网端到端隧道探针与 24h 订阅剩余不足 2 小时自动续订；输入框以 @dot 开头即可随时对话。</div>
+              </div>
+            </div>
+
+            <div id="geminiWebField" class="settings-section">
+              <div class="settings-section-title"><span class="vendor-dot gemini"></span>Gemini 网页端直连（独立浏览器 CDP）</div>
+              <div class="settings-field">
+                <div class="peer-session-card">
+                  <div class="peer-session-meta">
+                    <span id="geminiWebDot" class="peer-dot offline"></span>
+                    <span id="geminiWebStatusInfo" class="peer-session-text">专用浏览器未启动</span>
+                  </div>
+                  <div class="peer-session-actions">
+                    <button id="geminiLaunchBtn" class="icon-btn compact-btn primary" type="button" title="启动或聚焦独立专用 Gemini 浏览器窗口（不影响日常浏览器）">🌐 打开窗口</button>
+                    <button id="geminiNewChatBtn" class="icon-btn compact-btn" type="button" title="在专用浏览器中新建 Gemini 对话">＋ 新对话</button>
+                    <button id="geminiRefreshBtn" class="icon-btn compact-btn" type="button" title="重新检测专用窗口登录与标签页状态">↻ 检测</button>
+                  </div>
+                </div>
+                <div class="dot-config-grid" style="margin-top: 6px;">
+                  <div>
+                    <label class="settings-label" for="geminiCdpPortInput">专用 CDP 端口</label>
+                    <input id="geminiCdpPortInput" class="input-sm" type="number" min="1024" max="65535" placeholder="9225" />
+                  </div>
+                  <div style="display:flex;align-items:flex-end;">
+                    <button id="geminiSaveConfigBtn" class="icon-btn compact-btn" type="button" style="width:100%;">保存端口并检测</button>
+                  </div>
+                </div>
+                <div id="geminiWebHint" class="settings-desc">使用独立配置目录 ~/.codex-hub-gemini-profile，首次登录一次后可最小化后台常驻，输入 @gemini 即可主动直聊。</div>
+              </div>
+            </div>
+
+            <div id="remoteMcpField" class="settings-section">
+              <div class="settings-section-title"><span class="vendor-dot remote"></span>远程聚合 MCP（供 Gemini 网页/手机端连入 · 类 DeskUse）</div>
+              <div class="settings-field">
+                <div class="peer-session-card">
+                  <div class="peer-session-meta">
+                    <span id="remoteMcpDot" class="peer-dot offline"></span>
+                    <span id="remoteMcpStatusInfo" class="peer-session-text">等待本地 :8766 服务启动</span>
+                  </div>
+                  <div class="peer-session-actions">
+                    <button id="remoteMcpEmergencyStopBtn" class="icon-btn compact-btn danger-outline" type="button" title="一键急停：立刻拦截所有外部远程工具调用">⛔ 一键急停</button>
+                    <button id="remoteMcpRefreshBtn" class="icon-btn compact-btn" type="button">↻ 刷新</button>
+                  </div>
+                </div>
+
+                <div class="remote-pair-box" style="margin-top: 8px;">
+                  <div class="remote-pair-col">
+                    <span class="remote-pair-label">6 位一次性配对码</span>
+                    <div class="remote-pair-code-row">
+                      <code id="remoteMcpPairCode" class="remote-pair-code">------</code>
+                      <span id="remoteMcpPairTtl" class="remote-pair-ttl">10m</span>
+                    </div>
+                  </div>
+                  <div class="remote-pair-actions">
+                    <button id="remoteMcpCopyUrlBtn" class="icon-btn compact-btn" type="button" title="复制 Remote MCP 地址填入 Gemini Connected Apps">📋 复制 URL</button>
+                    <button id="remoteMcpCopyCodeBtn" class="icon-btn compact-btn" type="button">📋 复制码</button>
+                    <button id="remoteMcpRotateCodeBtn" class="icon-btn compact-btn" type="button">↻ 换新码</button>
+                  </div>
+                </div>
+
+                <div style="margin-top: 8px;">
+                  <div class="settings-label">外部客户端权限档位（实时生效，无需重新配对）</div>
+                  <div id="remoteMcpPermSeg" class="segmented full remote-perm-seg">
+                    <button class="seg-btn active" type="button" data-remote-perm="collab_only" title="仅可读写频道、消息与派单给 AI 成员（默认最安全）">1 仅协同</button>
+                    <button class="seg-btn" type="button" data-remote-perm="collab_readonly" title="协同 + 只读工作区文件、窗口列表与截屏观察">2 只读看屏</button>
+                    <button class="seg-btn" type="button" data-remote-perm="collab_workspace" title="以上 + 工作区写入与受控 Shell 命令">3 工作区</button>
+                    <button class="seg-btn" type="button" data-remote-perm="full_computer_use" title="以上 + 剪贴板/窗口控制及可选 deskuse.exe 完整桌面接管">4 完整电脑</button>
+                  </div>
+                </div>
+
+                <div class="settings-inline-row" style="margin-top: 6px;">
+                  <span class="settings-label" style="margin:0;">高风险操作须本机弹窗审批（允许一次 / 拒绝，60s 超时）</span>
+                  <button id="remoteMcpStrictApprovalBtn" class="icon-btn compact-btn active" type="button">开启</button>
+                </div>
+
+                <div class="dot-config-grid" style="margin-top: 6px;">
+                  <div>
+                    <label class="settings-label" for="remoteMcpPublicUrlInput">公网 MCP 域名</label>
+                    <input id="remoteMcpPublicUrlInput" class="input-sm" type="text" placeholder="https://mcp.example.com" />
+                  </div>
+                  <div>
+                    <label class="settings-label" for="remoteMcpDeskusePathInput">可选 deskuse.exe 路径</label>
+                    <input id="remoteMcpDeskusePathInput" class="input-sm" type="text" placeholder="留空使用内置桌面工具" />
+                  </div>
+                </div>
+                <div class="thread-row" style="margin-top: 6px;">
+                  <span id="remoteMcpClientsSummary" class="settings-desc" style="margin:0;flex:1;">已授权客户端：0 个</span>
+                  <button id="remoteMcpSaveBtn" class="icon-btn primary compact-btn" type="button">保存远程设置</button>
+                </div>
+                <div id="remoteMcpClientsList" class="remote-clients-list hidden"></div>
+                <div id="remoteMcpHint" class="settings-desc">在 Gemini 网页端「设置 → 已关联应用 → 添加自定义应用」粘贴上方 MCP URL，跳转授权页输入 6 位码即可完成 OAuth 2.1 配对。</div>
               </div>
             </div>
           </div>
@@ -788,8 +900,9 @@
                   <button id="targetClaudeBtn" class="seg-btn" type="button" title="Claude · 规划">Claude · 规划</button>
                   <button id="targetCodexBtn" class="seg-btn" type="button" title="Codex · 实施">Codex · 实施</button>
                   <button id="targetDotBtn" class="seg-btn" type="button" title="OpenAI Dot · 云端常驻">Dot · 云端</button>
+                  <button id="targetGeminiBtn" class="seg-btn" type="button" title="Gemini · 网页端直连">Gemini · 网页</button>
                 </div>
-                <div class="settings-desc">输入框以 @ag / @claude / @codex / @dot 或 @成员名 开头可单次覆盖。</div>
+                <div class="settings-desc">输入框以 @ag / @claude / @codex / @dot / @gemini 或 @成员名 开头可单次覆盖。</div>
               </div>
 
               <div id="agExecutorField" class="settings-field">
@@ -1149,7 +1262,7 @@
           </div>
         </div>
         <div class="settings-foot">
-          <span id="settingsVersionLabel" class="settings-ver">多端协同台 v3.8.2</span>
+          <span id="settingsVersionLabel" class="settings-ver">多端协同台 v3.9.0</span>
           <button id="forceReloadBtn" class="ghost-link-btn" type="button" title="强制重新拉取完整会话、消息与统计数据">↻ 强制重载数据</button>
         </div>
       </section>

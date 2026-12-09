@@ -1,8 +1,8 @@
 {
   "name": "codex-app-bridge",
   "displayName": "多端协同台",
-  "version": "3.8.2",
-  "description": "4-AI command & collaboration hub featuring Antigravity (IDE 2-way sync / agy CLI), Claude (Desktop full-access / isolated Claude Code CLI), Codex app-server, and OpenAI Dot (MCP Events cloud agent bridge).",
+  "version": "3.9.0",
+  "description": "5-AI command & collaboration hub featuring Antigravity (IDE 2-way sync / agy CLI), Claude (Desktop / CLI), Codex app-server, OpenAI Dot (MCP Events), Gemini Web (isolated CDP), and Unified Remote Hub MCP (OAuth 2.1 DCR + 6-digit pairing + 4-tier live permissions).",
   "suggestedPrompts": [
     "打开多端协同台（Antigravity 总指挥 + Claude + Codex）",
     "让 Antigravity 总指挥统筹分析需求并调度 Claude / Codex 执行验收",

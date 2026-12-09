@@ -34,7 +34,7 @@ PENDING_WAKE_STATUSES = (
 DEFAULT_CWD = os.environ.get("CODEX_HUB_DEFAULT_CWD", "").strip() or os.getcwd()
 DEFAULT_AG_MODEL = "gemini-4-neon-high"
 VALID_PIPELINE_MODES = {"free", "plan_then_exec", "auto_relay", "plan_then_ag", "auto_relay_ag"}
-VALID_TARGETS = {"antigravity", "claude", "codex", "dot"}
+VALID_TARGETS = {"antigravity", "claude", "codex", "dot", "gemini"}
 VALID_AG_ORCH_MODES = {"auto_orchestrate", "confirm_before_dispatch"}
 VALID_AG_PERM_MODES = {"readonly_commander", "full_access"}
 VALID_AG_ENGINES = {"ide_chat", "agy_cli"}
@@ -354,7 +354,7 @@ def room_roles(room: dict[str, Any]) -> tuple[str, str]:
 
 def default_task_kind(room: dict[str, Any], target: str) -> str:
     commander, executor = room_roles(room)
-    if target == "dot":
+    if target in ("dot", "gemini"):
         return "custom"
     if target == "antigravity":
         return "implement" if executor == "antigravity" else "orchestrate"
@@ -364,7 +364,7 @@ def default_task_kind(room: dict[str, Any], target: str) -> str:
 
 
 def dispatch_role_error(room: dict[str, Any], target: str, kind: str) -> str:
-    if target == "dot":
+    if target in ("dot", "gemini"):
         return ""
     commander, executor = room_roles(room)
     if executor == "antigravity" and target != "antigravity" and kind not in ("plan", "review"):
@@ -612,6 +612,8 @@ class HubStore:
                 ("plan_expiry_json", "TEXT NOT NULL DEFAULT '{}'"),
                 ("swarm_global_blueprint_json", "TEXT NOT NULL DEFAULT ''"),
                 ("dot_config_json", "TEXT NOT NULL DEFAULT ''"),
+                ("gemini_config_json", "TEXT NOT NULL DEFAULT ''"),
+                ("remote_mcp_config_json", "TEXT NOT NULL DEFAULT ''"),
             ):
                 if col_name not in rt_cols:
                     conn.execute(f"ALTER TABLE runtime_state ADD COLUMN {col_name} {col_def}")
@@ -1459,6 +1461,7 @@ class HubStore:
             return self.get_dot_config()
         allowed_keys = {
             "enabled",
+            "autoRenew",
             "bridgeUrl",
             "publicUrl",
             "apiKey",
@@ -1473,7 +1476,7 @@ class HubStore:
         for k, v in updates.items():
             if k not in allowed_keys or v is None:
                 continue
-            if k == "enabled":
+            if k in ("enabled", "autoRenew"):
                 cur[k] = bool(v)
             else:
                 cur[k] = str(v).strip()
@@ -1482,6 +1485,100 @@ class HubStore:
             conn.execute("BEGIN IMMEDIATE")
             conn.execute(
                 "UPDATE runtime_state SET dot_config_json = ? WHERE id = 1",
+                (payload,),
+            )
+        return cur
+
+    def get_gemini_config(self) -> dict[str, Any]:
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT gemini_config_json FROM runtime_state WHERE id = 1"
+            ).fetchone()
+            raw_str = str(row["gemini_config_json"] or "") if row is not None and "gemini_config_json" in row.keys() else ""
+            if not raw_str.strip():
+                return {}
+            try:
+                parsed = json.loads(raw_str)
+                return parsed if isinstance(parsed, dict) else {}
+            except Exception:
+                return {}
+
+    def set_gemini_config(self, updates: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(updates, dict):
+            return self.get_gemini_config()
+        allowed_keys = {"enabled", "cdpPort", "profileDir", "browserPath", "appUrl"}
+        cur = self.get_gemini_config()
+        for k, v in updates.items():
+            if k not in allowed_keys or v is None:
+                continue
+            if k == "enabled":
+                cur[k] = bool(v)
+            elif k == "cdpPort":
+                try:
+                    cur[k] = max(1024, min(65535, int(v)))
+                except Exception:
+                    continue
+            else:
+                cur[k] = str(v).strip()
+        payload = json.dumps(cur, ensure_ascii=False)
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                "UPDATE runtime_state SET gemini_config_json = ? WHERE id = 1",
+                (payload,),
+            )
+        return cur
+
+    def get_remote_mcp_config(self) -> dict[str, Any]:
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT remote_mcp_config_json FROM runtime_state WHERE id = 1"
+            ).fetchone()
+            raw_str = str(row["remote_mcp_config_json"] or "") if row is not None and "remote_mcp_config_json" in row.keys() else ""
+            if not raw_str.strip():
+                return {}
+            try:
+                parsed = json.loads(raw_str)
+                return parsed if isinstance(parsed, dict) else {}
+            except Exception:
+                return {}
+
+    def set_remote_mcp_config(self, updates: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(updates, dict):
+            return self.get_remote_mcp_config()
+        allowed_keys = {
+            "enabled",
+            "publicUrl",
+            "port",
+            "permissionLevel",
+            "strictApprovals",
+            "emergencyStop",
+            "workspaceRoot",
+            "deskuseExePath",
+        }
+        valid_perms = {"collab_only", "collab_readonly", "collab_workspace", "full_computer_use"}
+        cur = self.get_remote_mcp_config()
+        for k, v in updates.items():
+            if k not in allowed_keys or v is None:
+                continue
+            if k in ("enabled", "strictApprovals", "emergencyStop"):
+                cur[k] = bool(v)
+            elif k == "port":
+                try:
+                    cur[k] = max(1024, min(65535, int(v)))
+                except Exception:
+                    continue
+            elif k == "permissionLevel":
+                sv = str(v).strip()
+                if sv in valid_perms:
+                    cur[k] = sv
+            else:
+                cur[k] = str(v).strip()
+        payload = json.dumps(cur, ensure_ascii=False)
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                "UPDATE runtime_state SET remote_mcp_config_json = ? WHERE id = 1",
                 (payload,),
             )
         return cur

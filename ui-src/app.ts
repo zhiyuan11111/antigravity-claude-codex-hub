@@ -591,6 +591,16 @@ const els = {
   cwdSavedHint: document.getElementById("cwdSavedHint") as HTMLElement,
   autoFollowRow: document.getElementById("autoFollowRow") as HTMLElement,
   autoFollowBtn: document.getElementById("autoFollowBtn") as HTMLButtonElement,
+  pluginVersionLine: document.getElementById("pluginVersionLine") as HTMLElement,
+  pluginServiceDesc: document.getElementById("pluginServiceDesc") as HTMLElement,
+  pluginUpdateBadge: document.getElementById("pluginUpdateBadge") as HTMLElement,
+  reloadUiBtn: document.getElementById("reloadUiBtn") as HTMLButtonElement,
+  restartPluginBtn: document.getElementById("restartPluginBtn") as HTMLButtonElement,
+  pluginRestartGuard: document.getElementById("pluginRestartGuard") as HTMLElement,
+  pluginRestartGuardText: document.getElementById("pluginRestartGuardText") as HTMLElement,
+  forceRestartPluginBtn: document.getElementById("forceRestartPluginBtn") as HTMLButtonElement,
+  cancelRestartPluginBtn: document.getElementById("cancelRestartPluginBtn") as HTMLButtonElement,
+  pluginServiceFeedback: document.getElementById("pluginServiceFeedback") as HTMLElement,
   modeCollabBtn: document.getElementById("modeCollabBtn") as HTMLButtonElement,
   modeBridgeBtn: document.getElementById("modeBridgeBtn") as HTMLButtonElement,
   modeClaudeBtn: document.getElementById("modeClaudeBtn") as HTMLButtonElement,
@@ -1411,6 +1421,7 @@ function trapDialogTab(ev: KeyboardEvent): void {
 function openSettings(opener: HTMLElement): void {
   syncSettingsControls();
   openFocusedDialog(els.settingsModal, opener, els.closeSettingsBtn);
+  void refreshPluginServiceInfo();
 }
 
 function closeSettings(): void {
@@ -11775,6 +11786,163 @@ els.cwdInput.onchange = () => {
 els.autoFollowBtn.onclick = () => {
   autoFollow = !autoFollow;
   syncSettingsControls();
+};
+
+const CURRENT_UI_VERSION = (
+  document.querySelector(".boot-splash-version")?.textContent?.replace(/^v/i, "").trim() || "3.6.6"
+);
+
+function setPluginServiceFeedback(msg: string, isError = false): void {
+  els.pluginServiceFeedback.textContent = msg;
+  els.pluginServiceFeedback.classList.toggle("hidden", !msg);
+  els.pluginServiceFeedback.style.color = isError ? "var(--warn)" : "";
+}
+
+async function refreshPluginServiceInfo(): Promise<void> {
+  els.pluginRestartGuard.classList.add("hidden");
+  try {
+    const info = await callTool("collab_set_pipeline", { action: "get_plugin_service_info", roomId: collabRoomId });
+    if (!info || info.ok === false || !info.serverVersion) {
+      els.pluginVersionLine.textContent = `前端界面 v${CURRENT_UI_VERSION} · 后台服务待升级`;
+      els.pluginServiceDesc.textContent = "当前后台服务为旧版本，任务空闲后可在 MCP Servers 重启一次以启用一键热重载与服务管理。";
+      els.pluginUpdateBadge.classList.remove("hidden");
+      return;
+    }
+    const srvVer = String(info.serverVersion || "?");
+    const diskVer = String(info.diskVersion || "?");
+    const activeCount = Number(info.activeCount || 0);
+    const activeItems = Array.isArray(info.activeItems) ? info.activeItems.map(String) : [];
+    els.pluginVersionLine.textContent = `界面 v${CURRENT_UI_VERSION} · 服务 v${srvVer} · 磁盘 v${diskVer}`;
+    const needUpdate = srvVer !== diskVer || CURRENT_UI_VERSION !== diskVer;
+    els.pluginUpdateBadge.classList.toggle("hidden", !needUpdate);
+    if (activeCount > 0) {
+      const preview = activeItems.slice(0, 3).join("、") + (activeItems.length > 3 ? ` 等 ${activeCount} 项` : "");
+      els.pluginServiceDesc.textContent = `当前有 ${activeCount} 个运行中任务（${preview}）：可安全热重载界面，重启服务将自动拦截保护。`;
+    } else if (needUpdate) {
+      els.pluginServiceDesc.textContent = "检测到磁盘新版本，当前无运行中任务，可一键热重载界面或重启后台服务。";
+    } else {
+      els.pluginServiceDesc.textContent = "界面与后台服务均为最新版本，当前无运行中任务。";
+    }
+  } catch {
+    els.pluginVersionLine.textContent = `前端界面 v${CURRENT_UI_VERSION}`;
+    els.pluginServiceDesc.textContent = "可尝试热重载界面，或在 MCP Servers 中重启 codex-app-bridge。";
+  }
+}
+
+async function hotReloadUiFromDisk(): Promise<void> {
+  els.reloadUiBtn.disabled = true;
+  const origLabel = els.reloadUiBtn.textContent || "↻ 热重载界面";
+  els.reloadUiBtn.textContent = "正在加载最新界面…";
+  setPluginServiceFeedback("正在从磁盘读取最新 monitor.html（不中断后台任务）…");
+  try {
+    const first = await callTool("collab_set_pipeline", {
+      action: "reload_ui_bundle",
+      roomId: collabRoomId,
+      chunkIndex: 0,
+      chunkSize: 524288,
+    });
+    if (!first || first.ok !== true || typeof first.chunk !== "string") {
+      setPluginServiceFeedback("当前运行的旧版后台尚不支持热重载接口，先尝试刷新当前视图…", true);
+      window.location.reload();
+      return;
+    }
+    const totalChunks = Math.max(1, Number(first.totalChunks || 1));
+    const parts: string[] = [first.chunk];
+    for (let i = 1; i < totalChunks; i++) {
+      const next = await callTool("collab_set_pipeline", {
+        action: "reload_ui_bundle",
+        roomId: collabRoomId,
+        chunkIndex: i,
+        chunkSize: 524288,
+      });
+      if (!next || next.ok !== true || typeof next.chunk !== "string") {
+        throw new Error(`分片 ${i + 1}/${totalChunks} 读取失败`);
+      }
+      parts.push(next.chunk);
+    }
+    const freshHtml = parts.join("");
+    if (!freshHtml.includes("</html>")) {
+      throw new Error("读取到的界面包不完整");
+    }
+    document.open();
+    document.write(freshHtml);
+    document.close();
+  } catch (err) {
+    setPluginServiceFeedback(`热重载界面失败：${err instanceof Error ? err.message : String(err)}`, true);
+    els.reloadUiBtn.disabled = false;
+    els.reloadUiBtn.textContent = origLabel;
+  }
+}
+
+async function triggerRestartPluginServer(force: boolean): Promise<void> {
+  els.restartPluginBtn.disabled = true;
+  els.forceRestartPluginBtn.disabled = true;
+  const origLabel = els.restartPluginBtn.textContent || "⟳ 重启插件服务";
+  els.restartPluginBtn.textContent = force ? "正在强制重启…" : "检查任务并重启…";
+  try {
+    const res = await callTool("collab_set_pipeline", {
+      action: "restart_plugin_server",
+      roomId: collabRoomId,
+      force,
+    });
+    if (res && res.blocked === true) {
+      const items = Array.isArray(res.activeItems) ? res.activeItems.map(String) : [];
+      const listTxt = items.length ? `：${items.slice(0, 4).join("、")}${items.length > 4 ? ` 等 ${items.length} 项` : ""}` : "";
+      els.pluginRestartGuardText.textContent = `${res.error || "检测到运行中任务"}${listTxt}。建议先等任务完成；如确定中断并重启，请点「仍要强制重启」。`;
+      els.pluginRestartGuard.classList.remove("hidden");
+      setPluginServiceFeedback("已自动拦截重启，保护正在运行的任务。");
+      els.restartPluginBtn.disabled = false;
+      els.forceRestartPluginBtn.disabled = false;
+      els.restartPluginBtn.textContent = origLabel;
+      return;
+    }
+    if (!res || res.ok !== true) {
+      throw new Error(String(res?.error || "当前后台服务版本尚不支持远程重启，请在 MCP Servers 中重启一次"));
+    }
+    els.pluginRestartGuard.classList.add("hidden");
+    setPluginServiceFeedback("后台服务正在重启，等待新服务就绪后自动热重载界面…");
+    // Poll briefly until the respawned MCP server answers, then hot-reload the latest monitor.html.
+    const startedAt = Date.now();
+    const waitReconnect = async (): Promise<void> => {
+      while (Date.now() - startedAt < 18000) {
+        await new Promise((r) => window.setTimeout(r, 900));
+        try {
+          const probe = await callTool("collab_set_pipeline", { action: "get_plugin_service_info", roomId: collabRoomId });
+          if (probe && probe.ok === true) {
+            setPluginServiceFeedback(`新服务 v${probe.serverVersion} 已就绪，正在热重载界面…`);
+            await hotReloadUiFromDisk();
+            return;
+          }
+        } catch {
+          // Server is still restarting; keep waiting.
+        }
+      }
+      setPluginServiceFeedback("后台服务已触发重启。若界面未自动刷新，请切换一次左侧对话再点回「多端协同台」。");
+      els.restartPluginBtn.disabled = false;
+      els.forceRestartPluginBtn.disabled = false;
+      els.restartPluginBtn.textContent = origLabel;
+    };
+    void waitReconnect();
+  } catch (err) {
+    setPluginServiceFeedback(`重启失败：${err instanceof Error ? err.message : String(err)}`, true);
+    els.restartPluginBtn.disabled = false;
+    els.forceRestartPluginBtn.disabled = false;
+    els.restartPluginBtn.textContent = origLabel;
+  }
+}
+
+els.reloadUiBtn.onclick = () => {
+  void hotReloadUiFromDisk();
+};
+els.restartPluginBtn.onclick = () => {
+  void triggerRestartPluginServer(false);
+};
+els.forceRestartPluginBtn.onclick = () => {
+  void triggerRestartPluginServer(true);
+};
+els.cancelRestartPluginBtn.onclick = () => {
+  els.pluginRestartGuard.classList.add("hidden");
+  setPluginServiceFeedback("已取消重启。");
 };
 
 // Auto-bind and load on select (no redundant Attach button!)

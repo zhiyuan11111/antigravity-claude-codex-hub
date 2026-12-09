@@ -57,6 +57,19 @@ MAX_HISTORY_TEXT_LEN = 6000
 MONITOR_APP_URI = "ui://codex-app-bridge/monitor.html"
 MONITOR_MIME_TYPE = "text/html;profile=mcp-app"
 DEFAULT_MONITOR_HTML = Path(__file__).with_name("monitor.html")
+MCP_PLUGIN_SERVER_NAME = "codex-app-bridge_codex"
+
+
+def _read_disk_plugin_version() -> str:
+    try:
+        raw = json.loads((_HERE / "plugin.json").read_text(encoding="utf-8-sig"))
+        ver = str(raw.get("version") or "").strip()
+        return ver or "0.0.0"
+    except Exception:
+        return "0.0.0"
+
+
+BOOT_PLUGIN_VERSION = _read_disk_plugin_version()
 
 
 def log_err(msg: str) -> None:
@@ -2345,6 +2358,75 @@ def tail_rollout(
     return tail.read(target, from_line, file_id, max(1, min(limit, 200)))
 
 
+def _collect_active_work(bridge: AppServerBridge) -> list[str]:
+    """Return human-readable active tasks / Swarm workers across all rooms to guard against accidental restarts."""
+    items: list[str] = []
+    seen: set[str] = set()
+
+    def _add(label: str) -> None:
+        if label and label not in seen:
+            seen.add(label)
+            items.append(label)
+
+    try:
+        statuses = bridge.get_rooms_live_status()
+        rooms_by_id = {str(r["id"]): str(r.get("name") or r["id"]) for r in bridge.hub.list_rooms()}
+        for rid, st in statuses.items():
+            if not isinstance(st, dict):
+                continue
+            rname = rooms_by_id.get(rid, rid)
+            if st.get("codexRunning"):
+                _add(f"{rname} / Codex")
+            if st.get("claudeRunning"):
+                _add(f"{rname} / Claude")
+            if st.get("agRunning"):
+                _add(f"{rname} / Antigravity")
+            for m in bridge.hub.list_swarm_members(rid, include_killed=False, ensure=False):
+                if m.get("state") == "working":
+                    _add(f"{rname} / {m['name']}")
+    except Exception as exc:
+        log_err(f"_collect_active_work failed: {exc}")
+    return items
+
+
+def _schedule_plugin_server_restart(bridge: AppServerBridge) -> str:
+    """Trigger a clean MCP server restart ~300ms after returning the RPC response."""
+    addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip()
+    csrf = os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "").strip()
+    has_ls = bool(addr and csrf)
+
+    def _do_restart() -> None:
+        time.sleep(0.32)
+        if has_ls:
+            try:
+                from urllib import request as _ureq
+                url = f"http://{addr}/exa.language_server_pb.LanguageServerService/RefreshMcpServers"
+                body = json.dumps({"serverName": MCP_PLUGIN_SERVER_NAME}).encode("utf-8")
+                req = _ureq.Request(
+                    url,
+                    data=body,
+                    method="POST",
+                    headers={
+                        "Content-Type": "application/json",
+                        "x-codeium-csrf-token": csrf,
+                    },
+                )
+                with _ureq.urlopen(req, timeout=5.0) as resp:
+                    resp.read()
+                return
+            except Exception as exc:
+                log_err(f"RefreshMcpServers RPC failed, falling back to clean self-exit: {exc}")
+        try:
+            bridge.stop_waits()
+            bridge.close()
+        except Exception:
+            pass
+        os._exit(0)
+
+    threading.Thread(target=_do_restart, daemon=True, name="plugin-server-restart").start()
+    return "refresh_mcp_servers" if has_ls else "self_exit"
+
+
 def load_monitor_html() -> str:
     """Read the self-contained MCP App HTML bundle from CODEX_APP_HTML or sibling monitor.html."""
     html_path = Path(os.environ.get("CODEX_APP_HTML", DEFAULT_MONITOR_HTML))
@@ -3121,6 +3203,9 @@ TOOLS: list[dict[str, Any]] = [
                         "set_claude_model",
                         "set_codex_permissions",
                         "refresh_quota",
+                        "get_plugin_service_info",
+                        "reload_ui_bundle",
+                        "restart_plugin_server",
                         "new_ag_session",
                         "interrupt_ag",
                         "resume_relay",
@@ -3150,6 +3235,9 @@ TOOLS: list[dict[str, Any]] = [
                 "sinceMs": {"type": "integer"},
                 "ideConversationId": {"type": "string"},
                 "tabOpen": {"type": "boolean"},
+                "force": {"type": "boolean"},
+                "chunkIndex": {"type": "integer"},
+                "chunkSize": {"type": "integer"},
                 "personaStyle": {"type": "string", "enum": ["anime", "minimal"]},
                 "personaWatermark": {"type": "boolean"},
                 "layoutMode": {"type": "string", "enum": ["auto", "portrait", "landscape"]},
@@ -4962,6 +5050,60 @@ def dispatch_tool(
                 "room": updated,
                 "rooms": bridge.hub.list_rooms(),
                 "threadPermissions": bridge.get_thread_permissions(tid, updated),
+            }
+
+        if action == "get_plugin_service_info":
+            active_items = _collect_active_work(bridge)
+            return {
+                "ok": True,
+                "serverVersion": BOOT_PLUGIN_VERSION,
+                "diskVersion": _read_disk_plugin_version(),
+                "pid": os.getpid(),
+                "canRefreshMcp": bool(
+                    os.environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip()
+                    and os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "").strip()
+                ),
+                "activeCount": len(active_items),
+                "activeItems": active_items[:12],
+            }
+
+        if action == "reload_ui_bundle":
+            html = load_monitor_html()
+            chunk_size = max(65536, min(900000, int(args.get("chunkSize") or 524288)))
+            chunk_index = max(0, int(args.get("chunkIndex") or 0))
+            total_chunks = max(1, (len(html) + chunk_size - 1) // chunk_size)
+            start = chunk_index * chunk_size
+            piece = html[start : start + chunk_size] if start < len(html) else ""
+            return {
+                "ok": True,
+                "chunk": piece,
+                "chunkIndex": chunk_index,
+                "totalChunks": total_chunks,
+                "totalChars": len(html),
+                "diskVersion": _read_disk_plugin_version(),
+                "serverVersion": BOOT_PLUGIN_VERSION,
+            }
+
+        if action == "restart_plugin_server":
+            force = bool(args.get("force", False))
+            active_items = _collect_active_work(bridge)
+            if active_items and not force:
+                return {
+                    "ok": False,
+                    "blocked": True,
+                    "activeCount": len(active_items),
+                    "activeItems": active_items[:12],
+                    "serverVersion": BOOT_PLUGIN_VERSION,
+                    "diskVersion": _read_disk_plugin_version(),
+                    "error": f"当前有 {len(active_items)} 个运行中的任务/蜂群成员，重启后台服务会中断它们。",
+                }
+            method = _schedule_plugin_server_restart(bridge)
+            return {
+                "ok": True,
+                "restarting": True,
+                "method": method,
+                "serverVersion": BOOT_PLUGIN_VERSION,
+                "diskVersion": _read_disk_plugin_version(),
             }
 
         if action == "refresh_quota":

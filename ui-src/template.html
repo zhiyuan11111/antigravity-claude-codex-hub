@@ -14,7 +14,7 @@
       <div class="boot-splash-card">
         <div class="boot-splash-heading">
           <h1 id="bootSplashTitle">多端协同台</h1>
-          <span class="boot-splash-version">v3.6.5</span>
+          <span class="boot-splash-version">v3.6.6</span>
         </div>
         <p class="boot-splash-subtitle">Antigravity · Claude · Codex</p>
         <div class="boot-splash-progress" aria-hidden="true"></div>
@@ -559,6 +559,31 @@
                 <button id="autoFollowBtn" class="pill-toggle active" type="button">开启</button>
               </div>
             </div>
+
+            <div class="settings-section">
+              <div class="settings-section-title">插件服务与重载</div>
+              <div class="settings-field">
+                <div class="settings-row-inline">
+                  <div>
+                    <div id="pluginVersionLine" class="settings-label">前端界面 v3.6.6 · 检测服务版本中…</div>
+                    <div id="pluginServiceDesc" class="settings-desc">无需关闭侧栏即可热重载最新界面，或在空闲时安全重启后台服务</div>
+                  </div>
+                  <span id="pluginUpdateBadge" class="bp-scope-badge hidden">有新版本</span>
+                </div>
+                <div class="plugin-service-actions">
+                  <button id="reloadUiBtn" class="icon-btn" type="button" title="从磁盘热重载最新 monitor.html，不中断运行中的蜂群或任务">↻ 热重载界面</button>
+                  <button id="restartPluginBtn" class="icon-btn" type="button" title="重启 codex-app-bridge 后台服务以生效后端更新（运行中任务会被自动保护拦截）">⟳ 重启插件服务</button>
+                </div>
+                <div id="pluginRestartGuard" class="plugin-restart-guard hidden" role="alert">
+                  <div id="pluginRestartGuardText" class="plugin-restart-guard-text"></div>
+                  <div class="plugin-service-actions">
+                    <button id="forceRestartPluginBtn" class="icon-btn danger" type="button">仍要强制重启</button>
+                    <button id="cancelRestartPluginBtn" class="icon-btn" type="button">取消</button>
+                  </div>
+                </div>
+                <div id="pluginServiceFeedback" class="settings-desc hidden" role="status"></div>
+              </div>
+            </div>
           </div>
 
           <!-- TAB 2: 三端引擎与权限 -->
@@ -1076,7 +1101,7 @@
           </div>
         </div>
         <div class="settings-foot">
-          <span id="settingsVersionLabel" class="settings-ver">多端协同台 v3.6.0</span>
+          <span id="settingsVersionLabel" class="settings-ver">多端协同台 v3.6.6</span>
           <button id="forceReloadBtn" class="ghost-link-btn" type="button" title="强制重新拉取完整会话、消息与统计数据">↻ 强制重载数据</button>
         </div>
       </section>

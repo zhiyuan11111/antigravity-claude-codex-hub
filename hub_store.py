@@ -2602,6 +2602,36 @@ class HubStore:
             ).fetchone()
             return self._claim_claude_task(conn, row["id"]) if row else None
 
+    def list_pending_claude_cli_tasks(self) -> list[dict[str, Any]]:
+        """List oldest pending Claude CLI task per idle room for UI-host pickup."""
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                """
+                SELECT t.* FROM tasks t
+                JOIN rooms r ON r.id = t.room_id
+                WHERE t.target = 'claude'
+                  AND t.status = 'pending'
+                  AND t.handoff_status = 'queued_for_claude_cli'
+                  AND r.claude_engine = 'cli'
+                  AND NOT EXISTS (
+                      SELECT 1 FROM tasks running
+                      WHERE running.room_id = t.room_id
+                        AND running.target = 'claude'
+                        AND running.status = 'in_progress'
+                  )
+                ORDER BY t.created_at_ms ASC, t.id ASC
+                """
+            ).fetchall()
+            seen_rooms: set[str] = set()
+            out: list[dict[str, Any]] = []
+            for r in rows:
+                rid = str(r["room_id"] or "")
+                if rid in seen_rooms:
+                    continue
+                seen_rooms.add(rid)
+                out.append(self._row_to_task(r))
+            return out
+
     def _claim_claude_task(self, conn: sqlite3.Connection, task_id: str) -> dict[str, Any] | None:
         claim_token = uuid.uuid4().hex
         changed = conn.execute(

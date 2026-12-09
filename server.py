@@ -1464,6 +1464,16 @@ class AppServerBridge:
                 queued = self.hub.pop_queued_codex_handoffs()
                 for item in queued:
                     self._dispatch_handoff_item(item)
+                for cl_task in self.hub.list_pending_claude_cli_tasks():
+                    try:
+                        self.claude_cli.send_prompt(
+                            room_id=str(cl_task["roomId"]),
+                            prompt=str(cl_task["prompt"] or ""),
+                            task_id=str(cl_task["id"]),
+                            kind=str(cl_task.get("kind") or "implement"),
+                        )
+                    except Exception as exc:
+                        log_err(f"Dispatch queued Claude CLI task {cl_task.get('id')} failed: {exc}")
                 self._check_external_codex_completions()
                 wakes = self.hub.pop_next_wake_events()
                 for w_item in wakes:
@@ -4154,6 +4164,11 @@ def _dispatch_director_task(bridge: AppServerBridge, room_id: str, args: dict[st
     target_label = f"Claude ({'CLI' if cl_engine == 'cli' else 'App'}·{'执行' if kind == 'implement' else '规划 / 复核'})"
     # auto_orchestrate mode: dispatch immediately
     if target == "claude":
+        delegate_cli_to_ui = (
+            cl_engine == "cli"
+            and (not bridge._is_ui_host)
+            and bridge.hub.is_ui_bridge_alive(exclude_pid=os.getpid())
+        )
         task = bridge.hub.create_task(
             room_id=room_id,
             target="claude",
@@ -4162,7 +4177,7 @@ def _dispatch_director_task(bridge: AppServerBridge, room_id: str, args: dict[st
             prompt=prompt,
             context_files=context_files,
             status="pending",
-            handoff_status="dispatched_to_claude",
+            handoff_status="queued_for_claude_cli" if delegate_cli_to_ui else "dispatched_to_claude",
         )
         bridge.hub.add_message(
             room_id,
@@ -4175,12 +4190,15 @@ def _dispatch_director_task(bridge: AppServerBridge, room_id: str, args: dict[st
             task_id=task["id"],
         )
         if cl_engine == "cli":
-            cli_res = bridge.claude_cli.send_prompt(
-                room_id=room_id,
-                prompt=prompt,
-                task_id=task["id"],
-                kind=kind,
-            )
+            if delegate_cli_to_ui:
+                cli_res: dict[str, Any] = {"ok": True, "queuedForUiHost": True, "taskId": task["id"]}
+            else:
+                cli_res = bridge.claude_cli.send_prompt(
+                    room_id=room_id,
+                    prompt=prompt,
+                    task_id=task["id"],
+                    kind=kind,
+                )
             if not wait:
                 return {
                     "ok": bool(cli_res.get("ok")),

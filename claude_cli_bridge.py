@@ -362,12 +362,12 @@ class ClaudeCliBridgeManager:
         self._terminate_run(run)
         return {"ok": True, "room": updated}
 
-    def _cancel_run(self, st: _RoomCliState) -> _CliRun | None:
+    def _cancel_run(self, st: _RoomCliState, reason: str = "用户中断了 Claude Code CLI 执行。") -> _CliRun | None:
         run = st.run
         if run is None:
             return None
         self._hub.fail_claude_task(
-            st.room_id, run.task_id, "用户中断了 Claude Code CLI 执行。",
+            st.room_id, run.task_id, reason,
             claim_token=run.claim_token, status="cancelled",
         )
         run.cancelled.set()
@@ -387,16 +387,23 @@ class ClaudeCliBridgeManager:
                 except Exception:
                     pass
 
-    def interrupt(self, room_id: str = DEFAULT_ROOM_ID, *, cancel_pending: bool = False) -> dict[str, Any]:
+    def interrupt(
+        self,
+        room_id: str = DEFAULT_ROOM_ID,
+        *,
+        cancel_pending: bool = False,
+        reason: str = "用户请求中断当前 Claude Code CLI 任务。",
+        title: str = "已中断 Claude CLI",
+    ) -> dict[str, Any]:
         st = self._state(room_id)
         with st.lock:
             count = self._hub.cancel_pending_claude_tasks(room_id, include_running=False) if cancel_pending else 0
-            run = self._cancel_run(st)
+            run = self._cancel_run(st, reason=reason)
         self._terminate_run(run)
         if run is not None:
             self._hub.add_message(
-                room_id, "claude", "Claude", "error", "已中断 Claude CLI",
-                "用户请求中断当前 Claude Code CLI 任务。", meta=run.task_id, task_id=run.task_id,
+                room_id, "claude", "Claude", "error", title,
+                reason, meta=run.task_id, task_id=run.task_id,
             )
         return {"ok": True, "interrupted": run is not None, "cancelledPending": count}
 
@@ -405,7 +412,11 @@ class ClaudeCliBridgeManager:
             rids = list(self._rooms.keys())
         for rid in rids:
             try:
-                self.interrupt(rid)
+                self.interrupt(
+                    rid,
+                    reason="协同台 MCP 进程退出或重载，当前 Claude Code CLI 任务已中止（非用户主动中断）。",
+                    title="Claude CLI 进程随宿主退出中止",
+                )
             except Exception:
                 pass
 

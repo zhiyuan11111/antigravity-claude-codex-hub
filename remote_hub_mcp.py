@@ -2340,6 +2340,7 @@ class RemoteMcpManager:
         self._lock = threading.RLock()
         self._health_ts = 0.0
         self._health_cache: dict[str, Any] = {}
+        self._health_refreshing = False
         self._public_ts = 0.0
         self._public_ok = False
         self._public_err = ""
@@ -2366,6 +2367,38 @@ class RemoteMcpManager:
         except Exception as exc:
             return False, str(exc)[:180]
 
+    def _probe_net_health(self, cfg: dict[str, Any], *, force: bool = False) -> dict[str, Any]:
+        now = time.monotonic()
+        local_ok, local_err = self._probe_url(f"{cfg['localUrl']}/health", timeout=1.0, bypass_proxy=True)
+        pub_ok = False
+        pub_err = ""
+        if cfg["publicUrl"]:
+            with self._lock:
+                pub_fresh = (not force) and self._public_ts > 0 and (now - self._public_ts) < 45.0
+                if pub_fresh:
+                    pub_ok, pub_err = self._public_ok, self._public_err
+            if not pub_fresh:
+                pub_ok, pub_err = self._probe_url(f"{cfg['publicUrl']}/health", timeout=2.2, bypass_proxy=True)
+                if not pub_ok:
+                    pub_ok2, pub_err2 = self._probe_url(f"{cfg['publicUrl']}/health", timeout=2.0, bypass_proxy=False)
+                    if pub_ok2:
+                        pub_ok, pub_err = pub_ok2, pub_err2
+                with self._lock:
+                    self._public_ts = time.monotonic()
+                    self._public_ok = pub_ok
+                    self._public_err = pub_err
+        cached_net = {
+            "localOnline": local_ok,
+            "localError": local_err,
+            "publicOnline": pub_ok,
+            "publicError": pub_err,
+        }
+        with self._lock:
+            self._health_cache = dict(cached_net)
+            self._health_ts = time.monotonic()
+            self._health_refreshing = False
+        return cached_net
+
     def get_status(self, *, force: bool = False) -> dict[str, Any]:
         cfg = self.engine.get_config()
         pairing = self.oauth.get_pairing_state(force_rotate=False)
@@ -2375,37 +2408,25 @@ class RemoteMcpManager:
 
         now = time.monotonic()
         with self._lock:
-            use_cache = (not force) and self._health_cache and (now - self._health_ts) < 5.0
-            cached_net = dict(self._health_cache) if use_cache else None
+            has_cache = bool(self._health_cache)
+            age = now - self._health_ts
+            refreshing = self._health_refreshing
+            cached_net = dict(self._health_cache) if has_cache and not force else None
 
-        if cached_net is None:
-            local_ok, local_err = self._probe_url(f"{cfg['localUrl']}/health", timeout=1.0, bypass_proxy=True)
-            pub_ok = False
-            pub_err = ""
-            if cfg["publicUrl"]:
+        if cached_net is not None:
+            if age >= 15.0 and not refreshing:
                 with self._lock:
-                    pub_fresh = (not force) and self._public_ts > 0 and (now - self._public_ts) < 15.0
-                    if pub_fresh:
-                        pub_ok, pub_err = self._public_ok, self._public_err
-                if not pub_fresh:
-                    pub_ok, pub_err = self._probe_url(f"{cfg['publicUrl']}/health", timeout=2.2, bypass_proxy=True)
-                    if not pub_ok:
-                        pub_ok2, pub_err2 = self._probe_url(f"{cfg['publicUrl']}/health", timeout=2.0, bypass_proxy=False)
-                        if pub_ok2:
-                            pub_ok, pub_err = pub_ok2, pub_err2
-                    with self._lock:
-                        self._public_ts = time.monotonic()
-                        self._public_ok = pub_ok
-                        self._public_err = pub_err
-            cached_net = {
-                "localOnline": local_ok,
-                "localError": local_err,
-                "publicOnline": pub_ok,
-                "publicError": pub_err,
-            }
-            with self._lock:
-                self._health_cache = dict(cached_net)
-                self._health_ts = time.monotonic()
+                    if not self._health_refreshing:
+                        self._health_refreshing = True
+                        threading.Thread(
+                            target=self._probe_net_health,
+                            args=(dict(cfg),),
+                            kwargs={"force": False},
+                            name="remote-mcp-health-refresh",
+                            daemon=True,
+                        ).start()
+        else:
+            cached_net = self._probe_net_health(cfg, force=force)
 
         return {
             **cfg,

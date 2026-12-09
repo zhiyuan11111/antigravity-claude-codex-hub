@@ -463,6 +463,11 @@ class AppServerBridge:
         self._cached_models: list[dict[str, Any]] | None = None
         self._claude_probe_cache: tuple[float, dict[str, Any]] = (0.0, {})
         self._claude_model_cache: tuple[float, dict[str, str]] = (0.0, {"model": "", "effort": ""})
+        self._ide_convs_cache: tuple[float, list[dict[str, Any]]] = (0.0, [])
+        self._room_status_cache: tuple[float, dict[str, dict[str, Any]]] = (0.0, {})
+        self._swarm_status_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+        self._telemetry_cache: dict[tuple[str, str, str], tuple[float, dict[str, Any]]] = {}
+        self._token_map_sent_ts: dict[str, float] = {}
         self._live_stream_stats: dict[str, dict[str, Any]] = {}
         self.hub = HubStore()
         self.agy = AgyBridgeManager(self.hub)
@@ -754,13 +759,21 @@ class AppServerBridge:
         thread_id: str | None,
         room_id: str = DEFAULT_ROOM_ID,
         tz_mode: str = "utc8",
+        *,
+        force: bool = False,
     ) -> dict[str, Any]:
+        cache_key = (thread_id or "", room_id, tz_mode or "utc8")
+        now_m = time.monotonic()
+        if not force:
+            hit = self._telemetry_cache.get(cache_key)
+            if hit and (now_m - hit[0]) < 3.0:
+                return hit[1]
         room = self.hub.get_or_create_room(room_id)
         ag_live_raw = self.agy.get_live_state(room_id).get("liveTurnUsage")
         ag_live = ag_live_raw if isinstance(ag_live_raw, dict) else None
         codex_live = self.get_live_turn_override(thread_id)
         try:
-            return self.telemetry.get_summary(
+            res = self.telemetry.get_summary(
                 active_thread_id=thread_id or "",
                 room_id=room_id,
                 hub_store=self.hub,
@@ -769,6 +782,8 @@ class AppServerBridge:
                 tz_mode=tz_mode or "utc8",
                 room=room,
             )
+            self._telemetry_cache[cache_key] = (time.monotonic(), res)
+            return res
         except Exception as exc:
             log_err(f"Telemetry summary failed: {exc}")
             return {}
@@ -824,12 +839,18 @@ class AppServerBridge:
             ),
         }
 
-    def get_rooms_live_status(self) -> dict[str, dict[str, Any]]:
+    def get_rooms_live_status(self, *, force: bool = False) -> dict[str, dict[str, Any]]:
         """Compute live execution, queue and approval indicators for all rooms."""
+        now_m = time.monotonic()
+        if not force:
+            c_ts, c_val = self._room_status_cache
+            if c_val and (now_m - c_ts) < 1.2:
+                return c_val
         rooms = self.hub.list_rooms()
         meta_map = self.hub.get_rooms_summary_meta()
         pending_ide_wakes = self.hub.list_pending_ide_wakes()
         pending_ide_rooms = {w["roomId"] for w in pending_ide_wakes}
+        remote_app_rooms = {str(a.get("roomId") or "") for a in self.remote_mcp.list_pending_approvals()}
         with self._event_cond:
             active_turns = {tid: turn for tid, (_, turn) in self._active_turns.items()}
             live_stats = {k: int((v or {}).get("started_wall_ms") or 0) for k, v in self._live_stream_stats.items()}
@@ -890,7 +911,7 @@ class AppServerBridge:
             pending_app = (
                 bool(m.get("hasPendingApproval"))
                 or (bool(ctid) and (rid, ctid) in pending_scopes)
-                or any(a.get("roomId") == rid for a in self.remote_mcp.list_pending_approvals())
+                or (rid in remote_app_rooms)
             )
             out[rid] = {
                 "latestSeq": int(m.get("latestSeq") or 0),
@@ -901,6 +922,7 @@ class AppServerBridge:
                 "runningAgents": running_agents,
                 "activeStartedAtMs": min(start_candidates) if start_candidates else None,
             }
+        self._room_status_cache = (time.monotonic(), out)
         return out
 
     def list_available_models(self, force_refresh: bool = False) -> list[dict[str, Any]]:
@@ -3402,6 +3424,8 @@ TOOLS: list[dict[str, Any]] = [
                 "roomId": {"type": "string", "default": DEFAULT_ROOM_ID},
                 "afterSeq": {"type": "integer", "minimum": 0, "default": 0},
                 "codexCursor": {"type": "integer", "minimum": 0, "default": 0},
+                "swarmAfterSeq": {"type": "integer", "minimum": 0, "default": 0},
+                "uiCompact": {"type": "boolean", "default": False},
                 "markActive": {"type": "boolean", "default": False, "description": "Remember this as the active room."},
             },
         },
@@ -3652,11 +3676,29 @@ def _build_collab_room_state(
     after_seq: int = 0,
     codex_cursor: int = 0,
     msg_limit: int = 80,
+    swarm_after_seq: int = 0,
+    ui_compact: bool = False,
 ) -> dict[str, Any]:
     room = bridge.hub.get_or_create_room(room_id)
     standing_by = bridge.hub.is_claude_standing_by(room_id)
     messages = bridge.hub.read_messages(room_id, after_seq=after_seq, limit=msg_limit)
-    tasks = bridge.hub.list_recent_tasks(room_id, limit=15)
+    tasks_raw = bridge.hub.list_recent_tasks(room_id, limit=15)
+    if ui_compact:
+        tasks = [
+            {
+                "id": t.get("id"),
+                "roomId": t.get("roomId"),
+                "target": t.get("target"),
+                "kind": t.get("kind"),
+                "status": t.get("status"),
+                "handoffStatus": t.get("handoffStatus"),
+                "createdAtMs": t.get("createdAtMs"),
+                "updatedAtMs": t.get("updatedAtMs"),
+            }
+            for t in tasks_raw
+        ]
+    else:
+        tasks = tasks_raw
     codex_tid = str(room.get("codexThreadId") or "").strip()
     if codex_tid:
         codex_events = bridge.read_events(
@@ -3681,7 +3723,13 @@ def _build_collab_room_state(
         ide_messages, _ = bridge.ide.read_transcript_items(ide_cid, limit=60)
     codex_turn_ids = _extract_codex_turn_ids_from_messages(messages)
     codex_turn_models = bridge.telemetry.get_turns_model_map(codex_tid, codex_turn_ids) if (codex_tid and codex_turn_ids) else {}
-    ide_convs = bridge.ide.list_conversations(limit=25)
+    now_m = time.monotonic()
+    ic_ts, ic_val = bridge._ide_convs_cache
+    if ic_val and (now_m - ic_ts) < 4.0 and after_seq > 0:
+        ide_convs = ic_val
+    else:
+        ide_convs = bridge.ide.list_conversations(limit=25)
+        bridge._ide_convs_cache = (now_m, ide_convs)
     pending_wakes = _get_fresh_pending_ide_wakes(bridge)
     env_ide_cid = bridge.ide.get_current_env_conv_id()
     active_ide_cid = env_ide_cid or _detect_active_ide_conv_id(
@@ -3693,9 +3741,27 @@ def _build_collab_room_state(
         if codex_engine == "cli"
         else {**bridge.get_codex_health(), "engine": "app_server"}
     )
-    swarm_status = bridge.swarm.get_status(room_id)
-    swarm_posts = bridge.hub.read_swarm_board(room_id, since=0, channel="*", limit=120) if room.get("swarmEnabled") else {"posts": [], "head": 0, "hasMore": False}
-    return {
+    sw_hit = bridge._swarm_status_cache.get(room_id)
+    if sw_hit and swarm_after_seq > 0 and (now_m - sw_hit[0]) < 2.5 and not messages:
+        swarm_status = sw_hit[1]
+    else:
+        swarm_status = bridge.swarm.get_status(room_id)
+        bridge._swarm_status_cache[room_id] = (now_m, swarm_status)
+    if room.get("swarmEnabled"):
+        if swarm_after_seq > 0:
+            swarm_posts = bridge.hub.read_swarm_board(room_id, since=swarm_after_seq, channel="*", limit=60)
+        else:
+            swarm_posts = bridge.hub.read_swarm_board(room_id, since=0, channel="*", limit=120)
+    else:
+        swarm_posts = {"posts": [], "head": 0, "hasMore": False}
+    last_tm_ts = bridge._token_map_sent_ts.get(room_id, 0.0)
+    need_token_map = (not ui_compact) or after_seq == 0 or bool(messages) or (now_m - last_tm_ts) >= 12.0
+    if need_token_map:
+        task_token_map: dict[str, Any] | None = bridge.hub.get_task_token_map(room_id)
+        bridge._token_map_sent_ts[room_id] = now_m
+    else:
+        task_token_map = None
+    out: dict[str, Any] = {
         "room": room,
         "rooms": bridge.hub.list_rooms(),
         "roomStatuses": bridge.get_rooms_live_status(),
@@ -3719,7 +3785,6 @@ def _build_collab_room_state(
         "remoteApprovals": bridge.remote_mcp.list_pending_approvals(),
         "threadPermissions": bridge.get_thread_permissions(codex_tid, room),
         "telemetry": bridge.get_telemetry_summary(codex_tid, room_id, tz_mode=tz_mode),
-        "taskTokenMap": bridge.hub.get_task_token_map(room_id),
         "messages": messages,
         "tasks": tasks,
         "codexEvents": codex_events,
@@ -3737,6 +3802,9 @@ def _build_collab_room_state(
             "liveItems": bridge.swarm.get_member_live_items(room_id) if room.get("swarmEnabled") else [],
         },
     }
+    if task_token_map is not None:
+        out["taskTokenMap"] = task_token_map
+    return out
 
 
 def _norm_cwd(path_str: str | None) -> str:
@@ -5745,6 +5813,8 @@ def dispatch_tool(
             after_seq=int(args.get("afterSeq", 0)),
             codex_cursor=int(args.get("codexCursor", 0)),
             msg_limit=100,
+            swarm_after_seq=int(args.get("swarmAfterSeq", 0)),
+            ui_compact=bool(args.get("uiCompact", False)),
         )
 
     if name == "collab_read_multi_rooms":
@@ -5805,6 +5875,8 @@ def dispatch_tool(
     if name == "hub_swarm":
         rid = str(args.get("roomId") or DEFAULT_ROOM_ID)
         act = str(args.get("action") or "status").strip().lower()
+        if act != "status":
+            bridge._swarm_status_cache.pop(rid, None)
         if act == "status":
             return bridge.swarm.get_status(rid)
         if act == "models":
@@ -6084,6 +6156,12 @@ class McpStdioServer:
                         "content": [{"type": "text", "text": summary_text}],
                         "structuredContent": output,
                         "isError": output.get("ok") is False,
+                    }
+                elif (tool_name == "collab_read_multi_rooms" or (tool_name == "collab_read_room" and bool(tool_args.get("uiCompact")))) and isinstance(output, dict):
+                    res_payload = {
+                        "content": [{"type": "text", "text": f"{tool_name} ok"}],
+                        "structuredContent": output,
+                        "isError": False,
                     }
                 else:
                     text = json.dumps(output, ensure_ascii=False, indent=2)

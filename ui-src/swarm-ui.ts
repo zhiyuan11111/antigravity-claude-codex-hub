@@ -320,6 +320,11 @@ export class SwarmUiController {
     this.scrollToMember(name);
   }
 
+  public getSyncedBoardSeq(roomId: string): number {
+    if (!this.state || this.state.roomId !== roomId) return 0;
+    return this.boardHead();
+  }
+
   public refreshWarnings(): void {
     if (!this.state) return;
     const all = [...this.members.values()];

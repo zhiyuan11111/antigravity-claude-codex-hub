@@ -291,6 +291,10 @@ class ClaudeCliBridgeManager:
         self._hub = hub
         self._lock = threading.RLock()
         self._rooms: dict[str, _RoomCliState] = {}
+        self._guard_cache: dict[str, Any] | None = None
+        self._guard_cache_ts: float = 0.0
+        self._binary_cache: str = ""
+        self._guard_refreshing: bool = False
 
     def _state(self, room_id: str) -> _RoomCliState:
         with self._lock:
@@ -300,10 +304,39 @@ class ClaudeCliBridgeManager:
                 self._rooms[room_id] = st
             return st
 
-    def get_health(self, room_id: str = DEFAULT_ROOM_ID) -> dict[str, Any]:
-        room = self._hub.get_or_create_room(room_id)
-        binary = resolve_claude_cli_binary()
+    def _refresh_guard_cache(self) -> tuple[str, dict[str, Any]]:
+        binary = resolve_claude_cli_binary() or ""
         guard = check_cli_network_guard(wait_sec=0.0)
+        with self._lock:
+            self._binary_cache = binary
+            self._guard_cache = dict(guard)
+            self._guard_cache_ts = time.monotonic()
+            self._guard_refreshing = False
+        return binary, guard
+
+    def _get_cached_guard(self, *, force: bool = False) -> tuple[str, dict[str, Any]]:
+        now = time.monotonic()
+        with self._lock:
+            cached_g = dict(self._guard_cache) if self._guard_cache is not None else None
+            cached_b = self._binary_cache
+            age = now - self._guard_cache_ts
+            refreshing = self._guard_refreshing
+        if cached_g is not None and not force:
+            if age >= 15.0 and not refreshing:
+                with self._lock:
+                    if not self._guard_refreshing:
+                        self._guard_refreshing = True
+                        threading.Thread(
+                            target=self._refresh_guard_cache,
+                            name="claude-cli-guard-refresh",
+                            daemon=True,
+                        ).start()
+            return cached_b, cached_g
+        return self._refresh_guard_cache()
+
+    def get_health(self, room_id: str = DEFAULT_ROOM_ID, *, force: bool = False) -> dict[str, Any]:
+        room = self._hub.get_or_create_room(room_id)
+        binary, guard = self._get_cached_guard(force=force)
         st = self._state(room_id)
         with st.lock:
             run = st.run

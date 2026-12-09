@@ -388,6 +388,7 @@ class GeminiWebBridgeManager:
         self._lock = threading.RLock()
         self._health_cache_ts: float = 0.0
         self._health_cache: dict[str, Any] = {}
+        self._health_refreshing: bool = False
         # task_id -> {roomId, taskId, startedAtMs, prompt, liveText, updatedAtMs, status}
         self._active: dict[str, dict[str, Any]] = {}
         self._send_lock = threading.Lock()
@@ -478,14 +479,7 @@ class GeminiWebBridgeManager:
 
     # ── Health Check ──────────────────────────────────────────────────────────
 
-    def get_health(self, room_id: str | None = None, *, force: bool = False) -> dict[str, Any]:
-        now = time.monotonic()
-        with self._lock:
-            cached = dict(self._health_cache) if self._health_cache else None
-            age = now - self._health_cache_ts
-        if cached is not None and not force and age < 5.0:
-            return self._attach_runtime_fields(cached, room_id)
-
+    def _compute_health_base(self) -> dict[str, Any]:
         cfg = self.get_effective_config()
         base: dict[str, Any] = {
             **cfg,
@@ -538,10 +532,31 @@ class GeminiWebBridgeManager:
                     if cfg["headlessMode"]
                     else "专用 Gemini 浏览器未启动（点击「打开窗口」）"
                 )
-
         with self._lock:
             self._health_cache = dict(base)
             self._health_cache_ts = time.monotonic()
+            self._health_refreshing = False
+        return base
+
+    def get_health(self, room_id: str | None = None, *, force: bool = False) -> dict[str, Any]:
+        now = time.monotonic()
+        with self._lock:
+            cached = dict(self._health_cache) if self._health_cache else None
+            age = now - self._health_cache_ts
+            refreshing = self._health_refreshing
+        if cached is not None and not force:
+            if age >= 20.0 and not refreshing:
+                with self._lock:
+                    if not self._health_refreshing:
+                        self._health_refreshing = True
+                        threading.Thread(
+                            target=self._compute_health_base,
+                            name="gemini-health-refresh",
+                            daemon=True,
+                        ).start()
+            return self._attach_runtime_fields(cached, room_id)
+
+        base = self._compute_health_base()
         return self._attach_runtime_fields(base, room_id)
 
     def _attach_runtime_fields(self, base: dict[str, Any], room_id: str | None) -> dict[str, Any]:

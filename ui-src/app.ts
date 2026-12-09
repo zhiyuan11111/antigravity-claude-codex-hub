@@ -10611,6 +10611,8 @@ async function pollCollabOnce(
     roomId: reqRoomId,
     afterSeq: reset ? 0 : collabLastSeq,
     codexCursor: collabCodexCursor,
+    swarmAfterSeq: reset ? 0 : swarmUi.getSyncedBoardSeq(reqRoomId),
+    uiCompact: true,
   };
   if (markActive) reqArgs.markActive = true;
   let data: Record<string, unknown>;
@@ -10833,12 +10835,30 @@ async function pollOnce(): Promise<void> {
 
 function schedulePolling(): void {
   if (pollTimer) window.clearTimeout(pollTimer);
-  const interval = activeTurnId || agHealth.running || pendingApprovals.length ? 450 : 1200;
+  const hidden = typeof document !== "undefined" && document.hidden;
+  const isHot = Boolean(
+    activeTurnId ||
+    agHealth.running ||
+    claudeHealth.running ||
+    codexCliRunning ||
+    dotLiveRunning ||
+    geminiLiveRunning ||
+    pendingApprovals.length
+  );
+  const interval = hidden ? 3500 : isHot ? 600 : 1600;
   pollTimer = window.setTimeout(async () => {
     await pollOnce();
     void pollInactiveSwarmRooms();
     schedulePolling();
   }, interval);
+}
+
+if (typeof document !== "undefined") {
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && !pollingBusy) {
+      void pollOnce().finally(() => schedulePolling());
+    }
+  });
 }
 
 function autoResizeComposer(): void {

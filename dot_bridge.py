@@ -118,6 +118,7 @@ class DotBridgeManager:
         self._cursor_channel: str = ""
         self._health_cache_ts: float = 0.0
         self._health_cache: dict[str, Any] = {}
+        self._health_refreshing: bool = False
         self._public_probe_ts: float = 0.0
         self._public_probe_ok: bool = False
         self._public_probe_err: str = ""
@@ -261,7 +262,7 @@ class DotBridgeManager:
             return True, ""
         now = time.monotonic()
         with self._lock:
-            if not force and self._public_probe_ts > 0 and (now - self._public_probe_ts) < 15.0:
+            if not force and self._public_probe_ts > 0 and (now - self._public_probe_ts) < 45.0:
                 return self._public_probe_ok, self._public_probe_err
 
         target = f"{url_base}/health"
@@ -304,15 +305,7 @@ class DotBridgeManager:
 
     # ── Health & Subscription Status ──────────────────────────────────────────
 
-    def get_health(self, room_id: str | None = None, *, force: bool = False) -> dict[str, Any]:
-        now = time.monotonic()
-        with self._lock:
-            cached = dict(self._health_cache) if self._health_cache else None
-            age = now - self._health_cache_ts
-
-        if cached is not None and not force and age < 5.0:
-            return self._attach_runtime_fields(cached, room_id)
-
+    def _compute_health_base(self, *, force: bool = False) -> dict[str, Any]:
         cfg = self.get_effective_config()
         pub_cfg = self.get_public_config()
         has_public_url = bool(cfg.get("publicUrl"))
@@ -382,6 +375,30 @@ class DotBridgeManager:
         with self._lock:
             self._health_cache = dict(base)
             self._health_cache_ts = time.monotonic()
+            self._health_refreshing = False
+        return base
+
+    def get_health(self, room_id: str | None = None, *, force: bool = False) -> dict[str, Any]:
+        now = time.monotonic()
+        with self._lock:
+            cached = dict(self._health_cache) if self._health_cache else None
+            age = now - self._health_cache_ts
+            refreshing = self._health_refreshing
+
+        if cached is not None and not force:
+            if age >= 15.0 and not refreshing:
+                with self._lock:
+                    if not self._health_refreshing:
+                        self._health_refreshing = True
+                        threading.Thread(
+                            target=self._compute_health_base,
+                            kwargs={"force": False},
+                            name="dot-health-refresh",
+                            daemon=True,
+                        ).start()
+            return self._attach_runtime_fields(cached, room_id)
+
+        base = self._compute_health_base(force=force)
         return self._attach_runtime_fields(base, room_id)
 
     def _attach_runtime_fields(self, base: dict[str, Any], room_id: str | None) -> dict[str, Any]:

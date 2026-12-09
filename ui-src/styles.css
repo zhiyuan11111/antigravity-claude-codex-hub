@@ -222,7 +222,7 @@ body {
 }
 
 @media (max-aspect-ratio: 1/1) {
-  .boot-splash-art { background-position: 55% 34%; }
+  .boot-splash-art { background-position: 50% 34%; }
 }
 
 @media (max-aspect-ratio: 3/4) {
@@ -237,11 +237,12 @@ body {
     transform: scale(1.14);
   }
 
-  /* Fit the entire group into a tall viewport over the full-bleed artwork. */
+  /* Fit all three characters cleanly into a tall viewport over the blurred full-bleed backdrop. */
   .boot-splash-art {
-    inset-block: 17% auto;
-    height: min(76vh, 118vw);
-    mask-image: linear-gradient(transparent, #000 8% 87%, transparent);
+    inset-block: 20% auto;
+    height: min(56vh, 68vw);
+    background-position: 50% 36%;
+    mask-image: linear-gradient(transparent, #000 10% 88%, transparent);
   }
 }
 

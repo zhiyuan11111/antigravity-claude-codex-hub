@@ -6,6 +6,7 @@ import {
 import { version as pluginVersion } from "../plugin.json";
 import { PERSONA_ASSETS, TRIO_BG_IMAGE, TRIO_BG_LANDSCAPE_IMAGE, type PersonaKey } from "./personas";
 import { SwarmUiController, type SwarmBlueprint, type SwarmBlueprintBundle, type SwarmMember, type SwarmTab } from "./swarm-ui";
+import { GitDiffPanelController } from "./git-panel";
 import { earliestStart, elapsed as swarmElapsed, hasMemberWarning, swarmWorking } from "./swarm-view-data";
 
 type Mode = "collab" | "bridge" | "claude" | "rollout";
@@ -1249,7 +1250,84 @@ function parseToolPayload(result: unknown): Record<string, unknown> | null {
   }
 }
 
+interface StandaloneBootstrap {
+  mode: string;
+  version: string;
+  token: string;
+  rpcUrl: string;
+  wsPath: string;
+  port: number;
+}
+
+const STANDALONE_CFG: StandaloneBootstrap | null =
+  typeof window !== "undefined" && (window as unknown as { __HUB_STANDALONE__?: StandaloneBootstrap }).__HUB_STANDALONE__
+    ? (window as unknown as { __HUB_STANDALONE__: StandaloneBootstrap }).__HUB_STANDALONE__
+    : null;
+
+let standaloneWs: WebSocket | null = null;
+let standaloneWsConnected = false;
+let standaloneWsDirtyTimer: number | null = null;
+let gitPanelUi: GitDiffPanelController | null = null;
+
+function connectStandaloneWebSocket(): void {
+  if (!STANDALONE_CFG) return;
+  try {
+    const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+    const wsUrl = `${proto}//${window.location.host}${STANDALONE_CFG.wsPath || "/ws"}?token=${encodeURIComponent(STANDALONE_CFG.token)}`;
+    const ws = new WebSocket(wsUrl);
+    standaloneWs = ws;
+    ws.onopen = () => {
+      standaloneWsConnected = true;
+    };
+    ws.onmessage = (ev) => {
+      try {
+        const msg = JSON.parse(String(ev.data || "{}")) as { type?: string };
+        if (msg.type === "hub_dirty") {
+          if (standaloneWsDirtyTimer !== null) window.clearTimeout(standaloneWsDirtyTimer);
+          standaloneWsDirtyTimer = window.setTimeout(() => {
+            standaloneWsDirtyTimer = null;
+            void pollCollabOnce(false);
+            if (swarmUi?.getTab() === "git") void gitPanelUi?.refresh(true);
+          }, 120);
+        } else if (msg.type === "ping") {
+          try { ws.send('{"type":"pong"}'); } catch {}
+        }
+      } catch {
+        // ignore malformed frame
+      }
+    };
+    ws.onclose = () => {
+      standaloneWsConnected = false;
+      standaloneWs = null;
+      window.setTimeout(connectStandaloneWebSocket, 2200);
+    };
+    ws.onerror = () => {
+      try { ws.close(); } catch {}
+    };
+  } catch {
+    standaloneWsConnected = false;
+  }
+}
+
 async function callTool(name: string, args: Record<string, unknown>): Promise<Record<string, unknown>> {
+  if (STANDALONE_CFG) {
+    const resp = await fetch(STANDALONE_CFG.rpcUrl || "/api/rpc", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${STANDALONE_CFG.token}`,
+      },
+      body: JSON.stringify({ name, arguments: args }),
+    });
+    if (!resp.ok) {
+      throw new Error(`HTTP ${resp.status} ${resp.statusText}`);
+    }
+    const data = (await resp.json()) as { ok?: boolean; isError?: boolean; error?: string; result?: Record<string, unknown> };
+    if (data.isError || data.ok === false) {
+      throw new Error(String(data.error || "RPC 调用失败"));
+    }
+    return (data.result && typeof data.result === "object" ? data.result : {}) as Record<string, unknown>;
+  }
   const res = await app.callServerTool({ name, arguments: args });
   const parsed = parseToolPayload(res) ?? {};
   if ((res as { isError?: boolean })?.isError) {
@@ -5619,7 +5697,15 @@ function toFileUri(pathStr: string): string | null {
 function openFileInEditor(target: string): void {
   const clean = cleanLinkTarget(target);
   if (/^https?:\/\//i.test(clean)) {
-    void app.openLink({ url: clean });
+    if (STANDALONE_CFG) {
+      window.open(clean, "_blank", "noopener,noreferrer");
+    } else {
+      void app.openLink({ url: clean });
+    }
+    return;
+  }
+  if (STANDALONE_CFG) {
+    void openLocalFileViewer(clean);
     return;
   }
   const uri = toFileUri(clean);
@@ -9157,6 +9243,42 @@ function renderFeedItemsToEl(
           };
           footLeft.appendChild(handoffBtn);
         }
+        if (
+          typeof item.seq === "number" &&
+          item.seq > 0 &&
+          mode !== "rollout" &&
+          (item.kind === "user" || item.kind === "assistant")
+        ) {
+          const rewindBtn = document.createElement("button");
+          rewindBtn.type = "button";
+          rewindBtn.className = "wx-bubble-rewind-btn";
+          rewindBtn.textContent = "↩ 回退";
+          rewindBtn.title = "仅回退对话记录到这条消息（保留磁盘文件；如需还原文件请打开右侧「变更」时光机）";
+          rewindBtn.onclick = async () => {
+            const ok = window.confirm(`仅回退对话记录到此消息（#${item.seq}）？\n（当前硬盘文件将完整保留；如需连同代码文件一起还原，请打开右侧「变更」→ 时光机快照。）`);
+            if (!ok) return;
+            rewindBtn.disabled = true;
+            try {
+              const res = await callTool("collab_set_pipeline", {
+                action: "checkpoint_rollback",
+                roomId: ctx.roomId || collabRoomId,
+                toSeq: item.seq,
+                restoreFiles: false,
+              });
+              if (res.ok === false) {
+                showTransientHint(`回退失败：${String(res.error || "")}`, 3000);
+              } else {
+                showTransientHint("✓ 已回退对话至此节点（文件已保留）", 2400);
+                await pollCollabOnce(true);
+              }
+            } catch (err) {
+              showTransientHint(`回退失败：${String(err)}`, 3000);
+            } finally {
+              rewindBtn.disabled = false;
+            }
+          };
+          footLeft.appendChild(rewindBtn);
+        }
         foot.appendChild(footLeft);
         if (item.optimistic) {
           const optTag = document.createElement("span");
@@ -9732,6 +9854,37 @@ function renderTabAddPopover(): void {
     void quickCreateRoomTab();
   };
   els.tabAddPopover.appendChild(newBtn);
+
+  // 1b. Create isolated Git Worktree room tab
+  const wtBtn = document.createElement("button");
+  wtBtn.type = "button";
+  wtBtn.className = "tab-add-item";
+  wtBtn.innerHTML = `<span class="tab-add-item-main"><span class="tab-add-item-title">🌿 新建独立 Worktree 频道</span><span class="tab-add-item-sub">自动创建隔离 Git 分支与工作目录，多标签并行改代码互不踩踏</span></span>`;
+  wtBtn.onclick = async () => {
+    toggleTabAddPopover(false);
+    const label = window.prompt("输入独立 Worktree 频道名（留空自动生成）：", "") ?? "";
+    showTransientHint("正在创建独立 Git Worktree 分支与工作区…", 5000);
+    try {
+      const res = await callTool("collab_set_pipeline", {
+        action: "create_worktree_room",
+        roomId: collabRoomId,
+        roomName: label.trim(),
+      });
+      if (res.ok === false) {
+        showTransientHint(`创建失败：${String(res.error || "")}`, 4000);
+        return;
+      }
+      if (Array.isArray(res.rooms)) rooms = res.rooms as RoomSummary[];
+      const newRm = res.room as RoomSummary | undefined;
+      if (newRm?.id) {
+        await switchRoom(newRm.id);
+        showTransientHint(`✓ 已进入独立 Worktree 分支 ${(res.worktree as { branch?: string })?.branch || ""}`, 3200);
+      }
+    } catch (err) {
+      showTransientHint(`创建独立 Worktree 失败：${String(err)}`, 4000);
+    }
+  };
+  els.tabAddPopover.appendChild(wtBtn);
 
   // 2. Hidden rooms to reopen
   const hiddenRooms = rooms.filter((r) => r.tabOpen === false);
@@ -11868,6 +12021,7 @@ async function switchRoom(nextRoomId: string): Promise<void> {
   lastKnownThreadUpdatedAt = 0;
   lastRenderedCount = 0;
   lastRenderDigest = "";
+  if (swarmUi?.getTab() === "git") void gitPanelUi?.refresh(true);
   markVisibleRoomsSeen();
   updateModeChrome();
   renderFeed(true);
@@ -14689,6 +14843,14 @@ async function boot(): Promise<void> {
   initTabStripScroll();
   initSettingsTabs();
   initDockAgents();
+  gitPanelUi = new GitDiffPanelController(document.getElementById("gitDiffPane")!, {
+    callTool,
+    getRoomId: () => collabRoomId,
+    showHint: showTransientHint,
+    refreshRoom: async () => {
+      await pollCollabOnce(true);
+    },
+  });
   swarmUi = new SwarmUiController({
     callTool,
     getRoomId: () => collabRoomId,
@@ -14712,6 +14874,7 @@ async function boot(): Promise<void> {
     },
     onTabChange: (tab: SwarmTab, opener) => {
       if (tab === "chat") setSwarmWide(false, false);
+      if (tab === "git") void gitPanelUi?.refresh(false);
       if (opener && els.appShell.dataset.swarmWide !== "true" &&
           (!els.shellDock.contains(opener) || els.shellDockCompact.contains(opener))) {
         const dockTab = els.shellDock.querySelector<HTMLElement>(`[role="tab"][data-dock-tab="${tab}"]`);
@@ -14723,22 +14886,31 @@ async function boot(): Promise<void> {
   });
   updateShellLayout(els.appShell.clientWidth, els.appShell.clientHeight);
   updateModeChrome();
-  els.bootSplashStatus.textContent = "正在连接协同宿主…";
-  await app.connect();
-  const ctx = app.getHostContext();
-  if (ctx?.theme) {
-    applyDocumentTheme(ctx.theme);
-    document.documentElement.dataset.theme = ctx.theme;
-  }
-  if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
+  if (STANDALONE_CFG) {
+    els.bootSplashStatus.textContent = "正在连接独立桌面引擎 (WebSocket)…";
+    document.title = `多端协同台 v${STANDALONE_CFG.version || pluginVersion} · 独立版`;
+    applyDocumentTheme("dark");
+    document.documentElement.dataset.theme = "dark";
+    hostCanSendMessage = false;
+    connectStandaloneWebSocket();
+  } else {
+    els.bootSplashStatus.textContent = "正在连接协同宿主…";
+    await app.connect();
+    const ctx = app.getHostContext();
+    if (ctx?.theme) {
+      applyDocumentTheme(ctx.theme);
+      document.documentElement.dataset.theme = ctx.theme;
+    }
+    if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
 
-  const caps = app.getHostCapabilities();
-  hostCanSendMessage = Boolean(caps?.message);
-  if (hostCanSendMessage) {
-    els.shareSummaryBtn.classList.remove("hidden");
-  }
+    const caps = app.getHostCapabilities();
+    hostCanSendMessage = Boolean(caps?.message);
+    if (hostCanSendMessage) {
+      els.shareSummaryBtn.classList.remove("hidden");
+    }
 
-  applyHostConversationContext(ctx);
+    applyHostConversationContext(ctx);
+  }
   els.bootSplashStatus.textContent = "正在同步频道实况…";
 
   if (!hydratedFromToolResult) {

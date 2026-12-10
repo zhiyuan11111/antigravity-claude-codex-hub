@@ -108,7 +108,7 @@ export interface SwarmStateBundle {
   };
 }
 
-export type SwarmTab = "chat" | "overview" | "board" | "roster" | "graph";
+export type SwarmTab = "chat" | "overview" | "board" | "roster" | "graph" | "git";
 
 export interface SwarmUiHost {
   callTool: (name: string, args: Record<string, unknown>) => Promise<Record<string, unknown>>;
@@ -190,6 +190,7 @@ export class SwarmUiController {
     board: document.getElementById("swarmBoardPane")!,
     roster: document.getElementById("swarmRosterPane")!,
     graph: document.getElementById("swarmGraphPane")!,
+    git: document.getElementById("gitDiffPane")!,
   };
   private readonly overviewBody = el("div", "sw-page-stack sw-overview-body");
   private readonly feedback = el("div", "sw-feedback-box");
@@ -263,9 +264,11 @@ export class SwarmUiController {
   public setVisible(visible: boolean): void {
     this.subbar.classList.toggle("hidden", !visible);
     for (const b of this.nav) {
-      if (b.dataset.dockTab && b.dataset.dockTab !== "chat") b.classList.toggle("hidden", !visible);
+      if (b.dataset.dockTab && b.dataset.dockTab !== "chat" && b.dataset.dockTab !== "git") {
+        b.classList.toggle("hidden", !visible);
+      }
     }
-    if (!visible && this.activeTab !== "chat") this.setTab("chat");
+    if (!visible && this.activeTab !== "chat" && this.activeTab !== "git") this.setTab("chat");
   }
 
   public setDocked(docked: boolean): void {
@@ -287,7 +290,14 @@ export class SwarmUiController {
       b.tabIndex = selected || (this.activeTab === "chat" && b.closest(".sw-wide-tabs") && b.dataset.swarmTab === "overview") ? 0 : -1;
     }
     this.workspace.classList.toggle("hidden", this.activeTab === "chat");
-    this.workspaceStatus.classList.toggle("hidden", this.activeTab === "graph");
+    this.workspaceStatus.classList.toggle("hidden", this.activeTab === "graph" || this.activeTab === "git");
+    if (this.activeTab === "git") {
+      this.workspaceTitle.textContent = "变更与时光机";
+    } else if (this.state?.swarmTitle) {
+      this.workspaceTitle.textContent = this.state.swarmTitle;
+    } else {
+      this.workspaceTitle.textContent = "蜂群";
+    }
     this.dockStatus.classList.toggle("hidden", this.activeTab !== "chat");
     for (const [name, page] of Object.entries(this.pages)) page.classList.toggle("hidden", name !== this.activeTab);
     this.wideToggle.classList.toggle("hidden", !this.docked);
@@ -304,8 +314,8 @@ export class SwarmUiController {
     if (changed && tab === "board" && !this.highlighted) this.boardStickToBottom = true;
     this.syncTabs();
     this.host.onTabChange(tab, opener);
-    if (changed) this.renderActive(true);
-    if (tab !== "chat") void this.loadHistory();
+    if (changed && tab !== "git") this.renderActive(true);
+    if (tab !== "chat" && tab !== "git") void this.loadHistory();
   }
 
   public openMember(name: string, opener?: HTMLButtonElement): void {

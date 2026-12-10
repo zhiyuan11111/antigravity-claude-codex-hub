@@ -625,6 +625,23 @@ class HubStore:
                 );
                 CREATE INDEX IF NOT EXISTS idx_wake_events_status ON wake_events(status, created_at_ms);
                 CREATE INDEX IF NOT EXISTS idx_wake_events_room ON wake_events(room_id, status);
+
+                CREATE TABLE IF NOT EXISTS checkpoints (
+                    id TEXT PRIMARY KEY,
+                    room_id TEXT NOT NULL,
+                    msg_seq INTEGER NOT NULL DEFAULT 0,
+                    task_id TEXT NOT NULL DEFAULT '',
+                    label TEXT NOT NULL DEFAULT '',
+                    sender TEXT NOT NULL DEFAULT '',
+                    cwd TEXT NOT NULL DEFAULT '',
+                    git_ref TEXT NOT NULL DEFAULT '',
+                    commit_sha TEXT NOT NULL DEFAULT '',
+                    head_sha TEXT NOT NULL DEFAULT '',
+                    branch TEXT NOT NULL DEFAULT '',
+                    summary TEXT NOT NULL DEFAULT '',
+                    created_at_ms INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_checkpoints_room ON checkpoints(room_id, created_at_ms DESC);
                 """
             )
             for table, column, definition in (
@@ -684,6 +701,8 @@ class HubStore:
                 ("max_relay_hops", "INTEGER NOT NULL DEFAULT 8"),
                 ("relay_hop_count", "INTEGER NOT NULL DEFAULT 0"),
                 ("relay_round", "INTEGER NOT NULL DEFAULT 0"),
+                ("worktree_base_repo", "TEXT NOT NULL DEFAULT ''"),
+                ("worktree_branch", "TEXT NOT NULL DEFAULT ''"),
             ]
             for col_name, col_def in migrations:
                 if col_name not in existing_cols:
@@ -900,6 +919,8 @@ class HubStore:
             "codexApprovalPolicy": row["codex_approval_policy"] if "codex_approval_policy" in keys else "",
             "codexSandbox": row["codex_sandbox"] if "codex_sandbox" in keys else "",
             "claudeStandbyUntilMs": row["claude_standby_until_ms"],
+            "worktreeBaseRepo": row["worktree_base_repo"] if "worktree_base_repo" in keys else "",
+            "worktreeBranch": row["worktree_branch"] if "worktree_branch" in keys else "",
             "createdAtMs": row["created_at_ms"],
             "updatedAtMs": row["updated_at_ms"],
         }
@@ -1042,6 +1063,10 @@ class HubStore:
         col_map = {
             "name": "name",
             "cwd": "cwd",
+            "worktree_base_repo": "worktree_base_repo",
+            "worktreeBaseRepo": "worktree_base_repo",
+            "worktree_branch": "worktree_branch",
+            "worktreeBranch": "worktree_branch",
             "codex_thread_id": "codex_thread_id",
             "codexThreadId": "codex_thread_id",
             "pipeline_mode": "pipeline_mode",
@@ -3195,6 +3220,161 @@ class HubStore:
     def cancel_queued_wakes(self, room_id: str = DEFAULT_ROOM_ID) -> int:
         with closing(self._connect()) as conn:
             return self._cancel_queued_wakes(conn, room_id, now_ms())
+
+    # ── Git Checkpoints & Conversation Rewind ─────────────────────────────────
+
+    def get_room_max_seq(self, room_id: str = DEFAULT_ROOM_ID) -> int:
+        with closing(self._connect()) as conn:
+            row = conn.execute("SELECT COALESCE(MAX(seq), 0) AS m FROM messages WHERE room_id = ?", (room_id,)).fetchone()
+            return int(row["m"]) if row else 0
+
+    def get_global_activity_watermark(self) -> tuple[int, int, int]:
+        """Fast lightweight watermark (max_msg_seq, max_room_updated_ms, max_board_seq) for WebSocket push."""
+        with closing(self._connect()) as conn:
+            m_row = conn.execute("SELECT COALESCE(MAX(seq), 0) AS s FROM messages").fetchone()
+            r_row = conn.execute("SELECT COALESCE(MAX(updated_at_ms), 0) AS u FROM rooms").fetchone()
+            b_row = conn.execute("SELECT COALESCE(MAX(seq), 0) AS b FROM swarm_board_posts").fetchone()
+            return (
+                int(m_row["s"]) if m_row else 0,
+                int(r_row["u"]) if r_row else 0,
+                int(b_row["b"]) if b_row else 0,
+            )
+
+    def add_checkpoint(
+        self,
+        *,
+        cp_id: str,
+        room_id: str,
+        msg_seq: int = 0,
+        task_id: str = "",
+        label: str = "",
+        sender: str = "",
+        cwd: str = "",
+        git_ref: str = "",
+        commit_sha: str = "",
+        head_sha: str = "",
+        branch: str = "",
+        summary: str = "",
+        created_at_ms: int | None = None,
+    ) -> dict[str, Any]:
+        ts = int(created_at_ms or now_ms())
+        cid = cp_id or f"cp_{uuid.uuid4().hex[:10]}"
+        with closing(self._connect()) as conn, conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO checkpoints
+                    (id, room_id, msg_seq, task_id, label, sender, cwd, git_ref, commit_sha, head_sha, branch, summary, created_at_ms)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    cid,
+                    room_id,
+                    int(msg_seq or 0),
+                    task_id or "",
+                    (label or "")[:200],
+                    sender or "",
+                    cwd or "",
+                    git_ref or "",
+                    commit_sha or "",
+                    head_sha or "",
+                    branch or "",
+                    (summary or "")[:300],
+                    ts,
+                ),
+            )
+        return {
+            "id": cid,
+            "roomId": room_id,
+            "msgSeq": int(msg_seq or 0),
+            "taskId": task_id or "",
+            "label": (label or "")[:200],
+            "sender": sender or "",
+            "cwd": cwd or "",
+            "gitRef": git_ref or "",
+            "commitSha": commit_sha or "",
+            "headSha": head_sha or "",
+            "branch": branch or "",
+            "summary": (summary or "")[:300],
+            "createdAtMs": ts,
+        }
+
+    def list_checkpoints(self, room_id: str = DEFAULT_ROOM_ID, limit: int = 30) -> list[dict[str, Any]]:
+        capped = max(1, min(int(limit or 30), 80))
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                """
+                SELECT id, room_id, msg_seq, task_id, label, sender, cwd, git_ref, commit_sha, head_sha, branch, summary, created_at_ms
+                FROM checkpoints
+                WHERE room_id = ?
+                ORDER BY created_at_ms DESC
+                LIMIT ?
+                """,
+                (room_id, capped),
+            ).fetchall()
+            return [
+                {
+                    "id": r["id"],
+                    "roomId": r["room_id"],
+                    "msgSeq": int(r["msg_seq"]),
+                    "taskId": r["task_id"],
+                    "label": r["label"],
+                    "sender": r["sender"],
+                    "cwd": r["cwd"],
+                    "gitRef": r["git_ref"],
+                    "commitSha": r["commit_sha"],
+                    "headSha": r["head_sha"],
+                    "branch": r["branch"],
+                    "summary": r["summary"],
+                    "createdAtMs": int(r["created_at_ms"]),
+                }
+                for r in rows
+            ]
+
+    def get_checkpoint(self, cp_id: str) -> dict[str, Any] | None:
+        with closing(self._connect()) as conn:
+            r = conn.execute(
+                """
+                SELECT id, room_id, msg_seq, task_id, label, sender, cwd, git_ref, commit_sha, head_sha, branch, summary, created_at_ms
+                FROM checkpoints
+                WHERE id = ?
+                """,
+                (cp_id,),
+            ).fetchone()
+            if not r:
+                return None
+            return {
+                "id": r["id"],
+                "roomId": r["room_id"],
+                "msgSeq": int(r["msg_seq"]),
+                "taskId": r["task_id"],
+                "label": r["label"],
+                "sender": r["sender"],
+                "cwd": r["cwd"],
+                "gitRef": r["git_ref"],
+                "commitSha": r["commit_sha"],
+                "headSha": r["head_sha"],
+                "branch": r["branch"],
+                "summary": r["summary"],
+                "createdAtMs": int(r["created_at_ms"]),
+            }
+
+    def rewind_room_messages(self, room_id: str, to_seq: int) -> int:
+        """Delete messages strictly after `to_seq`, cancel queued wakes, and advance relay_round."""
+        ts = now_ms()
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            room = self._get_or_create_room_row(conn, room_id)
+            deleted = conn.execute(
+                "DELETE FROM messages WHERE room_id = ? AND seq > ?",
+                (room_id, int(to_seq)),
+            ).rowcount
+            relay_round = max(ts, int(room["relay_round"]) + 1)
+            conn.execute(
+                "UPDATE rooms SET relay_hop_count = 0, relay_round = ?, updated_at_ms = ? WHERE id = ?",
+                (relay_round, ts, room_id),
+            )
+            self._cancel_queued_wakes(conn, room_id, ts)
+            return int(deleted)
 
     def delete_task_and_messages_for_test(self, task_id: str) -> None:
         """Helper used only by smoke tests to keep the user's room spotless."""

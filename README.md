@@ -2,9 +2,9 @@
 
 # Antigravity-Claude-Codex Hub (`多端协同台`)
 
-**5-AI Command, Heterogeneous Swarm & Remote MCP Collaboration Center for Antigravity IDE — unifying Antigravity, Claude, OpenAI Codex, OpenAI Dot, and Gemini Web in one adaptive multi-tab MCP App.**
+**5-AI Command, Heterogeneous Swarm, Git Checkpoints & Standalone Desktop/Web/Remote MCP Hub — unifying Antigravity, Claude, OpenAI Codex, OpenAI Dot, and Gemini Web as both an Antigravity MCP App and a standalone native desktop/web app.**
 
-[![Version](https://img.shields.io/badge/version-3.11.0-4f8cff.svg)](https://github.com/zhiyuan11111/antigravity-claude-codex-hub/releases)
+[![Version](https://img.shields.io/badge/version-4.0.0-4f8cff.svg)](https://github.com/zhiyuan11111/antigravity-claude-codex-hub/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-10b981.svg)](./LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Windows-0284c7.svg)](#prerequisites)
 
@@ -30,7 +30,16 @@
 
 ## Key Features
 
-### 1. Heterogeneous Multi-Vendor Swarm (`v3.0` – `v3.10`)
+### 1. Standalone Desktop / Web / LAN App + Real-Time WebSocket Push (`v4.0.0`)
+- **Dual-Mode Architecture (`hub_http_server.py` + `standalone_app.py`)**: Run the exact same workspace inside Antigravity IDE's side pane (MCP App) **or** as an independent frameless native desktop software (`launch_hub.vbs` / Desktop shortcut via `create_desktop_shortcut.ps1`) with zero Electron bloat.
+- **Zero-Polling Real-Time WebSocket (`/ws`)**: Pure-stdlib RFC 6455 WebSocket push server (`127.0.0.1:8768`, token-protected, optional `--lan` mode for phone/tablet browsers) broadcasts live message, room, Swarm, and streaming deltas instantly.
+
+### 2. Per-Turn Hidden Git Checkpoints, Inline Diff Reviewer & Per-Tab Worktrees (`v4.0.0`)
+- **Time-Machine Checkpoints (`git_checkpoint_service.py`)**: Automatically snapshots the working tree before each user turn into hidden Git refs (`refs/hub-checkpoints/...` via temporary `GIT_INDEX_FILE` — **zero pollution** to your `git status` or `git log`). Roll back any turn in one click: **Conversation-Only Rewind** or **Restore Files + Conversation** (always saving an automatic `pre-rollback` safety backup first).
+- **Right-Dock Inline Diff & 1-Click Commit (`ui-src/git-panel.ts`)**: Inspect modified/untracked files with syntax-colored `+`/`-` unified diffs right inside the Hub's **Changes (`变更`)** right-dock tab, and commit with one click.
+- **Per-Tab Isolated Git Worktrees**: Create isolated Git worktree branches directly from the `+` new-tab menu so multiple regular chat tabs can edit code concurrently without collisions, then merge or clean up visually in one click.
+
+### 3. Heterogeneous Multi-Vendor Swarm (`v3.0` – `v4.0`)
 - **Mix Vendors in One Swarm** (`swarm_engine.py`, `hub_swarm_mcp.py`): Orchestrate **Antigravity**, **Claude**, and **Codex** workers together on a shared message board with per-worker roles, model locks, and zero-poll `@mention` routing.
 - **Git Worktree Concurrency (`swarm_worktree.py`)**: Code-editing workers spawned with `workspace="share"` each get an isolated `git worktree`, then merge cleanly back into the main branch after verification.
 - **4-Tab Swarm Console & Hexagonal Hive Graph** (`ui-src/swarm-graph.ts`): Switch between **Overview**, **Board**, **Members**, and **Graph** (live hexagonal Hive cluster map + `@mention` topology) inside either the main pane or collapsible right dock.
@@ -114,6 +123,20 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 
 3. Enable **多端协同台 (`codex-app-bridge`)** in Antigravity **Customizations / Plugins**, then ask Antigravity to open the monitor (`codex_open_monitor` / "打开多端协同台").
 4. *(Optional)* Configure **OpenAI Dot**, **Gemini Web**, or **Unified Remote Hub MCP** in **Settings → Cloud & Remote**.
+
+---
+
+### Standalone Desktop Mode (`v4.0.0`)
+
+Launch directly as an independent native desktop software (or create a Desktop & Start Menu shortcut):
+
+```powershell
+cd "$env:USERPROFILE\.gemini\config\plugins\codex-app-bridge"
+powershell -ExecutionPolicy Bypass -File .\create_desktop_shortcut.ps1 -StartMenu
+powershell -ExecutionPolicy Bypass -File .\launch_hub.ps1
+```
+
+> Pass `-Lan` to `launch_hub.ps1` to also allow token-authenticated access from your phone or tablet on the local network.
 
 ---
 

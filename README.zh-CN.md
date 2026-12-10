@@ -2,9 +2,9 @@
 
 # 多端协同台 · Antigravity + Claude + Codex Hub
 
-**面向 Antigravity IDE 的五端 AI 协同、异构多端蜂群（Swarm）与远程 MCP 指挥台：在一个自适应、多标签、可分屏的原生 MCP App 侧边栏里，彻底打通 Antigravity、Claude、OpenAI Codex、OpenAI Dot 与 Gemini 网页端。**
+**五端 AI 协同、异构蜂群、时光机快照与独立桌面软件：同时支持 Antigravity IDE 侧边栏 MCP App 与独立原生桌面/网页/局域网软件形态，彻底打通 Antigravity、Claude、OpenAI Codex、OpenAI Dot 与 Gemini 网页端。**
 
-[![版本](https://img.shields.io/badge/版本-v3.11.0-4f8cff.svg)](https://github.com/zhiyuan11111/antigravity-claude-codex-hub/releases)
+[![版本](https://img.shields.io/badge/版本-v4.0.0-4f8cff.svg)](https://github.com/zhiyuan11111/antigravity-claude-codex-hub/releases)
 [![开源协议: MIT](https://img.shields.io/badge/协议-MIT-10b981.svg)](./LICENSE)
 [![支持平台](https://img.shields.io/badge/平台-Windows-0284c7.svg)](#环境要求)
 
@@ -32,7 +32,16 @@
 
 ## 核心特性
 
-### 1. 异构多端蜂群框架（Swarm `v3.0` – `v3.10`）
+### 1. 独立桌面软件形态 + WebSocket 实时推流（`v4.0.0`）
+- **插件 / 独立软件双形态共存（`hub_http_server.py` + `standalone_app.py`）**：既可继续作为 Antigravity 侧边栏 MCP App 使用，也可双击桌面「多端协同台」快捷方式以**无边框独立桌面软件**启动（零黑框、零 Electron 体积膨胀，底层共享同一套实时后台与 SQLite）。
+- **纯标准库 RFC 6455 WebSocket 实时推流（`/ws`）**：监听 `127.0.0.1:8768`（令牌鉴权，支持 `-Lan` 开启手机/平板局域网远程访问），实时推送对话、蜂群与流式增量更新，告别轮询卡顿。
+
+### 2. 每轮隐形 Git 快照、右侧行级 Diff 审查与单标签独立 Worktree（`v4.0.0`）
+- **时光机一键回滚（`git_checkpoint_service.py`）**：每轮发消息前自动通过临时 `GIT_INDEX_FILE` 将工作区存档到隐藏引用 `refs/hub-checkpoints/...`（**完全不污染你的 `git status` 与 `git log`**）。气泡与右侧栏均支持一键回退：**仅退对话（保留文件）** 或 **对话 + 工作区文件全部还原**（还原前自动打安全兜底快照，支持撤销回滚）。
+- **右侧「变更」行级 Diff 审查与一键提交（`ui-src/git-panel.ts`）**：不用切回 IDE 即可在右侧栏直接查看红绿增删 Diff、一键提交全部变更。
+- **普通对话标签页一键开独立 Worktree**：顶部 `+` 菜单新增 **「🌿 新建独立 Worktree 频道」**，让多个普通对话标签并行改同一仓库也互不踩踏，并在右侧栏可视化一键合入主分支或安全清理。
+
+### 3. 异构多端蜂群框架（Swarm `v3.0` – `v4.0`）
 - **跨厂商混编蜂群**（`swarm_engine.py`、`hub_swarm_mcp.py`）：在同一个共享留言板上混编调度 **Antigravity / Claude / Codex** Worker，各自独立锁定模型与职责，采用零轮询 `@mention` 事件驱动协作。
 - **Git Worktree 并发隔离**（`swarm_worktree.py`）：并发改代码的 Worker 使用 `workspace="share"` 自动获得独立 `git worktree`，互不踩踏，验收后通过 `hub_swarm(action="merge")` 干净合回主分支。
 - **4 标签蜂群控制台 & 六边形蜂巢图**（`ui-src/swarm-graph.ts`）：提供 **总览 / 留言板 / 成员 / 拓扑图** 视图，实时渲染六边形蜂巢集群与通信拓扑，支持宽屏右侧栏展开与窄屏竖向自适应。
@@ -132,6 +141,20 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 - **临时点名**：在输入框开头输入 `@ag`、`@claude`、`@codex`、`@dot` 或 `@gemini`，单次覆盖当前默认发送对象。
 - **快捷指令**：在主对话中使用 `/hub`、`/codex`、`/claude` 快速调度三端协作或拉起默认蜂群。
 - **多任务并行**：点击顶部 `+` 新建空白频道、拉入已有 Codex 会话或本地 Antigravity IDE 对话；宽屏下支持 2～3 栏分屏并排监控。
+
+---
+
+### 独立桌面软件一键启动（`v4.0.0`）
+
+运行以下脚本即可在 Windows 桌面与开始菜单生成 **「多端协同台」** 独立软件快捷方式，双击即可无黑框启动独立窗口（不依赖打开 Antigravity IDE）：
+
+```powershell
+cd "$env:USERPROFILE\.gemini\config\plugins\codex-app-bridge"
+powershell -ExecutionPolicy Bypass -File .\create_desktop_shortcut.ps1 -StartMenu
+powershell -ExecutionPolicy Bypass -File .\launch_hub.ps1
+```
+
+> 给 `launch_hub.ps1` 附加 `-Lan` 参数即可开启局域网模式，使用令牌在手机或平板浏览器中同步盯进度与拍板。
 
 ---
 

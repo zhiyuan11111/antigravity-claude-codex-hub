@@ -44,6 +44,16 @@ from ide_bridge import IdeConversationBridge  # noqa: E402
 from codex_cli_bridge import CodexCliBridge  # noqa: E402
 from dot_bridge import DotBridgeManager  # noqa: E402
 from gemini_web_bridge import GeminiWebBridgeManager  # noqa: E402
+from git_checkpoint_service import (  # noqa: E402
+    cleanup_tab_worktree,
+    commit_git_changes,
+    create_git_checkpoint,
+    create_tab_worktree,
+    get_git_file_diff,
+    get_git_status_and_summary,
+    merge_tab_worktree,
+    restore_git_checkpoint,
+)
 from remote_hub_mcp import RemoteMcpManager  # noqa: E402
 from swarm_engine import SwarmEngine  # noqa: E402
 from token_telemetry import TokenTelemetryCollector  # noqa: E402
@@ -516,6 +526,16 @@ class AppServerBridge:
                     ).start()
 
     def _auto_start_gateway_bg(self) -> None:
+        try:
+            from hub_http_server import ensure_standalone_http_server
+            ensure_standalone_http_server(
+                self,
+                dispatch_tool,
+                load_monitor_html,
+                version=BOOT_PLUGIN_VERSION,
+            )
+        except Exception as exc:
+            log_err(f"Auto-start standalone HTTP/WS server skipped: {exc}")
         try:
             rm_cfg = self.remote_mcp.engine.get_config()
             self.dot.ensure_gateway_running(
@@ -3401,6 +3421,15 @@ TOOLS: list[dict[str, Any]] = [
                         "rename_room",
                         "clear_room_messages",
                         "delete_room",
+                        "git_status",
+                        "git_file_diff",
+                        "git_commit",
+                        "checkpoint_create",
+                        "checkpoint_rollback",
+                        "create_worktree_room",
+                        "merge_room_worktree",
+                        "cleanup_room_worktree",
+                        "standalone_get_info",
                     ],
                     "default": "update",
                 },
@@ -4691,6 +4720,33 @@ def dispatch_tool(
         if cwd:
             room = bridge.hub.update_room(room_id, cwd=cwd)
 
+        # Auto-capture non-blocking hidden Git checkpoint before each user turn (0ms send overhead)
+        if sender == "panel" and str(room.get("cwd") or "").strip():
+            _cp_cwd = str(room.get("cwd") or "").strip()
+            _cp_seq = bridge.hub.get_room_max_seq(room_id)
+            _cp_label = f"{target}: {prompt[:60]}"
+            def _bg_checkpoint(_rid=room_id, _c=_cp_cwd, _sq=_cp_seq, _lbl=_cp_label, _tgt=target) -> None:
+                try:
+                    cp = create_git_checkpoint(_c, _rid, label=_lbl)
+                    if cp.get("ok"):
+                        bridge.hub.add_checkpoint(
+                            cp_id=cp["id"],
+                            room_id=_rid,
+                            msg_seq=_sq,
+                            label=_lbl,
+                            sender=_tgt,
+                            cwd=cp.get("repoRoot") or _c,
+                            git_ref=cp.get("gitRef") or "",
+                            commit_sha=cp.get("commitSha") or "",
+                            head_sha=cp.get("headSha") or "",
+                            branch=cp.get("branch") or "",
+                            summary=cp.get("summary") or "",
+                            created_at_ms=cp.get("createdAtMs"),
+                        )
+                except Exception:
+                    pass
+            threading.Thread(target=_bg_checkpoint, name=f"hub-cp-{room_id[:8]}", daemon=True).start()
+
         if target == "antigravity":
             ag_prompt = prompt
             if valid_images:
@@ -5606,6 +5662,223 @@ def dispatch_tool(
             allow = bool(args.get("allow", False))
             res_ap = bridge.remote_mcp.resolve_approval(aid, allow=allow)
             return {**res_ap, "remoteMcp": res_ap.get("status"), "remoteApprovals": bridge.remote_mcp.list_pending_approvals()}
+
+        if action == "git_status":
+            room = bridge.hub.get_or_create_room(room_id)
+            rcwd = str(room.get("cwd") or DEFAULT_CWD)
+            st = get_git_status_and_summary(rcwd)
+            cps = bridge.hub.list_checkpoints(room_id, limit=25)
+            return {
+                "ok": True,
+                "roomId": room_id,
+                "roomWorktreeBranch": str(room.get("worktreeBranch") or ""),
+                "roomWorktreeBaseRepo": str(room.get("worktreeBaseRepo") or ""),
+                "git": st,
+                "checkpoints": cps,
+            }
+
+        if action == "git_file_diff":
+            room = bridge.hub.get_or_create_room(room_id)
+            rcwd = str(room.get("cwd") or DEFAULT_CWD)
+            rel_p = str(args.get("path") or args.get("filePath") or "").strip()
+            return get_git_file_diff(rcwd, rel_p)
+
+        if action == "git_commit":
+            room = bridge.hub.get_or_create_room(room_id)
+            rcwd = str(room.get("cwd") or DEFAULT_CWD)
+            commit_msg = str(args.get("commitMessage") or args.get("message") or "").strip()
+            sel_files = args.get("files") if isinstance(args.get("files"), list) else None
+            c_res = commit_git_changes(rcwd, commit_msg, files=sel_files)
+            if c_res.get("ok"):
+                cp = create_git_checkpoint(rcwd, room_id, label=f"提交后快照: {commit_msg[:48]}")
+                if cp.get("ok"):
+                    bridge.hub.add_checkpoint(
+                        cp_id=cp["id"],
+                        room_id=room_id,
+                        msg_seq=bridge.hub.get_room_max_seq(room_id),
+                        label=f"提交后: {commit_msg[:48]}",
+                        sender="git",
+                        cwd=cp.get("repoRoot") or rcwd,
+                        git_ref=cp.get("gitRef") or "",
+                        commit_sha=cp.get("commitSha") or "",
+                        head_sha=cp.get("headSha") or "",
+                        branch=cp.get("branch") or "",
+                        summary=f"commit {c_res.get('commitSha', '')}",
+                        created_at_ms=cp.get("createdAtMs"),
+                    )
+            return {
+                **c_res,
+                "git": get_git_status_and_summary(rcwd),
+                "checkpoints": bridge.hub.list_checkpoints(room_id, limit=25),
+            }
+
+        if action == "checkpoint_create":
+            room = bridge.hub.get_or_create_room(room_id)
+            rcwd = str(room.get("cwd") or DEFAULT_CWD)
+            lbl = str(args.get("label") or "").strip() or "手动快照"
+            cp = create_git_checkpoint(rcwd, room_id, label=lbl)
+            if not cp.get("ok"):
+                return cp
+            saved = bridge.hub.add_checkpoint(
+                cp_id=cp["id"],
+                room_id=room_id,
+                msg_seq=bridge.hub.get_room_max_seq(room_id),
+                label=lbl,
+                sender="user",
+                cwd=cp.get("repoRoot") or rcwd,
+                git_ref=cp.get("gitRef") or "",
+                commit_sha=cp.get("commitSha") or "",
+                head_sha=cp.get("headSha") or "",
+                branch=cp.get("branch") or "",
+                summary=cp.get("summary") or "",
+                created_at_ms=cp.get("createdAtMs"),
+            )
+            return {"ok": True, "checkpoint": saved, "checkpoints": bridge.hub.list_checkpoints(room_id, limit=25)}
+
+        if action == "checkpoint_rollback":
+            room = bridge.hub.get_or_create_room(room_id)
+            rcwd = str(room.get("cwd") or DEFAULT_CWD)
+            cp_id = str(args.get("checkpointId") or "").strip()
+            restore_files = bool(args.get("restoreFiles", False))
+            to_seq_arg = args.get("toSeq")
+            cp_rec = bridge.hub.get_checkpoint(cp_id) if cp_id else None
+            if cp_id and not cp_rec:
+                return {"ok": False, "error": f"未找到快照 {cp_id}"}
+            if restore_files and not cp_rec:
+                return {"ok": False, "error": "还原工作区文件需要指定有效的 Git Checkpoint 快照。"}
+            restore_res: dict[str, Any] | None = None
+            if restore_files and cp_rec:
+                target_cwd = str(cp_rec.get("cwd") or rcwd)
+                restore_res = restore_git_checkpoint(
+                    target_cwd,
+                    room_id,
+                    str(cp_rec.get("gitRef") or ""),
+                    commit_sha=str(cp_rec.get("commitSha") or ""),
+                )
+                if not restore_res.get("ok"):
+                    return restore_res
+                bak = restore_res.get("backupCheckpoint")
+                if isinstance(bak, dict) and bak.get("ok"):
+                    bridge.hub.add_checkpoint(
+                        cp_id=bak["id"],
+                        room_id=room_id,
+                        msg_seq=bridge.hub.get_room_max_seq(room_id),
+                        label=f"回滚前自动备份",
+                        sender="system",
+                        cwd=bak.get("repoRoot") or target_cwd,
+                        git_ref=bak.get("gitRef") or "",
+                        commit_sha=bak.get("commitSha") or "",
+                        head_sha=bak.get("headSha") or "",
+                        branch=bak.get("branch") or "",
+                        summary=bak.get("summary") or "",
+                        created_at_ms=bak.get("createdAtMs"),
+                    )
+            target_seq = int(to_seq_arg) if to_seq_arg is not None else (int(cp_rec["msgSeq"]) if cp_rec else -1)
+            deleted_msgs = 0
+            if target_seq >= 0:
+                deleted_msgs = bridge.hub.rewind_room_messages(room_id, target_seq)
+            mode_desc = "对话 + 工作区文件均已还原（已自动保存回滚前安全备份）" if restore_files else "已仅回退对话记录（保留当前工作区文件）"
+            lbl_txt = (cp_rec.get("label") if cp_rec else f"消息 #{target_seq}") or "指定节点"
+            bridge.hub.add_message(
+                room_id,
+                "system",
+                "时光机",
+                "relay_notice",
+                f"↩ 已回退至「{lbl_txt}」· {mode_desc}",
+                "",
+                meta="checkpoint_rollback",
+            )
+            return {
+                "ok": True,
+                "restoredFiles": restore_files,
+                "deletedMessages": deleted_msgs,
+                "restoreResult": restore_res,
+                "git": get_git_status_and_summary(rcwd),
+                "checkpoints": bridge.hub.list_checkpoints(room_id, limit=25),
+            }
+
+        if action == "create_worktree_room":
+            base_room = bridge.hub.get_or_create_room(room_id)
+            base_cwd = str(args.get("cwd") or base_room.get("cwd") or DEFAULT_CWD).strip()
+            rname = str(args.get("roomName") or "").strip()
+            new_rid = f"room_{uuid.uuid4().hex[:8]}"
+            wt_res = create_tab_worktree(
+                base_cwd,
+                new_rid,
+                Path(bridge.hub.db_path).parent,
+                label=rname or new_rid,
+            )
+            if not wt_res.get("ok"):
+                return wt_res
+            disp_name = rname or f"🌿 {Path(wt_res['workspacePath']).name}"
+            new_room = bridge.hub.get_or_create_room(new_rid, name=disp_name, cwd=wt_res["workspacePath"])
+            new_room = bridge.hub.update_room(
+                new_rid,
+                name=disp_name,
+                cwd=wt_res["workspacePath"],
+                worktreeBaseRepo=wt_res["repoRoot"],
+                worktreeBranch=wt_res["branch"],
+                tabOpen=True,
+                pipelineMode=base_room.get("pipelineMode", "free"),
+                agEngine="agy_cli",
+                claudeEngine=base_room.get("claudeEngine", "cli"),
+                codexEngine=base_room.get("codexEngine", "cli"),
+            )
+            bridge.hub.add_message(
+                new_rid,
+                "system",
+                "独立 Worktree",
+                "relay_notice",
+                f"🌿 已创建独立 Git Worktree 分支 `{wt_res['branch']}`（路径：`{wt_res['workspacePath']}`），可安全并发修改代码并在右侧「变更」栏一键合回主分支。",
+                "",
+                meta="worktree_created",
+            )
+            return {"ok": True, "room": new_room, "rooms": bridge.hub.list_rooms(), "worktree": wt_res}
+
+        if action == "merge_room_worktree":
+            room = bridge.hub.get_or_create_room(room_id)
+            base_repo = str(room.get("worktreeBaseRepo") or "").strip()
+            branch = str(room.get("worktreeBranch") or "").strip()
+            if not base_repo or not branch:
+                st = get_git_status_and_summary(str(room.get("cwd") or ""))
+                if st.get("isWorktree"):
+                    base_repo = str(st.get("mainRepoRoot") or "")
+                    branch = str(st.get("branch") or "")
+            if not base_repo or not branch:
+                return {"ok": False, "error": "当前频道未绑定独立 Worktree 分支"}
+            m_res = merge_tab_worktree(base_repo, branch, mode=str(args.get("mergeMode") or "merge"))
+            if m_res.get("ok"):
+                bridge.hub.add_message(
+                    room_id,
+                    "system",
+                    "独立 Worktree",
+                    "relay_notice",
+                    f"✓ 已将独立分支 `{branch}` 合入主仓库（{m_res.get('mergedCommits', 0)} 个提交）",
+                    "",
+                    meta="worktree_merged",
+                )
+            return {**m_res, "git": get_git_status_and_summary(str(room.get("cwd") or ""))}
+
+        if action == "cleanup_room_worktree":
+            room = bridge.hub.get_or_create_room(room_id)
+            wt_cwd = str(room.get("cwd") or "")
+            base_repo = str(room.get("worktreeBaseRepo") or "").strip()
+            branch = str(room.get("worktreeBranch") or "").strip()
+            if not base_repo or not branch:
+                st = get_git_status_and_summary(wt_cwd)
+                if st.get("isWorktree"):
+                    base_repo = str(st.get("mainRepoRoot") or "")
+                    branch = str(st.get("branch") or "")
+            if not base_repo or not branch:
+                return {"ok": False, "error": "当前频道不是独立 Worktree"}
+            rm_res = cleanup_tab_worktree(base_repo, wt_cwd, branch, force=bool(args.get("force", False)))
+            if rm_res.get("ok"):
+                bridge.hub.update_room(room_id, cwd=base_repo, worktreeBaseRepo="", worktreeBranch="")
+            return {**rm_res, "room": bridge.hub.get_or_create_room(room_id), "rooms": bridge.hub.list_rooms()}
+
+        if action == "standalone_get_info":
+            from hub_http_server import get_standalone_runtime_info
+            return {"ok": True, **get_standalone_runtime_info()}
 
         if action == "get_plugin_service_info":
             active_items = _collect_active_work(bridge)

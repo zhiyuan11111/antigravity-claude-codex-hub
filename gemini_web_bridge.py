@@ -2110,6 +2110,7 @@ class GeminiWebBridgeManager:
                                     summary_text=f"Gemini 已完成你派发的任务（`{task_id}`）：\n\n{reply[:3600]}",
                                     task_id=task_id,
                                     dedup_key=f"gemini_done:{task_id}:antigravity",
+                                    allow_cross_round=True,
                                 )
                                 if ev:
                                     enqueued.add("antigravity")
@@ -2124,6 +2125,7 @@ class GeminiWebBridgeManager:
                                     summary_text=f"Gemini 在回复（`{task_id}`）中 @ 了你：\n\n{reply[:3600]}",
                                     task_id=task_id,
                                     dedup_key=f"gemini_mention:{task_id}:{tgt}",
+                                    allow_cross_round=True,
                                 )
                                 if ev:
                                     enqueued.add(tgt)

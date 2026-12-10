@@ -2893,18 +2893,20 @@ class HubStore:
         msg_seq: int = 0,
         dedup_key: str = "",
         relay_round: int | None = None,
+        allow_cross_round: bool = False,
     ) -> dict[str, Any] | None:
         with closing(self._connect()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
             return self._enqueue_wake(
                 conn, room_id, source_agent, target_agent, reason, summary_text,
                 task_id=task_id, msg_seq=msg_seq, dedup_key=dedup_key, relay_round=relay_round,
+                allow_cross_round=allow_cross_round,
             )
 
     def _enqueue_wake(
         self, conn: sqlite3.Connection, room_id: str, source_agent: str, target_agent: str,
         reason: str, summary_text: str, *, task_id: str, dedup_key: str, msg_seq: int = 0,
-        relay_round: int | None = None,
+        relay_round: int | None = None, allow_cross_round: bool = False,
     ) -> dict[str, Any] | None:
         src = (source_agent or "").strip().lower()
         tgt = (target_agent or "").strip().lower()
@@ -2924,7 +2926,23 @@ class HubStore:
         if relay_round is None:
             relay_round = int(room["relay_round"])
         if relay_round != room["relay_round"]:
-            return None
+            # Long-running async agents (Dot, Gemini, Claude, Codex, AG) frequently finish AFTER
+            # the user chats with another AI in the same room (which bumps room.relay_round).
+            # Never silently drop completion/@mention/auto_review wakes unless the task was cancelled.
+            cross_ok = bool(allow_cross_round) or (
+                (reason or "task_completed")
+                in ("task_completed", "explicit_mention", "auto_review", "dot_progress_mention", "dot_progress_question")
+            )
+            if not cross_ok:
+                return None
+            if not allow_cross_round and task_id:
+                t_row = conn.execute(
+                    "SELECT status FROM tasks WHERE id = ? AND room_id = ?",
+                    (task_id, room_id),
+                ).fetchone()
+                if t_row is not None and str(t_row["status"] or "").lower() == "cancelled":
+                    return None
+            relay_round = int(room["relay_round"])
         ts = now_ms()
         wid = f"wake_{uuid.uuid4().hex[:10]}"
         dk = (dedup_key or "").strip()

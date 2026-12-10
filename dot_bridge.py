@@ -872,7 +872,7 @@ class DotBridgeManager:
                 return {}, st.st_mtime
         except Exception:
             return {}, st.st_mtime
-        cutoff = _now_ms() - 24 * 3600 * 1000
+        cutoff = _now_ms() - 4 * 3600 * 1000
         loaded: dict[str, dict[str, Any]] = {}
         for req_id, entry in raw.items():
             if not isinstance(req_id, str) or not req_id.strip() or not isinstance(entry, dict):
@@ -1208,6 +1208,7 @@ class DotBridgeManager:
                 task_id=task_id or req_id,
                 relay_round=relay_round,
                 dedup_key=f"dot_done:{key_base}:antigravity",
+                allow_cross_round=True,
             )
             if ev:
                 enqueued.append("antigravity")
@@ -1225,6 +1226,7 @@ class DotBridgeManager:
                 task_id=task_id or req_id,
                 relay_round=relay_round,
                 dedup_key=f"dot_mention:{key_base}:{tgt}",
+                allow_cross_round=True,
             )
             if ev:
                 enqueued.append(tgt)
@@ -1244,6 +1246,7 @@ class DotBridgeManager:
                     task_id=task_id or req_id,
                     relay_round=relay_round,
                     dedup_key=f"dot_auto_wake:{key_base}:{commander}",
+                    allow_cross_round=True,
                 )
                 if ev:
                     enqueued.append(commander)
@@ -1303,6 +1306,7 @@ class DotBridgeManager:
                                 task_id=task_id or req_id,
                                 relay_round=relay_round,
                                 dedup_key=f"dot_prog_mention:{key_base}:{tgt}",
+                                allow_cross_round=True,
                             )
                             if ev:
                                 woke_targets.append(tgt)
@@ -1321,6 +1325,7 @@ class DotBridgeManager:
                                     task_id=task_id or req_id,
                                     relay_round=relay_round,
                                     dedup_key=f"dot_prog_ask:{key_base}:{commander}",
+                                    allow_cross_round=True,
                                 )
                                 if ev:
                                     woke_targets.append(commander)
@@ -1342,8 +1347,19 @@ class DotBridgeManager:
             with self._lock:
                 self._merge_pending_from_disk_locked()
                 finished_info = self._pending.pop(req_id, None)
+                removed_ids: set[str] = {req_id} if req_id else set()
+                fin_started = int((finished_info or {}).get("startedAtMs") or _now_ms())
+                stale_before = min(fin_started - 30 * 60 * 1000, _now_ms() - 4 * 3600 * 1000)
+                for old_rid, old_info in list(self._pending.items()):
+                    if str(old_info.get("roomId") or "") != room_id:
+                        continue
+                    old_steps = old_info.get("steps") if isinstance(old_info.get("steps"), list) else []
+                    old_last = max([int(old_info.get("startedAtMs") or 0)] + [int(s.get("tsMs") or 0) for s in old_steps if isinstance(s, dict)])
+                    if old_last and old_last < stale_before:
+                        self._pending.pop(old_rid, None)
+                        removed_ids.add(old_rid)
                 self._health_cache_ts = 0.0
-                self._save_pending_state_locked(removed_req_ids={req_id} if req_id else None)
+                self._save_pending_state_locked(removed_req_ids=removed_ids or None)
             if finished_info and not task_id:
                 task_id = str(finished_info.get("taskId") or "")
             is_auto_renew = bool(finished_info and finished_info.get("isAutoRenew"))

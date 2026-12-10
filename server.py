@@ -1192,13 +1192,12 @@ class AppServerBridge:
             ownership = self.hub.get_codex_turn_ownership(thread_id, turn_id)
             linked_task_id = linked_task_id or (str(ownership["task_id"]) if ownership else "")
             linked_task = self.hub.get_task(linked_task_id) if linked_task_id else None
+            if linked_task and str(linked_task.get("status") or "").lower() == "cancelled":
+                return
             relay_round = int(room["relayRound"])
-            if ownership is not None and ownership["relay_round"] is not None:
-                if int(ownership["relay_round"]) != relay_round:
-                    return
-            elif relay_round:
+            if ownership is None and relay_round:
                 started_ms = self.telemetry.get_turn_start_ms(thread_id, turn_id)
-                if 0 < started_ms < relay_round:
+                if 0 < started_ms < relay_round and not linked_task:
                     return
             sender = str((linked_task or {}).get("sender") or "")
             raw_final = final_text.strip() if final_text else ""

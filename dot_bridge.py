@@ -28,7 +28,7 @@ DEFAULT_DOT_BRIDGE_DIR = Path.home() / ".dots-bridge"
 DEFAULT_BRIDGE_URL = "http://127.0.0.1:8765"
 DEFAULT_CHANNEL = "default"
 DEFAULT_CONSUMER_ID = "codex-app-bridge-hub"
-DEFAULT_SSH_TARGET = "user@your-vps-ip"
+DEFAULT_SSH_TARGET = ""
 DEFAULT_SSH_KEY = str(Path.home() / ".ssh" / "id_ed25519")
 AUTOSTART_REG_SUBKEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 AUTOSTART_REG_VALUE = "CodexHubGateway"
@@ -191,9 +191,23 @@ class DotBridgeManager:
         public_url = str(stored.get("publicUrl") or "").strip().rstrip("/") or str(t.get("public_base_url") or "").strip().rstrip("/")
         api_key = str(stored.get("apiKey") or "").strip() or str(t.get("api_key") or "").strip()
         channel = str(stored.get("channel") or "").strip() or DEFAULT_CHANNEL
+        gw_ssh_target = ""
+        gw_ssh_key = ""
+        gw_path = self._bridge_dir / "start_dot_gateway.ps1"
+        if gw_path.is_file():
+            try:
+                gw_txt = gw_path.read_text(encoding="utf-8", errors="replace")
+                m_tgt = re.search(r'\$SshTarget\s*=\s*"([^"]+)"', gw_txt)
+                m_key = re.search(r'\$SshKey\s*=\s*"([^"]+)"', gw_txt)
+                if m_tgt:
+                    gw_ssh_target = m_tgt.group(1).strip()
+                if m_key:
+                    gw_ssh_key = m_key.group(1).strip().replace("$env:USERPROFILE", str(Path.home()))
+            except Exception:
+                pass
         consumer_id = str(stored.get("consumerId") or "").strip() or DEFAULT_CONSUMER_ID
-        ssh_target = str(stored.get("sshTarget") or "").strip() or DEFAULT_SSH_TARGET
-        ssh_key = str(stored.get("sshKeyPath") or "").strip() or DEFAULT_SSH_KEY
+        ssh_target = str(stored.get("sshTarget") or "").strip() or os.environ.get("DOT_SSH_TARGET", "").strip() or gw_ssh_target or DEFAULT_SSH_TARGET
+        ssh_key = str(stored.get("sshKeyPath") or "").strip() or os.environ.get("DOT_SSH_KEY", "").strip() or gw_ssh_key or DEFAULT_SSH_KEY
         default_push_room = str(stored.get("defaultPushRoomId") or "").strip()
         enabled = bool(stored.get("enabled", True))
         auto_renew = bool(stored.get("autoRenew", True))

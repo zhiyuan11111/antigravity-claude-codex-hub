@@ -1445,7 +1445,7 @@ class GeminiWebBridgeManager:
             except Exception:
                 target = None
         if not target or not target.get("webSocketDebuggerUrl"):
-            err = "专用 Gemini 浏览器未运行，请先在「设置 → 引擎 → Gemini 网页端」点击「打开窗口」或开启「后台静默运行」。"
+            err = "专用 Gemini 浏览器未运行，请先在「设置 → 云端与远程 → Gemini 网页端」点击「打开窗口」或开启「后台静默运行」。"
             if task_id and hasattr(self.hub, "fail_task"):
                 try:
                     self.hub.fail_task(task_id, err)

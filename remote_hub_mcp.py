@@ -41,7 +41,8 @@ import uuid
 from hub_store import DEFAULT_CWD, DEFAULT_DB_PATH, HubStore
 
 DEFAULT_REMOTE_PORT = 8766
-DEFAULT_PUBLIC_URL = "https://mcp.example.com"
+DEFAULT_PUBLIC_URL = ""
+DEFAULT_LOCAL_CONFIG_PATH = Path.home() / ".dots-bridge" / "remote_hub_config.json"
 DEFAULT_OAUTH_DB_PATH = Path.home() / ".dots-bridge" / "data" / "remote_hub_oauth.sqlite3"
 DEFAULT_TRACE_LOG_PATH = Path.home() / ".dots-bridge" / "logs" / "remote_hub_mcp.log"
 _TRACE_LOCK = threading.Lock()
@@ -947,14 +948,22 @@ class RemoteHubToolEngine:
         perm = str(raw.get("permissionLevel") or "collab_only").strip()
         if perm not in PERMISSION_RANK:
             perm = "collab_only"
+        local_public_url = os.environ.get("CODEX_HUB_REMOTE_PUBLIC_URL", "").strip()
+        if not local_public_url and DEFAULT_LOCAL_CONFIG_PATH.is_file():
+            try:
+                lcfg = json.loads(DEFAULT_LOCAL_CONFIG_PATH.read_text(encoding="utf-8", errors="replace"))
+                if isinstance(lcfg, dict):
+                    local_public_url = str(lcfg.get("publicUrl") or "").strip()
+            except Exception:
+                pass
         port = int(raw.get("port") or DEFAULT_REMOTE_PORT)
-        public_url = str(raw.get("publicUrl") or DEFAULT_PUBLIC_URL).strip().rstrip("/") or DEFAULT_PUBLIC_URL
+        public_url = str(raw.get("publicUrl") or local_public_url or DEFAULT_PUBLIC_URL).strip().rstrip("/")
         deskuse_path = str(raw.get("deskuseExePath") or "").strip()
         workspace_root = str(raw.get("workspaceRoot") or "").strip()
         return {
             "enabled": bool(raw.get("enabled", True)),
             "publicUrl": public_url,
-            "mcpEndpoint": f"{public_url}/mcp",
+            "mcpEndpoint": f"{public_url}/mcp" if public_url else "",
             "port": port,
             "localUrl": f"http://127.0.0.1:{port}",
             "permissionLevel": perm,

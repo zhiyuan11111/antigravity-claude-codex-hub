@@ -1148,8 +1148,8 @@ let remoteMcpHealth: RemoteMcpHealth = {
   localError: "",
   publicOnline: false,
   publicError: "",
-  publicUrl: "https://mcp.example.com",
-  mcpEndpoint: "https://mcp.example.com/mcp",
+  publicUrl: "",
+  mcpEndpoint: "",
   port: 8766,
   permissionLevel: "collab_only",
   strictApprovals: true,
@@ -1497,7 +1497,7 @@ function syncGeminiWebControls(): void {
         : headlessOn
           ? "状态：静默模式已就绪（发消息时自动无窗口唤醒）"
           : "状态：专用浏览器未启动（点击打开设置启动）",
-    geminiHealth.ready ? "点击切换默认发送对象为 Gemini（也可随时输入 @gemini）" : "点击打开「设置 → 引擎」管理专用 Gemini 浏览器",
+    geminiHealth.ready ? "点击切换默认发送对象为 Gemini（也可随时输入 @gemini）" : "点击打开「设置 → 云端与远程」管理专用 Gemini 浏览器",
   ].filter(Boolean);
 
   const gemIsCmd = mode !== "rollout" && getEffectiveTarget() === "gemini";
@@ -1656,7 +1656,7 @@ function syncRemoteMcpControls(): void {
   els.remoteMcpStrictApprovalBtn.textContent = rm.strictApprovals ? "开启" : "关闭";
 
   if (!remoteMcpInputsHydrated || document.activeElement !== els.remoteMcpPublicUrlInput) {
-    els.remoteMcpPublicUrlInput.value = rm.publicUrl || "https://mcp.example.com";
+    els.remoteMcpPublicUrlInput.value = rm.publicUrl || "";
   }
   if (!remoteMcpInputsHydrated || document.activeElement !== els.remoteMcpDeskusePathInput) {
     els.remoteMcpDeskusePathInput.value = rm.deskuseExePath || "";
@@ -13306,7 +13306,12 @@ function flashCopyButton(btn: HTMLButtonElement, idleLabel: string, ok: boolean)
 }
 
 els.remoteMcpCopyUrlBtn.onclick = async () => {
-  const url = remoteMcpHealth.mcpEndpoint || `${(els.remoteMcpPublicUrlInput.value || "https://mcp.example.com").replace(/\/+$/, "")}/mcp`;
+  const baseUrl = (els.remoteMcpPublicUrlInput.value || "").trim().replace(/\/+$/, "");
+  const url = remoteMcpHealth.mcpEndpoint || (baseUrl ? `${baseUrl}/mcp` : "");
+  if (!url) {
+    showTransientHint("请先在高级连接配置中填写并保存公网 MCP 域名", 2800);
+    return;
+  }
   const ok = await copyTextToClipboard(url);
   flashCopyButton(els.remoteMcpCopyUrlBtn, "📋 复制 URL", ok);
   if (ok) {
@@ -13354,7 +13359,7 @@ els.remoteMcpSaveBtn.onclick = async () => {
       roomId: collabRoomId,
       remoteMcpConfig: {
         enabled: true,
-        publicUrl: els.remoteMcpPublicUrlInput.value.trim() || "https://mcp.example.com",
+        publicUrl: els.remoteMcpPublicUrlInput.value.trim(),
         deskuseExePath: els.remoteMcpDeskusePathInput.value.trim(),
       },
     });

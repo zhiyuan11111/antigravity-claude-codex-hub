@@ -4,7 +4,7 @@
 
 **5-AI Command, Heterogeneous Swarm, Git Checkpoints & Standalone Desktop/Web/Remote MCP Hub — unifying Antigravity, Claude, OpenAI Codex, OpenAI Dot, and Gemini Web as both an Antigravity MCP App and a standalone native desktop/web app.**
 
-[![Version](https://img.shields.io/badge/version-4.0.0-4f8cff.svg)](https://github.com/zhiyuan11111/antigravity-claude-codex-hub/releases)
+[![Version](https://img.shields.io/badge/version-4.1.0-4f8cff.svg)](https://github.com/zhiyuan11111/antigravity-claude-codex-hub/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-10b981.svg)](./LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Windows-0284c7.svg)](#prerequisites)
 
@@ -30,9 +30,10 @@
 
 ## Key Features
 
-### 1. Standalone Desktop / Web / LAN App + Real-Time WebSocket Push (`v4.0.0`)
-- **Dual-Mode Architecture (`hub_http_server.py` + `standalone_app.py`)**: Run the exact same workspace inside Antigravity IDE's side pane (MCP App) **or** as an independent frameless native desktop software (`launch_hub.vbs` / Desktop shortcut via `create_desktop_shortcut.ps1`) with zero Electron bloat.
+### 1. Standalone Desktop / Web / LAN App + System Tray + CLI Login Center (`v4.0` – `v4.1`)
+- **Dual-Mode Architecture (`hub_http_server.py` + `standalone_app.py` + `win_tray.py`)**: Run inside Antigravity IDE's side pane (MCP App) **or** as an independent frameless native desktop software (`launch_hub.vbs` / Desktop shortcut via `create_desktop_shortcut.ps1`) complete with a zero-dependency **Windows System Tray** icon (left-click to pop up window, right-click for browser/LAN URL copy or clean daemon exit).
 - **Zero-Polling Real-Time WebSocket (`/ws`)**: Pure-stdlib RFC 6455 WebSocket push server (`127.0.0.1:8768`, token-protected, optional `--lan` mode for phone/tablet browsers) broadcasts live message, room, Swarm, and streaming deltas instantly.
+- **Five-Engine Account & CLI Login Center (`cli_auth_service.py`)**: Unified health & auth dashboard in **Settings → Local Engines** showing installed versions and masked login states for `agy`, `claude` (with fail-closed isolated OAuth login), `codex` (`codex login`), Gemini Web, and OpenAI Dot with 1-click login launchers.
 
 ### 2. Per-Turn Hidden Git Checkpoints, Inline Diff Reviewer & Per-Tab Worktrees (`v4.0.0`)
 - **Time-Machine Checkpoints (`git_checkpoint_service.py`)**: Automatically snapshots the working tree before each user turn into hidden Git refs (`refs/hub-checkpoints/...` via temporary `GIT_INDEX_FILE` — **zero pollution** to your `git status` or `git log`). Roll back any turn in one click: **Conversation-Only Rewind** or **Restore Files + Conversation** (always saving an automatic `pre-rollback` safety backup first).

@@ -127,9 +127,33 @@ def _spawn_background_daemon(host: str, port: int) -> None:
     subprocess.Popen(cmd, **kwargs)
 
 
+def _copy_text_to_clipboard(text: str) -> None:
+    if not text:
+        return
+    if os.name == "nt":
+        try:
+            subprocess.run(
+                ["powershell.exe", "-NoProfile", "-Command", "Set-Clipboard -Value $input"],
+                input=text,
+                text=True,
+                encoding="utf-8",
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                timeout=3.0,
+            )
+        except Exception:
+            pass
+
+
 def run_daemon(host: str, port: int, *, open_window: bool = False) -> None:
-    """Run the persistent Hub backend (AppServerBridge + HTTP/WebSocket server)."""
+    """Run the persistent Hub backend (AppServerBridge + HTTP/WebSocket server + Windows System Tray)."""
     from server import BOOT_PLUGIN_VERSION, AppServerBridge, dispatch_tool, load_monitor_html
+    from win_tray import WindowsTrayIcon
+
+    stop_flag = False
+
+    def _trigger_stop(*_args: object) -> None:
+        nonlocal stop_flag
+        stop_flag = True
 
     bridge = AppServerBridge()
     bridge.mark_ui_host()
@@ -140,6 +164,7 @@ def run_daemon(host: str, port: int, *, open_window: bool = False) -> None:
         host=host,
         port=port,
         version=BOOT_PLUGIN_VERSION,
+        on_shutdown=_trigger_stop,
     )
     if not srv.start():
         raise RuntimeError(f"无法监听 {host}:{port}（端口可能已被占用）")
@@ -149,25 +174,33 @@ def run_daemon(host: str, port: int, *, open_window: bool = False) -> None:
     if info.get("lanUrl"):
         print(f"[多端协同台] 局域网/手机访问：{info['lanUrl']}", flush=True)
 
+    ico_path = Path(__file__).with_name("hub_icon.ico")
+    tray = WindowsTrayIcon(
+        tooltip=f"多端协同台 v{BOOT_PLUGIN_VERSION} · 独立版 (:{port})",
+        icon_path=ico_path if ico_path.is_file() else None,
+        status_label_fn=lambda: f"多端协同台 v{BOOT_PLUGIN_VERSION} · :{port} ({srv.ws_client_count()} 窗口在线)",
+        on_open_window=lambda: launch_desktop_window(info["localUrl"]),
+        on_open_browser=lambda: os.startfile(info["localUrl"]) if os.name == "nt" else None,  # type: ignore[attr-defined]
+        on_copy_local_url=lambda: _copy_text_to_clipboard(info["localUrl"]),
+        on_copy_lan_url=(lambda: _copy_text_to_clipboard(info["lanUrl"])) if info.get("lanUrl") else None,
+        on_quit=_trigger_stop,
+    )
+    tray.start()
+
     if open_window:
         launch_desktop_window(info["localUrl"])
 
-    stop_flag = False
-
-    def _on_sig(*_args: object) -> None:
-        nonlocal stop_flag
-        stop_flag = True
-
     try:
-        signal.signal(signal.SIGINT, _on_sig)
-        signal.signal(signal.SIGTERM, _on_sig)
+        signal.signal(signal.SIGINT, _trigger_stop)
+        signal.signal(signal.SIGTERM, _trigger_stop)
     except Exception:
         pass
 
     try:
         while not stop_flag:
-            time.sleep(0.5)
+            time.sleep(0.4)
     finally:
+        tray.stop()
         srv.stop()
 
 

@@ -228,7 +228,8 @@ class HubStandaloneServer:
         *,
         host: str = DEFAULT_STANDALONE_HOST,
         port: int = DEFAULT_STANDALONE_PORT,
-        version: str = "4.0.0",
+        version: str = "4.1.0",
+        on_shutdown: Callable[[], None] | None = None,
     ) -> None:
         self.bridge = bridge
         self.dispatch_fn = dispatch_fn
@@ -236,6 +237,7 @@ class HubStandaloneServer:
         self.host = host
         self.port = int(port)
         self.version = version
+        self.on_shutdown = on_shutdown
         self.token = get_or_create_standalone_token()
         self._httpd: ThreadingHTTPServer | None = None
         self._server_thread: threading.Thread | None = None
@@ -441,6 +443,19 @@ class HubStandaloneServer:
                 parsed = urllib.parse.urlsplit(self.path)
                 path = parsed.path or "/"
                 qs = urllib.parse.parse_qs(parsed.query)
+                if path == "/api/shutdown":
+                    if not self._is_authorized(qs):
+                        self._send_json(401, {"ok": False, "error": "Unauthorized"})
+                        return
+                    self._send_json(200, {"ok": True, "message": "正在安全退出独立后台服务…"})
+                    def _do_shutdown() -> None:
+                        time.sleep(0.25)
+                        if parent.on_shutdown:
+                            parent.on_shutdown()
+                        else:
+                            parent.stop()
+                    threading.Thread(target=_do_shutdown, daemon=True).start()
+                    return
                 if path != "/api/rpc":
                     self._send_json(404, {"ok": False, "error": f"Not found: {path}"})
                     return

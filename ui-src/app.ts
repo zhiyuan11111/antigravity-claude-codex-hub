@@ -2291,6 +2291,7 @@ function openSettings(opener: HTMLElement): void {
   syncSettingsControls();
   openFocusedDialog(els.settingsModal, opener, els.closeSettingsBtn);
   void refreshPluginServiceInfo();
+  void refreshStandaloneAndAccounts();
 }
 
 function closeSettings(): void {
@@ -14381,6 +14382,216 @@ els.cancelRestartPluginBtn.onclick = () => {
   els.pluginRestartGuard.classList.add("hidden");
   setPluginServiceFeedback("已取消重启。");
 };
+
+// ── v4.1.0 Standalone Desktop Control & Five-Engine CLI Account Center ────────
+let cachedStandaloneInfo: { localUrl?: string; lanUrl?: string; baseUrl?: string; port?: number; running?: boolean; wsClients?: number } = {};
+
+interface CliAccountItem {
+  id: string;
+  name: string;
+  installed: boolean;
+  version?: string;
+  loggedIn: boolean;
+  accountLabel: string;
+  canLogin?: boolean;
+  loginLabel?: string;
+  installHint?: string;
+}
+
+function renderCliAccountsList(accounts: CliAccountItem[]): void {
+  const listEl = document.getElementById("cliAccountsList");
+  if (!listEl) return;
+  listEl.innerHTML = "";
+  if (!accounts.length) {
+    const empty = document.createElement("div");
+    empty.className = "settings-desc";
+    empty.textContent = "暂未检测到本地引擎状态，请点击右上角「刷新体检」。";
+    listEl.appendChild(empty);
+    return;
+  }
+  for (const acc of accounts) {
+    const row = document.createElement("div");
+    row.className = "cli-acc-row";
+    const main = document.createElement("div");
+    main.className = "cli-acc-main";
+    const top = document.createElement("div");
+    top.className = "cli-acc-top";
+    const dot = document.createElement("span");
+    dot.className = `peer-dot ${acc.loggedIn ? "online" : acc.installed ? "standby" : "offline"}`;
+    const nameEl = document.createElement("span");
+    nameEl.className = "cli-acc-name";
+    nameEl.textContent = acc.name;
+    top.append(dot, nameEl);
+    if (acc.version) {
+      const verEl = document.createElement("span");
+      verEl.className = "cli-acc-ver";
+      verEl.textContent = acc.version;
+      top.appendChild(verEl);
+    }
+    const sub = document.createElement("div");
+    sub.className = "cli-acc-sub";
+    sub.textContent = acc.installed ? acc.accountLabel : (acc.installHint || acc.accountLabel);
+    sub.title = sub.textContent;
+    main.append(top, sub);
+
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "cli-acc-btn";
+    btn.textContent = acc.installed ? (acc.loginLabel || (acc.loggedIn ? "重新登录" : "一键登录")) : "未安装";
+    btn.disabled = !acc.installed || !acc.canLogin;
+    btn.onclick = async () => {
+      if (acc.id === "gemini") {
+        btn.disabled = true;
+        try {
+          const res = await callTool("collab_set_pipeline", { action: "gemini_launch_browser", roomId: collabRoomId, headless: false });
+          if (res.gemini) applyHealthBundle({ gemini: res.gemini });
+          showTransientHint("已启动专用 Gemini 登录窗口，登录完成后点击「刷新体检」", 3200);
+        } catch (err) {
+          showTransientHint(`启动 Gemini 窗口失败：${String(err)}`, 3200);
+        } finally {
+          btn.disabled = false;
+        }
+        return;
+      }
+      if (acc.id === "dot") {
+        const remoteTab = document.getElementById("settingsTabRemote") as HTMLButtonElement | null;
+        remoteTab?.click();
+        return;
+      }
+      btn.disabled = true;
+      const orig = btn.textContent || "一键登录";
+      btn.textContent = "启动中…";
+      try {
+        const res = await callTool("collab_set_pipeline", {
+          action: "cli_login",
+          roomId: collabRoomId,
+          provider: acc.id,
+        });
+        if (res.ok === false) {
+          showTransientHint(`启动登录失败：${String(res.error || "")}`, 3600);
+        } else {
+          showTransientHint(String(res.message || "已打开登录终端，完成后请点击刷新体检"), 4200);
+        }
+      } catch (err) {
+        showTransientHint(`启动登录失败：${String(err)}`, 3600);
+      } finally {
+        window.setTimeout(() => {
+          btn.disabled = false;
+          btn.textContent = orig;
+        }, 2500);
+      }
+    };
+    row.append(main, btn);
+    listEl.appendChild(row);
+  }
+}
+
+async function refreshStandaloneAndAccounts(): Promise<void> {
+  const stDot = document.getElementById("standaloneStatusDot");
+  const stText = document.getElementById("standaloneStatusText");
+  const shutBtn = document.getElementById("standaloneShutdownBtn");
+  if (shutBtn) shutBtn.classList.toggle("hidden", !STANDALONE_CFG);
+
+  try {
+    const info = await callTool("collab_set_pipeline", { action: "standalone_get_info", roomId: collabRoomId });
+    cachedStandaloneInfo = {
+      localUrl: typeof info.localUrl === "string" ? info.localUrl : "",
+      lanUrl: typeof info.lanUrl === "string" ? info.lanUrl : "",
+      baseUrl: typeof info.baseUrl === "string" ? info.baseUrl : "http://127.0.0.1:8768",
+      port: typeof info.port === "number" ? info.port : 8768,
+      running: Boolean(info.running),
+      wsClients: typeof info.wsClients === "number" ? info.wsClients : 0,
+    };
+    if (stDot && stText) {
+      const wsTag = STANDALONE_CFG
+        ? (standaloneWsConnected ? "独立桌面版 · WebSocket 实时已连" : "独立桌面版 · HTTP RPC")
+        : (cachedStandaloneInfo.running ? "侧边栏插件 · 本地独立端口已就绪" : "侧边栏插件 · 点击下方可一键弹出独立窗口");
+      stDot.className = `peer-dot ${cachedStandaloneInfo.running || STANDALONE_CFG ? "online" : "standby"}`;
+      stText.textContent = `${wsTag} (:${cachedStandaloneInfo.port || 8768}${cachedStandaloneInfo.lanUrl ? " · 局域网已开" : ""})`;
+    }
+  } catch {
+    if (stDot && stText) {
+      stDot.className = "peer-dot standby";
+      stText.textContent = STANDALONE_CFG ? "独立桌面版运行中" : "侧边栏插件模式";
+    }
+  }
+
+  try {
+    const accRes = await callTool("collab_set_pipeline", { action: "cli_accounts_status", roomId: collabRoomId });
+    if (Array.isArray(accRes.accounts)) {
+      renderCliAccountsList(accRes.accounts as CliAccountItem[]);
+    }
+  } catch {
+    // non-fatal
+  }
+}
+
+const standaloneOpenWinBtn = document.getElementById("standaloneOpenWinBtn") as HTMLButtonElement | null;
+if (standaloneOpenWinBtn) {
+  standaloneOpenWinBtn.onclick = async () => {
+    standaloneOpenWinBtn.disabled = true;
+    try {
+      const res = await callTool("collab_set_pipeline", { action: "standalone_open_window", roomId: collabRoomId });
+      if (res.ok === false) {
+        showTransientHint(`打开独立窗口失败：${String(res.error || "")}`, 3200);
+      } else {
+        showTransientHint("✓ 已弹出独立桌面窗口", 2400);
+        void refreshStandaloneAndAccounts();
+      }
+    } catch (err) {
+      showTransientHint(`打开独立窗口失败：${String(err)}`, 3200);
+    } finally {
+      standaloneOpenWinBtn.disabled = false;
+    }
+  };
+}
+
+const standaloneCopyUrlBtn = document.getElementById("standaloneCopyUrlBtn") as HTMLButtonElement | null;
+if (standaloneCopyUrlBtn) {
+  standaloneCopyUrlBtn.onclick = async () => {
+    const url = cachedStandaloneInfo.lanUrl || cachedStandaloneInfo.localUrl || "";
+    if (!url) {
+      showTransientHint("尚未获取到本地访问链接，请稍后再试", 2400);
+      return;
+    }
+    const ok = await copyTextToClipboard(url);
+    showTransientHint(ok ? "✓ 已复制带令牌的独立访问链接（可直接贴到浏览器打开）" : `复制失败，链接：${url}`, 3200);
+  };
+}
+
+const standaloneShutdownBtn = document.getElementById("standaloneShutdownBtn") as HTMLButtonElement | null;
+if (standaloneShutdownBtn) {
+  standaloneShutdownBtn.onclick = async () => {
+    if (!STANDALONE_CFG) return;
+    if (!window.confirm("确定退出独立多端协同台后台服务与系统托盘？（所有历史数据均已落盘保存）")) return;
+    try {
+      await fetch("/api/shutdown", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${STANDALONE_CFG.token}` },
+      });
+      showTransientHint("✓ 独立后台服务已安全退出，可关闭此窗口", 5000);
+      window.setTimeout(() => window.close(), 700);
+    } catch (err) {
+      showTransientHint(`退出失败：${String(err)}`, 3200);
+    }
+  };
+}
+
+const cliAccountsRefreshBtn = document.getElementById("cliAccountsRefreshBtn") as HTMLButtonElement | null;
+if (cliAccountsRefreshBtn) {
+  cliAccountsRefreshBtn.onclick = async () => {
+    cliAccountsRefreshBtn.disabled = true;
+    const orig = cliAccountsRefreshBtn.textContent || "↻ 刷新体检";
+    cliAccountsRefreshBtn.textContent = "检测中…";
+    try {
+      await refreshStandaloneAndAccounts();
+      showTransientHint("✓ 已刷新五端 CLI 与账号登录状态", 2000);
+    } finally {
+      cliAccountsRefreshBtn.disabled = false;
+      cliAccountsRefreshBtn.textContent = orig;
+    }
+  };
+}
 
 // Auto-bind and load on select (no redundant Attach button!)
 els.threadSelect.onchange = async () => {

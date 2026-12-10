@@ -3430,6 +3430,9 @@ TOOLS: list[dict[str, Any]] = [
                         "merge_room_worktree",
                         "cleanup_room_worktree",
                         "standalone_get_info",
+                        "standalone_open_window",
+                        "cli_accounts_status",
+                        "cli_login",
                     ],
                     "default": "update",
                 },
@@ -5879,6 +5882,23 @@ def dispatch_tool(
         if action == "standalone_get_info":
             from hub_http_server import get_standalone_runtime_info
             return {"ok": True, **get_standalone_runtime_info()}
+
+        if action == "standalone_open_window":
+            from hub_http_server import ensure_standalone_http_server, get_standalone_runtime_info
+            from standalone_app import launch_desktop_window
+            ensure_standalone_http_server(bridge, dispatch_tool, load_monitor_html, version=BOOT_PLUGIN_VERSION)
+            info = get_standalone_runtime_info()
+            ok_win = launch_desktop_window(info["localUrl"])
+            return {"ok": bool(ok_win), **info}
+
+        if action == "cli_accounts_status":
+            from cli_auth_service import get_all_accounts_status
+            return get_all_accounts_status(bridge)
+
+        if action == "cli_login":
+            from cli_auth_service import launch_cli_login
+            prov = str(args.get("provider") or args.get("target") or "").strip().lower()
+            return launch_cli_login(prov, Path(__file__).resolve().parent)
 
         if action == "get_plugin_service_info":
             active_items = _collect_active_work(bridge)

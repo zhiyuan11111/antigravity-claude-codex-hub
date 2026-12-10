@@ -14,7 +14,7 @@
       <div class="boot-splash-card">
         <div class="boot-splash-heading">
           <h1 id="bootSplashTitle">多端协同台</h1>
-          <span class="boot-splash-version">v4.0.0</span>
+          <span class="boot-splash-version">v4.1.0</span>
         </div>
         <p class="boot-splash-subtitle">Antigravity · Claude · Codex · Dot</p>
         <div class="boot-splash-progress" aria-hidden="true"></div>
@@ -640,7 +640,7 @@
               <div class="settings-field">
                 <div class="settings-row-inline">
                   <div>
-                    <div id="pluginVersionLine" class="settings-label">前端界面 v4.0.0 · 检测服务版本中…</div>
+                    <div id="pluginVersionLine" class="settings-label">前端界面 v4.1.0 · 检测服务版本中…</div>
                     <div id="pluginServiceDesc" class="settings-desc">无需关闭侧栏即可热重载最新界面，或在空闲时安全重启后台服务</div>
                   </div>
                   <span id="pluginUpdateBadge" class="bp-scope-badge hidden">有新版本</span>
@@ -659,13 +659,41 @@
                 <div id="pluginServiceFeedback" class="settings-desc hidden" role="status"></div>
               </div>
             </div>
+
+            <div id="standaloneDesktopSection" class="settings-section">
+              <div class="settings-section-title">独立桌面软件与 WebSocket 实时服务</div>
+              <div class="settings-field">
+                <div class="peer-session-card slim">
+                  <div class="peer-session-meta">
+                    <span id="standaloneStatusDot" class="peer-dot online"></span>
+                    <span id="standaloneStatusText" class="peer-session-text">正在检测独立桌面服务 (:8768)…</span>
+                  </div>
+                </div>
+                <div class="plugin-service-actions">
+                  <button id="standaloneOpenWinBtn" class="icon-btn primary" type="button" title="以无边框原生桌面窗口弹出多端协同台（脱离 IDE 独立运行）">🪟 打开独立窗口</button>
+                  <button id="standaloneCopyUrlBtn" class="icon-btn" type="button" title="复制带令牌的本机或局域网访问链接，可在浏览器或手机打开">📋 复制访问链接</button>
+                  <button id="standaloneShutdownBtn" class="icon-btn danger hidden" type="button" title="安全退出独立后台进程与托盘图标">⏻ 退出独立后台</button>
+                </div>
+                <div id="standaloneStatusDesc" class="settings-desc">独立模式下自带 Windows 系统托盘图标（左键唤出窗口，右键复制手机链接或完全退出）。</div>
+              </div>
+            </div>
           </div>
 
           <!-- TAB 2: 本地三端引擎与权限 -->
           <div class="settings-tab-panel hidden" data-settings-panel="engine">
             <div class="settings-panel-intro">
               <div class="settings-panel-title">本地引擎</div>
-              <div class="settings-panel-sub">配置 Antigravity、Claude 与 Codex 的运行模式、会话绑定与安全权限</div>
+              <div class="settings-panel-sub">一站式检测五端账号登录状态，配置 Antigravity、Claude 与 Codex 运行模式与权限</div>
+            </div>
+            <div id="cliAccountsSection" class="settings-section">
+              <div class="settings-row-inline">
+                <div class="settings-section-title" style="margin:0;">五端账号与 CLI 登录中心</div>
+                <button id="cliAccountsRefreshBtn" class="ghost-link-btn" type="button" title="重新检测本地 agy / claude / codex / Gemini / Dot 登录态">↻ 刷新体检</button>
+              </div>
+              <div id="cliAccountsList" class="cli-accounts-list">
+                <div class="settings-desc">正在检测本机 CLI 安装与账号登录状态…</div>
+              </div>
+              <div id="cliAccountsHint" class="settings-desc">Claude 登录自动走 Fail-Closed 隔离代理网关（BROWSER=none）；Codex 登录不开启 fast 档位。</div>
             </div>
             <div id="agSessionField" class="settings-section">
               <div class="settings-section-title"><span class="vendor-dot ag"></span>Antigravity 引擎</div>
@@ -1450,7 +1478,7 @@
           </div>
         </div>
         <div class="settings-foot">
-          <span id="settingsVersionLabel" class="settings-ver">多端协同台 v4.0.0</span>
+          <span id="settingsVersionLabel" class="settings-ver">多端协同台 v4.1.0</span>
           <button id="forceReloadBtn" class="ghost-link-btn" type="button" title="强制重新拉取完整会话、消息与统计数据">强制重载</button>
         </div>
       </section>

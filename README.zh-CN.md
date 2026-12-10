@@ -4,7 +4,7 @@
 
 **五端 AI 协同、异构蜂群、时光机快照与独立桌面软件：同时支持 Antigravity IDE 侧边栏 MCP App 与独立原生桌面/网页/局域网软件形态，彻底打通 Antigravity、Claude、OpenAI Codex、OpenAI Dot 与 Gemini 网页端。**
 
-[![版本](https://img.shields.io/badge/版本-v4.0.0-4f8cff.svg)](https://github.com/zhiyuan11111/antigravity-claude-codex-hub/releases)
+[![版本](https://img.shields.io/badge/版本-v4.1.0-4f8cff.svg)](https://github.com/zhiyuan11111/antigravity-claude-codex-hub/releases)
 [![开源协议: MIT](https://img.shields.io/badge/协议-MIT-10b981.svg)](./LICENSE)
 [![支持平台](https://img.shields.io/badge/平台-Windows-0284c7.svg)](#环境要求)
 
@@ -32,9 +32,10 @@
 
 ## 核心特性
 
-### 1. 独立桌面软件形态 + WebSocket 实时推流（`v4.0.0`）
-- **插件 / 独立软件双形态共存（`hub_http_server.py` + `standalone_app.py`）**：既可继续作为 Antigravity 侧边栏 MCP App 使用，也可双击桌面「多端协同台」快捷方式以**无边框独立桌面软件**启动（零黑框、零 Electron 体积膨胀，底层共享同一套实时后台与 SQLite）。
+### 1. 独立桌面软件形态 + 系统托盘 + 五端 CLI 一键登录中心（`v4.0` – `v4.1`）
+- **插件 / 独立软件双形态 + 原生托盘（`hub_http_server.py` + `standalone_app.py` + `win_tray.py`）**：既可作为 Antigravity 侧边栏插件运行，也可双击桌面「多端协同台」快捷方式以**无边框独立桌面软件**启动，并常驻原生 **Windows 系统托盘图标**（左键唤出窗口、右键打开浏览器/复制手机链接/完全退出后台）。
 - **纯标准库 RFC 6455 WebSocket 实时推流（`/ws`）**：监听 `127.0.0.1:8768`（令牌鉴权，支持 `-Lan` 开启手机/平板局域网远程访问），实时推送对话、蜂群与流式增量更新，告别轮询卡顿。
+- **五端账号与 CLI 一键登录中心（`cli_auth_service.py`）**：在「**设置 → 本地引擎**」顶部一站式体检 `agy` / `claude` / `codex` / `Gemini 网页端` / `Dot` 的安装版本与脱敏登录态，并提供一键登录入口（Claude 自动走 Fail-Closed 隔离 OAuth 代理网关，Codex 走官方 `codex login` 且严禁 fast 档位）。
 
 ### 2. 每轮隐形 Git 快照、右侧行级 Diff 审查与单标签独立 Worktree（`v4.0.0`）
 - **时光机一键回滚（`git_checkpoint_service.py`）**：每轮发消息前自动通过临时 `GIT_INDEX_FILE` 将工作区存档到隐藏引用 `refs/hub-checkpoints/...`（**完全不污染你的 `git status` 与 `git log`**）。气泡与右侧栏均支持一键回退：**仅退对话（保留文件）** 或 **对话 + 工作区文件全部还原**（还原前自动打安全兜底快照，支持撤销回滚）。

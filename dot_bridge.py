@@ -116,6 +116,47 @@ def _progress_needs_attention(text: str) -> tuple[bool, list[str]]:
     return is_question, mentions
 
 
+_FOLLOWUP_ACK_PREFIX_RE = re.compile(
+    r"^(?:(?:收到|已收到|明白|好的|好[，。！!]|确认[，。：:！!]|已确认|收到指令|"
+    r"按此执行|已按(?:你|此|要求|选定|上述|阶段))|"
+    r"(?:got\s+it|understood|acknowledged|confirmed|copy\s+that)\b)",
+    re.IGNORECASE,
+)
+
+_FOLLOWUP_ACK_CONTINUE_RE = re.compile(
+    r"(?:最终(?:结果)?(?:仍)?回原(?:任务|请求)|回原(?:任务|请求)|"
+    r"原(?:任务|请求)继续|继续推进原(?:任务|请求)|继续按原|"
+    r"report\s+back\s+on\s+the\s+original|reply\s+on\s+the\s+original)",
+    re.IGNORECASE,
+)
+
+_FOLLOWUP_ACK_DISQUALIFY_RE = re.compile(
+    r"(?:已硬停|已停测|已暂停|已取消|已失败|已终止|已中止|已完成|已全部完成|已交付|验收通过|"
+    r"最终汇总|最终结果如下|总结如下|结项|报错|异常|无法继续|未能完成|未通过|阻塞|"
+    r"\b(?:HARD\s*HOLD|HOLD|FAILED|ERROR|ALL\s+PASS|COMPLETED)\b)",
+    re.IGNORECASE,
+)
+
+
+def _is_followup_ack_only(text: str, *, has_other_room_pending: bool) -> bool:
+    """Detect short Dot acknowledgement replies to follow-up instructions while a main task is still running.
+
+    Prevents false 'Dot 完成任务' completion wakes when Dot simply replies
+    '收到...最终仍回原任务' to a mid-task clarification.
+    """
+    if not has_other_room_pending:
+        return False
+    t = str(text or "").strip()
+    if not t or len(t) > 650:
+        return False
+    is_q, mentions = _progress_needs_attention(t)
+    if is_q or mentions or ("?" in t) or ("？" in t):
+        return False
+    if _FOLLOWUP_ACK_DISQUALIFY_RE.search(t):
+        return False
+    return bool(_FOLLOWUP_ACK_PREFIX_RE.search(t) or _FOLLOWUP_ACK_CONTINUE_RE.search(t))
+
+
 def _now_ms() -> int:
     return int(time.time() * 1000)
 
@@ -1367,7 +1408,7 @@ class DotBridgeManager:
                                     room_id,
                                     "dot",
                                     commander,
-                                    reason="auto_review",
+                                    reason="progress_attention",
                                     summary_text=f"Dot 在任务进行中发起请示/询问（原请求仍在执行，未结束）：\n\n{text[:3600]}",
                                     task_id=task_id or req_id,
                                     relay_round=relay_round,
@@ -1376,23 +1417,13 @@ class DotBridgeManager:
                                 )
                                 if ev:
                                     woke_targets.append(commander)
-                        if woke_targets:
-                            labels = "、".join(f"@{t.capitalize() if t != 'antigravity' else 'Antigravity'}" for t in woke_targets)
-                            self.hub.add_message(
-                                room_id,
-                                "dot",
-                                "Dot",
-                                "relay_notice",
-                                f"Dot 进度中请示 → 已自动 {labels} 唤醒",
-                                "",
-                                meta=req_id or "dot_progress_wake",
-                                task_id=task_id,
-                            )
             return
 
         if kind == "reply":
+            has_other_room_pending = False
             with self._lock:
                 self._merge_pending_from_disk_locked()
+                self._prune_stale_pending_locked()
                 finished_info = self._pending.pop(req_id, None)
                 removed_ids: set[str] = {req_id} if req_id else set()
                 fin_started = int((finished_info or {}).get("startedAtMs") or _now_ms())
@@ -1405,12 +1436,19 @@ class DotBridgeManager:
                     if old_last and old_last < stale_before:
                         self._pending.pop(old_rid, None)
                         removed_ids.add(old_rid)
+                has_other_room_pending = any(
+                    str(other.get("roomId") or "") == room_id and not other.get("isAutoRenew")
+                    for other in self._pending.values()
+                )
                 self._health_cache_ts = 0.0
                 self._save_pending_state_locked(removed_req_ids=removed_ids or None)
             if finished_info and not task_id:
                 task_id = str(finished_info.get("taskId") or "")
             is_auto_renew = bool(finished_info and finished_info.get("isAutoRenew"))
             is_progress_check = bool(finished_info and finished_info.get("isProgressCheck"))
+            is_followup_ack = (not is_auto_renew) and (not is_progress_check) and _is_followup_ack_only(
+                text, has_other_room_pending=has_other_room_pending
+            )
             sender_origin = str((finished_info or {}).get("sender") or "panel")
             relay_round = (finished_info or {}).get("relayRound")
             if is_auto_renew:
@@ -1447,14 +1485,21 @@ class DotBridgeManager:
                         task_id=task_id,
                     )
             if text:
+                reply_title = (
+                    "Dot · 进展回复"
+                    if is_progress_check
+                    else "Dot · 已收到补充指令"
+                    if is_followup_ack
+                    else "Dot"
+                )
                 self.hub.add_message(
                     room_id,
                     "dot",
                     "Dot",
                     "assistant",
-                    "Dot · 进展回复" if is_progress_check else "Dot",
+                    reply_title,
                     text,
-                    meta=req_id or "dot",
+                    meta=f"{req_id or 'dot'}:ack" if is_followup_ack else (req_id or "dot"),
                     task_id=task_id,
                 )
             self._reconcile_room_dot_tasks(
@@ -1464,20 +1509,21 @@ class DotBridgeManager:
                 is_cancel=False,
                 is_push=False,
             )
-            try:
-                self._enqueue_completion_wakes(
-                    cfg=cfg,
-                    room_id=room_id,
-                    req_id=req_id,
-                    task_id=task_id,
-                    sender=sender_origin,
-                    relay_round=relay_round,
-                    text=text,
-                    is_cancel=False,
-                    is_progress_check=is_progress_check,
-                )
-            except Exception:
-                pass
+            if not is_followup_ack:
+                try:
+                    self._enqueue_completion_wakes(
+                        cfg=cfg,
+                        room_id=room_id,
+                        req_id=req_id,
+                        task_id=task_id,
+                        sender=sender_origin,
+                        relay_round=relay_round,
+                        text=text,
+                        is_cancel=False,
+                        is_progress_check=is_progress_check,
+                    )
+                except Exception:
+                    pass
             return
 
         if kind == "cancel":

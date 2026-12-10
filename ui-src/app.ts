@@ -7667,9 +7667,11 @@ function buildMergedCollabItems(
     if (cli.taskId && completedClaudeTaskIds.has(cli.taskId)) continue;
     merged.push({ item: cli, order: ord++, ts: cli.tsMs });
   }
+  const liveDotTailTs = merged.reduce((mx, m) => Math.max(mx, m.ts || 0), 0);
   for (const di of liveDotList) {
     if (di.taskId && completedDotTaskIds.has(di.taskId)) continue;
-    merged.push({ item: di, order: ord++, ts: di.tsMs });
+    const sortTs = di.running ? Math.max(di.tsMs, liveDotTailTs + 1) : di.tsMs;
+    merged.push({ item: di, order: ord++, ts: sortTs });
   }
   for (const gi of liveGeminiList) {
     if (gi.taskId && completedGeminiTaskIds.has(gi.taskId)) continue;

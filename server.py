@@ -1307,7 +1307,7 @@ class AppServerBridge:
             return
         if tgt == "antigravity":
             kind = "implement" if implementation else "review"
-        elif executor == "antigravity" or reason in ("task_completed", "auto_review"):
+        elif executor == "antigravity" or reason in ("task_completed", "auto_review", "progress_attention"):
             kind = "review"
         else:
             kind = default_task_kind(room, tgt)
@@ -1322,6 +1322,8 @@ class AppServerBridge:
         action_verb = (
             "指挥派单"
             if reason in ("claude_command_ag", "codex_command_ag")
+            else "进度中请示"
+            if reason == "progress_attention"
             else "完成任务"
             if reason == "task_completed"
             else "完成（自动验收）"
@@ -1378,6 +1380,13 @@ class AppServerBridge:
                         f"{summary}\n\n"
                         f"当前频道处于「{src_lbl} 指挥 → Antigravity 实施」模式：请直接按上述方案动手执行并完成自检验证，"
                         f"不要再把同一任务回派给 {src_lbl}；全部完成后简明汇报结果，并在需要 {src_lbl} 复核时于回复中写 `@{cmd_src}`。"
+                    )
+                elif reason == "progress_attention":
+                    wake_prompt = (
+                        f"[Swarm 进度中请示唤醒 · 来源: {src_lbl} · {hop_tag}]\n"
+                        f"{summary}\n\n"
+                        "注意：对方主任务仍在执行中（尚未完结），请针对上述请示快速核查并给出明确决策；"
+                        "如需下发补充指令，请调用 `director_dispatch_task(..., wait=false)` 后立刻结束本轮休眠，等待主任务最终结果唤醒。"
                     )
                 else:
                     wake_prompt = (

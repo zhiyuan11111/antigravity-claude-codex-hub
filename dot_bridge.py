@@ -135,8 +135,10 @@ class DotBridgeManager:
 
         # request_id -> {roomId, taskId, startedAtMs, prompt, steps: [{seq, text, tsMs}], isAutoRenew?: bool}
         self._pending: dict[str, dict[str, Any]] = {}
+        self._pending_hydrated: bool = False
         self._cursor: int | None = None
         self._cursor_channel: str = ""
+        self._load_pending_state()
         self._health_cache_ts: float = 0.0
         self._health_cache: dict[str, Any] = {}
         self._health_refreshing: bool = False
@@ -642,6 +644,7 @@ class DotBridgeManager:
                 "isProgressCheck": bool(is_progress_check),
             }
             self._health_cache_ts = 0.0
+            self._save_pending_state_locked()
         self._wake_event.set()
         return {"ok": True, "requestId": req_id, "channel": ch, "response": res}
 
@@ -836,6 +839,131 @@ class DotBridgeManager:
         res = self.start_gateway()
         return {**res, "autoStarted": True}
 
+    # ── Durable Pending & Progress State + Startup Backfill ───────────────────
+
+    def _pending_state_path(self) -> Path:
+        return self._bridge_dir / "data" / "dot_pending_state.json"
+
+    def _load_pending_state(self) -> None:
+        p = self._pending_state_path()
+        if not p.is_file():
+            return
+        try:
+            raw = json.loads(p.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                return
+            cutoff = _now_ms() - 24 * 3600 * 1000
+            loaded: dict[str, dict[str, Any]] = {}
+            for req_id, entry in raw.items():
+                if not isinstance(req_id, str) or not req_id.strip() or not isinstance(entry, dict):
+                    continue
+                started = int(entry.get("startedAtMs") or 0)
+                steps = entry.get("steps") if isinstance(entry.get("steps"), list) else []
+                last_ts = max([started] + [int(s.get("tsMs") or 0) for s in steps if isinstance(s, dict)])
+                if last_ts and last_ts < cutoff:
+                    continue
+                loaded[req_id] = dict(entry)
+            with self._lock:
+                self._pending = loaded
+        except Exception:
+            pass
+
+    def _save_pending_state_locked(self) -> None:
+        try:
+            p = self._pending_state_path()
+            p.parent.mkdir(parents=True, exist_ok=True)
+            tmp = p.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(self._pending, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(tmp, p)
+        except Exception:
+            pass
+
+    def _hydrate_inflight_from_bridge(self, cfg: dict[str, Any]) -> int:
+        """Backfill active in-flight Dot progress timelines from dots-bridge after plugin restart."""
+        if not cfg.get("enabled") or not cfg.get("hasApiKey"):
+            return 0
+        ch = cfg["channel"]
+        after = 0
+        all_msgs: list[dict[str, Any]] = []
+        for _ in range(20):
+            q = urllib.parse.urlencode({"channel": ch, "after": after, "limit": 100})
+            res = self._http_json("GET", f"/api/received?{q}", timeout=2.5, auth=True, cfg=cfg)
+            batch = res.get("messages") if isinstance(res.get("messages"), list) else []
+            if not batch:
+                break
+            all_msgs.extend(m for m in batch if isinstance(m, dict))
+            last_seq = max(int(m.get("sequence") or 0) for m in batch if isinstance(m, dict))
+            if last_seq <= after or len(batch) < 100:
+                break
+            after = last_seq
+
+        if not all_msgs:
+            return 0
+
+        closed_reqs: set[str] = set()
+        progress_by_req: dict[str, list[dict[str, Any]]] = {}
+        cutoff_ms = _now_ms() - 24 * 3600 * 1000
+        for m in all_msgs:
+            req_id = str(m.get("request_id") or "").strip()
+            if not req_id:
+                continue
+            k = str(m.get("kind") or "").strip().lower()
+            if k in ("reply", "cancel"):
+                closed_reqs.add(req_id)
+                continue
+            if k == "progress":
+                ts_sec = _parse_iso_utc(str(m.get("received_at") or m.get("created_at") or ""))
+                ts_ms = int(ts_sec * 1000) if ts_sec else _now_ms()
+                progress_by_req.setdefault(req_id, []).append(
+                    {
+                        "seq": int(m.get("sequence") or 0),
+                        "text": str(m.get("text") or "").strip(),
+                        "tsMs": ts_ms,
+                    }
+                )
+
+        restored = 0
+        fallback_room, _ = self._resolve_target_room(cfg, None)
+        with self._lock:
+            changed = False
+            # Drop any locally cached pending entry that already completed while plugin was down
+            for rid_done in list(self._pending.keys()):
+                if rid_done in closed_reqs:
+                    self._pending.pop(rid_done, None)
+                    changed = True
+            for req_id, steps in progress_by_req.items():
+                if req_id in closed_reqs or not steps:
+                    continue
+                latest_ts = max(int(s.get("tsMs") or 0) for s in steps)
+                if latest_ts < cutoff_ms:
+                    continue
+                entry = self._pending.get(req_id)
+                if entry is None:
+                    entry = {
+                        "roomId": fallback_room,
+                        "taskId": "",
+                        "sender": "panel",
+                        "relayRound": None,
+                        "startedAtMs": min(int(s.get("tsMs") or _now_ms()) for s in steps),
+                        "prompt": "",
+                        "steps": [],
+                        "isAutoRenew": False,
+                        "isProgressCheck": False,
+                    }
+                    self._pending[req_id] = entry
+                    restored += 1
+                    changed = True
+                existing_seqs = {int(s.get("seq") or 0) for s in entry.get("steps") or [] if isinstance(s, dict)}
+                for st in sorted(steps, key=lambda x: int(x.get("seq") or 0)):
+                    if int(st["seq"]) not in existing_seqs and st.get("text"):
+                        entry.setdefault("steps", []).append(st)
+                        existing_seqs.add(int(st["seq"]))
+                        changed = True
+            if changed:
+                self._health_cache_ts = 0.0
+                self._save_pending_state_locked()
+        return restored
+
     # ── Background Receiver Poll Loop ─────────────────────────────────────────
 
     def _ensure_cursor(self, cfg: dict[str, Any]) -> int:
@@ -972,7 +1100,10 @@ class DotBridgeManager:
                     if any(st.get("seq") == seq for st in steps):
                         is_new_step = False
                     else:
-                        steps.append({"seq": seq, "text": text, "tsMs": _now_ms()})
+                        ts_sec = _parse_iso_utc(str(msg.get("received_at") or msg.get("created_at") or ""))
+                        step_ts = int(ts_sec * 1000) if ts_sec else _now_ms()
+                        steps.append({"seq": seq, "text": text, "tsMs": step_ts})
+                        self._save_pending_state_locked()
                     pending_info = dict(entry)
             if is_new_step and text:
                 is_q, mentions = _progress_needs_attention(text)
@@ -1042,6 +1173,7 @@ class DotBridgeManager:
             with self._lock:
                 finished_info = self._pending.pop(req_id, None)
                 self._health_cache_ts = 0.0
+                self._save_pending_state_locked()
             is_auto_renew = bool(finished_info and finished_info.get("isAutoRenew"))
             is_progress_check = bool(finished_info and finished_info.get("isProgressCheck"))
             sender_origin = str((finished_info or {}).get("sender") or "panel")
@@ -1114,6 +1246,8 @@ class DotBridgeManager:
         if kind == "cancel":
             with self._lock:
                 cancelled_info = self._pending.pop(req_id, None)
+                self._health_cache_ts = 0.0
+                self._save_pending_state_locked()
             sender_origin = str((cancelled_info or {}).get("sender") or "panel")
             relay_round = (cancelled_info or {}).get("relayRound")
             superseded = str(msg.get("superseded_by") or "")
@@ -1230,6 +1364,9 @@ class DotBridgeManager:
                 self._wake_event.wait(5.0)
                 continue
             try:
+                if not self._pending_hydrated:
+                    self._hydrate_inflight_from_bridge(cfg)
+                    self._pending_hydrated = True
                 count = self.poll_once()
                 self.maybe_auto_renew(force_check=False)
                 self._last_poll_error = ""

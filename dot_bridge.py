@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import threading
 import time
@@ -53,7 +54,8 @@ _RADAR_IGNORE_DIRS = {
 SUBSCRIPTION_PROMPT_TEMPLATE = (
     '请先调用 dots-bridge 的 get_current_user 检查连接，然后订阅 app.message.created 事件（channel="{channel}"）。\n'
     "这是我的多端协同台应用。请把每条事件的 data.text 当作我发给你的消息处理：\n"
-    "- 在关键节点（建队/拆解完成、阶段产物落地、遇到阻塞或停工请拍板时）务必主动调用 report_progress 汇报进展（带上 data.request_id、纯文本和唯一的 idempotency_key）；\n"
+    "- 在关键节点（建队/拆解完成、阶段产物落地）调用 report_progress 汇报进展（带上 data.request_id、纯文本和唯一的 idempotency_key）；\n"
+    "- 若任务中途需要向用户或总指挥提问、请示拍板或 @ 其他成员且不想结束当前请求，请优先调用 push_to_app（或明确写出「请确认/是否同意」），协同台会自动作为正式气泡展示并唤醒对应 AI；\n"
     "- 最终答复（含停工请拍板、报错或完工总结）务必通过 reply_to_app 发回（带上同一个 data.request_id）；\n"
     "- 收到「轻询进展」类消息时，严禁调用 cancel_request 取消正在运行的任务，仅简短汇报当前阶段即可；\n"
     "- 仅当用户明确要求中止/替换未完成请求时才调用 cancel_request；\n"
@@ -69,6 +71,25 @@ PROGRESS_CHECK_PROMPT_TEMPLATE = (
     "【轻询进展 · 请勿取消原任务】请不要调用 cancel_request 取消或替代任何正在进行中的任务。"
     "请简短汇报当前所处阶段、已完成项与下一步动作（可用 report_progress 或直接 reply_to_app 回复）。"
 )
+
+
+_PROGRESS_QUESTION_RE = re.compile(
+    r"(?:是否同意|是否允许|是否需要|是否继续|是否可以|能否|可否|请拍板|请确认|请指示|请决定|请选择|"
+    r"同意吗|可以吗|要不要|该如何|等待确认|等待拍板|需你确认|需要你确认|需要确认|"
+    r"\bplease\s+confirm\b|\bdo\s+you\s+(?:agree|want|approve)\b|\bshould\s+i\b|\bapprove\b)",
+    re.IGNORECASE,
+)
+
+
+def _progress_needs_attention(text: str) -> tuple[bool, list[str]]:
+    """Return (is_question_or_approval, explicit_mentions) for mid-task Dot progress updates."""
+    t = str(text or "").strip()
+    if not t:
+        return False, []
+    mentions = extract_mentions(t, exclude_sender="dot")
+    has_qmark = ("？" in t) or ("?" in t)
+    is_question = bool(has_qmark and _PROGRESS_QUESTION_RE.search(t))
+    return is_question, mentions
 
 
 def _now_ms() -> int:
@@ -939,6 +960,8 @@ class DotBridgeManager:
         room_id, task_id = self._resolve_target_room(cfg, req_id)
 
         if kind == "progress":
+            is_new_step = True
+            pending_info: dict[str, Any] = {}
             if req_id:
                 with self._lock:
                     entry = self._pending.setdefault(
@@ -946,8 +969,73 @@ class DotBridgeManager:
                         {"roomId": room_id, "taskId": task_id, "startedAtMs": _now_ms(), "prompt": "", "steps": []},
                     )
                     steps = entry.setdefault("steps", [])
-                    if not any(st.get("seq") == seq for st in steps):
+                    if any(st.get("seq") == seq for st in steps):
+                        is_new_step = False
+                    else:
                         steps.append({"seq": seq, "text": text, "tsMs": _now_ms()})
+                    pending_info = dict(entry)
+            if is_new_step and text:
+                is_q, mentions = _progress_needs_attention(text)
+                if is_q or mentions:
+                    self.hub.add_message(
+                        room_id,
+                        "dot",
+                        "Dot",
+                        "assistant",
+                        "Dot · 进度中请示",
+                        text,
+                        meta=f"{req_id or 'dot'}:progress:{seq}",
+                        task_id=task_id,
+                    )
+                    if hasattr(self.hub, "enqueue_wake_event"):
+                        room = self.hub.get_room(room_id) if hasattr(self.hub, "get_room") else None
+                        sender_origin = str(pending_info.get("sender") or "panel")
+                        relay_round = pending_info.get("relayRound")
+                        woke_targets: list[str] = []
+                        key_base = f"{req_id or task_id or 'dot'}:p{seq}"
+                        for tgt in mentions:
+                            ev = self.hub.enqueue_wake_event(
+                                room_id,
+                                "dot",
+                                tgt,
+                                reason="explicit_mention",
+                                summary_text=f"Dot 在任务进度中 @ 了你（原请求仍在执行中）：\n\n{text[:3600]}",
+                                task_id=task_id or req_id,
+                                relay_round=relay_round,
+                                dedup_key=f"dot_prog_mention:{key_base}:{tgt}",
+                            )
+                            if ev:
+                                woke_targets.append(tgt)
+                        if is_q and isinstance(room, dict) and (
+                            sender_origin in ("antigravity", "antigravity_director")
+                            or bool(cfg.get("autoWakeCommander", True))
+                        ):
+                            commander, _ = room_roles(room)
+                            if commander and commander != "dot" and commander not in woke_targets:
+                                ev = self.hub.enqueue_wake_event(
+                                    room_id,
+                                    "dot",
+                                    commander,
+                                    reason="auto_review",
+                                    summary_text=f"Dot 在任务进行中发起请示/询问（原请求仍在执行，未结束）：\n\n{text[:3600]}",
+                                    task_id=task_id or req_id,
+                                    relay_round=relay_round,
+                                    dedup_key=f"dot_prog_ask:{key_base}:{commander}",
+                                )
+                                if ev:
+                                    woke_targets.append(commander)
+                        if woke_targets:
+                            labels = "、".join(f"@{t.capitalize() if t != 'antigravity' else 'Antigravity'}" for t in woke_targets)
+                            self.hub.add_message(
+                                room_id,
+                                "dot",
+                                "Dot",
+                                "relay_notice",
+                                f"Dot 进度中请示 → 已自动 {labels} 唤醒",
+                                "",
+                                meta=req_id or "dot_progress_wake",
+                                task_id=task_id,
+                            )
             return
 
         if kind == "reply":

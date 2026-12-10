@@ -7640,7 +7640,12 @@ function buildMergedCollabItems(
         completedAgTaskIds.add(ci.taskId);
       } else if (ci.sender === "claude" && ci.kind === "assistant") {
         completedClaudeTaskIds.add(ci.taskId);
-      } else if (ci.sender === "dot" && ci.kind === "assistant") {
+      } else if (
+        ci.sender === "dot" &&
+        ci.kind === "assistant" &&
+        !String(ci.meta || "").includes(":progress:") &&
+        ci.title !== "Dot · 进度中请示"
+      ) {
         completedDotTaskIds.add(ci.taskId);
       } else if (ci.sender === "gemini" && ci.kind === "assistant") {
         completedGeminiTaskIds.add(ci.taskId);

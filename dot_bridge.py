@@ -463,9 +463,24 @@ class DotBridgeManager:
         base = self._compute_health_base(force=force)
         return self._attach_runtime_fields(base, room_id)
 
+    def _prune_stale_pending_locked(self) -> int:
+        cutoff = _now_ms() - 4 * 3600 * 1000
+        removed: set[str] = set()
+        for req_id, entry in list(self._pending.items()):
+            started = int(entry.get("startedAtMs") or 0)
+            steps = entry.get("steps") if isinstance(entry.get("steps"), list) else []
+            last_ts = max([started] + [int(s.get("tsMs") or 0) for s in steps if isinstance(s, dict)])
+            if last_ts and last_ts < cutoff:
+                self._pending.pop(req_id, None)
+                removed.add(req_id)
+        if removed:
+            self._save_pending_state_locked(removed_req_ids=removed)
+        return len(removed)
+
     def _attach_runtime_fields(self, base: dict[str, Any], room_id: str | None) -> dict[str, Any]:
         out = dict(base)
         with self._lock:
+            self._prune_stale_pending_locked()
             pending_list = list(self._pending.values())
             if room_id:
                 room_pending = [p for p in pending_list if p.get("roomId") == room_id]
@@ -565,6 +580,7 @@ class DotBridgeManager:
     def get_live_state(self, room_id: str) -> dict[str, Any]:
         with self._lock:
             self._merge_pending_from_disk_locked()
+            self._prune_stale_pending_locked()
             room_pending = [
                 (req_id, dict(info))
                 for req_id, info in self._pending.items()

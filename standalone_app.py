@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Standalone Native Desktop App & Web/LAN Server for 多端协同台 (v4.2.0).
+"""Standalone Native Desktop App & Web/LAN Server for 多端协同台 (v4.2.1).
 
 Uses native Windows WebView2 via `pywebview` (zero Edge browser profile, zero browser
-welcome/settings popups, native Win32 dark titlebar + custom icon + close-to-tray!).
-Gracefully falls back to Edge/Chrome `--app` mode only if `pywebview` is unavailable.
+welcome/settings popups, native Win32 dark titlebar + custom icon + dedicated taskbar AppID
++ close-to-tray!). Gracefully falls back to Edge/Chrome `--app` mode only if `pywebview`
+is unavailable.
 
 Usage:
   python standalone_app.py              # Launch native desktop app (or focus existing window!)
@@ -185,6 +186,71 @@ def launch_desktop_window(url: str, *, port: int = DEFAULT_STANDALONE_PORT, toke
     return _launch_browser_app_fallback(url)
 
 
+APP_USER_MODEL_ID = "Antigravity.MultiAiHub.Desktop.v4"
+
+
+def _set_windows_app_user_model_id() -> None:
+    """Assign a dedicated Win32 AppUserModelID BEFORE creating any window/tray.
+
+    Prevents Windows 11 taskbar from grouping/stacking our pythonw.exe desktop window
+    under other pythonw.exe apps or browsers.
+    """
+    if os.name != "nt":
+        return
+    try:
+        shell32 = ctypes.windll.shell32
+        shell32.SetCurrentProcessExplicitAppUserModelID.argtypes = [ctypes.c_wchar_p]
+        shell32.SetCurrentProcessExplicitAppUserModelID.restype = ctypes.c_long
+        shell32.SetCurrentProcessExplicitAppUserModelID(APP_USER_MODEL_ID)
+    except Exception:
+        pass
+
+
+def _find_own_webview_hwnd(title_match: str) -> int:
+    """Locate our own process's top-level WebView2 HWND safely on 64-bit Windows."""
+    if os.name != "nt":
+        return 0
+    user32 = ctypes.windll.user32
+    user32.FindWindowW.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p]
+    user32.FindWindowW.restype = ctypes.c_void_p
+    hwnd = int(user32.FindWindowW(None, title_match) or 0)
+    if hwnd:
+        return hwnd
+
+    my_pid = os.getpid()
+    found: list[int] = []
+    WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+    user32.EnumWindows.argtypes = [WNDENUMPROC, ctypes.c_void_p]
+    user32.EnumWindows.restype = ctypes.c_bool
+    user32.GetWindowThreadProcessId.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong)]
+    user32.GetWindowThreadProcessId.restype = ctypes.c_ulong
+    user32.IsWindowVisible.argtypes = [ctypes.c_void_p]
+    user32.IsWindowVisible.restype = ctypes.c_bool
+    user32.GetWindowTextLengthW.argtypes = [ctypes.c_void_p]
+    user32.GetWindowTextLengthW.restype = ctypes.c_int
+    user32.GetWindowTextW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_int]
+    user32.GetWindowTextW.restype = ctypes.c_int
+
+    def _cb(h: int, _lp: int) -> bool:
+        pid = ctypes.c_ulong(0)
+        user32.GetWindowThreadProcessId(h, ctypes.byref(pid))
+        if pid.value == my_pid and user32.IsWindowVisible(h):
+            n = user32.GetWindowTextLengthW(h)
+            if n > 0:
+                buf = ctypes.create_unicode_buffer(n + 1)
+                user32.GetWindowTextW(h, buf, n + 1)
+                if "多端协同台" in buf.value or buf.value == title_match:
+                    found.append(int(h))
+                    return False
+        return True
+
+    try:
+        user32.EnumWindows(WNDENUMPROC(_cb), 0)
+    except Exception:
+        pass
+    return found[0] if found else 0
+
+
 def _apply_win32_dark_chrome_and_icon(title_match: str, ico_path: Path | None) -> None:
     """Apply Windows 11 native dark titlebar (DWMWA_USE_IMMERSIVE_DARK_MODE) and custom .ico icon."""
     if os.name != "nt":
@@ -194,7 +260,7 @@ def _apply_win32_dark_chrome_and_icon(title_match: str, ico_path: Path | None) -
         dwmapi = ctypes.windll.dwmapi
         hwnd = 0
         for _ in range(30):
-            hwnd = user32.FindWindowW(None, title_match)
+            hwnd = _find_own_webview_hwnd(title_match)
             if hwnd:
                 break
             time.sleep(0.15)
@@ -203,6 +269,13 @@ def _apply_win32_dark_chrome_and_icon(title_match: str, ico_path: Path | None) -
 
         # Enable native dark titlebar (attr 20 on Win11/Win10 2004+, attr 19 fallback)
         dark = ctypes.c_int(1)
+        dwmapi.DwmSetWindowAttribute.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint,
+            ctypes.c_void_p,
+            ctypes.c_uint,
+        ]
+        dwmapi.DwmSetWindowAttribute.restype = ctypes.c_long
         for attr in (20, 19):
             try:
                 dwmapi.DwmSetWindowAttribute(
@@ -214,11 +287,27 @@ def _apply_win32_dark_chrome_and_icon(title_match: str, ico_path: Path | None) -
             except Exception:
                 pass
 
-        # Apply custom anime hub_icon.ico to titlebar & taskbar
+        # Apply custom anime hub_icon.ico to titlebar & taskbar with 64-bit safe ctypes signatures
         if ico_path and ico_path.is_file():
             IMAGE_ICON = 1
             LR_LOADFROMFILE = 0x0010
             WM_SETICON = 0x0080
+            user32.LoadImageW.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_wchar_p,
+                ctypes.c_uint,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_uint,
+            ]
+            user32.LoadImageW.restype = ctypes.c_void_p
+            user32.SendMessageW.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_uint,
+                ctypes.c_size_t,
+                ctypes.c_void_p,
+            ]
+            user32.SendMessageW.restype = ctypes.c_ssize_t
             for icon_type, sz in ((1, 32), (0, 16)):
                 hicon = user32.LoadImageW(None, str(ico_path), IMAGE_ICON, sz, sz, LR_LOADFROMFILE)
                 if hicon:
@@ -236,6 +325,7 @@ def _run_native_webview_window(
     window_holder: list | None = None,
 ) -> None:
     """Run native Windows WebView2 window using pywebview (must run on main thread)."""
+    _set_windows_app_user_model_id()
     import webview
 
     ico_path = Path(__file__).with_name("hub_icon.ico")
@@ -275,7 +365,14 @@ def _run_native_webview_window(
         ).start()
 
     win.events.shown += _on_shown
-    webview.start(gui="edgechromium", storage_path=str(wv_storage), private_mode=False)
+    start_kwargs: dict = {
+        "gui": "edgechromium",
+        "storage_path": str(wv_storage),
+        "private_mode": False,
+    }
+    if ico_path.is_file():
+        start_kwargs["icon"] = str(ico_path)
+    webview.start(**start_kwargs)
     if callable(on_real_quit):
         on_real_quit()
 
@@ -368,7 +465,8 @@ def run_standalone_native(host: str, port: int, *, headless_daemon: bool = False
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="多端协同台独立原生桌面软件 (v4.2.0)")
+    _set_windows_app_user_model_id()
+    parser = argparse.ArgumentParser(description="多端协同台独立原生桌面软件 (v4.2.1)")
     parser.add_argument("--daemon", action="store_true", help="仅后台常驻服务 + 系统托盘（不主动弹窗）")
     parser.add_argument("--no-window", action="store_true", help="同 --daemon，前台无窗口运行")
     parser.add_argument("--window-only", action="store_true", help="仅打开原生 WebView2 窗口连接到已有后台")

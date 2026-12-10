@@ -2945,16 +2945,16 @@ html[data-theme="light"] .quota-hover-card {
   background: #6366f1;
 }
 
-/* Wide (>780px center): crisp single row; Narrow (<=780px): clean 2-row layout */
-@container (max-width: 780px) {
+/* Wide (>1020px center): crisp single row; Medium/Narrow (<=1020px): compact 2-row layout so tok/s & quota never clip */
+@container (max-width: 1020px) {
   .composer-toolbar {
     flex-wrap: wrap;
-    row-gap: 6px;
+    row-gap: 4px;
   }
   .composer-hints {
     order: 1;
     flex: 1 1 auto;
-    max-width: calc(100% - 138px);
+    max-width: calc(100% - 142px);
   }
   .composer-btns {
     order: 2;
@@ -2964,7 +2964,7 @@ html[data-theme="light"] .quota-hover-card {
     order: 3;
     flex: 1 0 100%;
     justify-content: space-between;
-    padding-top: 6px;
+    padding-top: 4px;
     margin-top: 1px;
     border-top: 1px dashed var(--border-subtle);
   }

@@ -1250,7 +1250,7 @@ class AppServerBridge:
         swarm_wake = reason == "swarm_board_mention" and tgt == "antigravity"
         if swarm_wake and item["room"].get("agEngine") != room.get("agEngine"):
             return
-        agy_cli_wake = swarm_wake and room.get("agEngine") == "agy_cli"
+        agy_cli_wake = (tgt == "antigravity") and (room.get("agEngine") == "agy_cli")
         commander, executor = room_roles(room)
         implementation = reason in ("claude_command_ag", "codex_command_ag")
         if implementation and (tgt != "antigravity" or (commander, executor) != (ev["sourceAgent"], "antigravity")):
@@ -1304,7 +1304,7 @@ class AppServerBridge:
                 src_lbl, "relay_notice", title, "", meta=hop_tag, task_id=ev["id"],
             )
 
-        if not swarm_wake:
+        if not agy_cli_wake:
             record_notice()
 
         summary = str(ev.get("summaryText") or "").strip()
@@ -1369,7 +1369,7 @@ class AppServerBridge:
                             room_id=room_id, prompt=wake_prompt, task_id=task_id,
                             claude_online=bool(cl_h.get("online")),
                         )
-                if swarm_wake:
+                if agy_cli_wake:
                     dispatched_task_id = ""
                     record_notice()
             elif tgt == "claude":

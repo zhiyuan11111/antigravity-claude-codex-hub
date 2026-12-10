@@ -3026,11 +3026,11 @@ class HubStore:
             return results
 
     def defer_swarm_ag_wake(self, wake_id: str) -> None:
-        with closing(self._connect()) as conn:
+        with closing(self._connect()) as conn, conn:
             conn.execute(
                 """
                 UPDATE wake_events SET status = 'deferred_ag', updated_at_ms = ?
-                WHERE id = ? AND status = 'dispatched' AND reason = 'swarm_board_mention'
+                WHERE id = ? AND status = 'dispatched'
                   AND target_agent = 'antigravity'
                   AND EXISTS (
                       SELECT 1 FROM rooms r WHERE r.id = wake_events.room_id AND r.ag_engine = 'agy_cli'

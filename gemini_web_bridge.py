@@ -637,7 +637,8 @@ _JS_READ_LATEST_RESPONSE = r"""
     document.querySelector('model-response .avatar_spinner_animation, .pending-response, mat-progress-bar')
   );
   const containers = Array.from(document.querySelectorAll('model-response'));
-  let target = containers.length ? containers[containers.length - 1] : null;
+  const latestResp = containers.length ? containers[containers.length - 1] : null;
+  let target = latestResp;
   if (target) {
     const contentEl =
       target.querySelector('message-content .markdown') ||
@@ -649,6 +650,19 @@ _JS_READ_LATEST_RESPONSE = r"""
   } else {
     const fallback = document.querySelectorAll('.model-response-text, message-content');
     target = fallback.length ? fallback[fallback.length - 1] : null;
+  }
+
+  let thoughtText = '';
+  if (latestResp) {
+    const thEl = latestResp.querySelector('model-thoughts, [class*="thought"], [data-test-id*="thought"]');
+    if (thEl) {
+      thoughtText = String(thEl.innerText || '')
+        .replace(/Gemini\s*说/g, '')
+        .replace(/立即回答/g, '')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 260);
+    }
   }
 
   const extractClean = (root) => {
@@ -663,6 +677,7 @@ _JS_READ_LATEST_RESPONSE = r"""
     count,
     generating,
     text: extractClean(target),
+    thoughtText,
   };
 })()
 """
@@ -1522,7 +1537,7 @@ class GeminiWebBridgeManager:
                     return p
         return last_probe
 
-    def _execute_cdp_turn(self, *, room_id: str, ws_url: str, prompt: str, task_id: str, timeout_sec: float = 180.0) -> str:
+    def _execute_cdp_turn(self, *, room_id: str, ws_url: str, prompt: str, task_id: str, timeout_sec: float = 900.0) -> str:
         cfg = self.get_effective_config()
         room_urls, room_seqs = self._get_room_chat_state()
         saved_url = _normalize_gemini_chat_url(room_urls.get(room_id, ""))
@@ -1616,11 +1631,15 @@ class GeminiWebBridgeManager:
             prev_count = int(send_res.get("prevCount") or 0)
             prev_last = str(send_res.get("prevLastText") or "")
 
-            deadline = time.monotonic() + timeout_sec
+            started_wait = time.monotonic()
+            deadline = started_wait + max(180.0, float(timeout_sec or 900.0))
             last_text = ""
+            last_thought = ""
+            last_activity = started_wait
             stable_ticks = 0
             saw_new = False
             recorded_url = False
+            was_generating = False
 
             def _capture_room_state() -> None:
                 nonlocal recorded_url
@@ -1642,9 +1661,13 @@ class GeminiWebBridgeManager:
                     continue
                 cur_count = int(snap.get("count") or 0)
                 cur_text = str(snap.get("text") or "").strip()
+                cur_thought = str(snap.get("thoughtText") or "").strip()
                 generating = bool(snap.get("generating"))
+                if generating:
+                    was_generating = True
+                    last_activity = time.monotonic()
 
-                if cur_count > prev_count or (cur_text and cur_text != prev_last):
+                if cur_count > prev_count or (cur_text and cur_text != prev_last) or generating:
                     saw_new = True
                     if not recorded_url:
                         _capture_room_state()
@@ -1652,6 +1675,7 @@ class GeminiWebBridgeManager:
                 if saw_new and cur_text:
                     if cur_text != last_text:
                         last_text = cur_text
+                        last_activity = time.monotonic()
                         stable_ticks = 0
                         with self._lock:
                             if task_id in self._active:
@@ -1662,12 +1686,33 @@ class GeminiWebBridgeManager:
                         if stable_ticks >= 2:
                             _capture_room_state()
                             return cur_text
+                elif saw_new and generating and cur_thought:
+                    # Stream live deep-thinking status while Neon/Carbon High is still reasoning
+                    if cur_thought != last_thought:
+                        last_thought = cur_thought
+                        last_activity = time.monotonic()
+                    elapsed_s = int(time.monotonic() - started_wait)
+                    with self._lock:
+                        if task_id in self._active:
+                            self._active[task_id]["liveText"] = f"深度思考中（{elapsed_s}s）：{cur_thought}"
+                            self._active[task_id]["updatedAtMs"] = _now_ms()
                 elif saw_new and not generating and last_text:
                     stable_ticks += 1
                     if stable_ticks >= 2:
                         _capture_room_state()
                         return last_text
+                elif not generating and (time.monotonic() - last_activity) > 90.0:
+                    # Stopped generating for >90s with zero text -> don't wait 15 minutes
+                    break
 
             if last_text:
                 _capture_room_state()
+                return last_text
+            if was_generating:
+                mins = int((time.monotonic() - started_wait) // 60)
+                raise TimeoutError(
+                    f"Gemini 网页端深度思考已超过 {max(1, mins)} 分钟仍未输出正文"
+                    f"{f'（最后阶段：{last_thought}）' if last_thought else ''}。"
+                    "若当前为「高（超级详尽）」思考等级，可在设置中切为「中 / 低」或点「打开窗口」查看/点「立即回答」。"
+                )
             return last_text

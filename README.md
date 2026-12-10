@@ -2,9 +2,9 @@
 
 # Antigravity-Claude-Codex Hub (`多端协同台`)
 
-**3-AI Command & Collaboration Center for Antigravity IDE — bridging Antigravity Commander, Claude Desktop, and OpenAI Codex in one multi-tab, split-screen MCP App.**
+**5-AI Command, Heterogeneous Swarm & Remote MCP Collaboration Center for Antigravity IDE — unifying Antigravity, Claude, OpenAI Codex, OpenAI Dot, and Gemini Web in one adaptive multi-tab MCP App.**
 
-[![Version](https://img.shields.io/badge/version-2.4.0-4f8cff.svg)](https://github.com/zhiyuan11111/antigravity-claude-codex-hub/releases)
+[![Version](https://img.shields.io/badge/version-3.10.7-4f8cff.svg)](https://github.com/zhiyuan11111/antigravity-claude-codex-hub/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-10b981.svg)](./LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Windows-0284c7.svg)](#prerequisites)
 
@@ -16,51 +16,51 @@
 
 ## Overview
 
-**Antigravity-Claude-Codex Hub** (`多端协同台`) unifies three specialized AI coding agents inside a single native Antigravity side-pane workspace — eliminating manual copy-pasting, redundant polling loops, and quota waste:
+**Antigravity-Claude-Codex Hub** (`多端协同台`) brings five AI agents into a single native Antigravity side-pane workspace — eliminating manual copy-pasting, blind polling loops, context fragmentation, and quota waste:
 
-- **Antigravity Commander** (`ide_bridge.py` + `agy_bridge.py`) — Supports **two per-room engines**:
-  - **IDE Main Chat Sync (`ide_chat`, default)**: Syncs clean dialogue turns (`USER_INPUT` + `PLANNER_RESPONSE` with model & token metrics) directly from local Antigravity IDE conversations (`brain/<id>/transcript.jsonl` + `ConversationService`), and delivers `@ag` / auto-wakeup prompts directly into the active IDE conversation via MCP App `app.sendMessage(...)` with **strict anti-cross-talk protection** for background tabs.
-  - **Embedded `agy` CLI (`agy_cli`)**: Runs a persistent background `agy --input-format stream-json --output-format stream-json` process with session-scoped `--settings` overrides (defaults to Read-Only Commander mode, never mutating global settings) for fully unattended multi-tab concurrency.
-- **Claude Dual Engine** (`claude_hub_mcp.py` + `claude_cli_bridge.py` + `claude_cli_guard.py`) — Supports both **Claude Desktop (App)** via zero-dependency stdio MCP (`collab-hub`, supporting both Read-Only Plan and Full-Access Execution tools `claude_write_file` / `claude_edit_file` / `claude_run_command`) and **Claude Code CLI (Isolated Background)** via streaming `claude -p --output-format stream-json --verbose` with **fail-closed local proxy + independent Windows WFP outbound isolation**.
-- **OpenAI Codex** (`server.py`) — Connects directly to `codex app-server --stdio` for live streaming of reasoning, terminal commands, file diffs, and interactive approval cards, with live approval/sandbox policy switching and strict config guards blocking `fast` / `priority` service tiers.
+| Agent | Module(s) | Capabilities |
+|---|---|---|
+| **Antigravity** | `ide_bridge.py`, `agy_bridge.py` | Per-room dual engine: **IDE Main Chat 2-Way Sync (`ide_chat`)** with strict anti-cross-talk `app.sendMessage` wakeups, or **Embedded `agy` CLI (`agy_cli`)** for headless background concurrency. |
+| **Claude** | `claude_hub_mcp.py`, `claude_cli_bridge.py`, `claude_cli_guard.py` | Dual engine: **Claude Desktop** (`collab-hub` stdio MCP) or **Claude Code CLI** (isolated background streaming with fail-closed local proxy + optional Windows WFP kernel outbound lock), Read-Only Plan vs. Full-Access Execution, and full 28K/20K room context packing. |
+| **OpenAI Codex** | `server.py`, `codex_cli_bridge.py` | Direct `codex app-server --stdio` and CLI modes with live streaming reasoning, terminal commands, file diffs, interactive approval/sandbox switching, and strict `fast` / `priority` tier blocking. |
+| **OpenAI Dot** | `dot_bridge.py` | Cloud async agent via MCP Events (`dots-bridge`) with persistent in-flight progress timelines, mid-task question/mention promotion, bidirectional `@dot` / `@ag` auto-wakeup, and workspace activity radar. |
+| **Gemini Web** | `gemini_web_bridge.py` | Isolated Chrome/Edge CDP bridge (`:9225`) with silent headless background mode, live model & thinking-level selector, per-room conversation URL isolation + automatic full/delta channel context injection, multi-line native paste, and 15-minute deep-thinking streaming. |
 
 ---
 
 ## Key Features
 
-### 1. Antigravity → Claude Execution Mode, Dual Claude Engine & Fail-Closed CLI Isolation (`v2.4.0`)
-- **Configurable Antigravity Executor (`agExecutor`)**: Per-room selector in Settings (**Codex Execution** / **Claude Execution** / **Auto 3-AI Orchestration**) lets Antigravity dispatch implementation tasks directly to Claude (`director_dispatch_task`) and receive automatic `@Antigravity` completion wakeups — matching Codex's zero-poll closed loop.
-- **Dual Claude Engine (`desktop` / `cli`) & Permission Modes (`readonly_plan` / `full_access`)**:
-  - **Claude Desktop (App)**: Keeps your Claude Desktop visual UI, Artifacts, and local network guard intact while optionally unlocking full-access execution tools (`claude_write_file`, `claude_edit_file`, `claude_run_command`, gated per room).
-  - **Claude Code CLI (Isolated Background)**: Runs native `claude.exe` silently in the background with live step streaming, `--resume` session continuity, real token ledger tracking, and instant **Interrupt** support.
-- **Two-Layer Fail-Closed Network Isolation for Claude Code CLI**:
-  - **App/Process Layer (`claude_cli_guard.py`)**: Detects local `~/.claude-network-guard`, pins `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` to the local guard gateway, normalizes `TZ`/`LANG`, disables telemetry/auto-updates, and refuses to launch if `hold.block` is active or the guard status is not permitted.
-  - **Kernel WFP Layer (`claude_cli_wfp_lock.ps1`)**: Optional standalone x64 WFP AppId outbound lock (using its own distinct Provider/SubLayer GUIDs so it never modifies any existing Claude Desktop guard) blocking all non-gateway IPv4/IPv6 outbound traffic from `claude.exe`.
-  - **Isolated OAuth Helper (`claude_cli_login.ps1`)**: Launches CLI login with `BROWSER=none` inside the same fail-closed proxy environment so you can paste the OAuth URL into your isolated browser.
+### 1. Heterogeneous Multi-Vendor Swarm (`v3.0` – `v3.10`)
+- **Mix Vendors in One Swarm** (`swarm_engine.py`, `hub_swarm_mcp.py`): Orchestrate **Antigravity**, **Claude**, and **Codex** workers together on a shared message board with per-worker roles, model locks, and zero-poll `@mention` routing.
+- **Git Worktree Concurrency (`swarm_worktree.py`)**: Code-editing workers spawned with `workspace="share"` each get an isolated `git worktree`, then merge cleanly back into the main branch after verification.
+- **4-Tab Swarm Console & Hexagonal Hive Graph** (`ui-src/swarm-graph.ts`): Switch between **Overview**, **Board**, **Members**, and **Graph** (live hexagonal Hive cluster map + `@mention` topology) inside either the main pane or collapsible right dock.
+- **Reusable Blueprint Presets**: Configure global or per-room default Swarm blueprints (including *meeting-then-spawn* or *direct split* kickoff modes) and invoke quickly via `/hub`, `/codex`, and `/claude` skills.
 
-### 2. Antigravity IDE Local Conversation 2-Way Sync & Anti-Cross-Talk Wakeup (`v2.3.0`)
-- **Per-Room Dual Engine (`ide_chat` / `agy_cli`)**: Rooms default to **IDE Main Chat Sync** so the side-pane shares the exact same conversation history and context as your left-hand Antigravity IDE chat — while any tab can switch to **Embedded `agy` CLI** when you need background unattended multi-tab execution.
-- **Clean Real-Time Transcript Sync**: Reads clean user messages and Antigravity replies (with live model tags and token counts) from local IDE `transcript.jsonl` without duplicating low-level tool noise, across both single-pane and 2–3 column split views.
-- **Strict Anti-Cross-Talk Wakeup**: Auto-injects `@Antigravity` wakeups via official `app.sendMessage(...)` only when the wakeup matches the active IDE conversation; background IDE tabs show an amber indicator and a 1-click **"Switched to target IDE chat · Send Wakeup"** confirmation card so cross-tab messages never land in the wrong conversation.
-- **1-Click IDE Tab Creation**: Pull any local Antigravity IDE conversation into its own tab from the top `+` menu, or create a fresh native IDE conversation directly from Settings.
+### 2. Cloud Agents & Unified Remote Hub MCP (`v3.8` – `v3.10`)
+- **OpenAI Dot Cloud Integration (`dot_bridge.py`)**: Dispatch long-running cloud tasks directly from the Hub, persist progress timelines across plugin restarts, auto-promote mid-task questions to the chat feed, and wake the commander on completion.
+- **Gemini Web CDP Bridge (`gemini_web_bridge.py`)**:
+  - Dedicated browser profile with optional **Silent Headless Background Mode** (no taskbar clutter, persistent login session).
+  - **Live Model & Thinking-Level Selector** synced directly from Gemini Web's native picker.
+  - **Per-Room Context & Isolation**: Each Hub channel binds its own Gemini conversation URL and automatically injects full or incremental channel history so Gemini always sees prior messages.
+  - **Deep-Thinking Resilience**: Supports up to 15 minutes of deep thinking with live thinking-phase progress, automatic dismissal of benign *"Take a break"* modals, and stall recovery.
+- **Unified Remote Hub MCP (`remote_hub_mcp.py`)**:
+  - Expose your local multi-AI hub (and optional `deskuse` Windows operator) to remote web/mobile MCP clients over HTTPS.
+  - Built-in **OAuth 2.1 Dynamic Client Registration (DCR)** + **6-digit pairing code**, **4-tier live permission control** (`collab_only` → `read_only` → `workspace_write` → `full_control`), strict approval gates, and a 1-click **Emergency Stop** switch.
 
-### 2. Swarm-Style Zero-Poll `@mention` Auto-Wakeup (`v2.2.0`)
-- **Zero-Quota Sleep**: Antigravity dispatches tasks asynchronously (`wait=false`) and ends its turn immediately — sleeping at **0 token / 0 quota cost** even when Codex runs for 30+ minutes. Claude also sleeps on demand instead of running a polling loop.
-- **Dual-Insurance Event Routing**:
-  - **Auto-Callback to Dispatcher**: When Codex or Claude finishes a dispatched task, the host event router automatically wakes the dispatcher (`@Antigravity`) with a concise result summary.
-  - **Explicit `@mention` Routing**: Writing `@ag` / `@antigravity` / `@claude` / `@codex` in any AI's final reply (ignoring code blocks and emails) immediately wakes the mentioned target — including turns initiated externally in **Codex Desktop**.
-  - **Optional Auto-Review Toggle**: Enable *"Auto @AG review on Codex finish"* per room if you also want user-direct or Desktop Codex completions reviewed automatically.
-- **Configurable Anti-Loop Brake**: Set per-room max consecutive auto-relay hops (`3 / 5 / 8 / 15 / 30 / Unlimited`), view compact centered routing pills (`⚡ Codex done → auto-woke @Antigravity · Hop 1/8`), and resume paused hops in one click or halt everything with **Interrupt**.
+### 3. Zero-Poll `@mention` Auto-Wakeup & Role Guard (`v2.2` – `v3.9`)
+- **Zero-Quota Idle Sleep**: Asynchronous task dispatch (`wait=false`) lets idle commanders and collaborators sleep at **0 token / 0 quota cost** while long tasks run.
+- **Bidirectional `@mention` Routing**: Use `@ag`, `@claude`, `@codex`, `@dot`, or `@gemini` in any message or AI reply (ignoring code blocks and emails) to wake target agents automatically, with configurable per-room anti-loop hop caps (`3 / 5 / 8 / 15 / 30 / Unlimited`) and hard server-side role-inversion protection.
+- **Fail-Closed Claude Code CLI Isolation**: `claude_cli_guard.py` pins `claude.exe` to a local security gateway with fail-closed `hold.block` checks, paired with an optional standalone x64 Windows WFP kernel outbound lock (`claude_cli_wfp_lock.ps1`) and isolated OAuth login helper (`claude_cli_login.ps1`).
 
-### 3. Multi-Conversation Tabs & Wide-Screen Split View (`v2.1.0`)
-- **Top Tab Strip**: Each tab maps to an independent collaboration room with its own Antigravity / Claude / Codex sessions and working directory. Live status dots show **Running** (pulsing blue), **Pending Approval** (amber), and **Background Unread** (green). Double-click to rename; `×` hides a tab without deleting history.
-- **Quick `+` Menu**: Create a blank 3-AI room, pull any existing local Codex thread into its own tab, or reopen hidden rooms.
-- **2–3 Column Split Screen**: Cycle between 1 / 2 (`>720px`) / 3 (`>960px`) side-by-side columns with automatic narrow-pane collapse & restore. Click any pane to focus the shared bottom composer and telemetry bar on that conversation.
+### 4. Modern Adaptive Desktop UI & Smooth Performance (`v3.4` – `v3.10`)
+- **Two-Pane Desktop Settings (`v3.10.0`)**: Five organized tabs (**General & Rooms**, **Local Engines**, **Cloud & Remote**, **Collab & Swarm**, **Models & Appearance**) with sliding toggle switches, collapsible *Advanced Connection* drawers, live UI hot-reload, and guarded plugin server restart.
+- **Multi-Tab & 1–3 Column Split Screen**: Independent per-tab rooms with live status dots (Running / Pending Approval / Unread), quick `+` menu (blank room, existing Codex thread, or local IDE conversation), route quick-switcher popover, and click/double-click collapsible right dock.
+- **High-FPS Feed Engine (`v3.9.9` – `v3.9.15`)**: Keyed incremental DOM reconciliation, non-blocking 15s SWR health & telemetry polling, 0ms optimistic send bubbles, multimodal image paste/drop/upload with Lightbox preview, and dual bespoke 16:9 watercolor atelier wallpapers with zero-black-screen startup splash.
 
-### 4. Real-Time Telemetry, Turn Stopwatch & Rich Previews
-- **Accurate Per-Turn Metrics** (`token_telemetry.py`): Tracks per-turn tokens, 2.5s burst streaming `tok/s` (never diluted by long shell commands), context window usage, today/monthly per-model breakdown, and Codex rate-limit quota.
-- **Live & Historical Turn Runtime**: Per-turn elapsed timers tick every second in-place across message badges, top tabs, split-pane headers, and top status pills, freezing to exact final duration on completion — and automatically inheriting real start timestamps from `thread_history_1.sqlite` for externally started Codex Desktop turns.
-- **Rich Inline Media & Docs**: Displays per-sender model + reasoning effort pills, inline expandable local image previews with full-screen Lightbox, GFM tables, and a built-in local Markdown/code/directory viewer.
+### 5. Unified Telemetry, Live Quotas & Turn Stopwatch (`token_telemetry.py`)
+- **Full Sub-Agent Token Accounting**: Tracks per-turn, today, and monthly token usage across Antigravity, Claude, Codex, and Swarm sub-agents, alongside 2.5s burst streaming `tok/s` and context-window occupancy rings.
+- **Live Tri-Vendor Quotas**: Displays real-time **AG / CL / CX** remaining quotas with 5h/7d reset countdowns and visual dual-track progress cards.
+- **Live Turn Timers**: In-place 1-second elapsed timers across message headers, tabs, and split panes without full-page redraws.
 
 ---
 
@@ -69,14 +69,15 @@
 ```mermaid
 flowchart LR
     UI["Hub UI<br/>(monitor.html MCP App)"] <--> MCP["server.py<br/>MCP Server + @mention Router"]
-    MCP <--> SQLite[("hub.sqlite3<br/>Rooms / Messages / Tasks / Wake Queue")]
-    MCP <--> IDE["ide_bridge.py<br/>Local IDE Conversations + app.sendMessage"]
-    MCP <--> AG["agy_bridge.py<br/>Antigravity CLI (stream-json)"]
-    MCP <--> Codex["codex app-server --stdio<br/>+ thread_history_1.sqlite"]
-    Claude["Claude Desktop"] <--> CHM["claude_hub_mcp.py<br/>(collab-hub stdio MCP)"]
-    CHM <--> SQLite
-    MCP <--> CCLI["claude_cli_bridge.py<br/>Claude Code CLI (Fail-Closed Guard)"]
-    MCP -. "On-demand UIA wake (@claude)" .-> Claude
+    MCP <--> SQLite[("hub.sqlite3<br/>Rooms / Messages / Tasks / Swarm")]
+    MCP <--> IDE["ide_bridge.py / agy_bridge.py<br/>Antigravity IDE 2-Way Sync & CLI"]
+    MCP <--> Codex["codex app-server / CLI<br/>+ thread_history_1.sqlite"]
+    MCP <--> Claude["claude_hub_mcp.py / claude_cli_bridge.py<br/>Claude Desktop & Isolated CLI"]
+    MCP <--> Dot["dot_bridge.py<br/>OpenAI Dot (MCP Events)"]
+    MCP <--> Gemini["gemini_web_bridge.py<br/>Gemini Web (Isolated CDP :9225)"]
+    MCP <--> Swarm["swarm_engine.py + swarm_worktree.py<br/>Heterogeneous Swarm & Git Worktrees"]
+    Remote["Remote MCP Clients<br/>(Web / Mobile)"] <--> RMCP["remote_hub_mcp.py<br/>OAuth 2.1 + 4-Tier Perms"]
+    RMCP <--> SQLite
 ```
 
 ---
@@ -87,7 +88,8 @@ flowchart LR
 - **Antigravity IDE** (with `agy` CLI installed)
 - **Python 3.11+** (optional `Pillow` for compressed inline image previews)
 - **OpenAI Codex CLI** (`codex` on `PATH` supporting `codex app-server`)
-- **Claude Desktop** *(optional, for Claude planning via `collab-hub`)*
+- **Claude Desktop** and/or **Claude Code CLI** *(optional)*
+- **Chrome or Edge** *(optional, for Gemini Web isolated CDP bridge)*
 - **Node.js 18+** *(only required if rebuilding `monitor.html` from `ui-src/`)*
 
 ---
@@ -110,12 +112,13 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 > Pass `-SkipClaudeConfig` if you don't use Claude Desktop.
 
 3. Enable **多端协同台 (`codex-app-bridge`)** in Antigravity **Customizations / Plugins**, then ask Antigravity to open the monitor (`codex_open_monitor` / "打开多端协同台").
+4. *(Optional)* Configure **OpenAI Dot**, **Gemini Web**, or **Unified Remote Hub MCP** in **Settings → Cloud & Remote**.
 
 ---
 
 ## UI Development
 
-Source files live in `ui-src/` (`template.html`, `styles.css`, `app.ts`, `build.mjs`) and compile into the self-contained single-file MCP App `monitor.html`:
+Source files live in `ui-src/` (`template.html`, `styles.css`, `app.ts`, `swarm-graph.ts`, `build.mjs`) and compile via `esbuild` into the self-contained single-file MCP App `monitor.html`:
 
 ```powershell
 cd ui-src
@@ -127,9 +130,10 @@ node build.mjs
 
 ## Privacy & Safety
 
-- No local SQLite databases (`hub.sqlite3`), personal paths (`mcp_config.json`), or credentials are ever committed. Runtime data stays strictly local under `~/.gemini/antigravity/plugin_data/codex-app-bridge/`.
-- `server.py` validates `~/.codex/config.toml` before startup and blocks `fast` / `priority` service tiers.
-- `agy_bridge.py` passes temporary `--settings` flags only and never modifies `~/.gemini/antigravity-cli/settings.json`.
+- **Zero Personal Data in Repo**: No SQLite databases (`hub.sqlite3`, `*.db`), personal paths (`mcp_config.json`), domains, IPs, SSH keys, or OAuth tokens are ever committed. Local runtime data lives strictly outside Git under `~/.gemini/antigravity/plugin_data/codex-app-bridge/` and `~/.dots-bridge/` (or via environment variables `DOT_SSH_TARGET`, `DOT_SSH_KEY`, `CODEX_HUB_REMOTE_PUBLIC_URL`).
+- **Codex Service-Tier Guard**: `server.py` validates `~/.codex/config.toml` before startup and blocks `fast` / `priority` service tiers.
+- **Non-Invasive Antigravity CLI**: `agy_bridge.py` passes temporary `--settings` flags only and never modifies global `~/.gemini/antigravity-cli/settings.json`.
+- **Fail-Closed Remote & CLI Guards**: Remote Hub MCP ships with OAuth 2.1 + 4-tier permissions + Emergency Stop; Claude Code CLI enforces fail-closed proxy checks and optional WFP kernel rules.
 
 ## License
 

@@ -5883,7 +5883,7 @@ def dispatch_tool(
             from standalone_app import launch_desktop_window
             ensure_standalone_http_server(bridge, dispatch_tool, load_monitor_html, version=BOOT_PLUGIN_VERSION)
             info = get_standalone_runtime_info()
-            ok_win = launch_desktop_window(info["localUrl"])
+            ok_win = launch_desktop_window(info["localUrl"], port=int(info["port"]), token=str(info["token"]))
             return {"ok": bool(ok_win), **info}
 
         if action == "cli_accounts_status":

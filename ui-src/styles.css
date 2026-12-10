@@ -1,7 +1,7 @@
 :root {
   color-scheme: light dark;
   --select-scheme: dark;
-  --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI Variable Text", "Segoe UI", "PingFang SC", "HarmonyOS Sans SC", "Microsoft YaHei UI", system-ui, sans-serif;
+  --font-sans: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", "PingFang SC", "HarmonyOS Sans SC", "Inter", -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
   --font-mono: "JetBrains Mono", "Cascadia Code", "Fira Code", ui-monospace, SFMono-Regular, Consolas, monospace;
   --surface-0: #0e0e11;
   --surface-1: #16161a;
@@ -90,8 +90,14 @@ body {
   font-size: 13px;
   line-height: 1.55;
   font-feature-settings: "cv02", "cv03", "cv04", "cv11";
-  -webkit-font-smoothing: antialiased;
-  -moz-osx-font-smoothing: grayscale;
+  -webkit-font-smoothing: subpixel-antialiased;
+  -moz-osx-font-smoothing: auto;
+  text-rendering: optimizeLegibility;
+}
+
+body[data-standalone="true"] {
+  color-scheme: dark;
+  -webkit-font-smoothing: subpixel-antialiased;
 }
 
 :root {
@@ -2939,10 +2945,8 @@ html[data-theme="light"] .quota-hover-card {
   background: #6366f1;
 }
 
-/* Wide (>1080px): crisp single row; Standard/Landscape (<=1080px): clean 2-row layout
-   Row 1: route chip (left) + Attach/Interrupt/Send buttons (right)
-   Row 2: full-width telemetry strip (never clips CX 剩余 xx% behind buttons!) */
-@container (max-width: 1080px) {
+/* Wide (>780px center): crisp single row; Narrow (<=780px): clean 2-row layout */
+@container (max-width: 780px) {
   .composer-toolbar {
     flex-wrap: wrap;
     row-gap: 6px;

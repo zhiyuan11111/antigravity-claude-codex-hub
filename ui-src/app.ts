@@ -15144,7 +15144,8 @@ async function boot(): Promise<void> {
   updateModeChrome();
   if (STANDALONE_CFG) {
     els.bootSplashStatus.textContent = "正在连接独立桌面引擎 (WebSocket)…";
-    document.title = `多端协同台 v${STANDALONE_CFG.version || pluginVersion} · 独立版`;
+    document.title = `多端协同台 v${STANDALONE_CFG.version || pluginVersion}`;
+    document.body.dataset.standalone = "true";
     applyDocumentTheme("dark");
     document.documentElement.dataset.theme = "dark";
     hostCanSendMessage = false;

@@ -1,16 +1,21 @@
 #!/usr/bin/env python3
-"""Standalone Desktop & Web/Mobile Application Launcher for 多端协同台 (v4.0.0).
+"""Standalone Native Desktop App & Web/LAN Server for 多端协同台 (v4.2.0).
+
+Uses native Windows WebView2 via `pywebview` (zero Edge browser profile, zero browser
+welcome/settings popups, native Win32 dark titlebar + custom icon + close-to-tray!).
+Gracefully falls back to Edge/Chrome `--app` mode only if `pywebview` is unavailable.
 
 Usage:
-  python standalone_app.py              # Start daemon (if needed) + open native frameless desktop window
-  python standalone_app.py --daemon     # Run persistent local HTTP + WebSocket daemon only
-  python standalone_app.py --lan        # Bind 0.0.0.0 so phone/tablet on LAN can also connect with token
-  python standalone_app.py --no-window  # Run server in foreground without opening desktop window
+  python standalone_app.py              # Launch native desktop app (or focus existing window!)
+  python standalone_app.py --daemon     # Run persistent local HTTP + WebSocket daemon + tray only
+  python standalone_app.py --lan        # Bind 0.0.0.0 so phone/tablet on LAN can connect with token
+  python standalone_app.py --no-window  # Run headless server in foreground without window
 """
 
 from __future__ import annotations
 
 import argparse
+import ctypes
 import json
 import os
 from pathlib import Path
@@ -18,6 +23,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 import urllib.parse
 import urllib.request
@@ -40,21 +46,52 @@ def _health_check(port: int, timeout: float = 1.0) -> dict | None:
         return None
 
 
+def _request_existing_show_window(port: int, token: str) -> bool:
+    """Ask an already-running native desktop instance to restore/focus its window."""
+    try:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/show-window",
+            data=b"{}",
+            headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+            method="POST",
+        )
+        with opener.open(req, timeout=1.5) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            return bool(data.get("shown"))
+    except Exception:
+        return False
+
+
+def _copy_text_to_clipboard(text: str) -> None:
+    if not text or os.name != "nt":
+        return
+    try:
+        subprocess.run(
+            ["powershell.exe", "-NoProfile", "-Command", "Set-Clipboard -Value $input"],
+            input=text,
+            text=True,
+            encoding="utf-8",
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            timeout=3.0,
+        )
+    except Exception:
+        pass
+
+
 def _find_app_browser() -> str:
     candidates: list[Path] = []
     if os.name == "nt":
         pf = Path(os.environ.get("ProgramFiles", r"C:\Program Files"))
         pf86 = Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"))
         local = Path(os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData" / "Local")))
-        # Prefer Edge or Chrome for crisp native --app desktop window
         candidates.extend(
             [
-                pf86 / "Microsoft" / "Edge" / "Application" / "msedge.exe",
-                pf / "Microsoft" / "Edge" / "Application" / "msedge.exe",
                 pf / "Google" / "Chrome" / "Application" / "chrome.exe",
                 pf86 / "Google" / "Chrome" / "Application" / "chrome.exe",
                 local / "Google" / "Chrome" / "Application" / "chrome.exe",
-                local / "Microsoft" / "Edge" / "Application" / "msedge.exe",
+                pf86 / "Microsoft" / "Edge" / "Application" / "msedge.exe",
+                pf / "Microsoft" / "Edge" / "Application" / "msedge.exe",
             ]
         )
     else:
@@ -68,8 +105,8 @@ def _find_app_browser() -> str:
     return ""
 
 
-def launch_desktop_window(url: str) -> bool:
-    """Open the Hub in a dedicated frameless native app window (Edge/Chrome --app mode)."""
+def _launch_browser_app_fallback(url: str) -> bool:
+    """Fallback launcher if pywebview isn't installed (suppresses browser first-run popups)."""
     browser = _find_app_browser()
     profile_dir = Path.home() / ".codex-hub-desktop-app"
     profile_dir.mkdir(parents=True, exist_ok=True)
@@ -79,9 +116,11 @@ def launch_desktop_window(url: str) -> bool:
             f"--app={url}",
             f"--user-data-dir={profile_dir}",
             "--window-size=1480,920",
-            "--disable-features=TranslateUI",
             "--no-first-run",
+            "--disable-fre",
+            "--disable-sync",
             "--no-default-browser-check",
+            "--disable-features=TranslateUI,msEdgeSidebarV2",
         ]
         kwargs: dict = {
             "stdin": subprocess.DEVNULL,
@@ -96,64 +135,182 @@ def launch_desktop_window(url: str) -> bool:
             )
         subprocess.Popen(cmd, **kwargs)
         return True
-    # Fallback to system default browser
     if os.name == "nt":
         os.startfile(url)  # type: ignore[attr-defined]
         return True
     return False
 
 
-def _spawn_background_daemon(host: str, port: int) -> None:
-    """Launch `standalone_app.py --daemon` completely hidden in the background."""
-    py = sys.executable
-    if os.name == "nt":
-        pyw = Path(py).with_name("pythonw.exe")
-        if pyw.is_file():
-            py = str(pyw)
-    cmd = [py, str(Path(__file__).resolve()), "--daemon", "--host", host, "--port", str(port)]
-    kwargs: dict = {
-        "cwd": str(Path(__file__).resolve().parent),
-        "stdin": subprocess.DEVNULL,
-        "stdout": subprocess.DEVNULL,
-        "stderr": subprocess.DEVNULL,
-        "close_fds": True,
-    }
-    if os.name == "nt":
-        kwargs["creationflags"] = (
-            getattr(subprocess, "CREATE_NO_WINDOW", 0)
-            | getattr(subprocess, "DETACHED_PROCESS", 0)
-            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-        )
-    subprocess.Popen(cmd, **kwargs)
+def _find_desktop_venv_python() -> str:
+    if os.name != "nt":
+        return ""
+    base = Path.home() / ".gemini" / "antigravity" / "plugin_data" / "codex-app-bridge" / "desktop-venv" / "Scripts"
+    for exe in ("pythonw.exe", "python.exe"):
+        p = base / exe
+        if p.is_file():
+            return str(p)
+    return ""
 
 
-def _copy_text_to_clipboard(text: str) -> None:
-    if not text:
-        return
-    if os.name == "nt":
-        try:
-            subprocess.run(
-                ["powershell.exe", "-NoProfile", "-Command", "Set-Clipboard -Value $input"],
-                input=text,
-                text=True,
-                encoding="utf-8",
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                timeout=3.0,
+def _has_pywebview() -> bool:
+    try:
+        import webview  # noqa: F401
+        return True
+    except Exception:
+        return False
+
+
+def launch_desktop_window(url: str, *, port: int = DEFAULT_STANDALONE_PORT, token: str = "") -> bool:
+    """Open or focus the native desktop window (called from MCP Settings or CLI)."""
+    if token and _request_existing_show_window(port, token):
+        return True
+    # Spawn native pywebview viewer window via desktop-venv if available
+    venv_py = _find_desktop_venv_python()
+    if venv_py:
+        cmd = [venv_py, str(Path(__file__).resolve()), "--window-only", "--url", url, "--port", str(port)]
+        kwargs: dict = {
+            "cwd": str(Path(__file__).resolve().parent),
+            "stdin": subprocess.DEVNULL,
+            "stdout": subprocess.DEVNULL,
+            "stderr": subprocess.DEVNULL,
+            "close_fds": True,
+        }
+        if os.name == "nt":
+            kwargs["creationflags"] = (
+                getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                | getattr(subprocess, "DETACHED_PROCESS", 0)
             )
-        except Exception:
-            pass
+        subprocess.Popen(cmd, **kwargs)
+        return True
+    return _launch_browser_app_fallback(url)
 
 
-def run_daemon(host: str, port: int, *, open_window: bool = False) -> None:
-    """Run the persistent Hub backend (AppServerBridge + HTTP/WebSocket server + Windows System Tray)."""
+def _apply_win32_dark_chrome_and_icon(title_match: str, ico_path: Path | None) -> None:
+    """Apply Windows 11 native dark titlebar (DWMWA_USE_IMMERSIVE_DARK_MODE) and custom .ico icon."""
+    if os.name != "nt":
+        return
+    try:
+        user32 = ctypes.windll.user32
+        dwmapi = ctypes.windll.dwmapi
+        hwnd = 0
+        for _ in range(30):
+            hwnd = user32.FindWindowW(None, title_match)
+            if hwnd:
+                break
+            time.sleep(0.15)
+        if not hwnd:
+            return
+
+        # Enable native dark titlebar (attr 20 on Win11/Win10 2004+, attr 19 fallback)
+        dark = ctypes.c_int(1)
+        for attr in (20, 19):
+            try:
+                dwmapi.DwmSetWindowAttribute(
+                    ctypes.c_void_p(hwnd),
+                    ctypes.c_uint(attr),
+                    ctypes.byref(dark),
+                    ctypes.sizeof(dark),
+                )
+            except Exception:
+                pass
+
+        # Apply custom anime hub_icon.ico to titlebar & taskbar
+        if ico_path and ico_path.is_file():
+            IMAGE_ICON = 1
+            LR_LOADFROMFILE = 0x0010
+            WM_SETICON = 0x0080
+            for icon_type, sz in ((1, 32), (0, 16)):
+                hicon = user32.LoadImageW(None, str(ico_path), IMAGE_ICON, sz, sz, LR_LOADFROMFILE)
+                if hicon:
+                    user32.SendMessageW(ctypes.c_void_p(hwnd), WM_SETICON, icon_type, ctypes.c_void_p(hicon))
+    except Exception:
+        pass
+
+
+def _run_native_webview_window(
+    url: str,
+    title: str,
+    *,
+    close_to_tray: bool = False,
+    on_real_quit: object | None = None,
+    window_holder: list | None = None,
+) -> None:
+    """Run native Windows WebView2 window using pywebview (must run on main thread)."""
+    import webview
+
+    ico_path = Path(__file__).with_name("hub_icon.ico")
+    wv_storage = Path.home() / ".gemini" / "antigravity" / "plugin_data" / "codex-app-bridge" / "webview2-profile"
+    wv_storage.mkdir(parents=True, exist_ok=True)
+    quitting = {"flag": False}
+
+    win = webview.create_window(
+        title=title,
+        url=url,
+        width=1480,
+        height=920,
+        min_size=(900, 620),
+        background_color="#0e0e11",
+        text_select=True,
+    )
+    if window_holder is not None:
+        window_holder.append((win, quitting))
+
+    if close_to_tray:
+        def _on_closing() -> bool:
+            if quitting["flag"]:
+                return True
+            try:
+                win.hide()
+            except Exception:
+                pass
+            return False  # Cancel close -> hide silently to system tray!
+
+        win.events.closing += _on_closing
+
+    def _on_shown() -> None:
+        threading.Thread(
+            target=_apply_win32_dark_chrome_and_icon,
+            args=(title, ico_path if ico_path.is_file() else None),
+            daemon=True,
+        ).start()
+
+    win.events.shown += _on_shown
+    webview.start(gui="edgechromium", storage_path=str(wv_storage), private_mode=False)
+    if callable(on_real_quit):
+        on_real_quit()
+
+
+def run_standalone_native(host: str, port: int, *, headless_daemon: bool = False) -> None:
+    """Run persistent Hub backend + Windows System Tray + Native WebView2 window in one cohesive desktop app."""
     from server import BOOT_PLUGIN_VERSION, AppServerBridge, dispatch_tool, load_monitor_html
     from win_tray import WindowsTrayIcon
 
     stop_flag = False
+    window_holder: list = []
+    win_title = f"多端协同台 v{BOOT_PLUGIN_VERSION}"
 
-    def _trigger_stop(*_args: object) -> None:
+    def _show_native_window() -> None:
+        if window_holder:
+            win, _q = window_holder[0]
+            try:
+                win.show()
+                win.restore()
+            except Exception:
+                pass
+            return
+        info_now = get_standalone_runtime_info()
+        launch_desktop_window(info_now["localUrl"], port=port, token=info_now["token"])
+
+    def _trigger_quit(*_args: object) -> None:
         nonlocal stop_flag
         stop_flag = True
+        if window_holder:
+            win, q = window_holder[0]
+            q["flag"] = True
+            try:
+                win.destroy()
+            except Exception:
+                pass
 
     bridge = AppServerBridge()
     bridge.mark_ui_host()
@@ -164,51 +321,58 @@ def run_daemon(host: str, port: int, *, open_window: bool = False) -> None:
         host=host,
         port=port,
         version=BOOT_PLUGIN_VERSION,
-        on_shutdown=_trigger_stop,
+        on_shutdown=_trigger_quit,
+        on_show_window=_show_native_window,
     )
     if not srv.start():
         raise RuntimeError(f"无法监听 {host}:{port}（端口可能已被占用）")
 
     info = get_standalone_runtime_info()
-    print(f"[多端协同台 v{BOOT_PLUGIN_VERSION}] 独立服务已启动：{info['baseUrl']}", flush=True)
-    if info.get("lanUrl"):
-        print(f"[多端协同台] 局域网/手机访问：{info['lanUrl']}", flush=True)
-
     ico_path = Path(__file__).with_name("hub_icon.ico")
     tray = WindowsTrayIcon(
         tooltip=f"多端协同台 v{BOOT_PLUGIN_VERSION} · 独立版 (:{port})",
         icon_path=ico_path if ico_path.is_file() else None,
         status_label_fn=lambda: f"多端协同台 v{BOOT_PLUGIN_VERSION} · :{port} ({srv.ws_client_count()} 窗口在线)",
-        on_open_window=lambda: launch_desktop_window(info["localUrl"]),
+        on_open_window=_show_native_window,
         on_open_browser=lambda: os.startfile(info["localUrl"]) if os.name == "nt" else None,  # type: ignore[attr-defined]
         on_copy_local_url=lambda: _copy_text_to_clipboard(info["localUrl"]),
         on_copy_lan_url=(lambda: _copy_text_to_clipboard(info["lanUrl"])) if info.get("lanUrl") else None,
-        on_quit=_trigger_stop,
+        on_quit=_trigger_quit,
     )
     tray.start()
 
-    if open_window:
-        launch_desktop_window(info["localUrl"])
-
     try:
-        signal.signal(signal.SIGINT, _trigger_stop)
-        signal.signal(signal.SIGTERM, _trigger_stop)
+        signal.signal(signal.SIGINT, _trigger_quit)
+        signal.signal(signal.SIGTERM, _trigger_quit)
     except Exception:
         pass
 
     try:
-        while not stop_flag:
-            time.sleep(0.4)
+        if not headless_daemon and _has_pywebview():
+            # Native Win32 WebView2 main loop — close button minimizes to tray, tray Quit exits cleanly!
+            _run_native_webview_window(
+                info["localUrl"],
+                win_title,
+                close_to_tray=True,
+                on_real_quit=_trigger_quit,
+                window_holder=window_holder,
+            )
+        else:
+            if not headless_daemon:
+                _launch_browser_app_fallback(info["localUrl"])
+            while not stop_flag:
+                time.sleep(0.4)
     finally:
         tray.stop()
         srv.stop()
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="多端协同台独立桌面软件启动器 (v4.0.0)")
-    parser.add_argument("--daemon", action="store_true", help="以常驻后台服务模式运行")
-    parser.add_argument("--foreground", action="store_true", help="前台运行服务并打开桌面窗口")
-    parser.add_argument("--no-window", action="store_true", help="仅启动前台服务不弹窗口")
+    parser = argparse.ArgumentParser(description="多端协同台独立原生桌面软件 (v4.2.0)")
+    parser.add_argument("--daemon", action="store_true", help="仅后台常驻服务 + 系统托盘（不主动弹窗）")
+    parser.add_argument("--no-window", action="store_true", help="同 --daemon，前台无窗口运行")
+    parser.add_argument("--window-only", action="store_true", help="仅打开原生 WebView2 窗口连接到已有后台")
+    parser.add_argument("--url", default="", help="配合 --window-only 使用的目标 URL")
     parser.add_argument("--lan", action="store_true", help="允许局域网/手机通过令牌访问 (0.0.0.0)")
     parser.add_argument("--host", default="", help="监听主机（默认 127.0.0.1）")
     parser.add_argument("--port", type=int, default=DEFAULT_STANDALONE_PORT, help="监听端口（默认 8768）")
@@ -217,27 +381,28 @@ def main() -> None:
     host = args.host.strip() or ("0.0.0.0" if args.lan else DEFAULT_STANDALONE_HOST)
     port = int(args.port or DEFAULT_STANDALONE_PORT)
     tok = get_or_create_standalone_token()
-    local_url = f"http://127.0.0.1:{port}/?token={urllib.parse.quote(tok)}"
+    local_url = args.url.strip() or f"http://127.0.0.1:{port}/?token={urllib.parse.quote(tok)}"
 
-    if args.daemon:
-        if _health_check(port):
+    if args.window_only:
+        if _has_pywebview():
+            _run_native_webview_window(local_url, "多端协同台 · 独立窗口", close_to_tray=False)
+        else:
+            _launch_browser_app_fallback(local_url)
+        return
+
+    # Single-instance check: if daemon is already alive on :port, just bring its window to front (or open a native viewer)!
+    if _health_check(port):
+        if args.daemon or args.no_window:
             return
-        run_daemon(host, port, open_window=False)
+        if _request_existing_show_window(port, tok):
+            return
+        if _has_pywebview():
+            _run_native_webview_window(local_url, "多端协同台 · 独立窗口", close_to_tray=False)
+        else:
+            _launch_browser_app_fallback(local_url)
         return
 
-    if args.foreground or args.no_window:
-        run_daemon(host, port, open_window=not args.no_window)
-        return
-
-    # Default desktop app launch: reuse existing daemon if alive, otherwise spawn silent daemon + open native window
-    if not _health_check(port):
-        _spawn_background_daemon(host, port)
-        deadline = time.monotonic() + 12.0
-        while time.monotonic() < deadline:
-            time.sleep(0.25)
-            if _health_check(port, timeout=0.6):
-                break
-    launch_desktop_window(local_url)
+    run_standalone_native(host, port, headless_daemon=bool(args.daemon or args.no_window))
 
 
 if __name__ == "__main__":

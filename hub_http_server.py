@@ -228,8 +228,9 @@ class HubStandaloneServer:
         *,
         host: str = DEFAULT_STANDALONE_HOST,
         port: int = DEFAULT_STANDALONE_PORT,
-        version: str = "4.1.0",
+        version: str = "4.2.0",
         on_shutdown: Callable[[], None] | None = None,
+        on_show_window: Callable[[], None] | None = None,
     ) -> None:
         self.bridge = bridge
         self.dispatch_fn = dispatch_fn
@@ -238,6 +239,7 @@ class HubStandaloneServer:
         self.port = int(port)
         self.version = version
         self.on_shutdown = on_shutdown
+        self.on_show_window = on_show_window
         self.token = get_or_create_standalone_token()
         self._httpd: ThreadingHTTPServer | None = None
         self._server_thread: threading.Thread | None = None
@@ -383,6 +385,17 @@ class HubStandaloneServer:
                 path = parsed.path or "/"
                 qs = urllib.parse.parse_qs(parsed.query)
 
+                if path == "/favicon.ico":
+                    ico_p = Path(__file__).with_name("hub_icon.ico")
+                    if ico_p.is_file():
+                        try:
+                            self._send_bytes(200, ico_p.read_bytes(), "image/x-icon", {"Cache-Control": "public, max-age=86400"})
+                            return
+                        except OSError:
+                            pass
+                    self._send_bytes(204, b"", "image/x-icon")
+                    return
+
                 if path == "/health":
                     self._send_json(
                         200,
@@ -443,6 +456,16 @@ class HubStandaloneServer:
                 parsed = urllib.parse.urlsplit(self.path)
                 path = parsed.path or "/"
                 qs = urllib.parse.parse_qs(parsed.query)
+                if path == "/api/show-window":
+                    if not self._is_authorized(qs):
+                        self._send_json(401, {"ok": False, "error": "Unauthorized"})
+                        return
+                    if parent.on_show_window:
+                        threading.Thread(target=parent.on_show_window, daemon=True).start()
+                        self._send_json(200, {"ok": True, "shown": True})
+                    else:
+                        self._send_json(200, {"ok": True, "shown": False})
+                    return
                 if path == "/api/shutdown":
                     if not self._is_authorized(qs):
                         self._send_json(401, {"ok": False, "error": "Unauthorized"})

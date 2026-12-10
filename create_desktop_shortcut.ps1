@@ -8,6 +8,22 @@ $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $vbsPath = Join-Path $root "launch_hub.vbs"
 $icoPath = Join-Path $root "hub_icon.ico"
 
+# Ensure isolated desktop-venv with native WebView2 (`pywebview`) is ready for zero-browser desktop window
+$venvDir = Join-Path $env:USERPROFILE ".gemini\antigravity\plugin_data\codex-app-bridge\desktop-venv"
+if (-not (Test-Path (Join-Path $venvDir "Scripts\python.exe"))) {
+    Write-Output "Initializing isolated native WebView2 runtime venv..."
+    python -m venv $venvDir
+}
+$venvPy = Join-Path $venvDir "Scripts\python.exe"
+$venvPip = Join-Path $venvDir "Scripts\pip.exe"
+if (Test-Path $venvPy) {
+    & $venvPy -c "import webview" 2>$null
+    if ($LASTEXITCODE -ne 0 -and (Test-Path $venvPip)) {
+        Write-Output "Installing pywebview into isolated desktop-venv..."
+        & $venvPip install --quiet pywebview
+    }
+}
+
 # Generate a crisp native .ico from the anime avatar if Pillow is available
 python -c "
 import pathlib, sys

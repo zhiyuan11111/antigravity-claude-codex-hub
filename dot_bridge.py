@@ -1091,7 +1091,7 @@ class DotBridgeManager:
 
         closed_reqs: set[str] = set()
         progress_by_req: dict[str, list[dict[str, Any]]] = {}
-        cutoff_ms = _now_ms() - 24 * 3600 * 1000
+        cutoff_ms = _now_ms() - 4 * 3600 * 1000
         for m in all_msgs:
             req_id = str(m.get("request_id") or "").strip()
             if not req_id:

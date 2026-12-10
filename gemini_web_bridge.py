@@ -531,12 +531,18 @@ def _build_js_send_prompt(prompt: str) -> str:
     return {{ ok: false, error: '未找到 Gemini 输入框，请确认已在专用浏览器中登录 https://gemini.google.com/app' }};
   }}
   const countNodes = () => document.querySelectorAll('model-response, message-content').length;
+  const countQueries = () => document.querySelectorAll('user-query').length;
   const getLastText = () => {{
     const nodes = document.querySelectorAll('model-response, .model-response-text, message-content');
     if (!nodes.length) return '';
     return String(nodes[nodes.length - 1].innerText || '').trim();
   }};
+  const getEditorLen = () => String(editor.tagName === 'TEXTAREA' || editor.tagName === 'INPUT' ? (editor.value || '') : (editor.innerText || '')).trim().length;
+  const isGeneratingNow = () => Boolean(
+    document.querySelector('button[aria-label*="Stop" i], button[aria-label*="停止"], [data-mat-icon-name="stop"], .stop-icon')
+  );
   const prevCount = countNodes();
+  const prevQueries = countQueries();
   const prevLastText = getLastText();
 
   editor.focus();
@@ -552,7 +558,7 @@ def _build_js_send_prompt(prompt: str) -> str:
       sel.addRange(range);
       document.execCommand('delete', false);
       const inserted = document.execCommand('insertText', false, promptText);
-      if (!inserted || !(editor.innerText || '').trim()) {{
+      if (!inserted || !getEditorLen()) {{
         editor.textContent = promptText;
         editor.dispatchEvent(new InputEvent('input', {{ bubbles: true, data: promptText, inputType: 'insertText' }}));
       }}
@@ -562,30 +568,60 @@ def _build_js_send_prompt(prompt: str) -> str:
     }}
   }}
 
-  await new Promise((r) => setTimeout(r, 260));
   const findSendBtn = () => {{
     const sels = [
-      'button[aria-label*="Send" i]',
       'button[aria-label*="发送"]',
+      'button[aria-label*="Send" i]',
       'button.send-button',
       '.send-button-container button',
-      'button[mattooltip*="Send" i]',
       'button[mattooltip*="发送"]',
+      'button[mattooltip*="Send" i]',
     ];
     for (const s of sels) {{
-      const b = document.querySelector(s);
-      if (b && !b.disabled && b.getAttribute('aria-disabled') !== 'true') return b;
+      const list = document.querySelectorAll(s);
+      for (const b of list) {{
+        const r = b.getBoundingClientRect();
+        if (r.width > 10 && r.height > 10 && !b.disabled && b.getAttribute('aria-disabled') !== 'true') {{
+          return b;
+        }}
+      }}
     }}
     return null;
   }};
-  const btn = findSendBtn();
-  if (btn) {{
-    btn.click();
-  }} else {{
-    editor.dispatchEvent(new KeyboardEvent('keydown', {{ key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }}));
-    editor.dispatchEvent(new KeyboardEvent('keyup', {{ key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }}));
+
+  // Wait up to 3.5s for Quill/Angular to finish ingesting long context and enable Send button
+  let btn = null;
+  const waitDeadline = Date.now() + 3500;
+  while (Date.now() < waitDeadline) {{
+    await new Promise((r) => setTimeout(r, 120));
+    btn = findSendBtn();
+    if (btn) break;
   }}
-  return {{ ok: true, prevCount, prevLastText }};
+
+  const checkSubmitted = () => (
+    getEditorLen() < 20 || countQueries() > prevQueries || countNodes() > prevCount || isGeneratingNow()
+  );
+
+  let sendBtnCenter = null;
+  let submitted = false;
+  if (btn) {{
+    const r = btn.getBoundingClientRect();
+    sendBtnCenter = [Math.round(r.x + r.width / 2), Math.round(r.y + r.height / 2)];
+    for (let attempt = 0; attempt < 2 && !submitted; attempt++) {{
+      btn.click();
+      for (let t = 0; t < 8; t++) {{
+        await new Promise((r) => setTimeout(r, 140));
+        if (checkSubmitted()) {{
+          submitted = true;
+          break;
+        }}
+      }}
+      if (!submitted) {{
+        btn = findSendBtn() || btn;
+      }}
+    }}
+  }}
+  return {{ ok: true, submitted, sendBtnCenter, prevCount, prevQueries, prevLastText, editorLen: getEditorLen() }};
 }})()
 """
 
@@ -1438,8 +1474,8 @@ class GeminiWebBridgeManager:
                         room_id,
                         "gemini",
                         "Gemini",
-                        "relay_notice",
-                        "Gemini 状态",
+                        "error",
+                        "Gemini 网页端异常",
                         err,
                         meta="gemini_web_error",
                         task_id=task_id,
@@ -1456,8 +1492,8 @@ class GeminiWebBridgeManager:
                         room_id,
                         "gemini",
                         "Gemini",
-                        "relay_notice",
-                        "Gemini 状态",
+                        "error",
+                        "Gemini 网页端异常",
                         err,
                         meta="gemini_web_error",
                         task_id=task_id,
@@ -1555,9 +1591,28 @@ class GeminiWebBridgeManager:
                 last_ctx_seq=last_ctx_seq,
             )
 
-            send_res = ws.eval_js(_build_js_send_prompt(full_prompt), await_promise=True, timeout=15.0)
+            send_res = ws.eval_js(_build_js_send_prompt(full_prompt), await_promise=True, timeout=20.0)
             if not isinstance(send_res, dict) or not send_res.get("ok"):
                 raise RuntimeError(str((send_res or {}).get("error") or "无法向 Gemini 页面注入消息"))
+            if not send_res.get("submitted"):
+                # Fallback to trusted CDP mouse click on the Send button center (or real CDP Enter key)
+                center = send_res.get("sendBtnCenter")
+                if isinstance(center, list) and len(center) == 2:
+                    cx, cy = float(center[0]), float(center[1])
+                    ws.call("Input.dispatchMouseEvent", {"type": "mousePressed", "x": cx, "y": cy, "button": "left", "clickCount": 1}, timeout=5.0)
+                    ws.call("Input.dispatchMouseEvent", {"type": "mouseReleased", "x": cx, "y": cy, "button": "left", "clickCount": 1}, timeout=5.0)
+                else:
+                    ws.call("Input.dispatchKeyEvent", {"type": "keyDown", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13}, timeout=5.0)
+                    ws.call("Input.dispatchKeyEvent", {"type": "keyUp", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13}, timeout=5.0)
+                time.sleep(0.8)
+                post_check = ws.eval_js(
+                    "(() => { const ed = document.querySelector('rich-textarea div.ql-editor, div.ql-editor, textarea'); const len = ed ? String(ed.innerText || ed.value || '').trim().length : 0; const q = document.querySelectorAll('user-query').length; const g = Boolean(document.querySelector('button[aria-label*=\"Stop\" i], button[aria-label*=\"停止\"]')); return { len, q, g }; })()",
+                    await_promise=False,
+                    timeout=5.0,
+                )
+                prev_q = int(send_res.get("prevQueries") or 0)
+                if isinstance(post_check, dict) and post_check.get("len", 0) >= 20 and post_check.get("q", 0) <= prev_q and not post_check.get("g"):
+                    raise RuntimeError("消息已填入 Gemini 输入框，但未能触发发送按钮（请检查专用浏览器是否弹出提示框或失去焦点）")
             prev_count = int(send_res.get("prevCount") or 0)
             prev_last = str(send_res.get("prevLastText") or "")
 

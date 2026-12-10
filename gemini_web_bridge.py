@@ -12,6 +12,7 @@ import base64
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import shutil
 import socket
@@ -45,6 +46,26 @@ FALLBACK_GEMINI_THINKING_LEVELS: list[dict[str, Any]] = [
 
 def _now_ms() -> int:
     return int(time.time() * 1000)
+
+
+def _clip_ctx(text: str, max_chars: int) -> str:
+    s = (text or "").strip()
+    if len(s) <= max_chars:
+        return s
+    return s[: max(0, max_chars - 1)].rstrip() + "…"
+
+
+def _normalize_gemini_chat_url(url: str) -> str:
+    """Return canonical conversation URL if it points to a specific Gemini chat (/app/<id>), else ''."""
+    raw = str(url or "").strip()
+    if not raw:
+        return ""
+    m = re.match(r"^(https://gemini\.google\.com(?:/u/\d+)?/app/[A-Za-z0-9_-]{6,})", raw, re.IGNORECASE)
+    return m.group(1) if m else ""
+
+
+def _strip_gemini_mention(text: str) -> str:
+    return re.sub(r"^\s*@gemini\b[\s:：,，-]*", "", str(text or ""), flags=re.IGNORECASE).strip()
 
 
 def _detect_browser_executable(preferred: str = "") -> str:
@@ -541,7 +562,7 @@ def _build_js_send_prompt(prompt: str) -> str:
     }}
   }}
 
-  await new Promise((r) => setTimeout(r, 180));
+  await new Promise((r) => setTimeout(r, 260));
   const findSendBtn = () => {{
     const sels = [
       'button[aria-label*="Send" i]',
@@ -1106,8 +1127,25 @@ class GeminiWebBridgeManager:
             "health": health,
         }
 
-    def new_chat(self) -> dict[str, Any]:
+    def new_chat(self, room_id: str = "") -> dict[str, Any]:
         cfg = self.get_effective_config()
+        rid = str(room_id or "").strip()
+        if rid and hasattr(self.hub, "get_gemini_config") and hasattr(self.hub, "set_gemini_config"):
+            try:
+                stored = self.hub.get_gemini_config() or {}
+                urls = dict(stored.get("roomChatUrls") or {}) if isinstance(stored.get("roomChatUrls"), dict) else {}
+                seqs = dict(stored.get("roomLastContextSeq") or {}) if isinstance(stored.get("roomLastContextSeq"), dict) else {}
+                changed = False
+                if rid in urls:
+                    urls.pop(rid, None)
+                    changed = True
+                if rid in seqs:
+                    seqs.pop(rid, None)
+                    changed = True
+                if changed:
+                    self.hub.set_gemini_config({"roomChatUrls": urls, "roomLastContextSeq": seqs})
+            except Exception:
+                pass
         try:
             target = self._find_gemini_target(cfg["cdpPort"])
             if not target or not target.get("webSocketDebuggerUrl"):
@@ -1119,6 +1157,166 @@ class GeminiWebBridgeManager:
             return {"ok": True, "health": self.get_health(force=True)}
         except Exception as exc:
             return {"ok": False, "error": f"新建 Gemini 对话失败: {exc}"}
+
+    # ── Room Context Sync & Multi-Channel Isolation ───────────────────────────
+
+    def _get_room_chat_state(self) -> tuple[dict[str, str], dict[str, int]]:
+        stored = self.hub.get_gemini_config() if hasattr(self.hub, "get_gemini_config") else {}
+        if not isinstance(stored, dict):
+            return {}, {}
+        raw_urls = stored.get("roomChatUrls") if isinstance(stored.get("roomChatUrls"), dict) else {}
+        raw_seqs = stored.get("roomLastContextSeq") if isinstance(stored.get("roomLastContextSeq"), dict) else {}
+        urls = {str(k): str(v) for k, v in raw_urls.items() if str(k).strip() and str(v).strip()}
+        seqs: dict[str, int] = {}
+        for k, v in raw_seqs.items():
+            try:
+                seqs[str(k)] = int(v)
+            except Exception:
+                continue
+        return urls, seqs
+
+    def _save_room_chat_state(self, room_id: str, *, chat_url: str = "", last_seq: int | None = None) -> None:
+        if not room_id or not hasattr(self.hub, "set_gemini_config"):
+            return
+        try:
+            urls, seqs = self._get_room_chat_state()
+            updates: dict[str, Any] = {}
+            canon = _normalize_gemini_chat_url(chat_url)
+            if canon and urls.get(room_id) != canon:
+                urls[room_id] = canon
+                updates["roomChatUrls"] = urls
+            if last_seq is not None and last_seq > seqs.get(room_id, 0):
+                seqs[room_id] = int(last_seq)
+                updates["roomLastContextSeq"] = seqs
+            if updates:
+                self.hub.set_gemini_config(updates)
+        except Exception:
+            pass
+
+    def _build_room_context_prompt(
+        self,
+        *,
+        room_id: str,
+        task_id: str,
+        raw_prompt: str,
+        is_fresh_session: bool,
+        last_ctx_seq: int = 0,
+    ) -> tuple[str, int]:
+        """Build a channel-aware prompt for Gemini Web (full recent window on fresh chat, delta-only on resume)."""
+        clean_prompt = str(raw_prompt or "").strip()
+        if not room_id or not hasattr(self.hub, "read_messages"):
+            return clean_prompt, last_ctx_seq
+
+        try:
+            room = self.hub.get_room(room_id) if hasattr(self.hub, "get_room") else {}
+        except Exception:
+            room = {}
+        room = room if isinstance(room, dict) else {}
+        room_name = str(room.get("name") or room_id).strip()
+        cwd = str(room.get("cwd") or "").strip()
+
+        try:
+            msgs = self.hub.read_messages(room_id, after_seq=0, limit=60)
+        except Exception:
+            msgs = []
+        if not isinstance(msgs, list):
+            msgs = []
+
+        max_seen_seq = max([int(last_ctx_seq or 0)] + [int(m.get("seq") or 0) for m in msgs if isinstance(m, dict)])
+        raw_norm = " ".join(_strip_gemini_mention(clean_prompt).split())
+
+        last_gemini_seq = 0
+        if not is_fresh_session:
+            for m in msgs:
+                if str(m.get("sender") or "") == "gemini" and str(m.get("kind") or "") == "assistant":
+                    last_gemini_seq = max(last_gemini_seq, int(m.get("seq") or 0))
+            watermark = max(int(last_ctx_seq or 0), last_gemini_seq)
+            rel_msgs = [m for m in msgs if int(m.get("seq") or 0) > watermark]
+        else:
+            rel_msgs = msgs
+
+        dialogue: list[tuple[str, str]] = []
+        for m in rel_msgs:
+            if not isinstance(m, dict):
+                continue
+            kind = str(m.get("kind") or "")
+            if kind not in ("user", "assistant", "plan"):
+                continue
+            if task_id and str(m.get("taskId") or "") == task_id and kind == "user":
+                continue
+            text = str(m.get("text") or "").strip()
+            if not text:
+                continue
+            if kind == "user" and raw_norm and " ".join(_strip_gemini_mention(text).split()) == raw_norm:
+                continue
+            who = str(m.get("senderName") or m.get("sender") or kind)
+            dialogue.append((who, text))
+
+        if not is_fresh_session and not dialogue:
+            # Same Gemini Web chat already has full context and no new room messages arrived since last turn
+            return clean_prompt, max_seen_seq
+
+        budget = 18_000 if is_fresh_session else 12_000
+        used = 0
+        lines: list[str] = []
+        if is_fresh_session:
+            lines.append("【多端协同台 · 当前频道背景】")
+            lines.append(f"- 频道：「{room_name}」（room_id: `{room_id}`）")
+            if cwd:
+                lines.append(f"- 工作目录：`{cwd}`")
+            lines.append("- 说明：下方是本频道近期其他成员（Antigravity / Claude / Codex / Dot / 用户）的对话记录；若已关联 Codex App Bridge Remote Hub MCP，也可按需直接查询更早记录或工作区文件。")
+
+        if dialogue:
+            max_items = 10 if is_fresh_session else 6
+            chosen = dialogue[-max_items:]
+            n_chosen = len(chosen)
+            formatted: list[str] = []
+            for idx, (who, text) in enumerate(chosen):
+                cap = 4000 if idx >= n_chosen - 3 else 1200
+                formatted.append(f"  - [{who}] {_clip_ctx(text, cap)}")
+            msg_cap = int(budget * 0.84)
+            kept_rev: list[str] = []
+            for ln in reversed(formatted):
+                if kept_rev and used + len(ln) > msg_cap:
+                    break
+                kept_rev.append(ln)
+                used += len(ln)
+            block = list(reversed(kept_rev))
+            if block:
+                hdr = "- 本频道近期对话记录：" if is_fresh_session else "【本频道自你上次回复后的新增对话】"
+                lines.append(hdr)
+                lines.extend(block)
+
+        if is_fresh_session and hasattr(self.hub, "list_recent_tasks") and used < int(budget * 0.90):
+            try:
+                tasks = self.hub.list_recent_tasks(room_id, limit=4)
+            except Exception:
+                tasks = []
+            t_lines: list[str] = []
+            for t in tasks:
+                if not isinstance(t, dict):
+                    continue
+                tid = str(t.get("id") or "")
+                if not tid or tid == task_id:
+                    continue
+                tgt = str(t.get("target") or "")
+                st = str(t.get("status") or "")
+                tp = _clip_ctx(str(t.get("prompt") or ""), 320)
+                tr = _clip_ctx(str(t.get("resultText") or ""), 450)
+                entry = f"  - [{tgt} · {st}] {tp}" + (f" | 结果：{tr}" if tr else "")
+                if used + len(entry) > budget:
+                    break
+                t_lines.append(entry)
+                used += len(entry)
+                if len(t_lines) >= 2:
+                    break
+            if t_lines:
+                lines.append("- 本频道近期任务动态：")
+                lines.extend(t_lines)
+
+        if not lines:
+            return clean_prompt, max_seen_seq
+        return "\n".join(lines) + "\n\n【本轮提问/指令】\n" + clean_prompt, max_seen_seq
 
     # ── Async Prompt Send & Stream Capture ────────────────────────────────────
 
@@ -1186,7 +1384,7 @@ class GeminiWebBridgeManager:
     def _run_turn_worker(self, *, room_id: str, task_id: str, prompt: str, ws_url: str, sender: str = "panel") -> None:
         with self._send_lock:
             try:
-                reply = self._execute_cdp_turn(ws_url=ws_url, prompt=prompt, task_id=task_id)
+                reply = self._execute_cdp_turn(room_id=room_id, ws_url=ws_url, prompt=prompt, task_id=task_id)
                 if reply:
                     self.hub.add_message(
                         room_id,
@@ -1276,21 +1474,58 @@ class GeminiWebBridgeManager:
                     self._active.pop(task_id, None)
                     self._health_cache_ts = 0.0
 
-    def _execute_cdp_turn(self, *, ws_url: str, prompt: str, task_id: str, timeout_sec: float = 180.0) -> str:
+    def _wait_for_editor(self, ws: _CdpWebSocket, timeout_sec: float = 12.0) -> dict[str, Any]:
+        deadline = time.monotonic() + timeout_sec
+        last_probe: dict[str, Any] = {}
+        while time.monotonic() < deadline:
+            time.sleep(0.45)
+            p = ws.eval_js(_JS_PROBE_STATE, await_promise=False, timeout=5.0)
+            if isinstance(p, dict):
+                last_probe = p
+                if p.get("hasEditor"):
+                    return p
+        return last_probe
+
+    def _execute_cdp_turn(self, *, room_id: str, ws_url: str, prompt: str, task_id: str, timeout_sec: float = 180.0) -> str:
         cfg = self.get_effective_config()
+        room_urls, room_seqs = self._get_room_chat_state()
+        saved_url = _normalize_gemini_chat_url(room_urls.get(room_id, ""))
+        other_room_urls = {
+            _normalize_gemini_chat_url(u)
+            for rid, u in room_urls.items()
+            if rid != room_id and _normalize_gemini_chat_url(u)
+        }
+        last_ctx_seq = int(room_seqs.get(room_id, 0) or 0)
+
         with _CdpWebSocket(ws_url, timeout=15.0) as ws:
-            # Ensure tab is on Gemini chat page (not /customize/connectors or /apps) before sending
+            # 1) Ensure tab is on THIS room's dedicated Gemini chat (never mixing channels!)
             probe = ws.eval_js(_JS_PROBE_STATE, await_promise=False, timeout=5.0)
-            if isinstance(probe, dict) and not probe.get("hasEditor") and not probe.get("onAccounts"):
+            if not isinstance(probe, dict):
+                probe = {}
+            cur_conv_url = _normalize_gemini_chat_url(str(probe.get("url") or ""))
+            cur_resp_count = int(probe.get("responseCount") or 0)
+
+            if not probe.get("hasEditor") and not probe.get("onAccounts"):
+                nav_url = saved_url or cfg["appUrl"]
+                ws.call("Page.navigate", {"url": nav_url}, timeout=8.0)
+                probe = self._wait_for_editor(ws, timeout_sec=12.0)
+                cur_conv_url = _normalize_gemini_chat_url(str(probe.get("url") or ""))
+                cur_resp_count = int(probe.get("responseCount") or 0)
+            elif saved_url and cur_conv_url != saved_url:
+                ws.call("Page.navigate", {"url": saved_url}, timeout=8.0)
+                probe = self._wait_for_editor(ws, timeout_sec=12.0)
+                cur_conv_url = _normalize_gemini_chat_url(str(probe.get("url") or ""))
+                cur_resp_count = int(probe.get("responseCount") or 0)
+            elif not saved_url and (cur_conv_url in other_room_urls or (cur_resp_count > 0 and last_ctx_seq == 0)):
+                # Start a clean Gemini Web chat for this room so it never inherits another channel's thread
                 ws.call("Page.navigate", {"url": cfg["appUrl"]}, timeout=8.0)
-                nav_deadline = time.monotonic() + 12.0
-                while time.monotonic() < nav_deadline:
-                    time.sleep(0.5)
-                    p2 = ws.eval_js(_JS_PROBE_STATE, await_promise=False, timeout=5.0)
-                    if isinstance(p2, dict) and p2.get("hasEditor"):
-                        probe = p2
-                        break
-            # Sync preferred model / thinking level on Gemini Web page if configured and drifted
+                probe = self._wait_for_editor(ws, timeout_sec=12.0)
+                cur_conv_url = _normalize_gemini_chat_url(str(probe.get("url") or ""))
+                cur_resp_count = int(probe.get("responseCount") or 0)
+
+            is_fresh_session = (cur_resp_count == 0) or (not saved_url and last_ctx_seq == 0)
+
+            # 2) Sync preferred model / thinking level on Gemini Web page if configured and drifted
             pref_model = str(cfg.get("model") or "").strip()
             pref_think = str(cfg.get("thinkingLevel") or "").strip()
             cur_btn = str((probe or {}).get("currentModel") or "").strip().lower()
@@ -1310,7 +1545,17 @@ class GeminiWebBridgeManager:
                             self._active_thinking_label = str(m_res["currentThinkingLevel"])
                 except Exception:
                     pass
-            send_res = ws.eval_js(_build_js_send_prompt(prompt), await_promise=True, timeout=15.0)
+
+            # 3) Build channel-aware prompt (full recent history on fresh chat, delta-only on resume)
+            full_prompt, max_seen_seq = self._build_room_context_prompt(
+                room_id=room_id,
+                task_id=task_id,
+                raw_prompt=prompt,
+                is_fresh_session=is_fresh_session,
+                last_ctx_seq=last_ctx_seq,
+            )
+
+            send_res = ws.eval_js(_build_js_send_prompt(full_prompt), await_promise=True, timeout=15.0)
             if not isinstance(send_res, dict) or not send_res.get("ok"):
                 raise RuntimeError(str((send_res or {}).get("error") or "无法向 Gemini 页面注入消息"))
             prev_count = int(send_res.get("prevCount") or 0)
@@ -1320,6 +1565,20 @@ class GeminiWebBridgeManager:
             last_text = ""
             stable_ticks = 0
             saw_new = False
+            recorded_url = False
+
+            def _capture_room_state() -> None:
+                nonlocal recorded_url
+                try:
+                    p_now = ws.eval_js("String(location.href || '')", await_promise=False, timeout=3.0)
+                    canon = _normalize_gemini_chat_url(str(p_now or ""))
+                    if canon:
+                        self._save_room_chat_state(room_id, chat_url=canon, last_seq=max_seen_seq)
+                        recorded_url = True
+                    elif max_seen_seq > last_ctx_seq:
+                        self._save_room_chat_state(room_id, last_seq=max_seen_seq)
+                except Exception:
+                    pass
 
             while time.monotonic() < deadline:
                 time.sleep(0.8)
@@ -1332,6 +1591,8 @@ class GeminiWebBridgeManager:
 
                 if cur_count > prev_count or (cur_text and cur_text != prev_last):
                     saw_new = True
+                    if not recorded_url:
+                        _capture_room_state()
 
                 if saw_new and cur_text:
                     if cur_text != last_text:
@@ -1344,10 +1605,14 @@ class GeminiWebBridgeManager:
                     elif not generating:
                         stable_ticks += 1
                         if stable_ticks >= 2:
+                            _capture_room_state()
                             return cur_text
                 elif saw_new and not generating and last_text:
                     stable_ticks += 1
                     if stable_ticks >= 2:
+                        _capture_room_state()
                         return last_text
 
+            if last_text:
+                _capture_room_state()
             return last_text

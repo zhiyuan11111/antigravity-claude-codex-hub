@@ -5576,7 +5576,7 @@ def dispatch_tool(
             return {**gset_res, "gemini": gset_res.get("health") or bridge.gemini_web.get_health(room_id, force=True)}
 
         if action == "gemini_new_chat":
-            gn_res = bridge.gemini_web.new_chat()
+            gn_res = bridge.gemini_web.new_chat(room_id=room_id)
             return {**gn_res, "gemini": gn_res.get("health") or bridge.gemini_web.get_health(room_id, force=True)}
 
         if action == "gemini_update_config":

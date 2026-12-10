@@ -1601,7 +1601,10 @@ class HubStore:
     def set_gemini_config(self, updates: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(updates, dict):
             return self.get_gemini_config()
-        allowed_keys = {"enabled", "cdpPort", "profileDir", "browserPath", "appUrl", "headlessMode", "model", "thinkingLevel"}
+        allowed_keys = {
+            "enabled", "cdpPort", "profileDir", "browserPath", "appUrl",
+            "headlessMode", "model", "thinkingLevel", "roomChatUrls", "roomLastContextSeq",
+        }
         cur = self.get_gemini_config()
         for k, v in updates.items():
             if k not in allowed_keys or v is None:
@@ -1613,6 +1616,25 @@ class HubStore:
                     cur[k] = max(1024, min(65535, int(v)))
                 except Exception:
                     continue
+            elif k == "roomChatUrls" and isinstance(v, dict):
+                cleaned: dict[str, str] = {}
+                for rk, rv in v.items():
+                    rks = str(rk or "").strip()
+                    rvs = str(rv or "").strip()
+                    if rks and rvs:
+                        cleaned[rks] = rvs
+                cur[k] = cleaned
+            elif k == "roomLastContextSeq" and isinstance(v, dict):
+                cleaned_seq: dict[str, int] = {}
+                for rk, rv in v.items():
+                    rks = str(rk or "").strip()
+                    try:
+                        iv = int(rv)
+                    except Exception:
+                        continue
+                    if rks and iv >= 0:
+                        cleaned_seq[rks] = iv
+                cur[k] = cleaned_seq
             else:
                 cur[k] = str(v).strip()
         payload = json.dumps(cur, ensure_ascii=False)

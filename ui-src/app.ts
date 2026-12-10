@@ -434,6 +434,7 @@ interface GeminiWebHealth {
   activeThinkingLevel?: string;
   availableModels?: GeminiModelOption[];
   availableThinkingLevels?: GeminiModelOption[];
+  workspacePermission?: "chat_only" | "read_only" | "read_write";
 }
 
 interface RemoteMcpClientInfo {
@@ -767,6 +768,7 @@ const els = {
   geminiRefreshModelsBtn: document.getElementById("geminiRefreshModelsBtn") as HTMLButtonElement,
   geminiThinkingWrap: document.getElementById("geminiThinkingWrap") as HTMLElement,
   geminiThinkingSeg: document.getElementById("geminiThinkingSeg") as HTMLElement,
+  geminiPermSeg: document.getElementById("geminiPermSeg") as HTMLElement,
   geminiCdpPortInput: document.getElementById("geminiCdpPortInput") as HTMLInputElement,
   geminiSaveConfigBtn: document.getElementById("geminiSaveConfigBtn") as HTMLButtonElement,
   geminiWebHint: document.getElementById("geminiWebHint") as HTMLElement,
@@ -1134,6 +1136,7 @@ let geminiHealth: GeminiWebHealth = {
   activeThinkingLevel: "",
   availableModels: [],
   availableThinkingLevels: [],
+  workspacePermission: "read_write",
 };
 let geminiModelOptionsSig = "";
 let geminiInputsHydrated = false;
@@ -1487,9 +1490,12 @@ function syncGeminiWebControls(): void {
         : "Gemini 离线";
   const headlessOn = Boolean(geminiHealth.headlessMode);
   const runningHeadless = Boolean(geminiHealth.browserRunning && geminiHealth.runningHeadless);
+  const permCode = geminiHealth.workspacePermission || "read_write";
+  const permLabel = permCode === "chat_only" ? "纯聊天" : permCode === "read_only" ? "只读工作区" : "读写工作区";
   const tipParts = [
     "Gemini 网页端直连（独立专用 Chrome/Edge Profile CDP）",
     `CDP 端口：127.0.0.1:${geminiHealth.cdpPort || 9225}${runningHeadless ? " · 后台静默无窗口" : ""}`,
+    `本地文件权限：${permLabel}`,
     geminiHealth.ready
       ? `状态：${runningHeadless ? "后台静默就绪" : "已登录就绪"}${geminiHealth.tabTitle ? ` · ${geminiHealth.tabTitle}` : ""}`
       : geminiHealth.browserRunning
@@ -1596,6 +1602,11 @@ function syncGeminiWebControls(): void {
 
   els.geminiHeadlessToggleBtn.textContent = headlessOn ? "已开启" : "关闭";
   els.geminiHeadlessToggleBtn.classList.toggle("active", headlessOn);
+  if (els.geminiPermSeg) {
+    els.geminiPermSeg.querySelectorAll<HTMLButtonElement>("[data-gemini-perm]").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.geminiPerm === permCode);
+    });
+  }
   els.geminiCloseBtn.classList.toggle("hidden", !geminiHealth.browserRunning);
   if (runningHeadless) {
     els.geminiLaunchBtn.textContent = "显示窗口";
@@ -2107,6 +2118,10 @@ function applyHealthBundle(health: unknown): void {
       activeThinkingLevel: typeof g.activeThinkingLevel === "string" ? g.activeThinkingLevel : (geminiHealth.activeThinkingLevel || ""),
       availableModels: rawModels,
       availableThinkingLevels: rawThinking,
+      workspacePermission:
+        g.workspacePermission === "chat_only" || g.workspacePermission === "read_only" || g.workspacePermission === "read_write"
+          ? g.workspacePermission
+          : (geminiHealth.workspacePermission || "read_write"),
     };
   }
   if (h.remoteMcp && typeof h.remoteMcp === "object") {
@@ -13155,6 +13170,27 @@ els.geminiThinkingSeg.querySelectorAll<HTMLButtonElement>("[data-gemini-thinking
     if (lvl) void applyGeminiWebModelSelection("", lvl);
   };
 });
+
+if (els.geminiPermSeg) {
+  els.geminiPermSeg.querySelectorAll<HTMLButtonElement>("[data-gemini-perm]").forEach((btn) => {
+    btn.onclick = async () => {
+      const nextPerm = (btn.dataset.geminiPerm || "").trim();
+      if (!nextPerm) return;
+      try {
+        const res = await callTool("collab_set_pipeline", {
+          action: "gemini_update_config",
+          roomId: collabRoomId,
+          geminiConfig: { workspacePermission: nextPerm },
+        });
+        if (res.gemini) applyHealthBundle({ gemini: res.gemini });
+        const lbl = nextPerm === "chat_only" ? "纯聊天" : nextPerm === "read_only" ? "只读工作区" : "读写工作区";
+        showTransientHint(`✓ Gemini 网页端权限已切换为「${lbl}」`, 2400);
+      } catch (err) {
+        showTransientHint(`切换 Gemini 文件权限失败：${String(err)}`, 3200);
+      }
+    };
+  });
+}
 
 els.geminiRefreshModelsBtn.onclick = async () => {
   els.geminiRefreshModelsBtn.disabled = true;

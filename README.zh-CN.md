@@ -4,7 +4,7 @@
 
 **面向 Antigravity IDE 的五端 AI 协同、异构多端蜂群（Swarm）与远程 MCP 指挥台：在一个自适应、多标签、可分屏的原生 MCP App 侧边栏里，彻底打通 Antigravity、Claude、OpenAI Codex、OpenAI Dot 与 Gemini 网页端。**
 
-[![版本](https://img.shields.io/badge/版本-v3.10.7-4f8cff.svg)](https://github.com/zhiyuan11111/antigravity-claude-codex-hub/releases)
+[![版本](https://img.shields.io/badge/版本-v3.11.0-4f8cff.svg)](https://github.com/zhiyuan11111/antigravity-claude-codex-hub/releases)
 [![开源协议: MIT](https://img.shields.io/badge/协议-MIT-10b981.svg)](./LICENSE)
 [![支持平台](https://img.shields.io/badge/平台-Windows-0284c7.svg)](#环境要求)
 
@@ -26,7 +26,7 @@
 | **Claude 双引擎** | `claude_hub_mcp.py` / `claude_cli_bridge.py` / `claude_cli_guard.py` | 支持 **Claude Desktop**（`collab-hub` stdio MCP）与 **Claude Code CLI**（后台静默流式执行 + Fail-Closed 本地安全网关 + 可选 Windows WFP 内核出站隔离），支持只读规划 / 全权限执行与完整 28K/20K 频道上下文注入。 |
 | **OpenAI Codex** | `server.py` / `codex_cli_bridge.py` | 直连 `codex app-server --stdio` 与 CLI 模式，实时流式展示思考过程、终端命令、文件 Diff 与交互审批卡，支持热切换审批/沙箱策略，启动前强制拦截禁用 `fast` / `priority` 高耗档位。 |
 | **OpenAI Dot（云端）** | `dot_bridge.py` | 通过 MCP Events（`dots-bridge`）接入云端异步代理，支持任务进度时间线持久化、重启自动回填、中途提问自动提泡并唤醒总指挥、双向 `@dot` / `@ag` 路由与工作区活动雷达。 |
-| **Gemini 网页端** | `gemini_web_bridge.py` | 基于独立浏览器配置目录的隔离 CDP 桥接（`:9225`），支持**后台静默无窗口运行**、网页端实时模型与思考等级切换、按频道隔离对话 URL 与全量/增量上下文自动注入、长文本原生粘贴以及最长 15 分钟深度思考流式播报。 |
+| **Gemini 网页端** | `gemini_web_bridge.py` | 基于独立浏览器配置目录的隔离 CDP 桥接（`:9225`），支持后台静默无窗口运行、实时模型与思考等级切换、按频道隔离对话与上下文注入、**3 档本地工作区文件读写与 CDP 自动传图看图（纯聊天 / 只读 / 读写）**以及最长 15 分钟深度思考流式播报。 |
 
 ---
 
@@ -46,6 +46,7 @@
   - **独立 CDP + 后台静默模式**：独立用户数据目录保留登录态，可一键切换无窗口后台运行不占任务栏。
   - **实时模型与思考等级选择器**：直接拉取并同步切换 Gemini 网页端模型与思考强度。
   - **按频道隔离上下文**：每个协同频道自动绑定独立的 Gemini 对话链接，并自动按需注入全量/增量频道消息，让网页版始终拥有完整上下文。
+  - **本地工作区读写与 CDP 看图（`v3.11.0`）**：内置 **纯聊天 / 只读 / 读写** 三档权限开关，支持 Gemini 网页端在当前频道工作目录内安全列目录、搜索、读取、局部修改与写入文件（严禁路径逃逸与修改 `.git/`），并自动通过 CDP 上传本机截图让 Gemini 亲眼看图。
   - **深度思考抗中断**：支持最长 15 分钟深度思考实时展示思考阶段，自动关闭「休息一下」提示弹窗并内置卡死检测恢复。
 - **统一远程 Hub MCP（`remote_hub_mcp.py`）**：
   - 支持将本地多端协同台（及可选 `deskuse` 桌面操控代理）通过 HTTPS 接入手机/网页端远程 MCP 客户端。

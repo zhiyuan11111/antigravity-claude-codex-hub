@@ -4,7 +4,7 @@
 
 **5-AI Command, Heterogeneous Swarm & Remote MCP Collaboration Center for Antigravity IDE — unifying Antigravity, Claude, OpenAI Codex, OpenAI Dot, and Gemini Web in one adaptive multi-tab MCP App.**
 
-[![Version](https://img.shields.io/badge/version-3.10.7-4f8cff.svg)](https://github.com/zhiyuan11111/antigravity-claude-codex-hub/releases)
+[![Version](https://img.shields.io/badge/version-3.11.0-4f8cff.svg)](https://github.com/zhiyuan11111/antigravity-claude-codex-hub/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-10b981.svg)](./LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Windows-0284c7.svg)](#prerequisites)
 
@@ -24,7 +24,7 @@
 | **Claude** | `claude_hub_mcp.py`, `claude_cli_bridge.py`, `claude_cli_guard.py` | Dual engine: **Claude Desktop** (`collab-hub` stdio MCP) or **Claude Code CLI** (isolated background streaming with fail-closed local proxy + optional Windows WFP kernel outbound lock), Read-Only Plan vs. Full-Access Execution, and full 28K/20K room context packing. |
 | **OpenAI Codex** | `server.py`, `codex_cli_bridge.py` | Direct `codex app-server --stdio` and CLI modes with live streaming reasoning, terminal commands, file diffs, interactive approval/sandbox switching, and strict `fast` / `priority` tier blocking. |
 | **OpenAI Dot** | `dot_bridge.py` | Cloud async agent via MCP Events (`dots-bridge`) with persistent in-flight progress timelines, mid-task question/mention promotion, bidirectional `@dot` / `@ag` auto-wakeup, and workspace activity radar. |
-| **Gemini Web** | `gemini_web_bridge.py` | Isolated Chrome/Edge CDP bridge (`:9225`) with silent headless background mode, live model & thinking-level selector, per-room conversation URL isolation + automatic full/delta channel context injection, multi-line native paste, and 15-minute deep-thinking streaming. |
+| **Gemini Web** | `gemini_web_bridge.py` | Isolated Chrome/Edge CDP bridge (`:9225`) with silent headless background mode, live model & thinking-level selector, per-room conversation isolation + context injection, **3-tier local workspace read/write tools & CDP image upload (`chat_only` / `read_only` / `read_write`)**, and 15-minute deep-thinking streaming. |
 
 ---
 
@@ -42,6 +42,7 @@
   - Dedicated browser profile with optional **Silent Headless Background Mode** (no taskbar clutter, persistent login session).
   - **Live Model & Thinking-Level Selector** synced directly from Gemini Web's native picker.
   - **Per-Room Context & Isolation**: Each Hub channel binds its own Gemini conversation URL and automatically injects full or incremental channel history so Gemini always sees prior messages.
+  - **Local Workspace Read/Write & CDP Image Upload (`v3.11.0`)**: 3-tier permission switch (**Chat Only / Read-Only / Read-Write**) enabling Gemini Web to list, search, read, edit, and write workspace files (strictly jailed to the room's `cwd`, blocking `.git/`), plus automatic CDP image attachment so Gemini can visually inspect local screenshots.
   - **Deep-Thinking Resilience**: Supports up to 15 minutes of deep thinking with live thinking-phase progress, automatic dismissal of benign *"Take a break"* modals, and stall recovery.
 - **Unified Remote Hub MCP (`remote_hub_mcp.py`)**:
   - Expose your local multi-AI hub (and optional `deskuse` Windows operator) to remote web/mobile MCP clients over HTTPS.

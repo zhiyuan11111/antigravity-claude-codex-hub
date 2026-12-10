@@ -4838,6 +4838,7 @@ def dispatch_tool(
                 prompt=prompt,
                 task_id=task["id"],
                 sender=sender,
+                attachments=valid_images,
             )
             if not gem_res.get("ok"):
                 return {

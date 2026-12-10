@@ -5395,6 +5395,55 @@ function buildDotProgressCard(item: FeedItem): HTMLElement {
   const right = document.createElement("span");
   right.className = "dot-prog-head-right";
   if (isRunning) {
+    if (entries.length > 0 && mode !== "rollout") {
+      const handoffProgBtn = document.createElement("button");
+      handoffProgBtn.type = "button";
+      handoffProgBtn.className = "dot-prog-check-btn";
+      handoffProgBtn.textContent = "⚡ 交总指挥";
+      handoffProgBtn.title = "将 Dot 最新进展一键转交给当前频道指挥端审阅/拍板（不取消原任务）";
+      handoffProgBtn.onclick = async (ev) => {
+        ev.stopPropagation();
+        handoffProgBtn.disabled = true;
+        handoffProgBtn.textContent = "转交中…";
+        const latestSlice = entries
+          .slice(-3)
+          .map((e) => `${e.clock ? `[${e.clock}] ` : ""}${e.text}`)
+          .join("\n\n")
+          .slice(0, 3600);
+        const handoffPrompt = `Dot 在任务执行中回报了以下最新进展（原任务仍在后台运行），请总指挥审阅并在需要时直接拍板回复 Dot：\n\n${latestSlice}`;
+        const cmdTarget =
+          collabTarget === "claude" && (collabPipelineMode === "plan_then_ag" || collabPipelineMode === "auto_relay_ag" || collabPipelineMode === "plan_then_exec" || collabPipelineMode === "auto_relay")
+            ? "claude"
+            : collabTarget === "codex" && (collabPipelineMode === "plan_then_ag" || collabPipelineMode === "auto_relay_ag")
+              ? "codex"
+              : "antigravity";
+        try {
+          const res = await callTool("collab_assign_task", {
+            roomId: collabRoomId,
+            target: cmdTarget,
+            kind: "review",
+            prompt: handoffPrompt,
+            sender: "panel",
+          });
+          if (res && res.deliverViaIdeHost && typeof res.idePrompt === "string") {
+            await sendPromptToIdeHost(String(res.idePrompt), collabRoomId, String(res.ideConversationId || ""));
+          }
+          showTransientHint("已将 Dot 最新进展转交指挥端审阅", 2400);
+          handoffProgBtn.textContent = "✓ 已转交";
+          await pollCollabOnce(false);
+        } catch (err) {
+          showTransientHint(`转交失败：${String(err)}`, 3200);
+          handoffProgBtn.disabled = false;
+          handoffProgBtn.textContent = "⚡ 交总指挥";
+        } finally {
+          window.setTimeout(() => {
+            handoffProgBtn.disabled = false;
+            handoffProgBtn.textContent = "⚡ 交总指挥";
+          }, 4000);
+        }
+      };
+      right.appendChild(handoffProgBtn);
+    }
     const checkBtn = document.createElement("button");
     checkBtn.type = "button";
     checkBtn.className = "dot-prog-check-btn";

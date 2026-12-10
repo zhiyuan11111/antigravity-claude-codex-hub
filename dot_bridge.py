@@ -55,11 +55,16 @@ SUBSCRIPTION_PROMPT_TEMPLATE = (
     '请先调用 dots-bridge 的 get_current_user 检查连接，然后订阅 app.message.created 事件（channel="{channel}"）。\n'
     "这是我的多端协同台应用。请把每条事件的 data.text 当作我发给你的消息处理：\n"
     "- 在关键节点（建队/拆解完成、阶段产物落地）调用 report_progress 汇报进展（带上 data.request_id、纯文本和唯一的 idempotency_key）；\n"
-    "- 若任务中途需要向用户或总指挥提问、请示拍板或 @ 其他成员且不想结束当前请求，请优先调用 push_to_app（或明确写出「请确认/是否同意」），协同台会自动作为正式气泡展示并唤醒对应 AI；\n"
+    "- 若任务中途需要向用户或总指挥提问、定口径、请示拍板或 @ 其他成员且不想结束当前请求，请优先调用 push_to_app（或在正文开头标注 @ag / [需确认]），协同台会 100% 自动提泡并唤醒对应 AI；\n"
     "- 最终答复（含停工请拍板、报错或完工总结）务必通过 reply_to_app 发回（带上同一个 data.request_id）；\n"
     "- 收到「轻询进展」类消息时，严禁调用 cancel_request 取消正在运行的任务，仅简短汇报当前阶段即可；\n"
     "- 仅当用户明确要求中止/替换未完成请求时才调用 cancel_request；\n"
     "- 完成后请确认订阅是否成功。"
+)
+
+DOT_CALLBACK_PROTOCOL_FOOTER = (
+    "\n\n[协同台回呼约定：常规进展用 report_progress；若中途需要请示、定口径、确认拍板或拉其他 AI 介入，"
+    "请直接调用 push_to_app（或在正文开头加 @ag / [需确认]），协同台会 100% 自动提泡并唤醒总指挥；最终答复用 reply_to_app]"
 )
 
 RENEWAL_PROMPT_TEMPLATE = (
@@ -73,10 +78,27 @@ PROGRESS_CHECK_PROMPT_TEMPLATE = (
 )
 
 
+_PROGRESS_EXPLICIT_TAG_RE = re.compile(
+    r"(?:\[\s*(?:请示|需确认|待确认|需拍板|阻塞|停等|HOLD|ASK|BLOCKED|NEED[ _-]?CONFIRM)\s*\]|"
+    r"【\s*(?:请示|需确认|待确认|需拍板|阻塞|停等)\s*】)",
+    re.IGNORECASE,
+)
+
+_PROGRESS_STRONG_BLOCKER_RE = re.compile(
+    r"(?:需要你(?:确认|拍板|定口径|决定|批准|授权|回复|放行|选择|裁定)|"
+    r"需你(?:确认|拍板|定口径|决定|批准|回复|放行)|"
+    r"等你(?:确认|拍板|定口径|决定|回复|指示|放行|同意)|"
+    r"(?:确认|拍板|放行|批准|答复)前(?:不|暂不|先不|不会)|"
+    r"等待(?:确认|拍板|定口径|指示|批准|放行|答复)|"
+    r"请(?:确认|拍板|指示|决定|定口径|审批|批复|裁定|选择)|"
+    r"\b(?:please\s+confirm|waiting\s+for\s+(?:confirmation|approval)|hard\s*hold)\b)",
+    re.IGNORECASE,
+)
+
 _PROGRESS_QUESTION_RE = re.compile(
-    r"(?:是否同意|是否允许|是否需要|是否继续|是否可以|能否|可否|请拍板|请确认|请指示|请决定|请选择|"
-    r"同意吗|可以吗|要不要|该如何|等待确认|等待拍板|需你确认|需要你确认|需要确认|"
-    r"\bplease\s+confirm\b|\bdo\s+you\s+(?:agree|want|approve)\b|\bshould\s+i\b|\bapprove\b)",
+    r"(?:是否|能否|可否|要不要|还是|行不行|可不可以|同意吗|可以吗|对吗|好吗|该如何|怎么选|选哪个|"
+    r"沿用|放行|定口径|确认|拍板|批准|继续|改不改|动不动|"
+    r"\bdo\s+you\b|\bshould\s+i\b|\bcan\s+we\b|\bconfirm\b|\bapprove\b)",
     re.IGNORECASE,
 )
 
@@ -87,6 +109,8 @@ def _progress_needs_attention(text: str) -> tuple[bool, list[str]]:
     if not t:
         return False, []
     mentions = extract_mentions(t, exclude_sender="dot")
+    if _PROGRESS_EXPLICIT_TAG_RE.search(t) or _PROGRESS_STRONG_BLOCKER_RE.search(t):
+        return True, mentions
     has_qmark = ("？" in t) or ("?" in t)
     is_question = bool(has_qmark and _PROGRESS_QUESTION_RE.search(t))
     return is_question, mentions
@@ -612,8 +636,15 @@ class DotBridgeManager:
             return {"ok": False, "error": f"未读取到 api_key（检查 {cfg['bridgeTomlPath']}）。"}
 
         ch = (channel or cfg["channel"] or DEFAULT_CHANNEL).strip()
+        wire_text = prompt
+        if (
+            not is_auto_renew
+            and not is_progress_check
+            and "[协同台回呼约定：" not in prompt
+        ):
+            wire_text = prompt.rstrip() + DOT_CALLBACK_PROTOCOL_FOOTER
         payload = {
-            "text": prompt,
+            "text": wire_text,
             "channel": ch,
             "metadata": {
                 "roomId": room_id,

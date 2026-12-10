@@ -403,6 +403,13 @@ interface DotHealth {
   gatewayScriptExists: boolean;
 }
 
+interface GeminiModelOption {
+  id: string;
+  label: string;
+  desc?: string;
+  selected?: boolean;
+}
+
 interface GeminiWebHealth {
   enabled: boolean;
   configured: boolean;
@@ -421,6 +428,12 @@ interface GeminiWebHealth {
   tabUrl: string;
   tabTitle: string;
   lastError: string;
+  model?: string;
+  thinkingLevel?: string;
+  activeModel?: string;
+  activeThinkingLevel?: string;
+  availableModels?: GeminiModelOption[];
+  availableThinkingLevels?: GeminiModelOption[];
 }
 
 interface RemoteMcpClientInfo {
@@ -750,6 +763,10 @@ const els = {
   geminiRefreshBtn: document.getElementById("geminiRefreshBtn") as HTMLButtonElement,
   geminiCloseBtn: document.getElementById("geminiCloseBtn") as HTMLButtonElement,
   geminiHeadlessToggleBtn: document.getElementById("geminiHeadlessToggleBtn") as HTMLButtonElement,
+  geminiModelSelect: document.getElementById("geminiModelSelect") as HTMLSelectElement,
+  geminiRefreshModelsBtn: document.getElementById("geminiRefreshModelsBtn") as HTMLButtonElement,
+  geminiThinkingWrap: document.getElementById("geminiThinkingWrap") as HTMLElement,
+  geminiThinkingSeg: document.getElementById("geminiThinkingSeg") as HTMLElement,
   geminiCdpPortInput: document.getElementById("geminiCdpPortInput") as HTMLInputElement,
   geminiSaveConfigBtn: document.getElementById("geminiSaveConfigBtn") as HTMLButtonElement,
   geminiWebHint: document.getElementById("geminiWebHint") as HTMLElement,
@@ -1111,7 +1128,14 @@ let geminiHealth: GeminiWebHealth = {
   tabUrl: "",
   tabTitle: "",
   lastError: "",
+  model: "",
+  thinkingLevel: "",
+  activeModel: "",
+  activeThinkingLevel: "",
+  availableModels: [],
+  availableThinkingLevels: [],
 };
+let geminiModelOptionsSig = "";
 let geminiInputsHydrated = false;
 let collabLiveGeminiItems: FeedItem[] = [];
 let geminiLiveRunning = false;
@@ -1494,12 +1518,17 @@ function syncGeminiWebControls(): void {
       : geminiHealth.browserRunning
         ? "待登录"
         : "离线";
+  const curModelDisp = (geminiHealth.activeModel || geminiHealth.model || "").trim();
+  const curThinkDisp = (geminiHealth.activeThinkingLevel || geminiHealth.thinkingLevel || "").trim();
+  const modelMetaStr = curModelDisp ? `${curModelDisp}${curThinkDisp ? ` · 思考:${curThinkDisp}` : ""}` : "";
   els.shellDockGeminiSub.textContent = isRunning
     ? "生成中…"
     : geminiHealth.ready
-      ? runningHeadless
-        ? "静默后台"
-        : `CDP:${geminiHealth.cdpPort}`
+      ? curModelDisp
+        ? (runningHeadless ? `静默 · ${curModelDisp}` : curModelDisp)
+        : runningHeadless
+          ? "静默后台"
+          : `CDP:${geminiHealth.cdpPort}`
       : geminiHealth.browserRunning
         ? "请登录"
         : headlessOn
@@ -1508,14 +1537,62 @@ function syncGeminiWebControls(): void {
 
   els.geminiWebDot.className = `peer-dot ${tone === "ready" || tone === "running" ? "online" : tone === "warn" ? "standby" : "offline"}`;
   els.geminiWebStatusInfo.textContent = isRunning
-    ? "Gemini 网页端正在生成回复…"
+    ? `Gemini 网页端正在生成回复${curModelDisp ? ` · ${curModelDisp}` : ""}…`
     : geminiHealth.ready
       ? runningHeadless
-        ? `后台静默就绪 · CDP :${geminiHealth.cdpPort}`
-        : `已登录就绪 · CDP :${geminiHealth.cdpPort}`
+        ? `后台静默就绪${modelMetaStr ? ` · ${modelMetaStr}` : ""} · CDP :${geminiHealth.cdpPort}`
+        : `已登录就绪${modelMetaStr ? ` · ${modelMetaStr}` : ""} · CDP :${geminiHealth.cdpPort}`
       : geminiHealth.browserRunning
         ? geminiHealth.lastError || "专用窗口已开，等待登录 Gemini"
         : geminiHealth.lastError || "专用浏览器未启动";
+
+  // Sync Gemini Web model dropdown & thinking level selector
+  const availModels = Array.isArray(geminiHealth.availableModels) && geminiHealth.availableModels.length
+    ? geminiHealth.availableModels
+    : [
+        { id: "自动", label: "自动", desc: "根据需求调整回答" },
+        { id: "4 Hydrogen", label: "4 Hydrogen", desc: "日常帮助" },
+        { id: "4 Neon", label: "4 Neon", desc: "更深入的分析" },
+        { id: "4 Carbon", label: "4 Carbon", desc: "代码和复杂工作" },
+      ];
+  const nextModelsSig = availModels.map((m) => `${m.label}|${m.desc || ""}`).join(";;");
+  if (nextModelsSig !== geminiModelOptionsSig && document.activeElement !== els.geminiModelSelect) {
+    els.geminiModelSelect.innerHTML = "";
+    for (const m of availModels) {
+      const opt = document.createElement("option");
+      opt.value = m.label;
+      opt.textContent = m.desc ? `${m.label}（${m.desc}）` : m.label;
+      els.geminiModelSelect.appendChild(opt);
+    }
+    geminiModelOptionsSig = nextModelsSig;
+  }
+  if (curModelDisp && document.activeElement !== els.geminiModelSelect) {
+    const matchedOpt = Array.from(els.geminiModelSelect.options).find(
+      (o) =>
+        o.value.toLowerCase() === curModelDisp.toLowerCase() ||
+        o.value.toLowerCase().includes(curModelDisp.toLowerCase()) ||
+        curModelDisp.toLowerCase().includes(o.value.toLowerCase())
+    );
+    if (matchedOpt) {
+      els.geminiModelSelect.value = matchedOpt.value;
+    } else {
+      const custom = document.createElement("option");
+      custom.value = curModelDisp;
+      custom.textContent = curModelDisp;
+      els.geminiModelSelect.appendChild(custom);
+      els.geminiModelSelect.value = curModelDisp;
+      geminiModelOptionsSig = "";
+    }
+  }
+  const availThink = Array.isArray(geminiHealth.availableThinkingLevels) ? geminiHealth.availableThinkingLevels : [];
+  els.geminiThinkingWrap.classList.toggle("hidden", availThink.length === 0 && !curThinkDisp && geminiHealth.ready);
+  els.geminiThinkingSeg.querySelectorAll<HTMLButtonElement>("[data-gemini-thinking]").forEach((btn) => {
+    const val = btn.dataset.geminiThinking || "";
+    const active = curThinkDisp
+      ? val === curThinkDisp || (val === "低" && /^low$/i.test(curThinkDisp)) || (val === "中" && /^med/i.test(curThinkDisp)) || (val === "高" && /^high$/i.test(curThinkDisp))
+      : false;
+    btn.classList.toggle("active", active);
+  });
 
   els.geminiHeadlessToggleBtn.textContent = headlessOn ? "已开启" : "关闭";
   els.geminiHeadlessToggleBtn.classList.toggle("active", headlessOn);
@@ -2004,10 +2081,14 @@ function applyHealthBundle(health: unknown): void {
   }
   if (h.gemini && typeof h.gemini === "object") {
     const g = h.gemini as Record<string, unknown>;
+    const rawModels = Array.isArray(g.availableModels) ? (g.availableModels as GeminiModelOption[]) : geminiHealth.availableModels || [];
+    const rawThinking = Array.isArray(g.availableThinkingLevels) ? (g.availableThinkingLevels as GeminiModelOption[]) : geminiHealth.availableThinkingLevels || [];
     geminiHealth = {
       enabled: g.enabled !== false,
       configured: Boolean(g.configured),
       browserRunning: Boolean(g.browserRunning),
+      headlessMode: typeof g.headlessMode === "boolean" ? g.headlessMode : Boolean(geminiHealth.headlessMode),
+      runningHeadless: typeof g.runningHeadless === "boolean" ? g.runningHeadless : Boolean(geminiHealth.runningHeadless),
       tabOpen: Boolean(g.tabOpen),
       loggedIn: Boolean(g.loggedIn),
       ready: Boolean(g.ready),
@@ -2020,6 +2101,12 @@ function applyHealthBundle(health: unknown): void {
       tabUrl: typeof g.tabUrl === "string" ? g.tabUrl : "",
       tabTitle: typeof g.tabTitle === "string" ? g.tabTitle : "",
       lastError: typeof g.lastError === "string" ? g.lastError : "",
+      model: typeof g.model === "string" ? g.model : (geminiHealth.model || ""),
+      thinkingLevel: typeof g.thinkingLevel === "string" ? g.thinkingLevel : (geminiHealth.thinkingLevel || ""),
+      activeModel: typeof g.activeModel === "string" ? g.activeModel : (geminiHealth.activeModel || ""),
+      activeThinkingLevel: typeof g.activeThinkingLevel === "string" ? g.activeThinkingLevel : (geminiHealth.activeThinkingLevel || ""),
+      availableModels: rawModels,
+      availableThinkingLevels: rawThinking,
     };
   }
   if (h.remoteMcp && typeof h.remoteMcp === "object") {
@@ -13015,12 +13102,81 @@ els.geminiHeadlessToggleBtn.onclick = async () => {
         : next
           ? geminiHealth.ready
             ? "✓ 已开启后台静默运行！可见窗口已关闭，Gemini 在后台无窗口常驻就绪。"
-            : "✓ 已开启后台静默启动（若未登录请先点「🌐 显示窗口」登录一次）。"
-          : "✓ 已关闭后台静默启动，下次点「🌐 打开窗口」将显示可见窗口。";
+            : "✓ 已开启后台静默启动（若未登录请先点「显示窗口」登录一次）。"
+          : "✓ 已关闭后台静默启动，下次点「打开窗口」将显示可见窗口。";
   } catch (err) {
     els.geminiWebHint.textContent = `切换失败：${String(err)}`;
   } finally {
     els.geminiHeadlessToggleBtn.disabled = false;
+  }
+};
+
+async function applyGeminiWebModelSelection(model: string, thinkingLevel: string): Promise<void> {
+  els.geminiModelSelect.disabled = true;
+  els.geminiThinkingSeg.querySelectorAll<HTMLButtonElement>("[data-gemini-thinking]").forEach((b) => {
+    b.disabled = true;
+  });
+  try {
+    const payload: Record<string, unknown> = {
+      action: "gemini_set_model",
+      roomId: collabRoomId,
+    };
+    if (model) payload.geminiModel = model;
+    if (thinkingLevel) payload.geminiThinkingLevel = thinkingLevel;
+    const res = await callTool("collab_set_pipeline", payload);
+    if (res.gemini) applyHealthBundle({ gemini: res.gemini });
+    if (res.ok === false) {
+      showTransientHint(`切换 Gemini 模型失败：${String(res.error || "未知错误")}`, 3200);
+    } else if (res.liveApplied) {
+      const mDisp = String(res.model || model || "").trim();
+      const tDisp = String(res.thinkingLevel || thinkingLevel || "").trim();
+      showTransientHint(`✓ Gemini 网页端已切换为 ${mDisp || "目标模型"}${tDisp ? `（思考:${tDisp}）` : ""}`, 2400);
+    } else {
+      showTransientHint("✓ 已保存偏好，将在 Gemini 网页端就绪后自动应用", 2600);
+    }
+  } catch (err) {
+    showTransientHint(`切换 Gemini 模型失败：${String(err)}`, 3200);
+  } finally {
+    els.geminiModelSelect.disabled = false;
+    els.geminiThinkingSeg.querySelectorAll<HTMLButtonElement>("[data-gemini-thinking]").forEach((b) => {
+      b.disabled = false;
+    });
+  }
+}
+
+els.geminiModelSelect.onchange = () => {
+  const chosen = els.geminiModelSelect.value.trim();
+  if (chosen) void applyGeminiWebModelSelection(chosen, "");
+};
+
+els.geminiThinkingSeg.querySelectorAll<HTMLButtonElement>("[data-gemini-thinking]").forEach((btn) => {
+  btn.onclick = () => {
+    const lvl = (btn.dataset.geminiThinking || "").trim();
+    if (lvl) void applyGeminiWebModelSelection("", lvl);
+  };
+});
+
+els.geminiRefreshModelsBtn.onclick = async () => {
+  els.geminiRefreshModelsBtn.disabled = true;
+  const orig = els.geminiRefreshModelsBtn.textContent || "同步列表";
+  els.geminiRefreshModelsBtn.textContent = "同步中…";
+  try {
+    const res = await callTool("collab_set_pipeline", {
+      action: "gemini_list_models",
+      roomId: collabRoomId,
+    });
+    if (res.gemini) applyHealthBundle({ gemini: res.gemini });
+    showTransientHint(
+      res.ok === false
+        ? `同步模型列表失败：${String(res.error || "")}`
+        : `✓ 已从 Gemini 网页同步 ${(Array.isArray(res.models) ? res.models.length : 0) || "最新"} 个模型`,
+      2200
+    );
+  } catch (err) {
+    showTransientHint(`同步模型列表失败：${String(err)}`, 2800);
+  } finally {
+    els.geminiRefreshModelsBtn.disabled = false;
+    els.geminiRefreshModelsBtn.textContent = orig;
   }
 };
 

@@ -14,7 +14,7 @@
       <div class="boot-splash-card">
         <div class="boot-splash-heading">
           <h1 id="bootSplashTitle">多端协同台</h1>
-          <span class="boot-splash-version">v3.10.0</span>
+          <span class="boot-splash-version">v3.10.1</span>
         </div>
         <p class="boot-splash-subtitle">Antigravity · Claude · Codex · Dot</p>
         <div class="boot-splash-progress" aria-hidden="true"></div>
@@ -634,7 +634,7 @@
               <div class="settings-field">
                 <div class="settings-row-inline">
                   <div>
-                    <div id="pluginVersionLine" class="settings-label">前端界面 v3.10.0 · 检测服务版本中…</div>
+                    <div id="pluginVersionLine" class="settings-label">前端界面 v3.10.1 · 检测服务版本中…</div>
                     <div id="pluginServiceDesc" class="settings-desc">无需关闭侧栏即可热重载最新界面，或在空闲时安全重启后台服务</div>
                   </div>
                   <span id="pluginUpdateBadge" class="bp-scope-badge hidden">有新版本</span>
@@ -911,6 +911,33 @@
                   <div class="peer-session-meta">
                     <span id="geminiWebDot" class="peer-dot offline"></span>
                     <span id="geminiWebStatusInfo" class="peer-session-text">专用浏览器未启动</span>
+                  </div>
+                </div>
+                <div class="gemini-model-grid">
+                  <div class="settings-field">
+                    <div class="settings-row-inline">
+                      <label class="settings-label" for="geminiModelSelect">网页端模型</label>
+                      <button id="geminiRefreshModelsBtn" class="ghost-link-btn" type="button" title="从当前 Gemini 网页实时同步可用模型列表">同步列表</button>
+                    </div>
+                    <div class="select-wrap">
+                      <select id="geminiModelSelect" class="thread-select">
+                        <option value="自动">自动（根据需求调整）</option>
+                        <option value="4 Hydrogen">4 Hydrogen（日常帮助）</option>
+                        <option value="4 Neon">4 Neon（更深入的分析）</option>
+                        <option value="4 Carbon">4 Carbon（代码和复杂工作）</option>
+                      </select>
+                      <svg class="select-caret" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                        <polyline points="6 9 12 15 18 9"></polyline>
+                      </svg>
+                    </div>
+                  </div>
+                  <div id="geminiThinkingWrap" class="settings-field">
+                    <div class="settings-label">思考等级</div>
+                    <div id="geminiThinkingSeg" class="segmented full" role="group" aria-label="Gemini 思考等级">
+                      <button class="seg-btn active" type="button" data-gemini-thinking="低" title="快速、高效">低</button>
+                      <button class="seg-btn" type="button" data-gemini-thinking="中" title="深度适中">中</button>
+                      <button class="seg-btn" type="button" data-gemini-thinking="高" title="超级详尽">高</button>
+                    </div>
                   </div>
                 </div>
                 <div class="settings-row-inline setting-switch-row">
@@ -1408,7 +1435,7 @@
           </div>
         </div>
         <div class="settings-foot">
-          <span id="settingsVersionLabel" class="settings-ver">多端协同台 v3.10.0</span>
+          <span id="settingsVersionLabel" class="settings-ver">多端协同台 v3.10.1</span>
           <button id="forceReloadBtn" class="ghost-link-btn" type="button" title="强制重新拉取完整会话、消息与统计数据">强制重载</button>
         </div>
       </section>

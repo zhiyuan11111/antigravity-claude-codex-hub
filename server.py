@@ -3377,6 +3377,8 @@ TOOLS: list[dict[str, Any]] = [
                         "gemini_launch_browser",
                         "gemini_close_browser",
                         "gemini_set_headless",
+                        "gemini_list_models",
+                        "gemini_set_model",
                         "gemini_new_chat",
                         "gemini_update_config",
                         "remote_mcp_get_status",
@@ -5561,6 +5563,17 @@ def dispatch_tool(
         if action == "gemini_set_headless":
             gh_res = bridge.gemini_web.set_headless_mode(bool(args.get("headlessMode", False)))
             return {**gh_res, "gemini": gh_res.get("health") or bridge.gemini_web.get_health(room_id, force=True)}
+
+        if action == "gemini_list_models":
+            gm_res = bridge.gemini_web.list_models()
+            return {**gm_res, "gemini": gm_res.get("health") or bridge.gemini_web.get_health(room_id, force=True)}
+
+        if action == "gemini_set_model":
+            gset_res = bridge.gemini_web.set_model(
+                model=str(args.get("geminiModel") or args.get("model") or "").strip(),
+                thinking_level=str(args.get("geminiThinkingLevel") or args.get("thinkingLevel") or "").strip(),
+            )
+            return {**gset_res, "gemini": gset_res.get("health") or bridge.gemini_web.get_health(room_id, force=True)}
 
         if action == "gemini_new_chat":
             gn_res = bridge.gemini_web.new_chat()

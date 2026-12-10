@@ -9550,11 +9550,25 @@ body[data-persona-style="minimal"] .sw-avatar-vector { display: block; }
   }
 }
 
+.gemini-model-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.45fr) minmax(0, 1fr);
+  gap: 10px;
+  align-items: end;
+}
+
+.gemini-model-grid > .settings-field {
+  min-width: 0;
+}
+
 @media (max-width: 460px) {
   .remote-overview-strip {
     grid-template-columns: 1fr;
   }
   .settings-advanced-meta {
     display: none;
+  }
+  .gemini-model-grid {
+    grid-template-columns: 1fr;
   }
 }

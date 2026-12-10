@@ -30,6 +30,18 @@ DEFAULT_GEMINI_URL = "https://gemini.google.com/app"
 DEFAULT_GEMINI_CDP_PORT = 9225
 DEFAULT_GEMINI_PROFILE_DIR = Path.home() / ".codex-hub-gemini-profile"
 
+FALLBACK_GEMINI_MODELS: list[dict[str, Any]] = [
+    {"id": "自动", "label": "自动", "desc": "根据需求调整回答"},
+    {"id": "4 Hydrogen", "label": "4 Hydrogen", "desc": "日常帮助"},
+    {"id": "4 Neon", "label": "4 Neon", "desc": "更深入的分析"},
+    {"id": "4 Carbon", "label": "4 Carbon", "desc": "代码和复杂工作"},
+]
+FALLBACK_GEMINI_THINKING_LEVELS: list[dict[str, Any]] = [
+    {"id": "低", "label": "低", "desc": "快速、高效"},
+    {"id": "中", "label": "中", "desc": "深度适中"},
+    {"id": "高", "label": "高", "desc": "超级详尽"},
+]
+
 
 def _now_ms() -> int:
     return int(time.time() * 1000)
@@ -244,6 +256,8 @@ _JS_PROBE_STATE = r"""
     document.querySelector('button[aria-label*="停止"]') ||
     document.querySelector('[data-mat-icon-name="stop"], .stop-icon');
   const responses = document.querySelectorAll('model-response, .model-response-text, message-content.model-response-text');
+  const modeBtn = document.querySelector('button[data-test-id="bard-mode-menu-button"], bard-mode-switcher button');
+  const currentModel = modeBtn ? String(modeBtn.innerText || '').trim().replace(/\s+/g, ' ') : '';
   const isChatPage = /gemini\.google\.com\/(app|u\/\d+\/app)/i.test(url);
   const loggedIn = !onAccounts && Boolean(editor) && !signInBtn;
   const loggedInOtherPage = !onAccounts && !signInBtn && !editor && /gemini\.google\.com/i.test(url) && !isChatPage;
@@ -257,8 +271,228 @@ _JS_PROBE_STATE = r"""
     loggedInOtherPage,
     generating: Boolean(stopBtn && stopBtn.offsetParent !== null),
     responseCount: responses.length,
+    currentModel,
   };
 })()
+"""
+
+
+_JS_LIST_MODELS = r"""
+(async () => {
+  const btn = document.querySelector('button[data-test-id="bard-mode-menu-button"], bard-mode-switcher button');
+  if (!btn) {
+    return { ok: false, error: '当前页面未找到 Gemini 模型选择器' };
+  }
+  const currentBtnText = String(btn.innerText || '').trim().replace(/\s+/g, ' ');
+  const wasExpanded = btn.getAttribute('aria-expanded') === 'true';
+  if (!wasExpanded) {
+    btn.click();
+    await new Promise((r) => setTimeout(r, 320));
+  }
+
+  const parseModelItem = (el) => {
+    const rawLines = String(el.innerText || '')
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const fullText = rawLines.join(' ').trim();
+    const testId = el.getAttribute('data-test-id') || '';
+    const selected =
+      el.getAttribute('aria-checked') === 'true' ||
+      el.getAttribute('aria-selected') === 'true' ||
+      el.classList.contains('selected') ||
+      el.classList.contains('is-selected');
+    let label = rawLines[0] || fullText;
+    let desc = rawLines.slice(1).join(' ');
+    if (rawLines.length >= 2) {
+      const looksModel = (s) => /^(4\s|3\s|2\.|Gemini|Flash|Pro|Ultra|Neon|Carbon|Hydrogen|自动|Auto|Fast|Thinking)/i.test(s);
+      if (!looksModel(rawLines[0]) && looksModel(rawLines[1])) {
+        label = rawLines[1];
+        desc = rawLines[0];
+      }
+    }
+    return { id: testId || label, testId, label, desc, rawText: fullText, selected };
+  };
+
+  const models = [];
+  const seenModels = new Set();
+  const modelEls = Array.from(
+    document.querySelectorAll(
+      'gem-menu gem-menu-item[role="menuitemradio"][data-test-id^="bard-mode-option-"], ' +
+      '.cdk-overlay-container [data-test-id^="bard-mode-option-"], ' +
+      'button.bard-mode-list-button'
+    )
+  );
+  for (const el of modelEls) {
+    const item = parseModelItem(el);
+    if (!item.label || seenModels.has(item.label)) continue;
+    seenModels.add(item.label);
+    models.push(item);
+  }
+
+  const thinkingLevels = [];
+  const seenThinking = new Set();
+  const menus = Array.from(document.querySelectorAll('gem-menu'));
+  const thinkMenu = menus.length >= 2 ? menus[menus.length - 1] : menus[0];
+  if (thinkMenu) {
+    const thinkEls = Array.from(
+      thinkMenu.querySelectorAll('gem-menu-item[role="menuitemradio"]:not([data-test-id^="bard-mode-option-"])')
+    );
+    for (const el of thinkEls) {
+      const rawLines = String(el.innerText || '')
+        .split(/\r?\n/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      if (!rawLines.length) continue;
+      const tokens = rawLines[0].split(/\s+/).filter(Boolean);
+      const label = tokens[0] || rawLines[0];
+      const desc = tokens.slice(1).join(' ') || rawLines.slice(1).join(' ');
+      if (seenThinking.has(label)) continue;
+      seenThinking.add(label);
+      const selected =
+        el.getAttribute('aria-checked') === 'true' ||
+        el.getAttribute('aria-selected') === 'true' ||
+        el.classList.contains('selected');
+      thinkingLevels.push({ id: label, label, desc, rawText: rawLines.join(' '), selected });
+    }
+  }
+
+  if (!wasExpanded && btn.getAttribute('aria-expanded') === 'true') {
+    btn.click();
+    await new Promise((r) => setTimeout(r, 100));
+  }
+
+  const activeModel = (models.find((m) => m.selected)?.label) || currentBtnText;
+  const activeThinkingLevel = (thinkingLevels.find((t) => t.selected)?.label) || '';
+  return {
+    ok: true,
+    currentModel: activeModel,
+    currentThinkingLevel: activeThinkingLevel,
+    models,
+    thinkingLevels,
+  };
+})()
+"""
+
+
+def _build_js_set_model(model: str, thinking_level: str) -> str:
+    enc_model = json.dumps((model or "").strip(), ensure_ascii=False)
+    enc_think = json.dumps((thinking_level or "").strip(), ensure_ascii=False)
+    return f"""
+(async () => {{
+  const wantModel = {enc_model};
+  const wantThink = {enc_think};
+  const btn = document.querySelector('button[data-test-id="bard-mode-menu-button"], bard-mode-switcher button');
+  if (!btn) {{
+    return {{ ok: false, error: '当前页面未找到 Gemini 模型选择器（请确认已登录 gemini.google.com/app）' }};
+  }}
+  const ensureOpen = async () => {{
+    if (btn.getAttribute('aria-expanded') !== 'true') {{
+      btn.click();
+      await new Promise((r) => setTimeout(r, 320));
+    }}
+  }};
+  const ensureClosed = async () => {{
+    if (btn.getAttribute('aria-expanded') === 'true') {{
+      btn.click();
+      await new Promise((r) => setTimeout(r, 120));
+    }}
+  }};
+  const norm = (s) => String(s || '').trim().toLowerCase().replace(/\\s+/g, ' ');
+  const isSelected = (el) =>
+    el.getAttribute('aria-checked') === 'true' ||
+    el.getAttribute('aria-selected') === 'true' ||
+    el.classList.contains('selected') ||
+    el.classList.contains('is-selected');
+
+  let matchedModel = '';
+  let matchedThinking = '';
+
+  if (wantModel) {{
+    await ensureOpen();
+    const targetNorm = norm(wantModel);
+    const modelEls = Array.from(
+      document.querySelectorAll(
+        'gem-menu gem-menu-item[role="menuitemradio"][data-test-id^="bard-mode-option-"], ' +
+        '.cdk-overlay-container [data-test-id^="bard-mode-option-"], ' +
+        'button.bard-mode-list-button'
+      )
+    );
+    let chosen = null;
+    for (const el of modelEls) {{
+      const tid = norm(el.getAttribute('data-test-id'));
+      const lines = String(el.innerText || '').split(/\\r?\\n/).map((s) => norm(s)).filter(Boolean);
+      const full = lines.join(' ');
+      if (tid && tid === targetNorm) {{ chosen = el; break; }}
+      if (lines.includes(targetNorm) || full === targetNorm) {{ chosen = el; break; }}
+    }}
+    if (!chosen) {{
+      for (const el of modelEls) {{
+        const full = norm(el.innerText);
+        if (full.includes(targetNorm) || (targetNorm.length >= 3 && full.split(' ').some((w) => w && targetNorm.includes(w) && w.length >= 3))) {{
+          chosen = el;
+          break;
+        }}
+      }}
+    }}
+    if (!chosen) {{
+      await ensureClosed();
+      return {{ ok: false, error: '未在 Gemini 网页端找到模型：' + wantModel }};
+    }}
+    const rawLines = String(chosen.innerText || '').split(/\\r?\\n/).map((s) => s.trim()).filter(Boolean);
+    const looksModel = (s) => /^(4\\s|3\\s|2\\.|Gemini|Flash|Pro|Ultra|Neon|Carbon|Hydrogen|自动|Auto|Fast|Thinking)/i.test(s);
+    matchedModel = (rawLines.length >= 2 && !looksModel(rawLines[0]) && looksModel(rawLines[1])) ? rawLines[1] : (rawLines[0] || wantModel);
+    if (!isSelected(chosen)) {{
+      chosen.click();
+      await new Promise((r) => setTimeout(r, 320));
+    }}
+  }}
+
+  if (wantThink) {{
+    await ensureOpen();
+    const aliasMap = {{
+      'low': ['低', 'low'],
+      '低': ['低', 'low'],
+      'medium': ['中', 'medium', 'med'],
+      '中': ['中', 'medium', 'med'],
+      'high': ['高', 'high'],
+      '高': ['高', 'high'],
+    }};
+    const thinkInputToken = norm(wantThink).split(/\\s+/)[0] || norm(wantThink);
+    const candidates = aliasMap[thinkInputToken] || [thinkInputToken];
+    const menus = Array.from(document.querySelectorAll('gem-menu'));
+    const thinkMenu = menus.length >= 2 ? menus[menus.length - 1] : menus[0];
+    const thinkEls = thinkMenu
+      ? Array.from(thinkMenu.querySelectorAll('gem-menu-item[role="menuitemradio"]:not([data-test-id^="bard-mode-option-"])'))
+      : [];
+    let chosenThink = null;
+    for (const el of thinkEls) {{
+      const firstLine = String(el.innerText || '').split(/\\r?\\n/).map((s) => s.trim()).filter(Boolean)[0] || '';
+      const firstToken = norm(firstLine.split(/\\s+/)[0] || firstLine);
+      if (candidates.some((c) => firstToken === c)) {{
+        chosenThink = el;
+        break;
+      }}
+    }}
+    if (chosenThink) {{
+      const fl = String(chosenThink.innerText || '').split(/\\r?\\n/).map((s) => s.trim()).filter(Boolean)[0] || '';
+      matchedThinking = (fl.split(/\\s+/)[0] || fl) || wantThink;
+      if (!isSelected(chosenThink)) {{
+        chosenThink.click();
+        await new Promise((r) => setTimeout(r, 260));
+      }}
+    }}
+  }}
+
+  await ensureClosed();
+  const btnNow = String(btn.innerText || '').trim().replace(/\\s+/g, ' ');
+  return {{
+    ok: true,
+    currentModel: matchedModel || btnNow,
+    currentThinkingLevel: matchedThinking,
+    buttonLabel: btnNow,
+  }};
+}})()
 """
 
 
@@ -392,6 +626,11 @@ class GeminiWebBridgeManager:
         # task_id -> {roomId, taskId, startedAtMs, prompt, liveText, updatedAtMs, status}
         self._active: dict[str, dict[str, Any]] = {}
         self._send_lock = threading.Lock()
+        self._models_cache: list[dict[str, Any]] = []
+        self._thinking_cache: list[dict[str, Any]] = []
+        self._models_cache_ts: float = 0.0
+        self._active_model_label: str = ""
+        self._active_thinking_label: str = ""
 
     # ── Config ────────────────────────────────────────────────────────────────
 
@@ -409,6 +648,8 @@ class GeminiWebBridgeManager:
         browser_path = _detect_browser_executable(str(stored.get("browserPath") or ""))
         app_url = str(stored.get("appUrl") or "").strip() or DEFAULT_GEMINI_URL
         headless_mode = bool(stored.get("headlessMode", False))
+        preferred_model = str(stored.get("model") or "").strip()
+        preferred_thinking = str(stored.get("thinkingLevel") or "").strip()
         return {
             "enabled": enabled,
             "cdpPort": port,
@@ -418,6 +659,8 @@ class GeminiWebBridgeManager:
             "browserAvailable": bool(browser_path),
             "appUrl": app_url,
             "headlessMode": headless_mode,
+            "model": preferred_model,
+            "thinkingLevel": preferred_thinking,
         }
 
     def _mode_marker_path(self, profile_dir: str | Path) -> Path:
@@ -492,6 +735,10 @@ class GeminiWebBridgeManager:
             "tabUrl": "",
             "tabTitle": "",
             "lastError": "",
+            "activeModel": self._active_model_label or cfg.get("model") or "",
+            "activeThinkingLevel": self._active_thinking_label or cfg.get("thinkingLevel") or "",
+            "availableModels": list(self._models_cache) if self._models_cache else list(FALLBACK_GEMINI_MODELS),
+            "availableThinkingLevels": list(self._thinking_cache) if self._thinking_cache else list(FALLBACK_GEMINI_THINKING_LEVELS),
         }
         if not cfg["enabled"]:
             base["lastError"] = "已在设置中关闭 Gemini 网页直连"
@@ -513,6 +760,32 @@ class GeminiWebBridgeManager:
                             if isinstance(probe, dict):
                                 base["loggedIn"] = bool(probe.get("loggedIn") or probe.get("loggedInOtherPage"))
                                 base["tabTitle"] = str(probe.get("title") or base["tabTitle"])
+                                probed_model = str(probe.get("currentModel") or "").strip()
+                                if probed_model:
+                                    self._active_model_label = probed_model
+                                    base["activeModel"] = probed_model
+                                if base["loggedIn"] and (not self._models_cache or (time.monotonic() - self._models_cache_ts) > 600.0):
+                                    try:
+                                        with _CdpWebSocket(str(target["webSocketDebuggerUrl"]), timeout=3.5) as ws_m:
+                                            mres = ws_m.eval_js(_JS_LIST_MODELS, await_promise=True, timeout=3.5)
+                                        if isinstance(mres, dict) and mres.get("ok"):
+                                            ml = mres.get("models") if isinstance(mres.get("models"), list) else []
+                                            tl = mres.get("thinkingLevels") if isinstance(mres.get("thinkingLevels"), list) else []
+                                            if ml:
+                                                self._models_cache = ml
+                                                base["availableModels"] = list(ml)
+                                            if tl:
+                                                self._thinking_cache = tl
+                                                base["availableThinkingLevels"] = list(tl)
+                                            if mres.get("currentModel"):
+                                                self._active_model_label = str(mres["currentModel"])
+                                                base["activeModel"] = self._active_model_label
+                                            if mres.get("currentThinkingLevel"):
+                                                self._active_thinking_label = str(mres["currentThinkingLevel"])
+                                                base["activeThinkingLevel"] = self._active_thinking_label
+                                            self._models_cache_ts = time.monotonic()
+                                    except Exception:
+                                        pass
                                 if not base["loggedIn"]:
                                     base["lastError"] = (
                                         "后台登录态已失效，请点「显示窗口」重新登录 Google"
@@ -744,6 +1017,95 @@ class GeminiWebBridgeManager:
             self._health_cache_ts = 0.0
         return {"ok": True, "alreadyRunning": False, "runningHeadless": want_headless, "health": self.get_health(force=True)}
 
+    def list_models(self) -> dict[str, Any]:
+        cfg = self.get_effective_config()
+        try:
+            target = self._find_gemini_target(cfg["cdpPort"])
+            if not target or not target.get("webSocketDebuggerUrl"):
+                return {
+                    "ok": False,
+                    "error": "专用 Gemini 浏览器未运行，显示默认预设模型列表",
+                    "models": list(self._models_cache or FALLBACK_GEMINI_MODELS),
+                    "thinkingLevels": list(self._thinking_cache or FALLBACK_GEMINI_THINKING_LEVELS),
+                    "health": self.get_health(force=False),
+                }
+            with _CdpWebSocket(str(target["webSocketDebuggerUrl"]), timeout=6.0) as ws:
+                res = ws.eval_js(_JS_LIST_MODELS, await_promise=True, timeout=6.0)
+            if isinstance(res, dict) and res.get("ok"):
+                ml = res.get("models") if isinstance(res.get("models"), list) else []
+                tl = res.get("thinkingLevels") if isinstance(res.get("thinkingLevels"), list) else []
+                with self._lock:
+                    if ml:
+                        self._models_cache = ml
+                    if tl:
+                        self._thinking_cache = tl
+                    if res.get("currentModel"):
+                        self._active_model_label = str(res["currentModel"])
+                    if res.get("currentThinkingLevel"):
+                        self._active_thinking_label = str(res["currentThinkingLevel"])
+                    self._models_cache_ts = time.monotonic()
+                    self._health_cache_ts = 0.0
+                return {
+                    "ok": True,
+                    "currentModel": self._active_model_label,
+                    "currentThinkingLevel": self._active_thinking_label,
+                    "models": list(self._models_cache or FALLBACK_GEMINI_MODELS),
+                    "thinkingLevels": list(self._thinking_cache or FALLBACK_GEMINI_THINKING_LEVELS),
+                    "health": self.get_health(force=True),
+                }
+            return {
+                "ok": False,
+                "error": str((res or {}).get("error") or "未能读取 Gemini 网页端模型列表"),
+                "health": self.get_health(force=True),
+            }
+        except Exception as exc:
+            return {"ok": False, "error": f"读取 Gemini 模型列表失败: {exc}", "health": self.get_health(force=False)}
+
+    def set_model(self, *, model: str = "", thinking_level: str = "") -> dict[str, Any]:
+        want_model = str(model or "").strip()
+        want_think = str(thinking_level or "").strip()
+        updates: dict[str, Any] = {}
+        if want_model:
+            updates["model"] = want_model
+        if want_think:
+            updates["thinkingLevel"] = want_think
+        if updates and hasattr(self.hub, "set_gemini_config"):
+            self.hub.set_gemini_config(updates)
+
+        cfg = self.get_effective_config()
+        live_applied = False
+        live_error = ""
+        try:
+            target = self._find_gemini_target(cfg["cdpPort"])
+            if target and target.get("webSocketDebuggerUrl") and "gemini.google.com" in str(target.get("url") or "").lower():
+                with self._send_lock:
+                    with _CdpWebSocket(str(target["webSocketDebuggerUrl"]), timeout=8.0) as ws:
+                        res = ws.eval_js(_build_js_set_model(want_model, want_think), await_promise=True, timeout=8.0)
+                if isinstance(res, dict) and res.get("ok"):
+                    live_applied = True
+                    with self._lock:
+                        if res.get("currentModel"):
+                            self._active_model_label = str(res["currentModel"])
+                        if res.get("currentThinkingLevel"):
+                            self._active_thinking_label = str(res["currentThinkingLevel"])
+                        self._models_cache_ts = 0.0
+                else:
+                    live_error = str((res or {}).get("error") or "页面切换模型失败")
+        except Exception as exc:
+            live_error = str(exc)
+
+        with self._lock:
+            self._health_cache_ts = 0.0
+        health = self.get_health(force=True)
+        return {
+            "ok": live_applied or not live_error,
+            "liveApplied": live_applied,
+            "error": live_error if not live_applied else "",
+            "model": self._active_model_label or cfg.get("model") or "",
+            "thinkingLevel": self._active_thinking_label or cfg.get("thinkingLevel") or "",
+            "health": health,
+        }
+
     def new_chat(self) -> dict[str, Any]:
         cfg = self.get_effective_config()
         try:
@@ -926,7 +1288,28 @@ class GeminiWebBridgeManager:
                     time.sleep(0.5)
                     p2 = ws.eval_js(_JS_PROBE_STATE, await_promise=False, timeout=5.0)
                     if isinstance(p2, dict) and p2.get("hasEditor"):
+                        probe = p2
                         break
+            # Sync preferred model / thinking level on Gemini Web page if configured and drifted
+            pref_model = str(cfg.get("model") or "").strip()
+            pref_think = str(cfg.get("thinkingLevel") or "").strip()
+            cur_btn = str((probe or {}).get("currentModel") or "").strip().lower()
+            need_model = bool(pref_model and pref_model.lower() not in cur_btn and cur_btn not in pref_model.lower())
+            need_think = bool(pref_think and pref_think != self._active_thinking_label)
+            if need_model or need_think:
+                try:
+                    m_res = ws.eval_js(
+                        _build_js_set_model(pref_model if need_model else "", pref_think if need_think else ""),
+                        await_promise=True,
+                        timeout=8.0,
+                    )
+                    if isinstance(m_res, dict) and m_res.get("ok"):
+                        if m_res.get("currentModel"):
+                            self._active_model_label = str(m_res["currentModel"])
+                        if m_res.get("currentThinkingLevel"):
+                            self._active_thinking_label = str(m_res["currentThinkingLevel"])
+                except Exception:
+                    pass
             send_res = ws.eval_js(_build_js_send_prompt(prompt), await_promise=True, timeout=15.0)
             if not isinstance(send_res, dict) or not send_res.get("ok"):
                 raise RuntimeError(str((send_res or {}).get("error") or "无法向 Gemini 页面注入消息"))

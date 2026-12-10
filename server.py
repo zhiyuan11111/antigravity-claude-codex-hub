@@ -91,33 +91,25 @@ def log_err(msg: str) -> None:
     sys.stderr.flush()
 
 
+VALID_CODEX_SERVICE_TIERS = ("", "default", "flex", "fast", "priority")
+
+
 def validate_codex_config() -> None:
-    """Enforce the global rule forbidding fast/ultrafast/priority modes in config.toml."""
+    """Validate ~/.codex/config.toml syntax if present (speed tiers are user-configurable in Settings)."""
     config_path = CODEX_HOME / "config.toml"
     if not config_path.is_file():
         return
-    with config_path.open("rb") as fh:
-        data = tomllib.load(fh)
-
-    service_tier = str(data.get("service_tier", "")).strip().lower()
-    if service_tier in DISALLOWED_SERVICE_TIERS:
-        raise RuntimeError(
-            f"Blocked: {config_path} sets service_tier={service_tier!r}, which is forbidden."
-        )
-
-    features = data.get("features") or {}
-    if isinstance(features, dict):
-        for flag in ("fast_mode", "ultrafast_mode"):
-            if features.get(flag) is True:
-                raise RuntimeError(
-                    f"Blocked: {config_path} enables features.{flag}=true, which is forbidden."
-                )
+    try:
+        with config_path.open("rb") as fh:
+            tomllib.load(fh)
+    except Exception as exc:
+        log_err(f"Warning: could not parse {config_path}: {exc}")
 
 
 def read_codex_config_defaults() -> dict[str, str]:
     """Read default model, reasoning effort, approval policy, and sandbox mode from ~/.codex/config.toml safely."""
     config_path = CODEX_HOME / "config.toml"
-    empty = {"model": "", "effort": "", "approvalPolicy": "", "sandbox": ""}
+    empty = {"model": "", "effort": "", "serviceTier": "", "approvalPolicy": "", "sandbox": ""}
     if not config_path.is_file():
         return empty
     try:
@@ -126,6 +118,7 @@ def read_codex_config_defaults() -> dict[str, str]:
         return {
             "model": str(data.get("model") or "").strip(),
             "effort": str(data.get("model_reasoning_effort") or "").strip(),
+            "serviceTier": str(data.get("service_tier") or "").strip(),
             "approvalPolicy": str(data.get("approval_policy") or "").strip(),
             "sandbox": str(data.get("sandbox_mode") or "").strip(),
         }
@@ -1666,10 +1659,7 @@ class AppServerBridge:
                     return self._conn_gen
                 self._close_unlocked()
                 validate_codex_config()
-                cmd = [
-                    resolve_codex_binary(), "app-server", "--stdio",
-                    "--disable", "fast_mode", "--disable", "ultrafast_mode",
-                ]
+                cmd = [resolve_codex_binary(), "app-server", "--stdio"]
                 popen_kwargs: dict[str, Any] = {
                     "stdin": subprocess.PIPE, "stdout": subprocess.PIPE, "stderr": subprocess.PIPE,
                     "text": True, "encoding": "utf-8", "errors": "replace", "bufsize": 1,
@@ -3497,6 +3487,7 @@ TOOLS: list[dict[str, Any]] = [
                 "agPermMode": {"type": "string", "enum": ["readonly_commander", "full_access"]},
                 "codexModel": {"type": "string"},
                 "codexEffort": {"type": "string", "enum": ["", "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]},
+                "codexServiceTier": {"type": "string", "enum": ["", "default", "flex", "fast", "priority"]},
                 "codexApprovalPolicy": {"type": "string", "enum": ["", "never", "on-request", "untrusted", "on-failure"]},
                 "codexSandbox": {"type": "string", "enum": ["", "danger-full-access", "workspace-write", "read-only"]},
                 "claudeModel": {"type": "string"},
@@ -3630,10 +3621,10 @@ TOOLS: list[dict[str, Any]] = [
 
 
 def _check_service_tier(args: dict[str, Any]) -> None:
-    for key in ("serviceTier", "serviceTierForTurn"):
+    for key in ("serviceTier", "serviceTierForTurn", "codexServiceTier"):
         val = args.get(key)
-        if isinstance(val, str) and val.strip().lower() in DISALLOWED_SERVICE_TIERS:
-            raise ValueError(f"Parameter {key}={val!r} is forbidden by user policy.")
+        if isinstance(val, str) and val.strip().lower() not in VALID_CODEX_SERVICE_TIERS:
+            raise ValueError(f"Unsupported {key}={val!r}; allowed: default, flex, fast, priority.")
 
 
 def _resolve_thread_meta(bridge: AppServerBridge, thread_id: str, threads: list[dict[str, Any]] | None = None) -> dict[str, Any]:
@@ -5019,6 +5010,7 @@ def dispatch_tool(
                     cwd=cwd or str(room.get("cwd") or DEFAULT_CWD),
                     model=args.get("model") or room.get("codexModel"),
                     effort=args.get("effort") or room.get("codexEffort"),
+                    service_tier=args.get("serviceTier") or room.get("codexServiceTier"),
                     sandbox=room.get("codexSandbox"),
                     approval=room.get("codexApprovalPolicy"),
                     images=valid_images,
@@ -5064,10 +5056,13 @@ def dispatch_tool(
             }
             eff_model = args.get("model") or room.get("codexModel")
             eff_effort = args.get("effort") or room.get("codexEffort")
+            eff_tier = str(args.get("serviceTier") or room.get("codexServiceTier") or "").strip().lower()
             if eff_model:
                 turn_params["model"] = eff_model
             if eff_effort:
                 turn_params["effort"] = eff_effort
+            if eff_tier in ("default", "flex", "fast", "priority"):
+                turn_params["serviceTier"] = eff_tier
             if room.get("codexApprovalPolicy"):
                 turn_params["approvalPolicy"] = room["codexApprovalPolicy"]
             sandbox = _to_sandbox_policy_obj(room.get("codexSandbox"))
@@ -6120,6 +6115,7 @@ def dispatch_tool(
             agPermMode=args.get("agPermMode"),
             codexModel=args.get("codexModel"),
             codexEffort=args.get("codexEffort"),
+            codexServiceTier=args.get("codexServiceTier"),
             codexApprovalPolicy=args.get("codexApprovalPolicy"),
             codexSandbox=args.get("codexSandbox"),
             claudeModel=args.get("claudeModel"),

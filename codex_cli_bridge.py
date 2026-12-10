@@ -63,46 +63,8 @@ def resolve_codex_cli_binary() -> str:
 
 
 def assert_codex_non_fast_config(codex_home: Path | None = None) -> None:
-    """Hard preflight guard: refuse to launch Codex CLI if config.toml enables fast/priority tier."""
-    home = codex_home or Path(os.environ.get("CODEX_HOME") or (Path.home() / ".codex"))
-    cfg_path = home / "config.toml"
-    if not cfg_path.is_file():
-        return
-    try:
-        raw = cfg_path.read_text(encoding="utf-8-sig")
-    except OSError:
-        return
-
-    if tomllib is not None:
-        try:
-            data = tomllib.loads(raw)
-        except Exception:
-            data = {}
-        if isinstance(data, dict):
-            tier = str(data.get("service_tier") or "").strip().lower()
-            if tier in _FORBIDDEN_TIERS:
-                raise RuntimeError(
-                    f"安全拦截：{cfg_path} 中存在禁止的 service_tier = {tier!r}（严禁开启 Fast/Priority 模式），已拒绝启动 Codex CLI。"
-                )
-            feats = data.get("features") if isinstance(data.get("features"), dict) else {}
-            if feats.get("fast_mode") is True or feats.get("ultrafast_mode") is True:
-                raise RuntimeError(
-                    f"安全拦截：{cfg_path} 的 [features] 中开启了 fast_mode / ultrafast_mode，已拒绝启动 Codex CLI。"
-                )
-            return
-
-    # Fallback regex check if tomllib unavailable
-    for line in raw.splitlines():
-        clean = line.split("#", 1)[0].strip()
-        m_tier = re.match(r'^service_tier\s*=\s*["\']?([A-Za-z0-9_-]+)["\']?$', clean, re.IGNORECASE)
-        if m_tier and m_tier.group(1).lower() in _FORBIDDEN_TIERS:
-            raise RuntimeError(
-                f"安全拦截：{cfg_path} 中存在禁止的 service_tier = {m_tier.group(1)!r}，已拒绝启动 Codex CLI。"
-            )
-        if re.match(r"^(?:ultra)?fast_mode\s*=\s*true$", clean, re.IGNORECASE):
-            raise RuntimeError(
-                f"安全拦截：{cfg_path} 中开启了 fast_mode / ultrafast_mode，已拒绝启动 Codex CLI。"
-            )
+    """No-op compatibility hook: speed/service tier is now user-configurable in Hub Settings."""
+    return None
 
 
 def _toml_quote(value: str) -> str:
@@ -253,6 +215,7 @@ class CodexCliBridge:
         cwd: str = "",
         model: str = "",
         effort: str = "",
+        service_tier: str = "",
         sandbox: str = "",
         approval: str = "",
         kind: str = "implement",
@@ -260,8 +223,7 @@ class CodexCliBridge:
         mcp_server_cmd: list[str] | None = None,
         mcp_server_name: str = "hub_swarm",
     ) -> list[str]:
-        """Build a strictly non-Fast `codex exec` / `resume` / `fork` CLI argument list."""
-        assert_codex_non_fast_config(self._codex_home)
+        """Build a `codex exec` / `resume` / `fork` CLI argument list respecting user speed tier."""
         if not binary:
             raise FileNotFoundError("未找到 `codex` CLI 可执行文件，请先确认已安装 Codex CLI。")
 
@@ -280,8 +242,15 @@ class CodexCliBridge:
             cmd.append("resume")
             is_subcmd = True
 
-        # Non-Fast Iron Rule: ALWAYS disable fast_mode & ultrafast_mode explicitly
-        cmd.extend(["--disable", "fast_mode", "--disable", "ultrafast_mode"])
+        eff_tier = (service_tier or "").strip().lower()
+        if eff_tier == "fast":
+            cmd.extend(["--enable", "fast_mode", "-c", f"service_tier={_toml_quote('fast')}"])
+        elif eff_tier == "priority":
+            cmd.extend(["-c", f"service_tier={_toml_quote('priority')}"])
+        elif eff_tier == "flex":
+            cmd.extend(["--disable", "fast_mode", "--disable", "ultrafast_mode", "-c", f"service_tier={_toml_quote('flex')}"])
+        elif eff_tier == "default":
+            cmd.extend(["--disable", "fast_mode", "--disable", "ultrafast_mode", "-c", f"service_tier={_toml_quote('default')}"])
         cmd.append("--json")
         cmd.append("--skip-git-repo-check")
 
@@ -334,6 +303,7 @@ class CodexCliBridge:
         cwd: str | None = None,
         model: str | None = None,
         effort: str | None = None,
+        service_tier: str | None = None,
         sandbox: str | None = None,
         approval: str | None = None,
         images: list[str] | None = None,
@@ -362,6 +332,7 @@ class CodexCliBridge:
         eff_cwd = (cwd or room.get("cwd") or DEFAULT_CWD).strip()
         eff_model = (model if model is not None else str(room.get("codexModel") or "")).strip()
         eff_effort = (effort if effort is not None else str(room.get("codexEffort") or "")).strip()
+        eff_service_tier = (service_tier if service_tier is not None else str(room.get("codexServiceTier") or "")).strip().lower()
         eff_sandbox = (sandbox if sandbox is not None else str(room.get("codexSandbox") or "")).strip()
         eff_approval = (approval if approval is not None else str(room.get("codexApprovalPolicy") or "")).strip()
         eff_sid = (
@@ -402,6 +373,7 @@ class CodexCliBridge:
                 cwd=eff_cwd,
                 model=eff_model,
                 effort=eff_effort,
+                service_tier=eff_service_tier,
                 sandbox=eff_sandbox,
                 approval=eff_approval,
                 kind=kind,

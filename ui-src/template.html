@@ -14,7 +14,7 @@
       <div class="boot-splash-card">
         <div class="boot-splash-heading">
           <h1 id="bootSplashTitle">多端协同台</h1>
-          <span class="boot-splash-version">v4.1.0</span>
+          <span class="boot-splash-version">v4.1.1</span>
         </div>
         <p class="boot-splash-subtitle">Antigravity · Claude · Codex · Dot</p>
         <div class="boot-splash-progress" aria-hidden="true"></div>
@@ -640,7 +640,7 @@
               <div class="settings-field">
                 <div class="settings-row-inline">
                   <div>
-                    <div id="pluginVersionLine" class="settings-label">前端界面 v4.1.0 · 检测服务版本中…</div>
+                    <div id="pluginVersionLine" class="settings-label">前端界面 v4.1.1 · 检测服务版本中…</div>
                     <div id="pluginServiceDesc" class="settings-desc">无需关闭侧栏即可热重载最新界面，或在空闲时安全重启后台服务</div>
                   </div>
                   <span id="pluginUpdateBadge" class="bp-scope-badge hidden">有新版本</span>
@@ -1440,6 +1440,20 @@
                   </div>
                 </div>
               </div>
+
+              <div id="codexServiceTierField" class="settings-field" style="margin-top: 8px;">
+                <div class="settings-row-inline">
+                  <label class="settings-label">Codex 速度 / 服务档位</label>
+                  <span id="codexServiceTierHint" class="settings-desc">跟随 config.toml</span>
+                </div>
+                <div id="codexServiceTierSeg" class="segmented full" role="group" aria-label="Codex 速度档位">
+                  <button class="seg-btn active" type="button" data-codex-tier="" title="跟随本机 ~/.codex/config.toml 默认配置">跟随配置</button>
+                  <button class="seg-btn" type="button" data-codex-tier="default" title="标准速度与额度消耗（推荐日常）">标准</button>
+                  <button class="seg-btn" type="button" data-codex-tier="flex" title="省额模式（较慢但更省额度）">省额 Flex</button>
+                  <button class="seg-btn" type="button" data-codex-tier="fast" title="Fast 快速档位（高额度消耗）">⚡ Fast</button>
+                  <button class="seg-btn" type="button" data-codex-tier="priority" title="Priority 优先档位（高额度消耗）">⚡ Priority</button>
+                </div>
+              </div>
             </div>
 
             <div class="settings-section">
@@ -1478,7 +1492,7 @@
           </div>
         </div>
         <div class="settings-foot">
-          <span id="settingsVersionLabel" class="settings-ver">多端协同台 v4.1.0</span>
+          <span id="settingsVersionLabel" class="settings-ver">多端协同台 v4.1.1</span>
           <button id="forceReloadBtn" class="ghost-link-btn" type="button" title="强制重新拉取完整会话、消息与统计数据">强制重载</button>
         </div>
       </section>

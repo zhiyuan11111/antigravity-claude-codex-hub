@@ -219,19 +219,25 @@ def _probe_codex_cli() -> dict[str, Any]:
         except Exception:
             pass
 
-    fast_warning = ""
+    tier_note = ""
     cfg_toml = home / ".codex" / "config.toml"
     if cfg_toml.is_file():
         try:
-            txt = cfg_toml.read_text(encoding="utf-8", errors="replace")
-            if 'service_tier = "fast"' in txt or 'service_tier = "priority"' in txt:
-                fast_warning = "⚠️ 检测到 fast/priority 档位（将被自动拦截）"
+            for ln in cfg_toml.read_text(encoding="utf-8", errors="replace").splitlines():
+                clean = ln.split("#", 1)[0].strip()
+                if clean.lower().startswith("service_tier"):
+                    parts = clean.split("=", 1)
+                    if len(parts) == 2:
+                        val = parts[1].strip().strip('"').strip("'")
+                        if val:
+                            tier_note = f"默认档位: {val}"
+                            break
         except Exception:
             pass
 
     label = login_status_text or ("已登录 Codex" if logged_in else ("未登录 Codex" if bin_path else "未安装 codex CLI"))
-    if fast_warning:
-        label = f"{label} · {fast_warning}"
+    if tier_note:
+        label = f"{label} · {tier_note}"
 
     return {
         "id": "codex",

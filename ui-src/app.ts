@@ -227,6 +227,7 @@ interface RoomSummary {
   agEffort?: string;
   codexModel?: string;
   codexEffort?: string;
+  codexServiceTier?: string;
   codexEngine?: "app_server" | "cli" | string;
   codexCliSessionId?: string;
   claudeEngine?: "desktop" | "cli" | string;
@@ -850,6 +851,9 @@ const els = {
   codexModelSelect: document.getElementById("codexModelSelect") as HTMLSelectElement,
   codexEffortField: document.getElementById("codexEffortField") as HTMLElement,
   codexEffortSelect: document.getElementById("codexEffortSelect") as HTMLSelectElement,
+  codexServiceTierField: document.getElementById("codexServiceTierField") as HTMLElement,
+  codexServiceTierSeg: document.getElementById("codexServiceTierSeg") as HTMLElement,
+  codexServiceTierHint: document.getElementById("codexServiceTierHint") as HTMLElement,
   claudeWakeField: document.getElementById("claudeWakeField") as HTMLElement,
   wakeModeToggleBtn: document.getElementById("wakeModeToggleBtn") as HTMLButtonElement,
   copyStandbyBtn: document.getElementById("copyStandbyBtn") as HTMLButtonElement,
@@ -967,6 +971,7 @@ let claudeModel = "";
 let claudeEffort = "";
 let codexModel = "";
 let codexEffort = "";
+let codexServiceTier = "";
 let roomCwd = "";
 let autoFollow = true;
 let settingsHydrated = false;
@@ -2765,6 +2770,8 @@ function syncSettingsControls(): void {
   els.claudeModelDivider.classList.toggle("hidden", !(showClaudeControls && showCodexControls));
   els.codexModelField.classList.toggle("hidden", !showCodexControls);
   els.codexEffortField.classList.toggle("hidden", !showCodexControls);
+  if (els.codexServiceTierField) els.codexServiceTierField.classList.toggle("hidden", !showCodexControls);
+  syncCodexServiceTierUi();
   els.claudeWakeField.classList.toggle("hidden", !showClaudeControls || isClaudeCli);
   els.claudeFoldedHint.classList.toggle("hidden", !(isCollab && collabTarget === "codex"));
   els.codexPermField.classList.toggle("hidden", mode === "rollout" || isClaudeSolo);
@@ -3983,6 +3990,8 @@ function applyRoomFields(room: Record<string, unknown>, allowViewSwitch: boolean
   if (typeof room.claudeEffort === "string") claudeEffort = room.claudeEffort;
   if (typeof room.codexModel === "string") codexModel = room.codexModel;
   if (typeof room.codexEffort === "string") codexEffort = room.codexEffort;
+  if (typeof room.codexServiceTier === "string") codexServiceTier = room.codexServiceTier;
+  syncCodexServiceTierUi();
   if (room.timeZoneMode === "utc8" || room.timeZoneMode === "local") {
     timeZoneMode = room.timeZoneMode;
   }
@@ -8470,6 +8479,7 @@ interface FeedRenderContext {
     agEffort?: string;
     codexModel?: string;
     codexEffort?: string;
+  codexServiceTier?: string;
     claudeModel?: string;
     claudeEffort?: string;
   };
@@ -11667,6 +11677,7 @@ async function handleSend(): Promise<void> {
       if (target === "codex") {
         if (codexModel) assignArgs.model = codexModel;
         if (codexEffort) assignArgs.effort = codexEffort;
+  if (codexServiceTier) assignArgs.serviceTier = codexServiceTier;
       }
       const res = await callTool("collab_assign_task", assignArgs);
       if (sendContext !== viewGeneration) return;
@@ -11837,6 +11848,7 @@ async function handleSend(): Promise<void> {
       if (selectedThreadId === collabCodexThreadId) turnArgs.roomId = targetRoomId;
       if (codexModel && selectedThreadId === collabCodexThreadId) turnArgs.model = codexModel;
       if (codexEffort && selectedThreadId === collabCodexThreadId) turnArgs.effort = codexEffort;
+  if (codexServiceTier && selectedThreadId === collabCodexThreadId) turnArgs.serviceTier = codexServiceTier;
       const res = await callTool("codex_send_turn", turnArgs);
       if (codexContext !== viewGeneration) return;
       if (res.ok === false) throw new Error(String(res.error || "Codex 未接收任务"));
@@ -13897,6 +13909,39 @@ els.codexEffortSelect.onchange = () => {
   codexEffort = els.codexEffortSelect.value;
   void saveRoomSettings({ codexEffort });
 };
+
+function syncCodexServiceTierUi(): void {
+  if (!els.codexServiceTierSeg) return;
+  els.codexServiceTierSeg.querySelectorAll<HTMLButtonElement>("[data-codex-tier]").forEach((btn) => {
+    btn.classList.toggle("active", (btn.dataset.codexTier || "") === codexServiceTier);
+  });
+  if (els.codexServiceTierHint) {
+    const cfgTier = String((configDefaults as Record<string, string>).serviceTier || "").trim();
+    const map: Record<string, string> = {
+      "": cfgTier ? `跟随 config.toml（当前 ${cfgTier}）` : "跟随 config.toml（默认标准）",
+      default: "当前：标准档位 (default)",
+      flex: "当前：省额档位 (flex)",
+      fast: "当前：⚡ Fast 快速档位（高消耗）",
+      priority: "当前：⚡ Priority 优先档位（高消耗）",
+    };
+    els.codexServiceTierHint.textContent = map[codexServiceTier] || `当前：${codexServiceTier}`;
+  }
+}
+
+if (els.codexServiceTierSeg) {
+  els.codexServiceTierSeg.querySelectorAll<HTMLButtonElement>("[data-codex-tier]").forEach((btn) => {
+    btn.onclick = () => {
+      const nextTier = (btn.dataset.codexTier || "").trim();
+      codexServiceTier = nextTier;
+      syncCodexServiceTierUi();
+      void saveRoomSettings({ codexServiceTier });
+      showTransientHint(
+        nextTier ? `✓ Codex 速度档位已切为 ${nextTier}` : "✓ Codex 速度档位已切为跟随 config.toml",
+        2200
+      );
+    };
+  });
+}
 
 els.wakeModeToggleBtn.onclick = () => {
   wakeMode = wakeMode === "manual" ? "auto" : "manual";

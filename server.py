@@ -467,6 +467,7 @@ class AppServerBridge:
         self._room_status_cache: tuple[float, dict[str, dict[str, Any]]] = (0.0, {})
         self._swarm_status_cache: dict[str, tuple[float, dict[str, Any]]] = {}
         self._telemetry_cache: dict[tuple[str, str, str], tuple[float, dict[str, Any]]] = {}
+        self._telemetry_refreshing: set[tuple[str, str, str]] = set()
         self._token_map_sent_ts: dict[str, float] = {}
         self._live_stream_stats: dict[str, dict[str, Any]] = {}
         self.hub = HubStore()
@@ -777,6 +778,37 @@ class AppServerBridge:
                 base["sandbox"] = str(room["codexSandbox"])
         return base
 
+    def _compute_telemetry_summary(
+        self,
+        thread_id: str | None,
+        room_id: str,
+        tz_mode: str,
+    ) -> dict[str, Any]:
+        cache_key = (thread_id or "", room_id, tz_mode or "utc8")
+        try:
+            room = self.hub.get_or_create_room(room_id)
+            ag_live_raw = self.agy.get_live_state(room_id).get("liveTurnUsage")
+            ag_live = ag_live_raw if isinstance(ag_live_raw, dict) else None
+            codex_live = self.get_live_turn_override(thread_id)
+            res = self.telemetry.get_summary(
+                active_thread_id=thread_id or "",
+                room_id=room_id,
+                hub_store=self.hub,
+                live_override=codex_live,
+                ag_live_override=ag_live,
+                tz_mode=tz_mode or "utc8",
+                room=room,
+            )
+            with self._lock:
+                self._telemetry_cache[cache_key] = (time.monotonic(), res)
+                self._telemetry_refreshing.discard(cache_key)
+            return res
+        except Exception as exc:
+            with self._lock:
+                self._telemetry_refreshing.discard(cache_key)
+            log_err(f"Telemetry summary failed: {exc}")
+            return {}
+
     def get_telemetry_summary(
         self,
         thread_id: str | None,
@@ -788,28 +820,34 @@ class AppServerBridge:
         cache_key = (thread_id or "", room_id, tz_mode or "utc8")
         now_m = time.monotonic()
         if not force:
-            hit = self._telemetry_cache.get(cache_key)
-            if hit and (now_m - hit[0]) < 3.0:
+            with self._lock:
+                hit = self._telemetry_cache.get(cache_key)
+                refreshing = cache_key in self._telemetry_refreshing
+            if hit is not None:
+                if (now_m - hit[0]) >= 15.0 and not refreshing:
+                    with self._lock:
+                        if cache_key not in self._telemetry_refreshing:
+                            self._telemetry_refreshing.add(cache_key)
+                            threading.Thread(
+                                target=self._compute_telemetry_summary,
+                                args=(thread_id, room_id, tz_mode or "utc8"),
+                                name="hub-telemetry-refresh",
+                                daemon=True,
+                            ).start()
                 return hit[1]
-        room = self.hub.get_or_create_room(room_id)
-        ag_live_raw = self.agy.get_live_state(room_id).get("liveTurnUsage")
-        ag_live = ag_live_raw if isinstance(ag_live_raw, dict) else None
-        codex_live = self.get_live_turn_override(thread_id)
-        try:
-            res = self.telemetry.get_summary(
-                active_thread_id=thread_id or "",
-                room_id=room_id,
-                hub_store=self.hub,
-                live_override=codex_live,
-                ag_live_override=ag_live,
-                tz_mode=tz_mode or "utc8",
-                room=room,
-            )
-            self._telemetry_cache[cache_key] = (time.monotonic(), res)
-            return res
-        except Exception as exc:
-            log_err(f"Telemetry summary failed: {exc}")
+            # Cold cache on UI poll: warm asynchronously so poll never stalls 3.5s!
+            if not refreshing:
+                with self._lock:
+                    if cache_key not in self._telemetry_refreshing:
+                        self._telemetry_refreshing.add(cache_key)
+                        threading.Thread(
+                            target=self._compute_telemetry_summary,
+                            args=(thread_id, room_id, tz_mode or "utc8"),
+                            name="hub-telemetry-warm",
+                            daemon=True,
+                        ).start()
             return {}
+        return self._compute_telemetry_summary(thread_id, room_id, tz_mode or "utc8")
 
     def get_codex_health(self) -> dict[str, Any]:
         with self._lock:

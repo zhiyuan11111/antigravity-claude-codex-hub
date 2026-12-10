@@ -529,13 +529,13 @@ class ClaudeCliBridgeManager:
             "- 严格隔离红线：同工作目录下多个频道共用 `~/.claude/projects/` 存储目录；**严禁**扫描、列举或读取 `~/.claude/projects/` 下任何历史 `.jsonl` 会话文件（那些属于其他无关频道如「ui 视觉」「地图建设」等，读取必导致串台）。请仅基于本会话记忆、下方本频道最新上下文及工作区实际文件作答。",
         ]
 
-        budget = 6800 if is_fresh_session else 3200
+        budget = 28_000 if is_fresh_session else 20_000
         used = 0
         raw_norm = " ".join((raw_prompt or "").split())
 
         # 1) Recent Hub room messages (full recent window on fresh session; only post-Claude delta on resumed session)
         try:
-            msgs = self._hub.read_messages(room_id, limit=30)
+            msgs = self._hub.read_messages(room_id, limit=40)
         except Exception:
             msgs = []
         last_claude_ts = 0
@@ -544,12 +544,12 @@ class ClaudeCliBridgeManager:
             for m in msgs:
                 if str(m.get("sender") or "") == "claude" and str(m.get("kind") or "") in ("assistant", "plan"):
                     last_claude_seq = max(last_claude_seq, int(m.get("seq") or 0))
-                    last_claude_ts = max(last_claude_ts, int(m.get("createdAtMs") or 0))
+                    last_claude_ts = max(last_claude_ts, int(m.get("tsMs") or m.get("createdAtMs") or 0))
             rel_msgs = [m for m in msgs if int(m.get("seq") or 0) > last_claude_seq]
         else:
             rel_msgs = msgs
 
-        msg_lines: list[str] = []
+        dialogue_msgs: list[tuple[str, str]] = []
         for m in rel_msgs:
             kind = str(m.get("kind") or "")
             if kind not in ("user", "assistant", "plan"):
@@ -560,17 +560,26 @@ class ClaudeCliBridgeManager:
             if kind == "user" and raw_norm and " ".join(text.split()) == raw_norm:
                 continue
             who = str(m.get("senderName") or m.get("sender") or kind)
-            snippet = _clip_ctx(text, 480 if is_fresh_session else 360)
-            msg_lines.append(f"  - [{who}] {snippet}")
-        if msg_lines:
-            max_items = 10 if is_fresh_session else 6
-            chosen = msg_lines[-max_items:]
-            block: list[str] = []
-            for ln in chosen:
-                if used + len(ln) > int(budget * 0.50):
+            dialogue_msgs.append((who, text))
+        if dialogue_msgs:
+            max_items = 12 if is_fresh_session else 8
+            chosen_pairs = dialogue_msgs[-max_items:]
+            n_chosen = len(chosen_pairs)
+            msg_lines: list[str] = []
+            for idx, (who, text) in enumerate(chosen_pairs):
+                # Give the latest 3 messages up to 6000 chars so multi-point reviews/handovers are never cut off
+                per_msg_cap = 6000 if idx >= n_chosen - 3 else 1500
+                snippet = _clip_ctx(text, per_msg_cap)
+                msg_lines.append(f"  - [{who}] {snippet}")
+            # Pack newest-first into dialogue budget so the latest replies are NEVER dropped
+            msg_cap = int(budget * 0.72)
+            kept_rev: list[str] = []
+            for ln in reversed(msg_lines):
+                if kept_rev and used + len(ln) > msg_cap:
                     break
-                block.append(ln)
+                kept_rev.append(ln)
                 used += len(ln)
+            block = list(reversed(kept_rev))
             if block:
                 hdr = "- 本频道近期对话摘要：" if is_fresh_session else "- 自你上次发言后本频道新增对话："
                 lines.append(hdr)
@@ -590,12 +599,12 @@ class ClaudeCliBridgeManager:
                 continue
             tgt = str(t.get("target") or "")
             st_lbl = str(t.get("status") or "")
-            t_prompt = _clip_ctx(str(t.get("prompt") or ""), 420 if is_fresh_session else 260)
-            t_res = _clip_ctx(str(t.get("resultText") or ""), 320 if is_fresh_session else 220)
+            t_prompt = _clip_ctx(str(t.get("prompt") or ""), 800 if is_fresh_session else 500)
+            t_res = _clip_ctx(str(t.get("resultText") or ""), 1000 if is_fresh_session else 600)
             entry = f"  - [{tgt} · {st_lbl} · {tid}] 指令：{t_prompt}"
             if t_res:
                 entry += f" | 结果：{t_res}"
-            if used + len(entry) > int(budget * 0.80):
+            if used + len(entry) > int(budget * 0.88):
                 break
             task_lines.append(entry)
             used += len(entry)
@@ -606,7 +615,7 @@ class ClaudeCliBridgeManager:
             lines.extend(task_lines)
 
         # 3) Bound Antigravity IDE conversation turns (for discussions happening in the left IDE pane of THIS room)
-        if ide_cid and used < budget - 300:
+        if ide_cid and used < budget - 400:
             try:
                 ide_items, ide_meta = IdeConversationBridge().read_transcript_items(ide_cid, limit=8)
                 ide_title = _clip_ctx(str(ide_meta.get("title") or ""), 80)
@@ -618,16 +627,17 @@ class ClaudeCliBridgeManager:
                     if not txt:
                         continue
                     who = str(it.get("senderName") or it.get("sender") or "IDE")
-                    snippet = _clip_ctx(txt, 380 if is_fresh_session else 260)
+                    snippet = _clip_ctx(txt, 1800 if is_fresh_session else 1400)
                     ide_lines.append(f"  - [{who}] {snippet}")
                 if ide_lines:
                     chosen_ide = ide_lines[-(4 if is_fresh_session else 2):]
-                    kept_ide: list[str] = []
-                    for ln in chosen_ide:
-                        if used + len(ln) > budget:
+                    kept_ide_rev: list[str] = []
+                    for ln in reversed(chosen_ide):
+                        if kept_ide_rev and used + len(ln) > budget:
                             break
-                        kept_ide.append(ln)
+                        kept_ide_rev.append(ln)
                         used += len(ln)
+                    kept_ide = list(reversed(kept_ide_rev))
                     if kept_ide:
                         title_tag = f"（{ide_title}）" if ide_title else ""
                         lines.append(f"- 本频道绑定的左侧 IDE 对话近期轮次{title_tag}：")

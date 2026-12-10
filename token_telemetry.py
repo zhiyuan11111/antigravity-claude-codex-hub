@@ -203,6 +203,7 @@ class TokenTelemetryCollector:
         self._claude_jsonl_cache: dict[str, tuple[int, int, list[dict[str, Any]]]] = {}
         self._ag_jsonl_cache: dict[str, tuple[int, int, list[dict[str, Any]]]] = {}
         self._ag_brain_scan_cache: tuple[float, int, int, tuple[int, int, list[dict[str, Any]]]] | None = None
+        self._claude_cli_scan_cache: tuple[float, int, int, tuple[int, int, list[dict[str, Any]], set[str]]] | None = None
         self._ctx_breakdown_cache: dict[str, tuple[int, int, dict[str, Any]]] = {}
         self._session_stats_cache: dict[str, tuple[int, int, dict[str, Any]]] = {}
 
@@ -842,7 +843,12 @@ class TokenTelemetryCollector:
     def _scan_claude_cli_jsonl(
         self, month_epoch: int, today_epoch: int,
     ) -> tuple[int, int, list[dict[str, Any]], set[str]]:
-        """Merge usage from the most recently modified Claude CLI transcripts."""
+        """Merge usage from the most recently modified Claude CLI transcripts (15s TTL cached)."""
+        now_m = time.monotonic()
+        with self._lock:
+            cc = self._claude_cli_scan_cache
+            if cc is not None and (now_m - cc[0]) < 15.0 and cc[1] == month_epoch and cc[2] == today_epoch:
+                return cc[3]
         projects_dir = Path.home() / ".claude" / "projects"
         files: list[tuple[int, Path]] = []
         try:
@@ -866,7 +872,10 @@ class TokenTelemetryCollector:
         entries = list(by_id.values())
         month = sum(rec["total_tokens"] for rec in entries if rec["ts"] >= month_epoch)
         today = sum(rec["total_tokens"] for rec in entries if rec["ts"] >= today_epoch)
-        return today, month, entries, covered
+        result = (today, month, entries, covered)
+        with self._lock:
+            self._claude_cli_scan_cache = (time.monotonic(), month_epoch, today_epoch, result)
+        return result
 
     @staticmethod
     def _covered_legacy_claude_rows(
@@ -2333,7 +2342,7 @@ class TokenTelemetryCollector:
         now_m = time.monotonic()
         with self._lock:
             bc = self._ag_brain_scan_cache
-            if bc is not None and (now_m - bc[0]) < 5.0 and bc[1] == month_epoch and bc[2] == today_epoch:
+            if bc is not None and (now_m - bc[0]) < 20.0 and bc[1] == month_epoch and bc[2] == today_epoch:
                 return bc[3]
         brain_root = Path.home() / ".gemini" / "antigravity" / "brain"
         if not brain_root.is_dir():

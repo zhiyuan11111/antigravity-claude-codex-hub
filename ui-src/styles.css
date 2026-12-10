@@ -4986,8 +4986,7 @@ body[data-persona-style="anime"] .split-pane-head {
 }
 
 body[data-persona-style="anime"] .wx-step-group {
-  background: rgba(13, 17, 32, 0.84);
-  backdrop-filter: blur(14px);
+  background: rgba(13, 17, 32, 0.88);
   border-color: rgba(185, 195, 255, 0.18);
   box-shadow: 0 4px 16px rgba(0, 0, 0, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.08);
 }
@@ -4997,8 +4996,7 @@ body[data-persona-style="anime"] .wx-step-group-right {
 }
 
 body[data-persona-style="anime"] .wx-relay-notice {
-  background: rgba(15, 20, 40, 0.86);
-  backdrop-filter: blur(12px);
+  background: rgba(15, 20, 40, 0.9);
   border-color: rgba(145, 132, 255, 0.4);
   color: #a6cbff;
   box-shadow: 0 3px 12px rgba(4, 6, 18, 0.34);
@@ -5015,15 +5013,13 @@ body[data-persona-style="anime"] .wx-relay-notice-time {
 }
 
 body[data-persona-style="anime"] .wx-time-divider {
-  background: rgba(12, 16, 30, 0.82);
-  backdrop-filter: blur(10px);
+  background: rgba(12, 16, 30, 0.88);
   border: 1px solid rgba(195, 208, 255, 0.16);
   color: #d1d9ed;
 }
 
 body[data-persona-style="anime"] .wx-gate-card {
-  background: rgba(44, 24, 18, 0.88);
-  backdrop-filter: blur(14px);
+  background: rgba(44, 24, 18, 0.92);
   border-color: rgba(232, 120, 70, 0.48);
   box-shadow: 0 6px 20px rgba(4, 6, 18, 0.34);
 }
@@ -5063,16 +5059,14 @@ body[data-persona-style="anime"] .wx-tok-badge {
 }
 
 body[data-persona-style="anime"] .wx-tok-badge {
-  background: rgba(12, 16, 30, 0.8);
-  backdrop-filter: blur(10px);
+  background: rgba(12, 16, 30, 0.86);
   color: #d6deef;
   border-color: rgba(195, 208, 255, 0.22);
   box-shadow: 0 2px 8px rgba(4, 6, 18, 0.32);
 }
 
 body[data-persona-style="anime"] .wx-tok-badge.live {
-  background: rgba(18, 34, 72, 0.88);
-  backdrop-filter: blur(10px);
+  background: rgba(18, 34, 72, 0.92);
   color: #9fd0ff;
   border-color: rgba(96, 165, 250, 0.56);
   font-weight: 550;
@@ -5080,15 +5074,13 @@ body[data-persona-style="anime"] .wx-tok-badge.live {
 }
 
 body[data-persona-style="anime"] .wx-model-badge {
-  background: rgba(14, 18, 34, 0.82);
-  backdrop-filter: blur(10px);
+  background: rgba(14, 18, 34, 0.88);
   color: #e2e8f8;
   border-color: rgba(195, 208, 255, 0.24);
 }
 
 body[data-persona-style="anime"] .wx-cont-badge {
-  background: rgba(14, 18, 34, 0.82);
-  backdrop-filter: blur(10px);
+  background: rgba(14, 18, 34, 0.88);
   color: #dce4f8;
   box-shadow: 0 2px 8px rgba(4, 6, 18, 0.32);
 }
@@ -5176,10 +5168,15 @@ body[data-persona-style="anime"] .wx-model-badge.codex {
   border-color: rgba(190, 208, 255, 0.46);
 }
 
+.feed > .wx-row,
+.split-pane-feed > .wx-row {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 110px;
+}
+
 body[data-persona-style="anime"] .wx-bubble {
   position: relative;
   overflow: hidden;
-  backdrop-filter: blur(14px) saturate(1.25);
   box-shadow: 0 8px 24px rgba(4, 6, 18, 0.34), inset 0 1px 0 rgba(255, 255, 255, 0.09);
 }
 
@@ -5332,8 +5329,7 @@ body[data-theme="light"][data-persona-style="anime"] .tab-action-btn:hover {
 
 :root[data-theme="light"] body[data-persona-style="anime"] .wx-step-group,
 body[data-theme="light"][data-persona-style="anime"] .wx-step-group {
-  background: rgba(255, 255, 255, 0.88);
-  backdrop-filter: blur(14px) saturate(1.3);
+  background: rgba(255, 255, 255, 0.93);
   border-color: rgba(110, 124, 178, 0.24);
   box-shadow: 0 3px 12px rgba(45, 58, 110, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.92);
 }
@@ -7782,8 +7778,11 @@ body[data-theme="light"]:has(> .app-shell[data-layout="landscape"]) {
 :is(:root, body)[data-theme="light"] .app-shell[data-layout="landscape"] .shell-center :is(.wx-row .wx-bubble, .composer-card) {
   background: var(--shell-bubble-bg, var(--shell-card));
   border-color: var(--shell-bubble-edge, var(--shell-hairline));
-  backdrop-filter: blur(16px);
   box-shadow: var(--shell-card-shadow);
+}
+.app-shell[data-layout="landscape"] .shell-center .composer-card,
+:is(:root, body)[data-theme="light"] .app-shell[data-layout="landscape"] .shell-center .composer-card {
+  backdrop-filter: blur(16px);
 }
 .app-shell[data-layout="landscape"] .wx-bubble {
   border-radius: 5px var(--shell-card-radius) var(--shell-card-radius) var(--shell-card-radius);
@@ -7833,8 +7832,7 @@ body[data-theme="light"] .wx-model-badge.dot {
   border-radius: 5px 14px 14px 14px;
   border: 1px solid rgba(52, 211, 153, 0.28);
   border-left: 2.5px solid rgba(52, 211, 153, 0.78);
-  background: linear-gradient(160deg, rgba(16, 36, 36, 0.82), rgba(18, 22, 36, 0.84));
-  backdrop-filter: blur(16px);
+  background: linear-gradient(160deg, rgba(16, 36, 36, 0.90), rgba(18, 22, 36, 0.92));
   box-shadow: 0 8px 26px rgba(0, 0, 0, 0.24), inset 0 1px 0 rgba(167, 243, 208, 0.12);
   overflow: hidden;
   font-family: var(--font-sans, inherit);

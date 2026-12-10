@@ -8,7 +8,7 @@ type GraphLayout = { narrow: boolean; width: number };
 const narrowWidth = 540;
 const resizeStep = 6;
 const narrowNameSize = 12;
-const narrowOwnerSize = 12;
+const narrowOwnerSize = 10;
 
 interface GraphData {
   members: SwarmMember[];
@@ -67,6 +67,81 @@ function fitLabel(value: string, maxWidth: number, context: CanvasRenderingConte
     fitted = next;
   }
   return fromEnd ? "…" + fitted : fitted + "…";
+}
+
+function formatHiveOwnerLabel(
+  name: string,
+  maxWidth: number,
+  context: CanvasRenderingContext2D | null,
+  fallbackSize: number,
+): string {
+  const lower = name.trim().toLowerCase();
+  const roleAlias: Record<string, string> = {
+    coordinator: "总指挥",
+    verifier: "验收",
+    narrator: "叙事",
+    monitor: "巡检",
+  };
+  let compact = roleAlias[lower] || name.trim();
+  if (compact === name.trim()) {
+    // Avatar already indicates vendor; strip redundant vendor prefix so the role slug stays readable
+    const stripped = compact.replace(/^(codex|claude|ag|antigravity|gemini|dot)[-_]+/i, "");
+    if (stripped.length >= 2) compact = stripped;
+  }
+  if (textWidth(compact, context, fallbackSize) <= maxWidth) return compact;
+  // Preserve distinct shard suffix (-a, -b, -1, -2) when truncating worker names in tight 3-owner rows
+  const suffixMatch = compact.match(/^(.*?)(-[a-z0-9]{1,2})$/i);
+  if (suffixMatch && suffixMatch[1].length >= 2) {
+    const stem = [...suffixMatch[1]];
+    const suf = suffixMatch[2];
+    let head = "";
+    for (const ch of stem) {
+      const cand = head + ch + "…" + suf;
+      if (textWidth(cand, context, fallbackSize) > maxWidth) break;
+      head += ch;
+    }
+    if (head.length >= 2) return head + "…" + suf;
+  }
+  return fitLabel(compact, maxWidth, context, fallbackSize, false);
+}
+
+function wrapHiveTitle(
+  rawTitle: string,
+  context: CanvasRenderingContext2D | null,
+  line1MaxPx: number,
+  line2MaxPx: number,
+): [string, string] {
+  const clean = rawTitle.trim().replace(/\s+/g, " ");
+  if (!clean) return ["", ""];
+  const prevFont = context ? context.font : "";
+  if (context) {
+    const family = prevFont.replace(/^[^p]*px\s+/i, "") || "sans-serif";
+    context.font = "650 13px " + family;
+  }
+  try {
+    if (textWidth(clean, context, 11) <= line1MaxPx) return [clean, ""];
+    const chars = [...clean];
+    let split = 0;
+    let lastBreak = 0;
+    let acc = "";
+    for (let i = 0; i < chars.length; i++) {
+      const ch = chars[i];
+      const next = acc + ch;
+      if (textWidth(next, context, 11) > line1MaxPx) break;
+      acc = next;
+      split = i + 1;
+      if (/[\s·・/()（）\-—]/.test(ch)) lastBreak = split;
+    }
+    // Prefer a clean word/punctuation boundary; avoid leaving a dangling '(' at the end of line 1
+    let cut = lastBreak >= Math.ceil(split * 0.6) ? lastBreak : Math.max(1, split);
+    while (cut > 1 && /[(\（]/.test(chars[cut - 1])) cut--;
+    const line1 = chars.slice(0, cut).join("").trim();
+    const rest = chars.slice(cut).join("").trim();
+    const line2 = rest ? fitLabel(rest, line2MaxPx, context, 11, false) : "";
+    return [line1, line2];
+  } finally {
+    if (context && prevFont) context.font = prevFont;
+  }
 }
 
 function label(text: string, x: number, y: number, className: string, anchor = "middle"): SVGTextElement {
@@ -192,25 +267,25 @@ function drawHive(
     group.setAttribute("data-state", state);
     group.setAttribute("data-progress", done + "/" + count);
     group.append(svgTitle(thread.title + " · " + done + "/" + count), svg("polygon", { points, class: "sw-hive-face" }));
-    // Wrap by display width to keep long IDs and CJK titles clear of the chamfered corners.
-    const first = shorten(thread.title, 14);
-    const twoLines = first !== thread.title;
-    group.append(label(twoLines ? first.slice(0, -1) : first, 0, -49, "sw-hive-label"));
-    if (twoLines) group.append(label(shorten(thread.title.slice(first.length - 1).trimStart(), 17), 0, -32, "sw-hive-label"));
-    group.append(label(done + "/" + count, 0, twoLines ? -14 : -28, "sw-graph-note"));
+    // Measure against exact inner hexagon chord widths so titles never touch the slanted walls.
+    const [line1, line2] = wrapHiveTitle(thread.title, context, 96, 124);
+    const twoLines = Boolean(line2);
+    group.append(label(line1, 0, twoLines ? -45 : -39, "sw-hive-label"));
+    if (twoLines) group.append(label(line2, 0, -28, "sw-hive-label"));
+    group.append(label(done + "/" + count, 0, twoLines ? -11 : -19, "sw-graph-note"));
 
     const shown = owners.slice(0, 3);
     const n = shown.length;
     const overflow = owners.length - n;
-    // The outer captions sit above the bevel; the overflow count gets a separate centered row.
+    // Keep outer captions strictly within the lower hex chord with clean readable labels (no leading ...).
     const spacing = n === 3 ? 39 : 58;
-    const captionWidth = n === 3 ? 34 : n === 2 ? 50 : 88;
+    const captionWidth = n === 3 ? 37 : n === 2 ? 54 : 96;
     shown.forEach((name, i) => {
       const x = (i - (n - 1) / 2) * spacing;
       const member = members.get(name);
       const avatarGroup = graphAvatar(name, member?.vendor, x - 12, 4, 24);
       if (member?.state === "killed") avatarGroup.classList.add("is-retired");
-      const caption = label(fitLabel(name, captionWidth, context, layout.narrow ? narrowOwnerSize : 9, layout.narrow),
+      const caption = label(formatHiveOwnerLabel(name, captionWidth, context, layout.narrow ? narrowOwnerSize : 9),
         x, 42, "sw-graph-note sw-hive-owner-caption");
       caption.append(svgTitle(name));
       group.append(avatarGroup, caption);

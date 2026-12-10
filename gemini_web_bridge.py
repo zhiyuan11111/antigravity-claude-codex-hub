@@ -683,6 +683,27 @@ _JS_READ_LATEST_RESPONSE = r"""
 """
 
 
+_JS_DISMISS_BENIGN_DIALOG = r"""
+(() => {
+  const dialogs = Array.from(document.querySelectorAll('[role="dialog"], .mat-mdc-dialog-container, .cdk-overlay-pane'));
+  for (const dlg of dialogs) {
+    const txt = String(dlg.innerText || '').trim();
+    if (!txt) continue;
+    // Strictly only dismiss Google Gemini benign wellbeing / break reminders (never touch auth/payment/permission prompts)
+    const isBreakNudge = /(休息一下|聊了好一会儿|稍微休息一下|Take a break|chatting with Gemini for a while|AI 助理，而不是真人)/i.test(txt);
+    if (!isBreakNudge) continue;
+    const btns = Array.from(dlg.querySelectorAll('button'));
+    const okBtn = btns.find((b) => /^(知道了|好的|关闭|Got it|Dismiss|OK)$/i.test(String(b.innerText || '').trim()));
+    if (okBtn) {
+      okBtn.click();
+      return { dismissed: true, reason: 'wellbeing_break_nudge' };
+    }
+  }
+  return { dismissed: false };
+})()
+"""
+
+
 # ── Gemini Web Bridge Manager ─────────────────────────────────────────────────
 
 
@@ -1549,6 +1570,12 @@ class GeminiWebBridgeManager:
         last_ctx_seq = int(room_seqs.get(room_id, 0) or 0)
 
         with _CdpWebSocket(ws_url, timeout=15.0) as ws:
+            # 0) Dismiss benign Gemini "Take a break / 休息一下" modal if currently covering the chat
+            try:
+                ws.eval_js(_JS_DISMISS_BENIGN_DIALOG, await_promise=False, timeout=3.0)
+            except Exception:
+                pass
+
             # 1) Ensure tab is on THIS room's dedicated Gemini chat (never mixing channels!)
             probe = ws.eval_js(_JS_PROBE_STATE, await_promise=False, timeout=5.0)
             if not isinstance(probe, dict):
@@ -1573,6 +1600,24 @@ class GeminiWebBridgeManager:
                 probe = self._wait_for_editor(ws, timeout_sec=12.0)
                 cur_conv_url = _normalize_gemini_chat_url(str(probe.get("url") or ""))
                 cur_resp_count = int(probe.get("responseCount") or 0)
+
+            # Recover automatically if the current/saved chat ended in an aborted empty response (0-char tail)
+            if cur_resp_count > 0 and not probe.get("generating"):
+                try:
+                    tail_snap = ws.eval_js(_JS_READ_LATEST_RESPONSE, await_promise=False, timeout=4.0)
+                    if isinstance(tail_snap, dict) and not str(tail_snap.get("text") or "").strip():
+                        ws.call("Page.navigate", {"url": cfg["appUrl"]}, timeout=8.0)
+                        probe = self._wait_for_editor(ws, timeout_sec=12.0)
+                        cur_conv_url = _normalize_gemini_chat_url(str(probe.get("url") or ""))
+                        cur_resp_count = int(probe.get("responseCount") or 0)
+                        saved_url = ""
+                except Exception:
+                    pass
+
+            try:
+                ws.eval_js(_JS_DISMISS_BENIGN_DIALOG, await_promise=False, timeout=3.0)
+            except Exception:
+                pass
 
             is_fresh_session = (cur_resp_count == 0) or (not saved_url and last_ctx_seq == 0)
 
@@ -1654,8 +1699,15 @@ class GeminiWebBridgeManager:
                 except Exception:
                     pass
 
+            poll_iter = 0
             while time.monotonic() < deadline:
                 time.sleep(0.8)
+                poll_iter += 1
+                if poll_iter % 5 == 0:
+                    try:
+                        ws.eval_js(_JS_DISMISS_BENIGN_DIALOG, await_promise=False, timeout=2.5)
+                    except Exception:
+                        pass
                 snap = ws.eval_js(_JS_READ_LATEST_RESPONSE, await_promise=False, timeout=10.0)
                 if not isinstance(snap, dict):
                     continue
@@ -1665,7 +1717,6 @@ class GeminiWebBridgeManager:
                 generating = bool(snap.get("generating"))
                 if generating:
                     was_generating = True
-                    last_activity = time.monotonic()
 
                 if cur_count > prev_count or (cur_text and cur_text != prev_last) or generating:
                     saw_new = True
@@ -1692,18 +1743,37 @@ class GeminiWebBridgeManager:
                         last_thought = cur_thought
                         last_activity = time.monotonic()
                     elapsed_s = int(time.monotonic() - started_wait)
+                    stalled_s = time.monotonic() - last_activity
                     with self._lock:
                         if task_id in self._active:
                             self._active[task_id]["liveText"] = f"深度思考中（{elapsed_s}s）：{cur_thought}"
                             self._active[task_id]["updatedAtMs"] = _now_ms()
+                    if stalled_s > 240.0:
+                        # Thought header completely frozen for >4 min with zero output -> abort cleanly
+                        try:
+                            ws.eval_js(
+                                "(() => { const b = document.querySelector('button[aria-label*=\"Stop\" i], button[aria-label*=\"停止\"]'); if (b) b.click(); })()",
+                                await_promise=False,
+                                timeout=3.0,
+                            )
+                        except Exception:
+                            pass
+                        raise TimeoutError(
+                            f"Gemini 网页端在「{cur_thought}」阶段停滞超过 4 分钟且未输出正文，已自动终止本次等待。"
+                            "建议在设置中将思考等级切为「中 / 低」或点「新对话」重试。"
+                        )
                 elif saw_new and not generating and last_text:
                     stable_ticks += 1
                     if stable_ticks >= 2:
                         _capture_room_state()
                         return last_text
-                elif not generating and (time.monotonic() - last_activity) > 90.0:
-                    # Stopped generating for >90s with zero text -> don't wait 15 minutes
+                elif not generating and (time.monotonic() - last_activity) > 45.0:
+                    # Stopped generating for >45s with zero text -> fail fast instead of hanging 15m
                     break
+                elif generating and not cur_text and (time.monotonic() - last_activity) > 240.0:
+                    raise TimeoutError(
+                        "Gemini 网页端超过 4 分钟未产生新思考进展或正文，可能已在后台卡死。建议将思考等级切为「中 / 低」或点「新对话」重试。"
+                    )
 
             if last_text:
                 _capture_room_state()

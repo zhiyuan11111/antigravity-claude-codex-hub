@@ -8725,7 +8725,7 @@ body[data-persona-style="minimal"] .sw-avatar-vector { display: block; }
 .sw-graph-target:is(:hover,:focus-visible) > :is(.sw-hive-face,.sw-node-face) { stroke: var(--sw-highlight); stroke-width: 2.6; }
 .sw-graph-target:focus-visible { outline: none; }
 .sw-hive-label, .sw-graph-note, .sw-node-name, .sw-edge-count { fill: var(--text-1); font-family: var(--font-sans); user-select: none; }
-.sw-hive-label { font-size: 15px; font-weight: 650; }
+.sw-hive-label { font-size: 13px; font-weight: 650; }
 .sw-graph-note { font-size: 11px; fill: var(--sw-quiet); }
 .sw-hive-owner-caption { font-size: 9px; }
 .sw-hive-overflow rect { fill: var(--sw-chart-surface); stroke: var(--sw-line); }
@@ -8806,7 +8806,7 @@ body[data-persona-style="minimal"] .sw-avatar-vector { display: block; }
   align-self: center;
 }
 .sw-graph-stage[data-layout="narrow"] .sw-node-name { font-size: 12px; }
-.sw-graph-stage[data-layout="narrow"] .sw-hive-owner-caption { font-size: 12px; }
+.sw-graph-stage[data-layout="narrow"] .sw-hive-owner-caption { font-size: 10px; }
 .sw-graph-stage[data-layout="narrow"] .sw-hive-overflow text { font-size: 11px; }
 .sw-graph-stage[data-layout="narrow"] .sw-node-face {
   fill: color-mix(in srgb, var(--sw-highlight) 6%, var(--shell-panel, var(--popover-bg)));

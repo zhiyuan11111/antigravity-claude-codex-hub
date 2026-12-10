@@ -557,15 +557,41 @@ def _build_js_send_prompt(prompt: str) -> str:
       sel.removeAllRanges();
       sel.addRange(range);
       document.execCommand('delete', false);
-      const inserted = document.execCommand('insertText', false, promptText);
-      if (!inserted || !getEditorLen()) {{
+    }} catch (_e) {{}}
+
+    // Method 1 (Primary): Native ClipboardEvent('paste') — Quill ingests full multi-line text cleanly in one atomic op
+    try {{
+      const dt = new DataTransfer();
+      dt.setData('text/plain', promptText);
+      const pasteEv = new ClipboardEvent('paste', {{ clipboardData: dt, bubbles: true, cancelable: true }});
+      editor.dispatchEvent(pasteEv);
+      await new Promise((r) => setTimeout(r, 140));
+    }} catch (_e) {{}}
+
+    // Method 2 (TrustedHTML-safe fallback): Build <p> paragraph nodes via replaceChildren() if paste was short/truncated
+    const minExpected = Math.min(Math.floor(promptText.length * 0.75), 120);
+    if (getEditorLen() < minExpected) {{
+      try {{
+        const nodes = [];
+        for (const line of promptText.split(/\\r?\\n/)) {{
+          const p = document.createElement('p');
+          if (line) p.textContent = line;
+          else p.appendChild(document.createElement('br'));
+          nodes.push(p);
+        }}
+        editor.replaceChildren(...nodes);
+        editor.classList.remove('ql-blank');
+        editor.dispatchEvent(new Event('input', {{ bubbles: true }}));
+        await new Promise((r) => setTimeout(r, 160));
+      }} catch (_e) {{
         editor.textContent = promptText;
-        editor.dispatchEvent(new InputEvent('input', {{ bubbles: true, data: promptText, inputType: 'insertText' }}));
+        editor.dispatchEvent(new Event('input', {{ bubbles: true }}));
       }}
-    }} catch (_e) {{
-      editor.textContent = promptText;
-      editor.dispatchEvent(new Event('input', {{ bubbles: true }}));
     }}
+  }}
+  const insertedLen = getEditorLen();
+  if (!insertedLen || (promptText.length >= 40 && insertedLen < Math.min(Math.floor(promptText.length * 0.5), 40))) {{
+    return {{ ok: false, error: '未能将完整上下文填入 Gemini 输入框（实填 ' + insertedLen + '/' + promptText.length + ' 字）' }};
   }}
 
   const findSendBtn = () => {{
@@ -598,9 +624,11 @@ def _build_js_send_prompt(prompt: str) -> str:
     if (btn) break;
   }}
 
-  const checkSubmitted = () => (
-    getEditorLen() < 20 || countQueries() > prevQueries || countNodes() > prevCount || isGeneratingNow()
-  );
+  const checkSubmitted = () => {{
+    const curLen = getEditorLen();
+    const cleared = curLen === 0 || (insertedLen >= 20 && curLen < insertedLen * 0.25);
+    return cleared || countQueries() > prevQueries || countNodes() > prevCount || isGeneratingNow();
+  }};
 
   let sendBtnCenter = null;
   let submitted = false;
@@ -621,7 +649,7 @@ def _build_js_send_prompt(prompt: str) -> str:
       }}
     }}
   }}
-  return {{ ok: true, submitted, sendBtnCenter, prevCount, prevQueries, prevLastText, editorLen: getEditorLen() }};
+  return {{ ok: true, submitted, sendBtnCenter, prevCount, prevQueries, prevLastText, insertedLen, editorLen: getEditorLen() }};
 }})()
 """
 
@@ -1555,6 +1583,8 @@ class GeminiWebBridgeManager:
             if isinstance(p, dict):
                 last_probe = p
                 if p.get("hasEditor"):
+                    # Brief hydration settle so Quill/Angular finishes binding paste & Send listeners
+                    time.sleep(0.6)
                     return p
         return last_probe
 

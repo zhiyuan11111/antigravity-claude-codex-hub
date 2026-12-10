@@ -1293,6 +1293,63 @@ function formatDotRemaining(sec: number): string {
   return `${Math.max(1, m)}m`;
 }
 
+function updateRemoteOverviewStatus(): void {
+  const navDot = document.getElementById("settingsNavRemoteDot");
+  const dotDot = document.getElementById("remoteOvDotDot");
+  const dotSt = document.getElementById("remoteOvDotState");
+  const gemDot = document.getElementById("remoteOvGemDot");
+  const gemSt = document.getElementById("remoteOvGemState");
+  const mcpDot = document.getElementById("remoteOvMcpDot");
+  const mcpSt = document.getElementById("remoteOvMcpState");
+
+  const dotTunnelDown = Boolean(dotHealth.online && dotHealth.publicUrl && dotHealth.publicOnline === false);
+  const dotCls = (dotHealth.ready || dotHealth.running || dotLiveRunning) && !dotTunnelDown
+    ? "online"
+    : (dotHealth.online || dotTunnelDown) ? "standby" : "offline";
+  const dotTxt = (dotHealth.running || dotLiveRunning)
+    ? "处理中"
+    : dotTunnelDown ? "隧道断开"
+    : dotHealth.ready ? "在线"
+    : dotHealth.online ? "待订阅" : "未连接";
+  if (dotDot) dotDot.className = `peer-dot ${dotCls}`;
+  if (dotSt) dotSt.textContent = dotTxt;
+
+  const gemCls = (geminiHealth.ready || geminiHealth.running || geminiLiveRunning)
+    ? "online"
+    : geminiHealth.browserRunning ? "standby" : "offline";
+  const gemTxt = (geminiHealth.running || geminiLiveRunning)
+    ? "生成中"
+    : geminiHealth.ready ? (geminiHealth.runningHeadless ? "静默在线" : "在线")
+    : geminiHealth.browserRunning ? "待登录"
+    : geminiHealth.headlessMode ? "静默待命" : "未启动";
+  if (gemDot) gemDot.className = `peer-dot ${gemCls}`;
+  if (gemSt) gemSt.textContent = gemTxt;
+
+  const rm = remoteMcpHealth;
+  const mcpCls = rm.emergencyStop
+    ? "offline"
+    : (rm.localOnline && rm.publicOnline) ? "online"
+    : rm.localOnline ? "standby" : "offline";
+  const mcpTxt = rm.emergencyStop
+    ? "已急停"
+    : (rm.localOnline && rm.publicOnline) ? "公网在线"
+    : rm.localOnline ? "仅本地" : "离线";
+  if (mcpDot) mcpDot.className = `peer-dot ${mcpCls}`;
+  if (mcpSt) mcpSt.textContent = mcpTxt;
+
+  if (navDot) {
+    const anyWarn = rm.emergencyStop || dotTunnelDown || dotCls === "standby" || gemCls === "standby" || mcpCls === "standby";
+    const anyOn = dotCls === "online" || gemCls === "online" || mcpCls === "online";
+    navDot.className = `settings-nav-dot ${rm.emergencyStop || dotTunnelDown ? "warn" : anyOn ? "online" : anyWarn ? "warn" : "offline"}`;
+  }
+}
+
+function syncAdvancedDisclosure(detailsId: string, shouldAutoOpen: boolean): void {
+  const det = document.getElementById(detailsId) as HTMLDetailsElement | null;
+  if (!det || det.dataset.userToggled === "1") return;
+  det.open = shouldAutoOpen;
+}
+
 function syncDotBridgeControls(): void {
   const isRunning = Boolean(dotHealth.running || dotLiveRunning);
   const tunnelDown = dotHealth.online && dotHealth.tunnelStatus === "tunnel_down";
@@ -1384,6 +1441,8 @@ function syncDotBridgeControls(): void {
     if (dotHealth.publicUrl) els.dotPublicUrlInput.value = dotHealth.publicUrl;
   }
   dotConfigInputsHydrated = true;
+  syncAdvancedDisclosure("dotAdvancedDetails", Boolean(!dotHealth.ready && (!dotHealth.publicUrl || tunnelDown || dotHealth.lastError)));
+  updateRemoteOverviewStatus();
 }
 
 function syncGeminiWebControls(): void {
@@ -1462,13 +1521,13 @@ function syncGeminiWebControls(): void {
   els.geminiHeadlessToggleBtn.classList.toggle("active", headlessOn);
   els.geminiCloseBtn.classList.toggle("hidden", !geminiHealth.browserRunning);
   if (runningHeadless) {
-    els.geminiLaunchBtn.textContent = "🌐 显示窗口";
+    els.geminiLaunchBtn.textContent = "显示窗口";
     els.geminiLaunchBtn.title = "从后台静默切回可见窗口（用于重新登录或查看页面）";
   } else if (!geminiHealth.browserRunning && headlessOn) {
-    els.geminiLaunchBtn.textContent = "🔇 静默启动";
+    els.geminiLaunchBtn.textContent = "静默启动";
     els.geminiLaunchBtn.title = "无窗口在后台启动专用 Gemini 浏览器（不占任务栏）";
   } else {
-    els.geminiLaunchBtn.textContent = "🌐 打开窗口";
+    els.geminiLaunchBtn.textContent = "打开窗口";
     els.geminiLaunchBtn.title = "启动或聚焦独立专用 Gemini 浏览器窗口（不影响日常浏览器）";
   }
 
@@ -1476,6 +1535,8 @@ function syncGeminiWebControls(): void {
     els.geminiCdpPortInput.value = String(geminiHealth.cdpPort || 9225);
   }
   geminiInputsHydrated = true;
+  syncAdvancedDisclosure("geminiAdvancedDetails", Boolean(geminiHealth.lastError && /端口|port|cdp/i.test(geminiHealth.lastError)));
+  updateRemoteOverviewStatus();
 }
 
 function syncRemoteMcpControls(): void {
@@ -1489,15 +1550,15 @@ function syncRemoteMcpControls(): void {
         : "offline";
   els.remoteMcpDot.className = `peer-dot ${dotCls}`;
   els.remoteMcpStatusInfo.textContent = rm.emergencyStop
-    ? "⛔ 已开启一键急停（拦截所有外部调用）"
+    ? "已开启一键急停（拦截所有外部调用）"
     : rm.localOnline && rm.publicOnline
       ? `公网在线 · ${rm.mcpEndpoint}`
       : rm.localOnline
-        ? `本地 :${rm.port} 已通，等待公网隧道（点 Dot 卡片▶启动网关）`
-        : `本地 :${rm.port} 未启动（点上方 Dot「▶ 启动网关」一键拉起）`;
+        ? `本地 :${rm.port} 已通，等待公网隧道（可在上方 Dot 点击「启动网关」）`
+        : `本地 :${rm.port} 未启动（可在上方 Dot 点击「启动网关」一键拉起）`;
 
   els.remoteMcpEmergencyStopBtn.classList.toggle("active", rm.emergencyStop);
-  els.remoteMcpEmergencyStopBtn.textContent = rm.emergencyStop ? "▶ 解除急停" : "⛔ 一键急停";
+  els.remoteMcpEmergencyStopBtn.textContent = rm.emergencyStop ? "解除急停" : "一键急停";
 
   els.remoteMcpPairCode.textContent = rm.pairing.code || "------";
   const ttlSec = Math.max(0, rm.pairing.expiresInSec || 0);
@@ -1524,6 +1585,8 @@ function syncRemoteMcpControls(): void {
     els.remoteMcpDeskusePathInput.value = rm.deskuseExePath || "";
   }
   remoteMcpInputsHydrated = true;
+  syncAdvancedDisclosure("remoteMcpAdvancedDetails", Boolean(!rm.publicUrl || (rm.localOnline && !rm.publicOnline)));
+  updateRemoteOverviewStatus();
 
   els.remoteMcpClientsSummary.textContent = `已授权外部客户端：${rm.clientsCount} 个${rm.deskuseAvailable ? " · deskuse.exe 已接管" : ""}`;
   if (rm.clients.length > 0) {
@@ -11830,16 +11893,27 @@ app.onhostcontextchanged = (ctx) => {
 };
 
 // Feed scroll listener for floating "Scroll to Bottom" button
+let scrollBottomLockUntil = 0;
 els.feed.addEventListener("scroll", () => {
   const distBottom = els.feed.scrollHeight - els.feed.scrollTop - els.feed.clientHeight;
-  autoScroll = distBottom < 90;
+  if (Date.now() < scrollBottomLockUntil) {
+    autoScroll = true;
+  } else {
+    autoScroll = distBottom < 90;
+  }
   updateScrollButtonUI();
 });
 
 els.scrollBottomBtn.onclick = () => {
   autoScroll = true;
   hasUnreadBelow = false;
-  els.feed.scrollTo({ top: els.feed.scrollHeight, behavior: "smooth" });
+  scrollBottomLockUntil = Date.now() + 400;
+  const jumpBottom = () => {
+    els.feed.scrollTop = els.feed.scrollHeight;
+  };
+  jumpBottom();
+  window.requestAnimationFrame(jumpBottom);
+  window.setTimeout(jumpBottom, 160);
   updateScrollButtonUI();
 };
 
@@ -12753,9 +12827,13 @@ function selectCommanderTarget(nextTarget: "antigravity" | "claude" | "codex" | 
 
 function openEngineFieldSettings(opener: HTMLElement, fieldEl: HTMLElement | null): void {
   openSettings(opener);
-  const engTab = document.getElementById("settingsTabEngine") as HTMLButtonElement | null;
-  if (engTab) engTab.click();
-  fieldEl?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  const panelName = fieldEl?.closest<HTMLElement>("[data-settings-panel]")?.dataset.settingsPanel || "engine";
+  const targetTab = document.querySelector<HTMLButtonElement>(`.settings-tab[data-settings-tab="${panelName}"]`)
+    || (document.getElementById("settingsTabEngine") as HTMLButtonElement | null);
+  if (targetTab) targetTab.click();
+  window.requestAnimationFrame(() => {
+    fieldEl?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  });
 }
 
 function openDotEngineSettings(opener: HTMLElement): void {
@@ -13632,9 +13710,18 @@ els.bpVerifierModel.onchange = () => void saveSwarmBlueprint(false);
 els.bpHelperModel.onchange = () => void saveSwarmBlueprint(false);
 
 const SETTINGS_TAB_KEY = "codex_hub_settings_tab_v1";
+const SETTINGS_TAB_LABELS: Record<string, string> = {
+  session: "常规与频道",
+  engine: "本地引擎",
+  remote: "云端与远程",
+  collab: "协作与蜂群",
+  model: "模型与外观",
+};
 function initSettingsTabs(): void {
   const tabBtns = Array.from(document.querySelectorAll<HTMLButtonElement>(".settings-tab[data-settings-tab]"));
   const panels = Array.from(document.querySelectorAll<HTMLElement>(".settings-tab-panel[data-settings-panel]"));
+  const subTitleEl = document.getElementById("settingsActiveSubtitle");
+  const bodyEl = document.querySelector<HTMLElement>(".settings-body");
   if (!tabBtns.length || !panels.length) return;
   const activate = (id: string, persist = true) => {
     const valid = tabBtns.some((b) => b.dataset.settingsTab === id) ? id : "session";
@@ -13645,6 +13732,12 @@ function initSettingsTabs(): void {
     }
     for (const p of panels) {
       p.classList.toggle("hidden", p.dataset.settingsPanel !== valid);
+    }
+    if (subTitleEl) {
+      subTitleEl.textContent = SETTINGS_TAB_LABELS[valid] || "常规与频道";
+    }
+    if (persist && bodyEl) {
+      bodyEl.scrollTop = 0;
     }
     if (persist) {
       try {
@@ -13664,6 +13757,21 @@ function initSettingsTabs(): void {
   for (const b of tabBtns) {
     b.onclick = () => activate(b.dataset.settingsTab || "session", true);
   }
+  // Bind overview quick-jump chips
+  document.querySelectorAll<HTMLButtonElement>(".remote-ov-chip[data-scroll-target]").forEach((chip) => {
+    chip.onclick = () => {
+      const targetId = chip.dataset.scrollTarget || "";
+      const target = targetId ? document.getElementById(targetId) : null;
+      target?.scrollIntoView({ behavior: "smooth", block: "start" });
+    };
+  });
+  // Respect manual user toggles on collapsible advanced sections
+  document.querySelectorAll<HTMLDetailsElement>(".settings-advanced").forEach((det) => {
+    const summary = det.querySelector("summary");
+    summary?.addEventListener("click", () => {
+      det.dataset.userToggled = "1";
+    });
+  });
 }
 
 els.copyStandbyBtn.onclick = () => {

@@ -1383,15 +1383,17 @@ class RemoteHubToolEngine:
                 if filtered:
                     msgs = filtered
             latest = msgs[-limit:]
+            n_latest = len(latest)
             slim: list[dict[str, Any]] = []
-            for m in latest:
+            for idx, m in enumerate(latest):
+                per_cap = 1500 if idx >= n_latest - 3 else 600
                 slim.append(
                     {
                         "seq": m.get("seq"),
                         "sender": m.get("sender"),
                         "senderName": m.get("senderName"),
                         "kind": m.get("kind"),
-                        "text": str(m.get("text") or "")[:600],
+                        "text": str(m.get("text") or "")[:per_cap],
                         "tsMs": m.get("tsMs") or m.get("createdAtMs"),
                     }
                 )

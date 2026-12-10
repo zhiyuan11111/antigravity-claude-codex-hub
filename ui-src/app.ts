@@ -8441,11 +8441,19 @@ function groupFeedItems(items: FeedItem[]): SenderGroup[] {
   return groups;
 }
 
+const feedDomSlotCache = new WeakMap<HTMLElement, Map<string, { sig: string; node: HTMLElement }>>();
+
 function renderFeedItemsToEl(
   containerEl: HTMLElement,
   items: FeedItem[],
   ctx: FeedRenderContext
 ): void {
+  const prevSlots = feedDomSlotCache.get(containerEl) || new Map<string, { sig: string; node: HTMLElement }>();
+  const nextSlots = new Map<string, { sig: string; node: HTMLElement }>();
+  const desiredNodes: HTMLElement[] = [];
+  const desiredSet = new Set<Node>();
+  const roomSlotPrefix = `${ctx.roomId || collabRoomId}:`;
+
   const groups = groupFeedItems(items);
   const firstIdxByCodexTurn = new Map<string, number>();
   const lastIdxByCodexTurn = new Map<string, number>();
@@ -8538,54 +8546,127 @@ function renderFeedItemsToEl(
     }, 1500);
   };
 
-  const frag = document.createDocumentFragment();
   let prevDividerTs: number | undefined;
 
   for (let grpIdx = 0; grpIdx < groups.length; grpIdx++) {
     const grp = groups[grpIdx];
+    const grpAnchorKey = grp.items[0]?.key || `idx:${grpIdx}`;
     if (shouldInsertDivider(prevDividerTs, grp.firstTs)) {
-      const divider = document.createElement("div");
-      divider.className = "wx-time-divider";
-      divider.textContent = formatDividerTime(grp.firstTs);
-      divider.title = formatFullDateTime(grp.firstTs);
-      frag.appendChild(divider);
+      const divKey = `${roomSlotPrefix}div:${grpAnchorKey}`;
+      const divText = formatDividerTime(grp.firstTs);
+      const divTitle = formatFullDateTime(grp.firstTs);
+      const divSig = `${timeZoneMode}|${divText}|${divTitle}`;
+      const cachedDiv = prevSlots.get(divKey);
+      let divider: HTMLElement;
+      if (cachedDiv && cachedDiv.sig === divSig) {
+        divider = cachedDiv.node;
+      } else {
+        divider = document.createElement("div");
+        divider.className = "wx-time-divider";
+        divider.textContent = divText;
+        divider.title = divTitle;
+      }
+      nextSlots.set(divKey, { sig: divSig, node: divider });
+      desiredNodes.push(divider);
+      desiredSet.add(divider);
     }
     prevDividerTs = grp.lastTs;
 
     if (grp.items.length === 1 && grp.items[0].kind === "relay_notice") {
       const noticeItem = grp.items[0];
-      const pill = document.createElement("div");
-      pill.className = "wx-relay-notice";
-      const lbl = document.createElement("span");
-      lbl.textContent = `⚡ ${noticeItem.title || noticeItem.text || "已自动 @ 唤醒"}`;
-      pill.appendChild(lbl);
-      if (noticeItem.meta) {
-        const metaTag = document.createElement("span");
-        metaTag.className = "wx-relay-notice-meta";
-        metaTag.textContent = noticeItem.meta;
-        pill.appendChild(metaTag);
+      const pillKey = `${roomSlotPrefix}notice:${noticeItem.key}`;
+      const pillSig = `${timeZoneMode}|${noticeItem.title || ""}|${noticeItem.text || ""}|${noticeItem.meta || ""}|${noticeItem.tsMs || 0}`;
+      const cachedPill = prevSlots.get(pillKey);
+      let pill: HTMLElement;
+      if (cachedPill && cachedPill.sig === pillSig) {
+        pill = cachedPill.node;
+      } else {
+        pill = document.createElement("div");
+        pill.className = "wx-relay-notice";
+        const lbl = document.createElement("span");
+        lbl.textContent = `⚡ ${noticeItem.title || noticeItem.text || "已自动 @ 唤醒"}`;
+        pill.appendChild(lbl);
+        if (noticeItem.meta) {
+          const metaTag = document.createElement("span");
+          metaTag.className = "wx-relay-notice-meta";
+          metaTag.textContent = noticeItem.meta;
+          pill.appendChild(metaTag);
+        }
+        const tm = document.createElement("span");
+        tm.className = "wx-relay-notice-time";
+        tm.textContent = formatTimeClock(noticeItem.tsMs);
+        tm.title = formatFullDateTime(noticeItem.tsMs);
+        pill.appendChild(tm);
       }
-      const tm = document.createElement("span");
-      tm.className = "wx-relay-notice-time";
-      tm.textContent = formatTimeClock(noticeItem.tsMs);
-      tm.title = formatFullDateTime(noticeItem.tsMs);
-      pill.appendChild(tm);
-      frag.appendChild(pill);
+      nextSlots.set(pillKey, { sig: pillSig, node: pill });
+      desiredNodes.push(pill);
+      desiredSet.add(pill);
       continue;
     }
 
     const isRight = grp.sender === "panel";
-    const row = document.createElement("div");
-    row.className = `wx-row ${isRight ? "right" : "left"}`;
-
     const personaKey = personaStyle === "anime" && isPersonaSender(grp.sender) ? grp.sender : null;
-    const avatar = document.createElement(personaKey ? "button" : "div");
     const grpHasLive =
       grp.items.some((x) => Boolean(x.running)) ||
       (grpIdx === groups.length - 1 &&
         ((grp.sender === "antigravity" && agHealth.running) ||
           (grp.sender === "claude" && (claudeHealth.running || hasActiveClaudeTask)) ||
           (grp.sender === "codex" && Boolean(activeTurnId))));
+    const grpUsage = resolveGroupUsage(grp, grpIdx, lastIdxByCodexTurn, lastIdxByTask, ctx);
+    const codexTid = grp.sender === "codex" ? grp.turnId : "";
+    const firstCodexIdx = codexTid ? firstIdxByCodexTurn.get(codexTid) : undefined;
+    const lastCodexIdx = codexTid ? lastIdxByCodexTurn.get(codexTid) : undefined;
+    const isCodexSplitTurn = Boolean(
+      codexTid && firstCodexIdx !== undefined && lastCodexIdx !== undefined && firstCodexIdx !== lastCodexIdx
+    );
+    const turnKey = getGroupTurnKey(grp);
+    const turnSegs = turnKey ? turnSegmentsByKey.get(turnKey) : undefined;
+    const isSplitTurn = Boolean(turnSegs && turnSegs.length >= 2);
+    const segPos = isSplitTurn && turnSegs ? turnSegs.indexOf(grpIdx) + 1 : 0;
+    const segTotal = isSplitTurn && turnSegs ? turnSegs.length : 0;
+    const originGrpIdx = isSplitTurn && turnSegs ? turnSegs[0] : grpIdx;
+    const finalGrpIdx = isSplitTurn && turnSegs ? turnSegs[turnSegs.length - 1] : grpIdx;
+    const activeTurnUsages = ctx ? ctx.turnUsages : turnUsageByTurnId;
+    const codexOriginMs = codexTid
+      ? (grpUsage?.usage.startedAtMs && grpUsage.usage.startedAtMs > 0 ? grpUsage.usage.startedAtMs : 0) ||
+        (activeTurnUsages.get(codexTid)?.startedAtMs || 0) ||
+        (ctx.isActiveRoom && telemetryData?.liveTurn?.turnId === codexTid && telemetryData.liveTurn.startedAtMs
+          ? telemetryData.liveTurn.startedAtMs
+          : 0) ||
+        (firstCodexIdx !== undefined ? groups[firstCodexIdx]?.firstTs || grp.firstTs : grp.firstTs)
+      : 0;
+    const splitOriginMs = codexOriginMs || groups[originGrpIdx]?.firstTs || grp.firstTs;
+    const modelInfo = resolveGroupModelInfo(grp, grpUsage, ctx);
+    const isLiveGroup = Boolean(grpUsage?.isLive || grp.items.some((i) => i.running));
+    const modelTag = resolveSenderModelTag(grp.sender, modelInfo, isLiveGroup, ctx);
+    const segDurSec = (isCodexSplitTurn || isSplitTurn) && finalGrpIdx !== grpIdx
+      ? Math.floor(Math.max(0, grp.lastTs - grp.firstTs) / 1000)
+      : 0;
+    const usageSig = grpUsage
+      ? `${grpUsage.isLive ? 1 : 0}:${grpUsage.usage.totalTokens}:${grpUsage.usage.tokPerSec.toFixed(1)}:${grpUsage.usage.durationMs || 0}:${grpUsage.usage.startedAtMs || 0}:${grpUsage.usage.estimated ? 1 : 0}`
+      : "";
+    const rowSlotKey = `${roomSlotPrefix}grp:${grpAnchorKey}`;
+    const itemsSig = grp.items
+      .map((it) => {
+        const tid = it.taskId || "";
+        return `${feedItemDigest(it)}:${it.title || ""}:${it.optimistic ? 1 : 0}:${it.localImages?.length || 0}:${tid && dispatchedTaskIds.has(tid) ? 1 : 0}:${tid && approvedTaskIds.has(tid) ? 1 : 0}`;
+      })
+      .join(";");
+    const handoffSig = (grp.sender === "dot" || grp.sender === "gemini") ? `${collabTarget}:${collabPipelineMode}` : "";
+    const rowSlotSig = `${mode}|${timeZoneMode}|${personaStyle}|${personaWatermark ? 1 : 0}|${grp.sender}|${grp.senderName}|${grp.firstTs}|${grp.lastTs}|${grpHasLive ? 1 : 0}|${modelTag}|${modelInfo.model || ""}|${modelInfo.effort || ""}|${isSplitTurn ? `${turnKey}:${segPos}/${segTotal}:${splitOriginMs}` : ""}|${usageSig}|${segDurSec}|${handoffSig}|${itemsSig}`;
+
+    const cachedRow = prevSlots.get(rowSlotKey);
+    if (cachedRow && cachedRow.sig === rowSlotSig) {
+      nextSlots.set(rowSlotKey, cachedRow);
+      desiredNodes.push(cachedRow.node);
+      desiredSet.add(cachedRow.node);
+      continue;
+    }
+
+    const row = document.createElement("div");
+    row.className = `wx-row ${isRight ? "right" : "left"}`;
+
+    const avatar = document.createElement(personaKey ? "button" : "div");
     const baseTip =
       grp.sender === "codex"
         ? effectiveCodexTooltip()
@@ -8654,39 +8735,12 @@ function renderFeedItemsToEl(
       metaRow.appendChild(dotBadge);
     }
 
-    const grpUsage = resolveGroupUsage(grp, grpIdx, lastIdxByCodexTurn, lastIdxByTask, ctx);
-    const codexTid = grp.sender === "codex" ? grp.turnId : "";
-    const firstCodexIdx = codexTid ? firstIdxByCodexTurn.get(codexTid) : undefined;
-    const lastCodexIdx = codexTid ? lastIdxByCodexTurn.get(codexTid) : undefined;
-    const isCodexSplitTurn = Boolean(
-      codexTid && firstCodexIdx !== undefined && lastCodexIdx !== undefined && firstCodexIdx !== lastCodexIdx
-    );
-    const turnKey = getGroupTurnKey(grp);
-    const turnSegs = turnKey ? turnSegmentsByKey.get(turnKey) : undefined;
-    const isSplitTurn = Boolean(turnSegs && turnSegs.length >= 2);
-    const segPos = isSplitTurn && turnSegs ? turnSegs.indexOf(grpIdx) + 1 : 0;
-    const segTotal = isSplitTurn && turnSegs ? turnSegs.length : 0;
-    const originGrpIdx = isSplitTurn && turnSegs ? turnSegs[0] : grpIdx;
-    const finalGrpIdx = isSplitTurn && turnSegs ? turnSegs[turnSegs.length - 1] : grpIdx;
     if (isSplitTurn && turnKey) {
       row.dataset.turnKey = turnKey;
       row.dataset.segIdx = String(segPos);
       row.dataset.turnSender = grp.sender;
     }
-    const activeTurnUsages = ctx ? ctx.turnUsages : turnUsageByTurnId;
-    const codexOriginMs = codexTid
-      ? (grpUsage?.usage.startedAtMs && grpUsage.usage.startedAtMs > 0 ? grpUsage.usage.startedAtMs : 0) ||
-        (activeTurnUsages.get(codexTid)?.startedAtMs || 0) ||
-        (ctx.isActiveRoom && telemetryData?.liveTurn?.turnId === codexTid && telemetryData.liveTurn.startedAtMs
-          ? telemetryData.liveTurn.startedAtMs
-          : 0) ||
-        (firstCodexIdx !== undefined ? groups[firstCodexIdx]?.firstTs || grp.firstTs : grp.firstTs)
-      : 0;
-    const splitOriginMs = codexOriginMs || groups[originGrpIdx]?.firstTs || grp.firstTs;
 
-    const modelInfo = resolveGroupModelInfo(grp, grpUsage, ctx);
-    const isLiveGroup = Boolean(grpUsage?.isLive || grp.items.some((i) => i.running));
-    const modelTag = resolveSenderModelTag(grp.sender, modelInfo, isLiveGroup, ctx);
     if (modelTag) {
       const mBadge = document.createElement("span");
       mBadge.className = `wx-model-badge ${grp.sender}`;
@@ -8859,7 +8913,7 @@ function renderFeedItemsToEl(
           handoffBtn.onclick = async () => {
             handoffBtn.disabled = true;
             handoffBtn.textContent = "转交中…";
-            const snippet = (item.text || "").trim().slice(0, 1200);
+            const snippet = (item.text || "").trim().slice(0, 3600);
             const handoffPrompt = `请审阅并拍板 ${srcLabel} 刚刚在频道中的回复：\n\n${snippet}`;
             const cmdTarget =
               collabTarget === "claude" && (collabPipelineMode === "plan_then_ag" || collabPipelineMode === "auto_relay_ag" || collabPipelineMode === "plan_then_exec" || collabPipelineMode === "auto_relay")
@@ -8908,11 +8962,28 @@ function renderFeedItemsToEl(
     flushSteps();
 
     row.appendChild(col);
-    frag.appendChild(row);
+    nextSlots.set(rowSlotKey, { sig: rowSlotSig, node: row });
+    desiredNodes.push(row);
+    desiredSet.add(row);
   }
 
-  containerEl.innerHTML = "";
-  containerEl.appendChild(frag);
+  // Reconcile containerEl children in-place: zero DOM mutations for unchanged historical rows!
+  feedDomSlotCache.set(containerEl, nextSlots);
+  let child = containerEl.firstChild;
+  while (child) {
+    const next = child.nextSibling;
+    if (!desiredSet.has(child)) {
+      containerEl.removeChild(child);
+    }
+    child = next;
+  }
+  for (let i = 0; i < desiredNodes.length; i++) {
+    const node = desiredNodes[i];
+    const current = containerEl.children[i];
+    if (current !== node) {
+      containerEl.insertBefore(node, current || null);
+    }
+  }
 }
 
 // ===== Multi-Conversation Tab Bar & Wide Split-Screen Engine (v2.1.0) =====

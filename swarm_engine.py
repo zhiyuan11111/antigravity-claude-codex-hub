@@ -1243,7 +1243,7 @@ class SwarmEngine:
                     target_agent="antigravity",
                     reason="swarm_board_mention",
                     dedup_key=f"swarm:{room_id}:{post['seq']}:coord",
-                    summary_text=f"[Swarm 留言板 #{post['seq']} · {post['author']}]\n{post['text'][:1800]}",
+                    summary_text=f"[Swarm 留言板 #{post['seq']} · {post['author']}]\n{post['text'][:3600]}",
                     msg_seq=int(post["seq"]),
                 )
                 if wake:

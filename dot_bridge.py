@@ -135,6 +135,7 @@ class DotBridgeManager:
 
         # request_id -> {roomId, taskId, startedAtMs, prompt, steps: [{seq, text, tsMs}], isAutoRenew?: bool}
         self._pending: dict[str, dict[str, Any]] = {}
+        self._pending_disk_mtime: float = 0.0
         self._pending_hydrated: bool = False
         self._cursor: int | None = None
         self._cursor_channel: str = ""
@@ -525,6 +526,7 @@ class DotBridgeManager:
 
     def get_live_state(self, room_id: str) -> dict[str, Any]:
         with self._lock:
+            self._merge_pending_from_disk_locked()
             room_pending = [
                 (req_id, dict(info))
                 for req_id, info in self._pending.items()
@@ -844,39 +846,181 @@ class DotBridgeManager:
     def _pending_state_path(self) -> Path:
         return self._bridge_dir / "data" / "dot_pending_state.json"
 
-    def _load_pending_state(self) -> None:
+    def _read_disk_pending_raw(self) -> tuple[dict[str, dict[str, Any]], float]:
         p = self._pending_state_path()
-        if not p.is_file():
-            return
+        try:
+            st = p.stat()
+        except OSError:
+            return {}, 0.0
         try:
             raw = json.loads(p.read_text(encoding="utf-8"))
             if not isinstance(raw, dict):
-                return
-            cutoff = _now_ms() - 24 * 3600 * 1000
-            loaded: dict[str, dict[str, Any]] = {}
-            for req_id, entry in raw.items():
-                if not isinstance(req_id, str) or not req_id.strip() or not isinstance(entry, dict):
-                    continue
-                started = int(entry.get("startedAtMs") or 0)
-                steps = entry.get("steps") if isinstance(entry.get("steps"), list) else []
-                last_ts = max([started] + [int(s.get("tsMs") or 0) for s in steps if isinstance(s, dict)])
-                if last_ts and last_ts < cutoff:
-                    continue
-                loaded[req_id] = dict(entry)
-            with self._lock:
-                self._pending = loaded
+                return {}, st.st_mtime
         except Exception:
-            pass
+            return {}, st.st_mtime
+        cutoff = _now_ms() - 24 * 3600 * 1000
+        loaded: dict[str, dict[str, Any]] = {}
+        for req_id, entry in raw.items():
+            if not isinstance(req_id, str) or not req_id.strip() or not isinstance(entry, dict):
+                continue
+            started = int(entry.get("startedAtMs") or 0)
+            steps = entry.get("steps") if isinstance(entry.get("steps"), list) else []
+            last_ts = max([started] + [int(s.get("tsMs") or 0) for s in steps if isinstance(s, dict)])
+            if last_ts and last_ts < cutoff:
+                continue
+            loaded[req_id] = dict(entry)
+        return loaded, st.st_mtime
 
-    def _save_pending_state_locked(self) -> None:
+    @staticmethod
+    def _merge_pending_entry(base: dict[str, Any], incoming: dict[str, Any]) -> dict[str, Any]:
+        merged = dict(base)
+        for key in ("roomId", "taskId", "sender", "prompt"):
+            if not str(merged.get(key) or "").strip() and str(incoming.get(key) or "").strip():
+                merged[key] = incoming[key]
+        if merged.get("relayRound") is None and incoming.get("relayRound") is not None:
+            merged["relayRound"] = incoming["relayRound"]
+        if not int(merged.get("startedAtMs") or 0) and int(incoming.get("startedAtMs") or 0):
+            merged["startedAtMs"] = int(incoming["startedAtMs"])
+        for bkey in ("isAutoRenew", "isProgressCheck"):
+            if not merged.get(bkey) and incoming.get(bkey):
+                merged[bkey] = True
+        steps_by_seq: dict[int, dict[str, Any]] = {}
+        for src in (base.get("steps") or [], incoming.get("steps") or []):
+            if not isinstance(src, list):
+                continue
+            for st in src:
+                if isinstance(st, dict) and st.get("text"):
+                    sq = int(st.get("seq") or 0)
+                    steps_by_seq[sq] = dict(st)
+        merged["steps"] = [steps_by_seq[k] for k in sorted(steps_by_seq.keys())]
+        return merged
+
+    def _merge_pending_from_disk_locked(self, *, force: bool = False) -> bool:
+        p = self._pending_state_path()
+        try:
+            mtime = p.stat().st_mtime
+        except OSError:
+            return False
+        if not force and mtime <= self._pending_disk_mtime:
+            return False
+        disk_data, disk_mtime = self._read_disk_pending_raw()
+        self._pending_disk_mtime = max(self._pending_disk_mtime, disk_mtime)
+        changed = False
+        for req_id, d_entry in disk_data.items():
+            cur = self._pending.get(req_id)
+            if cur is None:
+                self._pending[req_id] = dict(d_entry)
+                changed = True
+            else:
+                merged = self._merge_pending_entry(cur, d_entry)
+                if merged != cur:
+                    self._pending[req_id] = merged
+                    changed = True
+        return changed
+
+    def _load_pending_state(self) -> None:
+        loaded, mtime = self._read_disk_pending_raw()
+        if not loaded:
+            return
+        with self._lock:
+            self._pending = loaded
+            self._pending_disk_mtime = mtime
+
+    def _save_pending_state_locked(self, removed_req_ids: set[str] | None = None) -> None:
         try:
             p = self._pending_state_path()
             p.parent.mkdir(parents=True, exist_ok=True)
-            tmp = p.with_suffix(".json.tmp")
-            tmp.write_text(json.dumps(self._pending, ensure_ascii=False, indent=2), encoding="utf-8")
+            disk_data, _ = self._read_disk_pending_raw()
+            merged_all: dict[str, dict[str, Any]] = {}
+            removed = removed_req_ids or set()
+            for req_id, d_entry in disk_data.items():
+                if req_id in removed:
+                    continue
+                merged_all[req_id] = dict(d_entry)
+            for req_id, m_entry in self._pending.items():
+                if req_id in removed:
+                    continue
+                if req_id in merged_all:
+                    merged_all[req_id] = self._merge_pending_entry(m_entry, merged_all[req_id])
+                else:
+                    merged_all[req_id] = dict(m_entry)
+            tmp = p.with_name(f"{p.stem}.{os.getpid()}.tmp")
+            tmp.write_text(json.dumps(merged_all, ensure_ascii=False, indent=2), encoding="utf-8")
             os.replace(tmp, p)
+            try:
+                self._pending_disk_mtime = p.stat().st_mtime
+            except OSError:
+                pass
         except Exception:
             pass
+
+    def _reconcile_room_dot_tasks(
+        self,
+        room_id: str,
+        task_id: str,
+        result_text: str,
+        *,
+        is_cancel: bool = False,
+        is_push: bool = False,
+    ) -> int:
+        """Close the matched Dot task and reconcile any orphaned older running Dot tasks in this room."""
+        closed = 0
+        done_ids: set[str] = set()
+        if task_id:
+            try:
+                if is_cancel and hasattr(self.hub, "fail_task"):
+                    self.hub.fail_task(task_id, result_text or "Dot 已取消该请求。")
+                    done_ids.add(task_id)
+                    closed += 1
+                elif hasattr(self.hub, "complete_task"):
+                    self.hub.complete_task(task_id, result_text or "（Dot 已完成回复）")
+                    done_ids.add(task_id)
+                    closed += 1
+            except Exception:
+                pass
+
+        if not hasattr(self.hub, "list_recent_tasks") or not hasattr(self.hub, "complete_task"):
+            return closed
+
+        with self._lock:
+            self._merge_pending_from_disk_locked()
+            active_task_ids = {
+                str(info.get("taskId") or "").strip()
+                for info in self._pending.values()
+                if str(info.get("roomId") or "") == room_id
+                and not info.get("isAutoRenew")
+                and not info.get("isProgressCheck")
+                and str(info.get("taskId") or "").strip()
+            }
+
+        try:
+            recent = self.hub.list_recent_tasks(room_id, limit=50)
+        except Exception:
+            recent = []
+
+        orphan_running = [
+            t for t in recent
+            if str(t.get("target") or "") == "dot"
+            and str(t.get("status") or "") == "running"
+            and str(t.get("id") or "") not in done_ids
+            and str(t.get("id") or "") not in active_task_ids
+        ]
+        # Newest orphaned running task gets the actual reply/push text; older ones get a concise close note
+        for idx, t in enumerate(orphan_running):
+            tid = str(t.get("id") or "").strip()
+            if not tid:
+                continue
+            note = (
+                (result_text or "（Dot 主动推送已完成）")
+                if (idx == 0 and not task_id)
+                else ("（已由后续 Dot 主动推送自动收口）" if is_push else "（已由后续 Dot 回复自动收口）")
+            )
+            try:
+                self.hub.complete_task(tid, note)
+                closed += 1
+            except Exception:
+                pass
+        return closed
 
     def _hydrate_inflight_from_bridge(self, cfg: dict[str, Any]) -> int:
         """Backfill active in-flight Dot progress timelines from dots-bridge after plugin restart."""
@@ -924,12 +1068,18 @@ class DotBridgeManager:
 
         restored = 0
         fallback_room, _ = self._resolve_target_room(cfg, None)
+        removed_closed: set[str] = set()
+        closed_task_pairs: list[tuple[str, str]] = []
         with self._lock:
+            self._merge_pending_from_disk_locked(force=True)
             changed = False
             # Drop any locally cached pending entry that already completed while plugin was down
             for rid_done in list(self._pending.keys()):
                 if rid_done in closed_reqs:
-                    self._pending.pop(rid_done, None)
+                    popped = self._pending.pop(rid_done, None)
+                    removed_closed.add(rid_done)
+                    if isinstance(popped, dict) and str(popped.get("taskId") or "").strip():
+                        closed_task_pairs.append((str(popped.get("roomId") or fallback_room), str(popped["taskId"])))
                     changed = True
             for req_id, steps in progress_by_req.items():
                 if req_id in closed_reqs or not steps:
@@ -961,7 +1111,9 @@ class DotBridgeManager:
                         changed = True
             if changed:
                 self._health_cache_ts = 0.0
-                self._save_pending_state_locked()
+                self._save_pending_state_locked(removed_req_ids=removed_closed or None)
+        for c_rid, c_tid in closed_task_pairs:
+            self._reconcile_room_dot_tasks(c_rid, c_tid, "（插件重启前已完成 Dot 回复，启动回填自动收口）")
         return restored
 
     # ── Background Receiver Poll Loop ─────────────────────────────────────────
@@ -993,6 +1145,9 @@ class DotBridgeManager:
     def _resolve_target_room(self, cfg: dict[str, Any], req_id: str | None) -> tuple[str, str]:
         with self._lock:
             info = self._pending.get(req_id or "")
+            if req_id and (not info or not str(info.get("taskId") or "").strip()):
+                self._merge_pending_from_disk_locked()
+                info = self._pending.get(req_id or "")
             if info:
                 return str(info.get("roomId") or "room_default"), str(info.get("taskId") or "")
         # Fallback for pushes or replies after plugin restart
@@ -1171,9 +1326,12 @@ class DotBridgeManager:
 
         if kind == "reply":
             with self._lock:
+                self._merge_pending_from_disk_locked()
                 finished_info = self._pending.pop(req_id, None)
                 self._health_cache_ts = 0.0
-                self._save_pending_state_locked()
+                self._save_pending_state_locked(removed_req_ids={req_id} if req_id else None)
+            if finished_info and not task_id:
+                task_id = str(finished_info.get("taskId") or "")
             is_auto_renew = bool(finished_info and finished_info.get("isAutoRenew"))
             is_progress_check = bool(finished_info and finished_info.get("isProgressCheck"))
             sender_origin = str((finished_info or {}).get("sender") or "panel")
@@ -1222,11 +1380,13 @@ class DotBridgeManager:
                     meta=req_id or "dot",
                     task_id=task_id,
                 )
-            if task_id and hasattr(self.hub, "complete_task"):
-                try:
-                    self.hub.complete_task(task_id, text or "（Dot 已完成回复）")
-                except Exception:
-                    pass
+            self._reconcile_room_dot_tasks(
+                room_id,
+                task_id,
+                text or "（Dot 已完成回复）",
+                is_cancel=False,
+                is_push=False,
+            )
             try:
                 self._enqueue_completion_wakes(
                     cfg=cfg,
@@ -1245,9 +1405,12 @@ class DotBridgeManager:
 
         if kind == "cancel":
             with self._lock:
+                self._merge_pending_from_disk_locked()
                 cancelled_info = self._pending.pop(req_id, None)
                 self._health_cache_ts = 0.0
-                self._save_pending_state_locked()
+                self._save_pending_state_locked(removed_req_ids={req_id} if req_id else None)
+            if cancelled_info and not task_id:
+                task_id = str(cancelled_info.get("taskId") or "")
             sender_origin = str((cancelled_info or {}).get("sender") or "panel")
             relay_round = (cancelled_info or {}).get("relayRound")
             superseded = str(msg.get("superseded_by") or "")
@@ -1262,11 +1425,13 @@ class DotBridgeManager:
                 meta=req_id or "cancel",
                 task_id=task_id,
             )
-            if task_id and hasattr(self.hub, "fail_task"):
-                try:
-                    self.hub.fail_task(task_id, note)
-                except Exception:
-                    pass
+            self._reconcile_room_dot_tasks(
+                room_id,
+                task_id,
+                note,
+                is_cancel=True,
+                is_push=False,
+            )
             try:
                 self._enqueue_completion_wakes(
                     cfg=cfg,
@@ -1293,6 +1458,13 @@ class DotBridgeManager:
                     "Dot · 主动推送",
                     text,
                     meta="push",
+                )
+                self._reconcile_room_dot_tasks(
+                    room_id,
+                    "",
+                    text,
+                    is_cancel=False,
+                    is_push=True,
                 )
                 try:
                     self._enqueue_completion_wakes(

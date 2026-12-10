@@ -641,15 +641,20 @@ class AgyRoomRunner:
         return ("trajectory not found" in low) or ("conversation not found" in low)
 
     def _build_recovery_prompt(self, orig_prompt: str) -> str:
-        recent = self._hub.read_messages(self._room_id, after_seq=0, limit=8)
+        recent = self._hub.read_messages(self._room_id, after_seq=0, limit=16)
+        dialogue = [
+            m for m in recent
+            if m.get("kind") in ("assistant", "user", "plan") and str(m.get("text") or "").strip()
+        ][-6:]
         ctx_lines: list[str] = []
-        for m in recent:
-            if m.get("kind") in ("assistant", "user"):
-                sn = str(m.get("senderName") or m.get("sender") or "")
-                txt = str(m.get("text") or "").strip().replace("\n", " ")[:220]
-                if txt:
-                    ctx_lines.append(f"- #{m.get('seq')} {sn}: {txt}")
-        history_block = "\n".join(ctx_lines[-6:])
+        n_items = len(dialogue)
+        for idx, m in enumerate(dialogue):
+            sn = str(m.get("senderName") or m.get("sender") or "")
+            cap = 2000 if idx >= n_items - 3 else 600
+            raw_txt = str(m.get("text") or "").strip()
+            txt = raw_txt if len(raw_txt) <= cap else (raw_txt[:cap].rstrip() + "…")
+            ctx_lines.append(f"- #{m.get('seq')} {sn}: {txt}")
+        history_block = "\n".join(ctx_lines)
         return (
             "[系统自动续接：原 Antigravity 会话因服务重启已过期，已自动使用同一锁定模型重建新会话]\n"
             + (f"最近频道记录：\n{history_block}\n\n" if history_block else "\n")

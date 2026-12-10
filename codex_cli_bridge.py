@@ -741,7 +741,7 @@ class CodexCliBridge:
                             reason="codex_cli_completed",
                             dedup_key=f"cxcli:{run.task_id}",
                             task_id=run.task_id,
-                            summary_text=out_body[:1600],
+                            summary_text=out_body[:3600],
                             msg_seq=int(posted["seq"]),
                         )
                 except Exception as exc:

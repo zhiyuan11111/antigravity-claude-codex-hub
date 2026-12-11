@@ -656,13 +656,26 @@ class ClaudeCliBridgeManager:
             room = self._hub.get_or_create_room(room_id)
             session_id = str(room.get("claudeCliSessionId") or "").strip()
             perm_mode = str(room.get("claudePermMode") or "readonly_plan")
+            is_claude_commander = room_roles(room)[0] == "claude"
             is_claude_commander_ag = room_roles(room) == ("claude", "antigravity")
             effective_perm_mode = perm_mode if not is_claude_commander_ag and kind == "implement" else "readonly_plan"
 
             def _compose_prompt(fresh: bool) -> str:
                 role_hdr = ""
+                if is_claude_commander:
+                    bp_summary = ""
+                    try:
+                        bp_summary = str(self._hub.resolve_room_swarm_blueprint(room_id).get("summary") or "")
+                    except Exception:
+                        bp_summary = ""
+                    role_hdr += (
+                        "【多端协同台 · 总指挥身份生效（@coordinator）】\n"
+                        "你当前是本频道的真实总指挥。需要开蜂群、派人、查状态或合回工作树时，"
+                        "必须调用已挂载的 MCP 工具 `hub_swarm`、`hub_post_message`、`hub_read_board` 与 `director_get_team_state`。\n"
+                        + (f"当前蜂群蓝图：{bp_summary}\n\n" if bp_summary else "\n")
+                    )
                 if is_claude_commander_ag and kind == "plan":
-                    role_hdr = (
+                    role_hdr += (
                         "【角色锁定：当前频道为「Claude 指挥 → Antigravity 实施」模式。"
                         "你是只读指挥/规划端，严禁直接修改代码或运行长耗时渲染施工；"
                         "请只做核查并输出清晰可执行的实施计划与验收口径，完成后系统会自动交由 Antigravity 动手实施。】\n\n"
@@ -869,6 +882,37 @@ class ClaudeCliBridgeManager:
             cmd += ["--dangerously-skip-permissions"]
         else:
             cmd += ["--permission-mode", "plan"]
+
+        room_obj = self._hub.get_room(room_id) or {}
+        if room_roles(room_obj)[0] == "claude" or bool(room_obj.get("swarmEnabled")):
+            swarm_mcp = Path(__file__).resolve().with_name("hub_swarm_mcp.py")
+            if swarm_mcp.is_file():
+                try:
+                    cfg_dir = self._hub.db_path.parent / "mcp_configs"
+                    cfg_dir.mkdir(parents=True, exist_ok=True)
+                    safe_rid = "".join(c if c.isalnum() or c in "-_" else "_" for c in room_id)[:40] or "default"
+                    cfg_file = cfg_dir / f"claude_coord_{safe_rid}.json"
+                    cfg_payload = {
+                        "mcpServers": {
+                            "hub_swarm": {
+                                "command": sys.executable,
+                                "args": [
+                                    str(swarm_mcp),
+                                    "--room",
+                                    room_id,
+                                    "--member",
+                                    "coordinator",
+                                    "--coordinator",
+                                    "--db",
+                                    str(self._hub.db_path),
+                                ],
+                            }
+                        }
+                    }
+                    cfg_file.write_text(json.dumps(cfg_payload, ensure_ascii=False, indent=2), encoding="utf-8")
+                    cmd += ["--mcp-config", str(cfg_file)]
+                except Exception:
+                    pass
 
         env = build_isolated_cli_env(isolation=isolation, disable_browser_auto_open=True)
         popen_kwargs: dict[str, Any] = {

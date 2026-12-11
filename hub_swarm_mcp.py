@@ -21,7 +21,7 @@ import sys
 import time
 from typing import Any
 
-from hub_store import DEFAULT_DB_PATH, DEFAULT_ROOM_ID, HubStore
+from hub_store import DEFAULT_DB_PATH, DEFAULT_ROOM_ID, HubStore, room_roles
 
 
 _FENCE_RE = re.compile(r"```[\s\S]*?```", re.MULTILINE)
@@ -53,8 +53,8 @@ def parse_board_screenshots(text: str) -> list[dict[str, str]]:
     return out[:12]
 
 
-def _build_tools(default_room: str, default_member: str) -> list[dict[str, Any]]:
-    return [
+def _build_tools(default_room: str, default_member: str, *, is_coordinator: bool = False) -> list[dict[str, Any]]:
+    tools: list[dict[str, Any]] = [
         {
             "name": "hub_post_message",
             "description": "向多端蜂群公共 `#seq` 留言板发帖。使用 `@成员名` / `@组名` / `@all` / `@#频道` 唤醒下一步负责人；最终交付以 `@目标 [done] <简明中文总结>` 开头；所有汇报正文必须使用简体中文。",
@@ -100,6 +100,71 @@ def _build_tools(default_room: str, default_member: str) -> list[dict[str, Any]]
             },
         },
     ]
+    if is_coordinator:
+        tools.extend(
+            [
+                {
+                    "name": "hub_swarm",
+                    "description": "多端蜂群总指挥控制工具：支持 kickoff（按默认蓝图一键开会/派群）、add（添加并启动真实多端 Worker）、status（查全员状态与蓝图）、model（切模型）、kill（退场并清理工作树）、merge（合并 worktree 分支回主分支）、title（设蜂群标题）、done（标记结项）、interrupt（中断指定成员）、list_channels/create_channel/archive_channel。",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "action": {
+                                "type": "string",
+                                "enum": [
+                                    "kickoff",
+                                    "add",
+                                    "status",
+                                    "model",
+                                    "kill",
+                                    "merge",
+                                    "title",
+                                    "done",
+                                    "interrupt",
+                                    "list_channels",
+                                    "create_channel",
+                                    "archive_channel",
+                                ],
+                            },
+                            "roomId": {"type": "string", "default": default_room},
+                            "goal": {"type": "string", "description": "kickoff 时的总目标。"},
+                            "forceDirect": {"type": "boolean", "default": False},
+                            "name": {"type": "string", "description": "成员名（小写字母/数字/-/_）。"},
+                            "role": {"type": "string", "enum": ["worker", "verifier", "narrator", "monitor"], "default": "worker"},
+                            "vendor": {"type": "string", "enum": ["codex", "claude", "antigravity"]},
+                            "model": {"type": "string"},
+                            "effort": {"type": "string"},
+                            "workspace": {"type": "string", "enum": ["inherit", "share", "branch"]},
+                            "brief": {"type": "string", "description": "公开任务简报。"},
+                            "tasks": {"type": "array", "items": {"type": "string"}},
+                            "n": {"type": "integer", "minimum": 1, "maximum": 6, "default": 1},
+                            "channels": {"type": "array", "items": {"type": "string"}},
+                            "channel": {"type": "string"},
+                            "topic": {"type": "string"},
+                            "title": {"type": "string"},
+                            "done": {"type": "boolean", "default": True},
+                            "force": {"type": "boolean", "default": False},
+                            "commitMessage": {"type": "string"},
+                            "reason": {"type": "string"},
+                            "fork": {"type": "string"},
+                        },
+                        "required": ["action"],
+                    },
+                },
+                {
+                    "name": "director_get_team_state",
+                    "description": "查看当前协同频道的角色分工（commander/executor）、蜂群默认蓝图、在线成员与近期消息。",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "roomId": {"type": "string", "default": default_room},
+                            "msgLimit": {"type": "integer", "minimum": 1, "maximum": 40, "default": 15},
+                        },
+                    },
+                },
+            ]
+        )
+    return tools
 
 
 def _format_status_table(hub: HubStore, room_id: str) -> str:
@@ -122,6 +187,20 @@ def _format_status_table(hub: HubStore, room_id: str) -> str:
     return "\n".join(lines)
 
 
+def _await_swarm_command(hub: HubStore, command_id: int, timeout_sec: float = 15.0) -> dict[str, Any]:
+    deadline = time.monotonic() + timeout_sec
+    while time.monotonic() < deadline:
+        cmd = hub.get_swarm_command(command_id)
+        if cmd is not None:
+            st = cmd.get("status")
+            if st == "done":
+                return cmd.get("result") or {"ok": True, "commandId": command_id}
+            if st == "failed":
+                raise RuntimeError(str(cmd.get("error") or f"Swarm command #{command_id} failed"))
+        time.sleep(0.15)
+    return {"ok": True, "queued": True, "commandId": command_id, "note": "已入队交给蜂群调度器异步执行。"}
+
+
 def handle_tool_call(
     hub: HubStore,
     name: str,
@@ -129,6 +208,7 @@ def handle_tool_call(
     *,
     default_room: str,
     default_member: str,
+    is_coordinator: bool = False,
 ) -> dict[str, Any]:
     room_id = str(args.get("roomId") or default_room or DEFAULT_ROOM_ID).strip() or DEFAULT_ROOM_ID
     member = str(args.get("asMember") or default_member or "worker").strip().lower()
@@ -148,6 +228,9 @@ def handle_tool_call(
         mentions = parse_board_mentions(text)
         shots = parse_board_screenshots(text)
         is_done = bool(re.search(r"\[done\]", text, re.IGNORECASE))
+        author_v = str((mem_row or {}).get("vendor") or "")
+        if not author_v and member == "coordinator":
+            author_v = room_roles(hub.get_or_create_room(room_id))[0]
         post = hub.add_swarm_post(
             room_id,
             member,
@@ -157,7 +240,7 @@ def handle_tool_call(
             is_done=is_done,
             screenshots=shots,
             mirror_to_messages=True,
-            author_vendor=str((mem_row or {}).get("vendor") or ""),
+            author_vendor=author_v,
         )
         return {"ok": True, "post": post}
 
@@ -203,6 +286,124 @@ def handle_tool_call(
             "note": "已挂起等待留言板唤醒；现在请直接结束本轮即可（0 空耗）。",
         }
 
+    if name == "director_get_team_state" and is_coordinator:
+        room = hub.get_or_create_room(room_id)
+        cmd_v, exec_v = room_roles(room)
+        msg_limit = max(1, min(int(args.get("msgLimit") or 15), 40))
+        raw_msgs = hub.read_messages(room_id, after_seq=0, limit=max(msg_limit * 4, 80))
+        recent = [
+            {
+                "seq": m.get("seq"),
+                "sender": m.get("sender"),
+                "kind": m.get("kind"),
+                "title": m.get("title"),
+                "text": str(m.get("text") or "")[:1200],
+            }
+            for m in raw_msgs
+            if str(m.get("kind") or "") in ("user", "assistant", "plan", "relay_notice", "error")
+        ][-msg_limit:]
+        return {
+            "ok": True,
+            "roomId": room_id,
+            "commander": cmd_v,
+            "executor": exec_v,
+            "roomName": room.get("name") or room_id,
+            "cwd": room.get("cwd") or "",
+            "swarmEnabled": bool(room.get("swarmEnabled")),
+            "swarmTitle": room.get("swarmTitle") or "",
+            "swarmBlueprint": hub.resolve_room_swarm_blueprint(room_id),
+            "swarmStatusTable": _format_status_table(hub, room_id),
+            "recentMessages": recent,
+        }
+
+    if name == "hub_swarm" and is_coordinator:
+        act = str(args.get("action") or "status").strip().lower()
+        if act == "status":
+            room = hub.get_or_create_room(room_id)
+            return {
+                "ok": True,
+                "roomId": room_id,
+                "swarmEnabled": bool(room.get("swarmEnabled")),
+                "swarmTitle": room.get("swarmTitle") or "",
+                "swarmDone": bool(room.get("swarmDone")),
+                "head": hub.get_swarm_board_head(room_id),
+                "table": _format_status_table(hub, room_id),
+                "members": hub.list_swarm_members(room_id, include_killed=True),
+                "blueprint": hub.resolve_room_swarm_blueprint(room_id),
+            }
+        if act == "list_channels":
+            return {"ok": True, "channels": hub.list_swarm_channels(room_id)}
+        if act == "create_channel":
+            ch = hub.create_swarm_channel(room_id, str(args.get("channel") or ""), topic=str(args.get("topic") or ""))
+            return {"ok": True, "channel": ch, "channels": hub.list_swarm_channels(room_id)}
+        if act == "archive_channel":
+            ch = hub.archive_swarm_channel(room_id, str(args.get("channel") or ""))
+            return {"ok": True, "channel": ch, "channels": hub.list_swarm_channels(room_id)}
+        if act == "title":
+            t = str(args.get("title") or "").strip()[:80]
+            hub.update_room(room_id, swarmTitle=t, swarmEnabled=True)
+            return {"ok": True, "title": t}
+        if act == "done":
+            done_flag = bool(args.get("done", True))
+            hub.update_room(room_id, swarmDone=done_flag)
+            return {"ok": True, "swarmDone": done_flag}
+        if act == "kickoff":
+            cmd_id = hub.enqueue_swarm_command(
+                room_id,
+                "kickoff",
+                "coordinator",
+                goal=str(args.get("goal") or ""),
+                tasks=args.get("tasks") if isinstance(args.get("tasks"), list) else None,
+                forceDirect=bool(args.get("forceDirect", False)),
+            )
+            return _await_swarm_command(hub, cmd_id, timeout_sec=15.0)
+        if act == "add":
+            wname = str(args.get("name") or "").strip().lower()
+            cmd_id = hub.enqueue_swarm_command(
+                room_id,
+                "add",
+                wname,
+                name=wname,
+                brief=str(args.get("brief") or ""),
+                vendor=str(args.get("vendor") or ""),
+                role=str(args.get("role") or "worker"),
+                model=str(args.get("model") or ""),
+                effort=str(args.get("effort") or ""),
+                workspace=str(args.get("workspace") or ""),
+                channels=args.get("channels") if isinstance(args.get("channels"), list) else None,
+                tasks=args.get("tasks") if isinstance(args.get("tasks"), list) else None,
+                n=int(args.get("n") or 1),
+                fork=str(args.get("fork") or ""),
+            )
+            return _await_swarm_command(hub, cmd_id, timeout_sec=15.0)
+        if act == "kill":
+            wname = str(args.get("name") or "").strip().lower()
+            cmd_id = hub.enqueue_swarm_command(room_id, "kill", wname, force=bool(args.get("force", False)))
+            return _await_swarm_command(hub, cmd_id, timeout_sec=15.0)
+        if act == "model":
+            wname = str(args.get("name") or "coordinator").strip().lower()
+            cmd_id = hub.enqueue_swarm_command(
+                room_id,
+                "model",
+                wname,
+                model=str(args.get("model") or ""),
+                vendor=str(args.get("vendor") or ""),
+                effort=str(args.get("effort") or ""),
+                reason=str(args.get("reason") or ""),
+            )
+            return _await_swarm_command(hub, cmd_id, timeout_sec=15.0)
+        if act == "merge":
+            wname = str(args.get("name") or "").strip().lower()
+            cmd_id = hub.enqueue_swarm_command(
+                room_id, "merge", wname, commitMessage=str(args.get("commitMessage") or "")
+            )
+            return _await_swarm_command(hub, cmd_id, timeout_sec=15.0)
+        if act == "interrupt":
+            wname = str(args.get("name") or "").strip().lower()
+            cmd_id = hub.enqueue_swarm_command(room_id, "interrupt", wname)
+            return _await_swarm_command(hub, cmd_id, timeout_sec=10.0)
+        raise ValueError(f"Unsupported hub_swarm action: {act!r}")
+
     raise ValueError(f"Unknown tool: {name}")
 
 
@@ -240,14 +441,16 @@ def _iter_stdin_lines():
 
 def main() -> None:
     _configure_utf8_stdio()
-    parser = argparse.ArgumentParser(description="Hub Swarm worker stdio MCP server")
+    parser = argparse.ArgumentParser(description="Hub Swarm stdio MCP server")
     parser.add_argument("--room", default=DEFAULT_ROOM_ID)
     parser.add_argument("--member", default="worker")
     parser.add_argument("--db", default=str(DEFAULT_DB_PATH))
+    parser.add_argument("--coordinator", action="store_true", help="Expose full hub_swarm coordinator tools")
     ns = parser.parse_args()
 
     hub = HubStore(Path(ns.db))
-    tools = _build_tools(ns.room, ns.member)
+    is_coord = bool(ns.coordinator)
+    tools = _build_tools(ns.room, ns.member, is_coordinator=is_coord)
 
     for raw in _iter_stdin_lines():
         line = raw.strip()
@@ -284,7 +487,7 @@ def main() -> None:
             targs = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
             try:
                 out = handle_tool_call(
-                    hub, tname, targs, default_room=ns.room, default_member=ns.member,
+                    hub, tname, targs, default_room=ns.room, default_member=ns.member, is_coordinator=is_coord,
                 )
                 _write_msg(
                     {

@@ -849,6 +849,9 @@ class HubStore:
             ):
                 if col not in swarm_member_cols:
                     conn.execute(f"ALTER TABLE swarm_members ADD COLUMN {col} {definition}")
+            swarm_cmd_cols = {row["name"] for row in conn.execute("PRAGMA table_info(swarm_commands)")}
+            if "result_json" not in swarm_cmd_cols:
+                conn.execute("ALTER TABLE swarm_commands ADD COLUMN result_json TEXT NOT NULL DEFAULT ''")
             ts = now_ms()
             conn.execute(
                 """
@@ -4009,15 +4012,78 @@ class HubStore:
                 "name": row["member_name"], "payload": json.loads(row["payload_json"]),
             }
 
-    def finish_swarm_command(self, command_id: int, pid: int, error: str = "") -> None:
+    def finish_swarm_command(
+        self, command_id: int, pid: int, error: str = "", result: dict[str, Any] | None = None
+    ) -> None:
+        res_str = ""
+        if result is not None:
+            try:
+                res_str = json.dumps(result, ensure_ascii=False)[:32000]
+            except Exception:
+                res_str = ""
         with closing(self._connect()) as conn:
             conn.execute(
                 """
-                UPDATE swarm_commands SET status = ?, error = ?, updated_at_ms = ?
+                UPDATE swarm_commands SET status = ?, error = ?, result_json = ?, updated_at_ms = ?
                 WHERE id = ? AND claimed_by = ? AND status = 'running'
                 """,
-                ("failed" if error else "done", error[:2000], now_ms(), command_id, pid),
+                ("failed" if error else "done", error[:2000], res_str, now_ms(), command_id, pid),
             )
+
+    def get_swarm_command(self, command_id: int) -> dict[str, Any] | None:
+        with closing(self._connect()) as conn:
+            row = conn.execute("SELECT * FROM swarm_commands WHERE id = ?", (int(command_id),)).fetchone()
+            if row is None:
+                return None
+            res_obj: dict[str, Any] | None = None
+            raw_res = str(row["result_json"] or "") if "result_json" in row.keys() else ""
+            if raw_res:
+                try:
+                    parsed = json.loads(raw_res)
+                    if isinstance(parsed, dict):
+                        res_obj = parsed
+                except Exception:
+                    res_obj = None
+            return {
+                "id": int(row["id"]),
+                "roomId": row["room_id"],
+                "action": row["action"],
+                "name": row["member_name"],
+                "status": row["status"],
+                "error": row["error"],
+                "result": res_obj,
+                "createdAtMs": int(row["created_at_ms"] or 0),
+                "updatedAtMs": int(row["updated_at_ms"] or 0),
+            }
+
+    def reset_orphaned_working_members(
+        self,
+        active_keys: set[tuple[str, str]] | None = None,
+        *,
+        min_age_ms: int = 0,
+    ) -> list[tuple[str, str]]:
+        """Reset swarm_members stuck in 'working' when their owning subprocess no longer exists."""
+        live = active_keys or set()
+        now = now_ms()
+        reset: list[tuple[str, str]] = []
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            rows = conn.execute(
+                "SELECT room_id, name, active_started_ms, updated_at_ms FROM swarm_members WHERE state = 'working'"
+            ).fetchall()
+            for r in rows:
+                key = (str(r["room_id"]), str(r["name"]))
+                if key in live:
+                    continue
+                started = int(r["active_started_ms"] or r["updated_at_ms"] or 0)
+                if min_age_ms > 0 and started > 0 and (now - started) < min_age_ms:
+                    continue
+                conn.execute(
+                    "UPDATE swarm_members SET state = 'waiting', active_started_ms = 0, updated_at_ms = ? WHERE room_id = ? AND name = ?",
+                    (now, key[0], key[1]),
+                )
+                reset.append(key)
+        return reset
 
     def create_swarm_channel(
         self, room_id: str, channel: str, *, topic: str = "", creator: str = "coordinator"

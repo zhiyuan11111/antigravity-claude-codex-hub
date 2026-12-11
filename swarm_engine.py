@@ -220,6 +220,8 @@ class SwarmEngine:
                 return
             try:
                 self._hub.clear_stale_swarm_warnings()
+                if not self._has_remote_ui_host():
+                    self._hub.reset_orphaned_working_members(self._live_working_keys(), min_age_ms=0)
             except Exception:
                 pass
             self._stop.clear()
@@ -1164,7 +1166,7 @@ class SwarmEngine:
                                 return {"woken": []}
                             raise
                     else:
-                        self._hub.finish_swarm_command(command_id, pid)
+                        self._hub.finish_swarm_command(command_id, pid, result=result if isinstance(result, dict) else None)
                         if command_id == through:
                             return result
             finally:
@@ -1192,9 +1194,38 @@ class SwarmEngine:
         elif action == "interrupt":
             return {"ok": True, "interrupted": self._interrupt_member(room_id, name)}
         elif action == "kill":
-            return self._kill_member(room_id, name, bool(payload["force"]))
+            return self._kill_member(room_id, name, bool(payload.get("force", False)))
         elif action == "model":
             return self._switch_member_model(room_id, name, **payload)
+        elif action == "kickoff":
+            return self.kickoff(
+                room_id,
+                goal=str(payload.get("goal") or ""),
+                tasks=payload.get("tasks") if isinstance(payload.get("tasks"), list) else None,
+                force_direct=bool(payload.get("forceDirect", False)),
+            )
+        elif action == "add":
+            return self.add_workers(
+                room_id=room_id,
+                name=name or str(payload.get("name") or ""),
+                brief=str(payload.get("brief") or ""),
+                vendor=str(payload.get("vendor") or ""),
+                role=str(payload.get("role") or "worker"),
+                model=str(payload.get("model") or ""),
+                effort=str(payload.get("effort") or ""),
+                perm_mode=str(payload.get("permMode") or ""),
+                workspace=str(payload.get("workspace") or ""),
+                channels=payload.get("channels") if isinstance(payload.get("channels"), list) else None,
+                tasks=payload.get("tasks") if isinstance(payload.get("tasks"), list) else None,
+                n=int(payload.get("n") or 1),
+                fork_from=str(payload.get("fork") or ""),
+            )
+        elif action == "merge":
+            return self.merge_member(room_id, name, commit_message=str(payload.get("commitMessage") or ""))
+        elif action == "title":
+            return self.set_title(room_id, str(payload.get("title") or ""))
+        elif action == "done":
+            return self.mark_done(room_id, bool(payload.get("done", True)))
         else:
             raise ValueError(f"Unknown Swarm command: {action!r}")
         return {"ok": True}
@@ -1291,10 +1322,42 @@ class SwarmEngine:
             except Exception as exc:
                 _log(f"scheduler tick error: {exc}")
 
+    def _live_working_keys(self) -> set[tuple[str, str]]:
+        keys: set[tuple[str, str]] = set()
+        with self._lock:
+            keys.update(self._procs.keys())
+        try:
+            with self._codex_cli._lock:
+                for k, st in self._codex_cli._states.items():
+                    with st.lock:
+                        if st.run is not None:
+                            keys.add(k)
+        except Exception:
+            pass
+        return keys
+
+    def _reconcile_stuck_members(self) -> None:
+        now_m = time.monotonic()
+        # 1) Watchdog: interrupt monitor / narrator subprocesses stuck > 5 minutes
+        stale_helpers: list[tuple[str, str]] = []
+        with self._lock:
+            for (rid, mname), handle in list(self._procs.items()):
+                if handle.role in ("monitor", "narrator") and (now_m - handle.started_mono) > 300.0:
+                    stale_helpers.append((rid, mname))
+        for rid, mname in stale_helpers:
+            _log(f"Watchdog interrupting stuck {mname} in {rid} (>300s)")
+            self._interrupt_member(rid, mname)
+        # 2) Clear orphaned DB 'working' rows whose owning subprocess no longer exists
+        try:
+            self._hub.reset_orphaned_working_members(self._live_working_keys(), min_age_ms=45_000)
+        except Exception:
+            pass
+
     def _scheduler_tick(self) -> None:
         with self._command_lock:
             if self._has_remote_ui_host():
                 return
+            self._reconcile_stuck_members()
             self._drain_swarm_commands()
             for room in self._hub.list_rooms():
                 if not room.get("swarmEnabled"):

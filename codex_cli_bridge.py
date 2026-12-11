@@ -459,7 +459,37 @@ class CodexCliBridge:
                 pass
 
         eff_prompt = prompt
-        if not swarm_mode and kind in ("plan", "review"):
+        eff_mcp_cmd = mcp_server_cmd
+        is_codex_commander = (not swarm_mode) and (room_roles(room)[0] == "codex")
+        if not swarm_mode and eff_mcp_cmd is None and (is_codex_commander or bool(room.get("swarmEnabled"))):
+            swarm_mcp = Path(__file__).resolve().with_name("hub_swarm_mcp.py")
+            if swarm_mcp.is_file():
+                eff_mcp_cmd = [
+                    sys.executable,
+                    str(swarm_mcp),
+                    "--room",
+                    room_id,
+                    "--member",
+                    "coordinator",
+                    "--coordinator",
+                    "--db",
+                    str(self._hub.db_path),
+                ]
+        if is_codex_commander:
+            bp_summary = ""
+            try:
+                bp_summary = str(self._hub.resolve_room_swarm_blueprint(room_id).get("summary") or "")
+            except Exception:
+                bp_summary = ""
+            coord_hdr = (
+                "【多端协同台 · 总指挥身份生效（@coordinator）】\n"
+                "你当前是本频道的真实总指挥。当用户要求开蜂群、并行拆单、派人、查蜂群状态或合回工作树时，"
+                "必须调用已挂载的 MCP 工具 `hub_swarm`（支持 `kickoff`/`add`/`status`/`kill`/`merge`/`title`/`done`）、`hub_post_message`、`hub_read_board` 与 `director_get_team_state`；"
+                "严禁只在本地模拟假蜂群而不调用 `hub_swarm`。派群启动异步成员后可直接简明汇报并结束本轮等待 `@coordinator` 自动唤醒。\n"
+                + (f"当前蜂群蓝图：{bp_summary}\n\n" if bp_summary else "\n")
+            )
+            eff_prompt = coord_hdr + eff_prompt
+        elif not swarm_mode and kind in ("plan", "review"):
             prefix = (
                 "请在只读权限下审阅并提供复核结论，保持工作区原样。\n\n"
                 if kind == "review"
@@ -480,7 +510,7 @@ class CodexCliBridge:
                 approval=eff_approval,
                 kind=kind,
                 images=images,
-                mcp_server_cmd=mcp_server_cmd,
+                mcp_server_cmd=eff_mcp_cmd,
             )
         except Exception as exc:
             with st.lock:

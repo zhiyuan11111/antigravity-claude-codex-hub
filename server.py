@@ -1707,7 +1707,33 @@ class AppServerBridge:
                     return self._conn_gen
                 self._close_unlocked()
                 validate_codex_config()
-                cmd = [resolve_codex_binary(), "app-server", "--stdio"]
+                cmd = [resolve_codex_binary()]
+                swarm_mcp_script = Path(__file__).resolve().with_name("hub_swarm_mcp.py")
+                if swarm_mcp_script.is_file():
+                    mcp_args = [
+                        str(swarm_mcp_script),
+                        "--room",
+                        DEFAULT_ROOM_ID,
+                        "--member",
+                        "coordinator",
+                        "--coordinator",
+                        "--db",
+                        str(self.hub.db_path),
+                    ]
+                    args_toml = "[" + ", ".join(json.dumps(a, ensure_ascii=False) for a in mcp_args) + "]"
+                    cmd.extend(
+                        [
+                            "-c",
+                            f"mcp_servers.hub_swarm.command={json.dumps(sys.executable, ensure_ascii=False)}",
+                            "-c",
+                            f"mcp_servers.hub_swarm.args={args_toml}",
+                            "-c",
+                            "mcp_servers.hub_swarm.enabled=true",
+                            "-c",
+                            "mcp_servers.hub_swarm.startup_timeout_sec=30",
+                        ]
+                    )
+                cmd.extend(["app-server", "--stdio"])
                 popen_kwargs: dict[str, Any] = {
                     "stdin": subprocess.PIPE, "stdout": subprocess.PIPE, "stderr": subprocess.PIPE,
                     "text": True, "encoding": "utf-8", "errors": "replace", "bufsize": 1,

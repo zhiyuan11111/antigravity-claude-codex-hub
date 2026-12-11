@@ -791,7 +791,7 @@ class ClaudeCliBridgeManager:
                             or room.get("autoMentionAgOnCodexDone")
                         )
                     ):
-                        wake_cmd = "antigravity" if task_obj.get("sender") == "antigravity_director" else room_roles(room)[0]
+                        wake_cmd = room_roles(room)[0]
                         if wake_cmd and wake_cmd != "claude":
                             ev = self._hub.enqueue_wake_event(
                                 room_id,

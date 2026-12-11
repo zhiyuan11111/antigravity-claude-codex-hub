@@ -2107,7 +2107,7 @@ class GeminiWebBridgeManager:
                                 from hub_store import room_roles as _room_roles
                                 wake_cmd = _room_roles(room_obj)[0] or "antigravity"
                             if sender in ("antigravity", "antigravity_director", "claude", "codex"):
-                                tgt_wake = "antigravity" if sender in ("antigravity", "antigravity_director") else wake_cmd
+                                tgt_wake = wake_cmd
                                 ev = self.hub.enqueue_wake_event(
                                     room_id,
                                     "gemini",

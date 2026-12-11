@@ -1253,6 +1253,7 @@ class AppServerBridge:
                 summary_body = f"Codex 本轮执行发生错误：\n{err_s[:800]}\n\n{summary_body}"
 
             enqueued: set[str] = set()
+            cur_commander, _ = room_roles(room)
             if (room_roles(room) == ("codex", "antigravity")
                     and (linked_task is None or linked_task.get("kind") == "plan")
                     and not turn_err):
@@ -1262,20 +1263,20 @@ class AppServerBridge:
                 )
                 # A planner's own @ag cannot bypass the handoff confirmation.
                 enqueued.add("antigravity")
-            # 1) Auto-notify dispatcher (e.g., Antigravity Commander) when its dispatched task finishes
-            if sender == "antigravity_director" and "antigravity" not in enqueued:
+            # 1) Auto-notify ONLY the room's CURRENT commander when a dispatched Codex task finishes
+            if sender in ("antigravity_director", "claude", "antigravity") and cur_commander != "codex" and cur_commander not in enqueued:
                 ev = self.hub.enqueue_wake_event(
                     room_id,
                     "codex",
-                    "antigravity",
+                    cur_commander,
                     reason="task_completed",
-                    summary_text=f"Codex 已完成你派发的任务（`{linked_task_id or turn_id[:8]}`）：\n\n{summary_body}",
+                    summary_text=f"Codex 已完成频道派发的任务（`{linked_task_id or turn_id[:8]}`）：\n\n{summary_body}",
                     task_id=linked_task_id or turn_id,
                     relay_round=relay_round,
-                    dedup_key=f"codex_done:{turn_id or linked_task_id}",
+                    dedup_key=f"codex_done:{turn_id or linked_task_id}:{cur_commander}",
                 )
                 if ev:
-                    enqueued.add("antigravity")
+                    enqueued.add(cur_commander)
 
             # 2) Explicit @ag / @claude mentions in Codex's final reply
             for tgt in extract_mentions(final_text or "", exclude_sender="codex"):

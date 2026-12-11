@@ -1290,25 +1290,27 @@ class DotBridgeManager:
             return []
         summary_body = (text or "").strip()[:3600] or ("Dot 已取消请求。" if is_cancel else "Dot 已返回最终答复。")
         key_base = req_id or task_id or str(_now_ms())
+        commander, _ = room_roles(room)
         enqueued: list[str] = []
 
-        # 1) Tasks dispatched by Antigravity Commander ALWAYS wake Antigravity on reply or cancel
-        if sender in ("antigravity", "antigravity_director") and not is_progress_check:
-            ev = self.hub.enqueue_wake_event(
-                room_id,
-                "dot",
-                "antigravity",
-                reason="task_completed",
-                summary_text=(
-                    f"Dot 已{'取消' if is_cancel else '完成/停工回复'}你派发的任务（`{task_id or req_id}`）：\n\n{summary_body}"
-                ),
-                task_id=task_id or req_id,
-                relay_round=relay_round,
-                dedup_key=f"dot_done:{key_base}:antigravity",
-                allow_cross_round=True,
-            )
-            if ev:
-                enqueued.append("antigravity")
+        # 1) Tasks dispatched by a commander wake ONLY the room's CURRENT commander (never a retired former commander!)
+        if sender in ("antigravity", "antigravity_director", "claude", "codex") and not is_progress_check:
+            if commander and commander != "dot":
+                ev = self.hub.enqueue_wake_event(
+                    room_id,
+                    "dot",
+                    commander,
+                    reason="task_completed",
+                    summary_text=(
+                        f"Dot 已{'取消' if is_cancel else '完成/停工回复'}频道任务（`{task_id or req_id}`）：\n\n{summary_body}"
+                    ),
+                    task_id=task_id or req_id,
+                    relay_round=relay_round,
+                    dedup_key=f"dot_done:{key_base}:{commander}",
+                    allow_cross_round=True,
+                )
+                if ev:
+                    enqueued.append(commander)
 
         # 2) Bidirectional explicit @mentions inside Dot's reply
         for tgt in extract_mentions(text or "", exclude_sender="dot"):
@@ -1328,9 +1330,8 @@ class DotBridgeManager:
             if ev:
                 enqueued.append(tgt)
 
-        # 3) Panel-sent (or wake-sent) Dot replies auto-wake the room's commander when enabled (default ON)
+        # 3) Panel-sent (or wake-sent) Dot replies auto-wake the room's current commander when enabled (default ON)
         if not is_progress_check and bool(cfg.get("autoWakeCommander", True)):
-            commander, _ = room_roles(room)
             if commander and commander != "dot" and commander not in enqueued:
                 ev = self.hub.enqueue_wake_event(
                     room_id,

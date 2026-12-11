@@ -159,11 +159,19 @@ def _room_for_codex_thread(hub: HubStore, thread_id: str, room_id: str = "") -> 
 
 
 def resolve_codex_binary() -> str:
-    """Locate the Codex CLI executable/shim safely."""
+    """Locate the newest Codex CLI executable/shim safely (auto-prefers newer Codex Desktop AppX vs npm)."""
+    try:
+        from codex_cli_bridge import resolve_codex_cli_binary
+
+        found = resolve_codex_cli_binary()
+        if found:
+            return found
+    except Exception:
+        pass
     env_bin = os.environ.get("CODEX_CLI_PATH")
     if env_bin and Path(env_bin).exists():
         return env_bin
-    for name in ("codex.cmd", "codex.exe", "codex"):
+    for name in ("codex.exe", "codex.cmd", "codex"):
         found = shutil.which(name)
         if found:
             return found
@@ -171,7 +179,7 @@ def resolve_codex_binary() -> str:
     if npm_cmd.exists():
         return str(npm_cmd)
     raise FileNotFoundError(
-        "Cannot locate `codex` CLI on PATH or in AppData\\Roaming\\npm\\codex.cmd."
+        "Cannot locate `codex` CLI on PATH, WindowsApps Codex Desktop, or AppData\\Roaming\\npm\\codex.cmd."
     )
 
 
@@ -1000,19 +1008,23 @@ class AppServerBridge:
         return out
 
     def list_available_models(self, force_refresh: bool = False) -> list[dict[str, Any]]:
+        now = time.monotonic()
         with self._lock:
-            if self._cached_models is not None and not force_refresh:
+            cached_ts = float(getattr(self, "_cached_models_ts", 0.0) or 0.0)
+            if self._cached_models is not None and not force_refresh and (now - cached_ts) < 300.0:
                 return list(self._cached_models)
         try:
             res = self.request("model/list", {})
             raw_models = res.get("data", []) if isinstance(res, dict) else []
             out: list[dict[str, Any]] = []
+            seen_ids: set[str] = set()
             for m in raw_models:
                 if not isinstance(m, dict) or m.get("hidden"):
                     continue
                 mid = str(m.get("id") or m.get("model") or "").strip()
-                if not mid:
+                if not mid or mid in seen_ids:
                     continue
+                seen_ids.add(mid)
                 raw_efforts = m.get("supportedReasoningEfforts") or []
                 efforts = [
                     str(e.get("reasoningEffort")).strip()
@@ -1029,8 +1041,22 @@ class AppServerBridge:
                         "efforts": efforts,
                     }
                 )
+            cfg_model = read_codex_config_defaults().get("model", "")
+            if cfg_model and cfg_model not in seen_ids:
+                out.insert(
+                    0,
+                    {
+                        "id": cfg_model,
+                        "displayName": cfg_model.upper().replace("GPT-", "GPT-").replace("-ASTRA", "-Astra").replace("-SOL", "-Sol"),
+                        "description": "来自 ~/.codex/config.toml 默认配置",
+                        "isDefault": True,
+                        "defaultEffort": read_codex_config_defaults().get("effort", "") or "high",
+                        "efforts": ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"],
+                    },
+                )
             with self._lock:
                 self._cached_models = out
+                self._cached_models_ts = time.monotonic()
             return list(out)
         except Exception as exc:
             log_err(f"model/list failed: {exc}")

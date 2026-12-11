@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Standalone Native Desktop App & Web/LAN Server for 多端协同台 (v4.2.3).
+"""Standalone Native Desktop App & Web/LAN Server for 多端协同台 (v4.2.4).
 
 Uses native Windows WebView2 via `pywebview` (zero Edge browser profile, zero browser
 welcome/settings popups, native Win32 dark titlebar + custom icon + dedicated taskbar AppID
@@ -466,7 +466,7 @@ def run_standalone_native(host: str, port: int, *, headless_daemon: bool = False
 
 def main() -> None:
     _set_windows_app_user_model_id()
-    parser = argparse.ArgumentParser(description="多端协同台独立原生桌面软件 (v4.2.3)")
+    parser = argparse.ArgumentParser(description="多端协同台独立原生桌面软件 (v4.2.4)")
     parser.add_argument("--daemon", action="store_true", help="仅后台常驻服务 + 系统托盘（不主动弹窗）")
     parser.add_argument("--no-window", action="store_true", help="同 --daemon，前台无窗口运行")
     parser.add_argument("--window-only", action="store_true", help="仅打开原生 WebView2 窗口连接到已有后台")

@@ -47,19 +47,121 @@ def _log(msg: str) -> None:
     sys.stderr.flush()
 
 
-def resolve_codex_cli_binary() -> str:
-    """Locate the Codex CLI binary safely on Windows/POSIX."""
+_CODEX_BIN_CACHE_LOCK = threading.Lock()
+_CODEX_BIN_CACHE: tuple[float, str] = (0.0, "")
+_CODEX_VER_RE = re.compile(r"(\d+)\.(\d+)\.(\d+)(?:[-.+](\d+))?")
+
+
+def _discover_windows_codex_desktop_binaries() -> list[str]:
+    """Locate bundled codex.exe inside installed Windows Store Codex Desktop (0ms via winreg)."""
+    if os.name != "nt":
+        return []
+    found: list[str] = []
+    try:
+        import winreg
+
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER,
+            r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages",
+        ) as key:
+            idx = 0
+            while True:
+                try:
+                    sub_name = winreg.EnumKey(key, idx)
+                    idx += 1
+                except OSError:
+                    break
+                if not sub_name.startswith("OpenAI.Codex_"):
+                    continue
+                try:
+                    with winreg.OpenKey(key, sub_name) as sk:
+                        pkg_root, _ = winreg.QueryValueEx(sk, "PackageRootFolder")
+                    exe = Path(str(pkg_root)) / "app" / "resources" / "codex.exe"
+                    if exe.is_file():
+                        found.append(str(exe))
+                except Exception:
+                    continue
+    except Exception:
+        pass
+    return found
+
+
+def _probe_codex_version_tuple(bin_path: str) -> tuple[int, ...]:
+    try:
+        kwargs: dict[str, Any] = {
+            "capture_output": True,
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+            "timeout": 2.5,
+        }
+        if os.name == "nt":
+            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        res = subprocess.run([bin_path, "--version"], **kwargs)
+        out = (res.stdout or res.stderr or "").strip()
+        m = _CODEX_VER_RE.search(out)
+        if m:
+            return tuple(int(x or 0) for x in m.groups())
+    except Exception:
+        pass
+    return (0, 0, 0, 0)
+
+
+def resolve_codex_cli_binary(*, force_refresh: bool = False) -> str:
+    """Locate the newest Codex CLI binary (auto-comparing Codex Desktop AppX vs PATH/npm)."""
     env_bin = os.environ.get("CODEX_CLI_PATH", "").strip()
     if env_bin and Path(env_bin).is_file():
         return env_bin
-    for name in ("codex.cmd", "codex.exe", "codex"):
-        found = shutil.which(name)
-        if found:
-            return found
-    npm_cmd = Path.home() / "AppData" / "Roaming" / "npm" / "codex.cmd"
-    if npm_cmd.is_file():
-        return str(npm_cmd)
-    return ""
+
+    now = time.monotonic()
+    with _CODEX_BIN_CACHE_LOCK:
+        if not force_refresh and _CODEX_BIN_CACHE[1] and (now - _CODEX_BIN_CACHE[0]) < 300.0:
+            if Path(_CODEX_BIN_CACHE[1]).is_file():
+                return _CODEX_BIN_CACHE[1]
+
+    candidates: list[str] = []
+    seen_norm: set[str] = set()
+
+    def _add(p: str | Path | None) -> None:
+        if not p:
+            return
+        ps = str(p).strip()
+        if not ps:
+            return
+        try:
+            po = Path(ps)
+            if not po.is_file():
+                return
+            norm = os.path.normcase(str(po.resolve()))
+        except Exception:
+            norm = os.path.normcase(ps)
+        if norm not in seen_norm:
+            seen_norm.add(norm)
+            candidates.append(ps)
+
+    for app_exe in _discover_windows_codex_desktop_binaries():
+        _add(app_exe)
+    for name in ("codex.exe", "codex.cmd", "codex"):
+        _add(shutil.which(name))
+    _add(Path.home() / "AppData" / "Roaming" / "npm" / "codex.cmd")
+
+    if not candidates:
+        return ""
+    if len(candidates) == 1:
+        chosen = candidates[0]
+    else:
+        best = candidates[0]
+        best_ver = _probe_codex_version_tuple(best)
+        for cand in candidates[1:]:
+            ver = _probe_codex_version_tuple(cand)
+            if ver > best_ver:
+                best = cand
+                best_ver = ver
+        chosen = best
+
+    with _CODEX_BIN_CACHE_LOCK:
+        globals()["_CODEX_BIN_CACHE"] = (time.monotonic(), chosen)
+    return chosen
 
 
 def assert_codex_non_fast_config(codex_home: Path | None = None) -> None:

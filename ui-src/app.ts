@@ -523,6 +523,7 @@ function claudeStandbyPrompt(roomId: string): string {
 }
 
 const FALLBACK_MODELS: ModelInfo[] = [
+  { id: "gpt-6.3-astra", displayName: "GPT-6.3-Astra", isDefault: true, efforts: ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"] },
   { id: "gpt-6.2-astra", displayName: "GPT-6.2-Astra", efforts: ["low", "medium", "high", "xhigh", "max", "ultra"] },
   { id: "gpt-6.2-sol", displayName: "GPT-6.2-Sol", efforts: ["low", "medium", "high", "xhigh", "max", "ultra"] },
   { id: "gpt-6-luna", displayName: "GPT-6-Luna", efforts: ["low", "medium", "high", "xhigh", "max"] },
@@ -535,6 +536,7 @@ const EFFORT_LABELS: Record<string, string> = {
   xhigh: "xhigh · 超高",
   max: "max · 极限",
   ultra: "ultra · Ultra",
+  persistent: "persistent · 持久",
   minimal: "minimal · 极简",
   none: "none · 关闭",
 };
@@ -2516,7 +2518,7 @@ function populateEffortSelect(): void {
   const selectedModelObj = codexModels.find((m) => m.id === codexModel);
   const efforts = selectedModelObj?.efforts?.length
     ? selectedModelObj.efforts
-    : ["low", "medium", "high", "xhigh", "max", "ultra"];
+    : ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"];
 
   const defaultHint = selectedModelObj?.defaultEffort || configDefaults.effort || "";
   els.codexEffortSelect.innerHTML = "";
@@ -14132,7 +14134,7 @@ els.swarmAutoMonitorBtn.onclick = () => {
 function defaultModelForVendor(v: string): string {
   if (v === "antigravity") return DEFAULT_AG_MODEL;
   if (v === "claude") return "claude-opus-5-5";
-  return "gpt-6.2-sol";
+  return "gpt-6.3-astra";
 }
 
 function applySwarmBlueprintBundle(bundle: SwarmBlueprintBundle): void {

@@ -190,10 +190,18 @@ def _probe_claude_cli() -> dict[str, Any]:
 def _probe_codex_cli() -> dict[str, Any]:
     home = Path.home()
     appdata = Path(os.environ.get("APPDATA", str(home / "AppData" / "Roaming")))
-    bin_path = _find_cli_binary(
-        "codex",
-        [appdata / "npm" / "codex.cmd", appdata / "npm" / "codex.CMD"],
-    )
+    bin_path = ""
+    try:
+        from codex_cli_bridge import resolve_codex_cli_binary
+
+        bin_path = resolve_codex_cli_binary()
+    except Exception:
+        bin_path = ""
+    if not bin_path:
+        bin_path = _find_cli_binary(
+            "codex",
+            [appdata / "npm" / "codex.cmd", appdata / "npm" / "codex.CMD"],
+        )
     version = ""
     login_status_text = ""
     logged_in = False

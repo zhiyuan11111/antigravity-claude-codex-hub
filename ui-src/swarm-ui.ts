@@ -134,7 +134,7 @@ const VENDOR_MODELS: Record<string, string[]> = {
     "claude-sonnet-5-5-high",
   ],
   claude: ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"],
-  codex: ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra", "gpt-6.1-sol", "gpt-6-luna"],
+  codex: ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra", "gpt-6.1-sol", "gpt-6-luna"],
 };
 
 export class SwarmUiController {

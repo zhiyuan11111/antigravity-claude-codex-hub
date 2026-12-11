@@ -6813,6 +6813,9 @@ body[data-theme="light"] .bp-scope-badge {
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 6px;
 }
+.bp-slot-grid-3 {
+  grid-template-columns: minmax(0, 0.95fr) minmax(0, 1.45fr) minmax(0, 1fr);
+}
 
 /* Responsive collaboration shell */
 .shell-body,

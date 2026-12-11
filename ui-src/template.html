@@ -15,7 +15,7 @@
       <div class="boot-splash-card">
         <div class="boot-splash-heading">
           <h1 id="bootSplashTitle">多端协同台</h1>
-          <span class="boot-splash-version">v4.3.1</span>
+          <span class="boot-splash-version">v4.3.2</span>
         </div>
         <p class="boot-splash-subtitle">Antigravity · Claude · Codex · Dot</p>
         <div class="boot-splash-progress" aria-hidden="true"></div>
@@ -1231,7 +1231,7 @@
                   <span class="settings-label">会前规划 / 调研端</span>
                   <button id="bpPlannerEnabledBtn" class="pill-toggle active" type="button">开启</button>
                 </div>
-                <div id="bpPlannerFields" class="bp-slot-grid">
+                <div id="bpPlannerFields" class="bp-slot-grid bp-slot-grid-3">
                   <div class="select-wrap">
                     <select id="bpPlannerVendor" class="thread-select">
                       <option value="claude">Claude CLI</option>
@@ -1244,15 +1244,19 @@
                     <select id="bpPlannerModel" class="thread-select" aria-label="会前规划模型"></select>
                     <svg class="select-caret" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"></polyline></svg>
                   </div>
+                  <div class="select-wrap">
+                    <select id="bpPlannerEffort" class="thread-select" aria-label="会前规划思考深度" title="思考/推理深度"></select>
+                    <svg class="select-caret" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"></polyline></svg>
+                  </div>
                 </div>
               </div>
 
               <div class="bp-slot">
                 <div class="bp-slot-head">
                   <span class="settings-label">主实施成员</span>
-                  <span class="settings-desc">默认并发数与隔离方式</span>
+                  <span class="settings-desc">模型、思考深度、并发与隔离</span>
                 </div>
-                <div class="bp-slot-grid">
+                <div class="bp-slot-grid bp-slot-grid-3">
                   <div class="select-wrap">
                     <select id="bpImplVendor" class="thread-select">
                       <option value="codex">Codex CLI</option>
@@ -1265,6 +1269,12 @@
                     <select id="bpImplModel" class="thread-select" aria-label="主实施成员模型"></select>
                     <svg class="select-caret" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"></polyline></svg>
                   </div>
+                  <div class="select-wrap">
+                    <select id="bpImplEffort" class="thread-select" aria-label="主实施成员思考深度" title="思考/推理深度"></select>
+                    <svg class="select-caret" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"></polyline></svg>
+                  </div>
+                </div>
+                <div class="bp-slot-grid" style="margin-top: 6px;">
                   <div class="select-wrap">
                     <select id="bpImplCount" class="thread-select" title="默认并发实施人数">
                       <option value="1">1 人并发</option>
@@ -1290,7 +1300,7 @@
                   <span class="settings-label">独立验收员（只读）</span>
                   <button id="bpVerifierEnabledBtn" class="pill-toggle active" type="button">开启</button>
                 </div>
-                <div id="bpVerifierFields" class="bp-slot-grid">
+                <div id="bpVerifierFields" class="bp-slot-grid bp-slot-grid-3">
                   <div class="select-wrap">
                     <select id="bpVerifierVendor" class="thread-select">
                       <option value="claude">Claude CLI</option>
@@ -1303,6 +1313,10 @@
                     <select id="bpVerifierModel" class="thread-select" aria-label="独立验收员模型"></select>
                     <svg class="select-caret" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"></polyline></svg>
                   </div>
+                  <div class="select-wrap">
+                    <select id="bpVerifierEffort" class="thread-select" aria-label="独立验收员思考深度" title="思考/推理深度"></select>
+                    <svg class="select-caret" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"></polyline></svg>
+                  </div>
                 </div>
               </div>
 
@@ -1311,7 +1325,7 @@
                   <span class="settings-label">辅助成员（叙事员 / 巡检员）</span>
                   <span class="settings-desc">默认 AG Neon High</span>
                 </div>
-                <div class="bp-slot-grid">
+                <div class="bp-slot-grid bp-slot-grid-3">
                   <div class="select-wrap">
                     <select id="bpHelperVendor" class="thread-select">
                       <option value="antigravity" selected>Antigravity</option>
@@ -1322,6 +1336,10 @@
                   </div>
                   <div class="select-wrap">
                     <select id="bpHelperModel" class="thread-select" aria-label="辅助成员模型"></select>
+                    <svg class="select-caret" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"></polyline></svg>
+                  </div>
+                  <div class="select-wrap">
+                    <select id="bpHelperEffort" class="thread-select" aria-label="辅助成员思考深度" title="思考/推理深度"></select>
                     <svg class="select-caret" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"></polyline></svg>
                   </div>
                 </div>

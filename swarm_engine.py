@@ -429,8 +429,11 @@ class SwarmEngine:
 
         # Enforce default model lock & Codex non-Fast guard
         eff_model = (model or "").strip()
+        eff_effort = (effort or "").strip().lower()
         if not eff_model and clean_vendor != "antigravity" and str(slot_cfg.get("vendor") or "").lower() == clean_vendor:
             eff_model = str(slot_cfg.get("model") or "").strip()
+        if not eff_effort and str(slot_cfg.get("vendor") or "").lower() == clean_vendor:
+            eff_effort = str(slot_cfg.get("effort") or "").strip().lower()
         if clean_vendor == "antigravity":
             eff_model = eff_model or DEFAULT_AG_MODEL
             eff_engine = "agy_cli"
@@ -439,7 +442,7 @@ class SwarmEngine:
             eff_engine = "cli"
         else:
             assert_codex_non_fast_config()
-            eff_model = eff_model or str(room.get("codexModel") or "gpt-6.2-sol")
+            eff_model = eff_model or str(room.get("codexModel") or "gpt-6.3-astra")
             eff_engine = "cli"
 
         # Resolve optional fork sessionRef
@@ -472,7 +475,7 @@ class SwarmEngine:
                 vendor=clean_vendor,
                 engine=eff_engine,
                 model=eff_model,
-                effort=(effort or "").strip(),
+                effort=eff_effort,
                 perm_mode="readonly_plan" if clean_role in ("verifier", "monitor") else perm_mode,
                 workspace_mode="share" if separate_workspace else "inherit",
                 workspace_path="" if separate_workspace else (
@@ -497,7 +500,7 @@ class SwarmEngine:
                     mentions=[wname],
                     is_done=False,
                     mirror_to_messages=True,
-                    author_vendor="antigravity",
+                    author_vendor=room_roles(room)[0],
                     startup_member=wname,
                     fork_from_session=fork_sid,
                 )
@@ -629,6 +632,7 @@ class SwarmEngine:
                 role="worker",
                 vendor=str(pl.get("vendor") or "claude"),
                 model=str(pl.get("model") or ""),
+                effort=str(pl.get("effort") or ""),
                 perm_mode="readonly_plan",
                 workspace=str(pl.get("workspace") or "inherit"),
                 brief=meeting_brief,
@@ -662,6 +666,7 @@ class SwarmEngine:
             role="worker",
             vendor=str(im.get("vendor") or "codex"),
             model=str(im.get("model") or ""),
+            effort=str(im.get("effort") or ""),
             perm_mode=str(im.get("permMode") or "full_access"),
             workspace=str(im.get("workspace") or "share"),
             brief=clean_goal,
@@ -682,6 +687,7 @@ class SwarmEngine:
                     role="verifier",
                     vendor=str(vr.get("vendor") or "claude"),
                     model=str(vr.get("model") or ""),
+                    effort=str(vr.get("effort") or ""),
                     perm_mode="readonly_plan",
                     workspace=str(vr.get("workspace") or "inherit"),
                     brief=(
@@ -1493,7 +1499,7 @@ class SwarmEngine:
                     session_id=mem["sessionRef"] or "",
                     fork_from_session=fork_from_session,
                     cwd=cwd,
-                    model=mem["model"] or "gpt-6.2-sol",
+                    model=mem["model"] or "gpt-6.3-astra",
                     effort=mem["effort"] or str(room.get("codexEffort") or ""),
                     sandbox="read-only" if mem["role"] in ("verifier", "monitor") else (str(room.get("codexSandbox") or "danger-full-access")),
                     approval="never",

@@ -71,10 +71,10 @@ export interface SwarmBlueprint {
   label?: string;
   desc?: string;
   kickoffMode: "meeting_then_spawn" | "direct_spawn" | string;
-  planner: { enabled: boolean; vendor: string; model: string; workspace: string };
-  implementer: { vendor: string; model: string; count: number; workspace: string; permMode?: string };
-  verifier: { enabled: boolean; vendor: string; model: string; workspace: string };
-  helpers: { autoNarrator: boolean; autoMonitor: boolean; vendor: string; model: string };
+  planner: { enabled: boolean; vendor: string; model: string; effort?: string; workspace: string };
+  implementer: { vendor: string; model: string; effort?: string; count: number; workspace: string; permMode?: string };
+  verifier: { enabled: boolean; vendor: string; model: string; effort?: string; workspace: string };
+  helpers: { autoNarrator: boolean; autoMonitor: boolean; vendor: string; model: string; effort?: string };
 }
 
 export interface SwarmBlueprintBundle {
@@ -157,7 +157,7 @@ export class SwarmUiController {
   private memberVendor = "";
   private showCustomHtml = false;
   private addDrawerOpen = false;
-  private addDraft = { name: "", vendor: "", role: "worker", workspace: "inherit", model: "", channel: "", brief: "" };
+  private addDraft = { name: "", vendor: "", role: "worker", workspace: "inherit", model: "", effort: "", channel: "", brief: "" };
   private feedbackDraft = "";
   private feedbackDefault = false;
   private readonly memberActionsInFlight = new Set<string>();
@@ -418,7 +418,7 @@ export class SwarmUiController {
     this.memberSearch.value = "";
     this.boardDone.checked = false;
     this.addDrawerOpen = false;
-    this.addDraft = { name: "", vendor: "", role: "worker", workspace: "inherit", model: "", channel: "", brief: "" };
+    this.addDraft = { name: "", vendor: "", role: "worker", workspace: "inherit", model: "", effort: "", channel: "", brief: "" };
     this.drawerToggle.setAttribute("aria-expanded", "false");
     this.drawerToggle.textContent = "+ 添加";
     this.drawerSlot.classList.add("hidden");
@@ -1318,8 +1318,18 @@ export class SwarmUiController {
           </div>
         </label>
         <label class="sw-field">
-          <span class="sw-field-lbl">指定模型（可选）</span>
-          <input id="swAddModel" class="input-sm" type="text" placeholder="留空走默认锁定模型" />
+          <span class="sw-field-lbl">模型选择</span>
+          <div class="select-wrap">
+            <select id="swAddModel" class="thread-select"></select>
+            <svg class="select-caret" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"></polyline></svg>
+          </div>
+        </label>
+        <label class="sw-field">
+          <span class="sw-field-lbl">思考深度</span>
+          <div class="select-wrap">
+            <select id="swAddEffort" class="thread-select"></select>
+            <svg class="select-caret" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"></polyline></svg>
+          </div>
         </label>
         <label class="sw-field">
           <span class="sw-field-lbl">子频道（可选）</span>
@@ -1339,9 +1349,62 @@ export class SwarmUiController {
     const vendorSel = box.querySelector("#swAddVendor") as HTMLSelectElement;
     const roleSel = box.querySelector("#swAddRole") as HTMLSelectElement;
     const wsSel = box.querySelector("#swAddWs") as HTMLSelectElement;
-    const modelInput = box.querySelector("#swAddModel") as HTMLInputElement;
+    const modelSel = box.querySelector("#swAddModel") as HTMLSelectElement;
+    const effortSel = box.querySelector("#swAddEffort") as HTMLSelectElement;
     const chInput = box.querySelector("#swAddChannel") as HTMLInputElement;
     const briefInput = box.querySelector("#swAddBrief") as HTMLTextAreaElement;
+
+    const populateAddModels = (v: string, desired: string) => {
+      const list = VENDOR_MODELS[v] || VENDOR_MODELS.codex;
+      modelSel.innerHTML = "";
+      const defOpt = document.createElement("option");
+      defOpt.value = "";
+      defOpt.textContent = v === "antigravity" ? "默认 (gemini-4-neon-high)" : `跟随默认 (${list[0] || ""})`;
+      modelSel.appendChild(defOpt);
+      for (const mid of list) {
+        const opt = document.createElement("option");
+        opt.value = mid;
+        opt.textContent = mid;
+        modelSel.appendChild(opt);
+      }
+      if (desired && !list.includes(desired)) {
+        const ex = document.createElement("option");
+        ex.value = desired;
+        ex.textContent = desired;
+        modelSel.appendChild(ex);
+      }
+      modelSel.value = desired;
+    };
+    const populateAddEfforts = (v: string, desired: string) => {
+      const effs: Array<[string, string]> =
+        v === "codex"
+          ? [
+              ["", "思考：跟随默认"],
+              ["low", "low · 轻量"],
+              ["medium", "medium · 均衡"],
+              ["high", "high · 深度"],
+              ["xhigh", "xhigh · 超高"],
+              ["max", "max · 极限"],
+              ["ultra", "ultra · Ultra"],
+              ["persistent", "persistent · 持久"],
+            ]
+          : [
+              ["", "思考：跟随默认"],
+              ["low", "low · 轻量"],
+              ["medium", "medium · 均衡"],
+              ["high", "high · 深度"],
+              ["xhigh", "xhigh · 超高"],
+              ["max", "max · 极限"],
+            ];
+      effortSel.innerHTML = "";
+      for (const [val, lbl] of effs) {
+        const opt = document.createElement("option");
+        opt.value = val;
+        opt.textContent = lbl;
+        effortSel.appendChild(opt);
+      }
+      effortSel.value = effs.some(([x]) => x === desired) ? desired : "";
+    };
 
     const bpImpl = this.state?.blueprint?.effective?.implementer;
     const defVendor = bpImpl?.vendor || this.host.getDefaultVendor?.();
@@ -1352,7 +1415,8 @@ export class SwarmUiController {
     vendorSel.value = initialVendor;
     roleSel.value = this.addDraft.role || "worker";
     wsSel.value = this.addDraft.workspace || bpImpl?.workspace || "share";
-    modelInput.value = this.addDraft.model || (bpImpl?.model && initialVendor === bpImpl.vendor ? bpImpl.model : "");
+    populateAddModels(initialVendor, this.addDraft.model || (bpImpl?.model && initialVendor === bpImpl.vendor ? bpImpl.model : ""));
+    populateAddEfforts(initialVendor, this.addDraft.effort || (bpImpl?.effort && initialVendor === bpImpl.vendor ? bpImpl.effort : ""));
     chInput.value = this.addDraft.channel;
     briefInput.value = this.addDraft.brief;
 
@@ -1362,19 +1426,22 @@ export class SwarmUiController {
         vendor: vendorSel.value,
         role: roleSel.value,
         workspace: wsSel.value,
-        model: modelInput.value,
+        model: modelSel.value,
+        effort: effortSel.value,
         channel: chInput.value,
         brief: briefInput.value,
       };
     };
     nameInput.oninput = syncDraft;
     vendorSel.onchange = () => {
-      modelInput.value = vendorSel.value === "antigravity" ? "gemini-4-neon-high" : "";
+      populateAddModels(vendorSel.value, vendorSel.value === "antigravity" ? "gemini-4-neon-high" : "");
+      populateAddEfforts(vendorSel.value, "");
       syncDraft();
     };
     roleSel.onchange = syncDraft;
     wsSel.onchange = syncDraft;
-    modelInput.oninput = syncDraft;
+    modelSel.onchange = syncDraft;
+    effortSel.onchange = syncDraft;
     chInput.oninput = syncDraft;
     briefInput.oninput = syncDraft;
 
@@ -1397,7 +1464,8 @@ export class SwarmUiController {
           roleSel.value = "worker";
           wsSel.value = "inherit";
         }
-        modelInput.value = vendorSel.value === "antigravity" ? "gemini-4-neon-high" : "";
+        populateAddModels(vendorSel.value, vendorSel.value === "antigravity" ? "gemini-4-neon-high" : "");
+        populateAddEfforts(vendorSel.value, "");
         syncDraft();
         briefInput.focus();
       };
@@ -1408,7 +1476,8 @@ export class SwarmUiController {
       const vendor = (box.querySelector("#swAddVendor") as HTMLSelectElement).value;
       const role = (box.querySelector("#swAddRole") as HTMLSelectElement).value;
       const workspace = (box.querySelector("#swAddWs") as HTMLSelectElement).value;
-      const model = (box.querySelector("#swAddModel") as HTMLInputElement).value.trim();
+      const model = (box.querySelector("#swAddModel") as HTMLSelectElement).value.trim();
+      const effort = (box.querySelector("#swAddEffort") as HTMLSelectElement).value.trim();
       const chRaw = (box.querySelector("#swAddChannel") as HTMLInputElement).value.trim();
       const brief = (box.querySelector("#swAddBrief") as HTMLTextAreaElement).value.trim();
       if (!name) {
@@ -1430,6 +1499,7 @@ export class SwarmUiController {
           role,
           workspace,
           ...(vendor === "antigravity" ? { model: model || "gemini-4-neon-high" } : model ? { model } : {}),
+          ...(effort ? { effort } : {}),
           ...(chRaw ? { channels: [chRaw] } : {}),
           brief,
         });
@@ -1441,7 +1511,7 @@ export class SwarmUiController {
         this.toggleDrawer(false);
         this.drawerSlot.replaceChildren();
         this.drawerToggle.focus({ preventScroll: true });
-        this.addDraft = { name: "", vendor: "", role: "worker", workspace: "inherit", model: "", channel: "", brief: "" };
+        this.addDraft = { name: "", vendor: "", role: "worker", workspace: "inherit", model: "", effort: "", channel: "", brief: "" };
         this.host.showHint(`✓ 已加入成员 @${name}${helpers}`, 3000);
         await this.host.refreshRoom();
       } catch (err) {

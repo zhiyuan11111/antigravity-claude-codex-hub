@@ -299,6 +299,10 @@ def sanitize_swarm_blueprint(raw: Any, fallback: dict[str, Any] | None = None) -
         s = str(w or "").strip().lower()
         return s if s in ("inherit", "share") else default_w
 
+    def _clean_effort(e: Any) -> str:
+        s = str(e or "").strip().lower()
+        return s if s in VALID_EFFORTS else ""
+
     if isinstance(raw.get("planner"), dict):
         p = raw["planner"]
         pv = _clean_vendor(p.get("vendor"), base["planner"]["vendor"])
@@ -307,6 +311,7 @@ def sanitize_swarm_blueprint(raw: Any, fallback: dict[str, Any] | None = None) -
             "enabled": bool(p.get("enabled", base["planner"]["enabled"])),
             "vendor": pv,
             "model": pm,
+            "effort": _clean_effort(p.get("effort", base["planner"].get("effort", ""))),
             "workspace": _clean_ws(p.get("workspace"), "inherit"),
         }
 
@@ -321,6 +326,7 @@ def sanitize_swarm_blueprint(raw: Any, fallback: dict[str, Any] | None = None) -
         base["implementer"] = {
             "vendor": iv,
             "model": imod,
+            "effort": _clean_effort(im.get("effort", base["implementer"].get("effort", ""))),
             "count": cnt,
             "workspace": _clean_ws(im.get("workspace"), "share"),
             "permMode": "readonly_plan" if str(im.get("permMode") or "") == "readonly_plan" else "full_access",
@@ -334,6 +340,7 @@ def sanitize_swarm_blueprint(raw: Any, fallback: dict[str, Any] | None = None) -
             "enabled": bool(vr.get("enabled", base["verifier"]["enabled"])),
             "vendor": vv,
             "model": vm,
+            "effort": _clean_effort(vr.get("effort", base["verifier"].get("effort", ""))),
             "workspace": _clean_ws(vr.get("workspace"), "inherit"),
         }
 
@@ -346,6 +353,7 @@ def sanitize_swarm_blueprint(raw: Any, fallback: dict[str, Any] | None = None) -
             "autoMonitor": bool(hp.get("autoMonitor", base["helpers"]["autoMonitor"])),
             "vendor": hv,
             "model": hm,
+            "effort": _clean_effort(hp.get("effort", base["helpers"].get("effort", ""))),
         }
 
     base["label"] = SWARM_BLUEPRINT_PRESETS.get(base["preset"], {}).get("label", "自定义蓝图")
@@ -361,8 +369,12 @@ def format_swarm_blueprint_summary(bp: dict[str, Any], orchestrate_mode: str = "
     im = bp.get("implementer") or {}
     vr = bp.get("verifier") or {}
     hp = bp.get("helpers") or {}
-    pl_s = f"{pl.get('vendor')}/{pl.get('model')} ({pl.get('workspace')})" if pl.get("enabled") else "关闭"
-    im_s = f"{im.get('count', 2)}× {im.get('vendor')}/{im.get('model')} (workspace={im.get('workspace', 'share')})"
+    def _fmt_eff(slot: dict[str, Any]) -> str:
+        e = str(slot.get("effort") or "").strip()
+        return f"·{e}" if e else ""
+
+    pl_s = f"{pl.get('vendor')}/{pl.get('model')}{_fmt_eff(pl)} ({pl.get('workspace')})" if pl.get("enabled") else "关闭"
+    im_s = f"{im.get('count', 2)}× {im.get('vendor')}/{im.get('model')}{_fmt_eff(im)} (workspace={im.get('workspace', 'share')})"
     vr_s = f"{vr.get('vendor')}/{vr.get('model')} (只读验收)" if vr.get("enabled") else "关闭"
     hp_flags = [k for k, on in (("Narrator", hp.get("autoNarrator", True)), ("Monitor", hp.get("autoMonitor", True))) if on]
     hp_s = f"{'+'.join(hp_flags)} ({hp.get('vendor', 'antigravity')}/{hp.get('model', DEFAULT_AG_MODEL)})" if hp_flags else "关闭"

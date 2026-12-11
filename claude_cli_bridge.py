@@ -784,20 +784,27 @@ class ClaudeCliBridgeManager:
                         if ev:
                             woken.add("antigravity")
                     elif task_obj.get("sender") == "antigravity_director" or (
-                        room.get("defaultTarget") == "antigravity" and (room.get("agExecutor") == "claude" or kind == "implement")
-                    ):
-                        ev = self._hub.enqueue_wake_event(
-                            room_id,
-                            "claude",
-                            "antigravity",
-                            reason="task_completed",
-                            summary_text=summary,
-                            task_id=task_id,
-                            msg_seq=msg_seq,
-                            dedup_key=f"clcli_done:{task_id}",
+                        room_roles(room)[0] != "claude"
+                        and (
+                            room_roles(room)[1] == "claude"
+                            or kind == "implement"
+                            or room.get("autoMentionAgOnCodexDone")
                         )
-                        if ev:
-                            woken.add("antigravity")
+                    ):
+                        wake_cmd = "antigravity" if task_obj.get("sender") == "antigravity_director" else room_roles(room)[0]
+                        if wake_cmd and wake_cmd != "claude":
+                            ev = self._hub.enqueue_wake_event(
+                                room_id,
+                                "claude",
+                                wake_cmd,
+                                reason="task_completed",
+                                summary_text=summary,
+                                task_id=task_id,
+                                msg_seq=msg_seq,
+                                dedup_key=f"clcli_done:{task_id}:{wake_cmd}",
+                            )
+                            if ev:
+                                woken.add(wake_cmd)
                     for tgt in extract_mentions(reply_text, exclude_sender="claude"):
                         if tgt in woken:
                             continue

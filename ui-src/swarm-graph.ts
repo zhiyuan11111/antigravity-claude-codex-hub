@@ -306,7 +306,8 @@ function drawHive(
   const corePosition = centers[0];
   const center = svg("g", { class: "sw-hive-cell sw-hive-core", "data-state": total > 0 && finished === total ? "done" : "core",
     "data-progress": finished + "/" + total, transform: "translate(" + corePosition.x + " " + corePosition.y + ")" });
-  center.append(svg("polygon", { points, class: "sw-hive-face" }), graphAvatar("coordinator", "antigravity", -23, -43, 46),
+  const coordVendor = members.get("coordinator")?.vendor || "antigravity";
+  center.append(svg("polygon", { points, class: "sw-hive-face" }), graphAvatar("coordinator", coordVendor, -23, -43, 46),
     label("总指挥", 0, 26, "sw-hive-label"), label("已完成 " + finished + " / " + total, 0, 45, "sw-graph-note"));
   if (members.has("coordinator")) interact(center, "查看 @coordinator", () => focusMember("coordinator"));
   diagram.append(center);

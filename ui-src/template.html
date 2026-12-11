@@ -15,7 +15,7 @@
       <div class="boot-splash-card">
         <div class="boot-splash-heading">
           <h1 id="bootSplashTitle">多端协同台</h1>
-          <span class="boot-splash-version">v4.2.4</span>
+          <span class="boot-splash-version">v4.3.0</span>
         </div>
         <p class="boot-splash-subtitle">Antigravity · Claude · Codex · Dot</p>
         <div class="boot-splash-progress" aria-hidden="true"></div>
@@ -1105,12 +1105,22 @@
             <div class="settings-section">
               <div class="settings-section-title">角色分工与流转</div>
 
+              <div id="commanderField" class="settings-field">
+                <div class="settings-label">当前总指挥（普通 + 蜂群统一主控）</div>
+                <div class="segmented full target-card-seg commander-card-seg">
+                  <button id="cmdAgBtn" class="seg-btn target-card-btn active" type="button" title="设 Antigravity 为当前频道总指挥（含蜂群 @coordinator）"><span class="target-card-main">👑 AG</span><span class="target-card-sub">Antigravity</span></button>
+                  <button id="cmdClaudeBtn" class="seg-btn target-card-btn" type="button" title="设 Claude 为当前频道总指挥（含蜂群 @coordinator）"><span class="target-card-main">👑 Claude</span><span class="target-card-sub">Claude</span></button>
+                  <button id="cmdCodexBtn" class="seg-btn target-card-btn" type="button" title="设 Codex 为当前频道总指挥（含蜂群 @coordinator）"><span class="target-card-main">👑 Codex</span><span class="target-card-sub">Codex</span></button>
+                </div>
+                <div id="commanderHint" class="settings-desc">切换总指挥时会自动同步下方默认发送对象与蜂群 @coordinator 身份（不中断运行中成员）；之后仍可临时把默认发送对象切给 Dot / Gemini / 其他端。</div>
+              </div>
+
               <div id="defaultTargetField" class="settings-field">
                 <div class="settings-label">默认发送对象</div>
                 <div class="segmented full target-card-seg">
-                  <button id="targetAgBtn" class="seg-btn target-card-btn active" type="button" title="Antigravity · 总指挥"><span class="target-card-main">AG</span><span class="target-card-sub">指挥</span></button>
-                  <button id="targetClaudeBtn" class="seg-btn target-card-btn" type="button" title="Claude · 规划 / 执行"><span class="target-card-main">Claude</span><span class="target-card-sub">规划</span></button>
-                  <button id="targetCodexBtn" class="seg-btn target-card-btn" type="button" title="Codex · 实施"><span class="target-card-main">Codex</span><span class="target-card-sub">实施</span></button>
+                  <button id="targetAgBtn" class="seg-btn target-card-btn active" type="button" title="Antigravity"><span class="target-card-main">AG</span><span class="target-card-sub">指挥</span></button>
+                  <button id="targetClaudeBtn" class="seg-btn target-card-btn" type="button" title="Claude"><span class="target-card-main">Claude</span><span class="target-card-sub">规划</span></button>
+                  <button id="targetCodexBtn" class="seg-btn target-card-btn" type="button" title="Codex"><span class="target-card-main">Codex</span><span class="target-card-sub">实施</span></button>
                   <button id="targetDotBtn" class="seg-btn target-card-btn" type="button" title="OpenAI Dot · 云端常驻"><span class="target-card-main">Dot</span><span class="target-card-sub">云端</span></button>
                   <button id="targetGeminiBtn" class="seg-btn target-card-btn" type="button" title="Gemini · 网页端直连"><span class="target-card-main">Gemini</span><span class="target-card-sub">网页</span></button>
                 </div>
@@ -1118,13 +1128,14 @@
               </div>
 
               <div id="agExecutorField" class="settings-field">
-                <div class="settings-label">Antigravity 默认下游执行端</div>
+                <div id="agExecutorLabel" class="settings-label">Antigravity 默认下游执行端</div>
                 <div class="segmented full">
+                  <button id="agExecAgBtn" class="seg-btn hidden" type="button">AG 执行</button>
                   <button id="agExecCodexBtn" class="seg-btn active" type="button">Codex 执行</button>
                   <button id="agExecClaudeBtn" class="seg-btn" type="button">Claude 执行</button>
                   <button id="agExecAutoBtn" class="seg-btn" type="button">三端自由</button>
                 </div>
-                <div id="agExecHint" class="settings-desc">决定 Antigravity 派单时的默认执行端。</div>
+                <div id="agExecHint" class="settings-desc">决定总指挥派单时的默认执行端。</div>
               </div>
 
               <div id="agOrchestrateField" class="settings-field">
@@ -1163,8 +1174,8 @@
               <div class="settings-section-title">自动接力</div>
               <div class="settings-row-inline">
                 <div>
-                  <div class="settings-label">执行端完成后自动 @AG 验收</div>
-                  <div class="settings-desc">直发或桌面端执行完也自动唤醒总指挥</div>
+                  <div id="autoMentionAgLabel" class="settings-label">执行端完成后自动 @AG 验收</div>
+                  <div id="autoMentionAgDesc" class="settings-desc">直发或桌面端执行完也自动唤醒总指挥</div>
                 </div>
                 <button id="autoMentionAgToggleBtn" class="pill-toggle" type="button">关闭</button>
               </div>

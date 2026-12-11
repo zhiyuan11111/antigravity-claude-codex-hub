@@ -2101,19 +2101,25 @@ class GeminiWebBridgeManager:
                     if hasattr(self.hub, "enqueue_wake_event"):
                         try:
                             enqueued: set[str] = set()
-                            if sender in ("antigravity", "antigravity_director"):
+                            room_obj = self.hub.get_room(room_id) if hasattr(self.hub, "get_room") else None
+                            wake_cmd = "antigravity"
+                            if isinstance(room_obj, dict):
+                                from hub_store import room_roles as _room_roles
+                                wake_cmd = _room_roles(room_obj)[0] or "antigravity"
+                            if sender in ("antigravity", "antigravity_director", "claude", "codex"):
+                                tgt_wake = "antigravity" if sender in ("antigravity", "antigravity_director") else wake_cmd
                                 ev = self.hub.enqueue_wake_event(
                                     room_id,
                                     "gemini",
-                                    "antigravity",
+                                    tgt_wake,
                                     reason="task_completed",
                                     summary_text=f"Gemini 已完成你派发的任务（`{task_id}`）：\n\n{reply[:3600]}",
                                     task_id=task_id,
-                                    dedup_key=f"gemini_done:{task_id}:antigravity",
+                                    dedup_key=f"gemini_done:{task_id}:{tgt_wake}",
                                     allow_cross_round=True,
                                 )
                                 if ev:
-                                    enqueued.add("antigravity")
+                                    enqueued.add(tgt_wake)
                             for tgt in extract_mentions(reply, exclude_sender="gemini"):
                                 if tgt in enqueued:
                                     continue

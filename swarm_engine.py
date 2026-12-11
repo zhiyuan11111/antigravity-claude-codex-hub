@@ -53,6 +53,7 @@ from hub_store import (
     SWARM_NAME_RE,
     HubStore,
     now_ms,
+    room_roles,
 )
 from hub_swarm_mcp import _format_status_table, parse_board_mentions, parse_board_screenshots
 from swarm_prompts import (
@@ -1233,14 +1234,18 @@ class SwarmEngine:
     def _dispatch_wakes_for_post(self, room_id: str, post: dict[str, Any]) -> list[str]:
         targets = self._resolve_wake_targets(room_id, post)
         woken: list[str] = []
+        room_obj = self._hub.get_room(room_id) or {}
         for m in targets:
             nm = m["name"]
             if nm == "coordinator":
-                # Wake Antigravity IDE coordinator via existing wake_events pipeline!
+                # Wake whichever vendor currently serves as Swarm coordinator (Antigravity / Claude / Codex)
+                coord_vendor = str(m.get("vendor") or room_roles(room_obj)[0] or "antigravity").strip().lower()
+                if coord_vendor not in ("antigravity", "claude", "codex"):
+                    coord_vendor = "antigravity"
                 wake = self._hub.enqueue_wake_event(
                     room_id=room_id,
                     source_agent=str(post["author"]),
-                    target_agent="antigravity",
+                    target_agent=coord_vendor,
                     reason="swarm_board_mention",
                     dedup_key=f"swarm:{room_id}:{post['seq']}:coord",
                     summary_text=f"[Swarm 留言板 #{post['seq']} · {post['author']}]\n{post['text'][:3600]}",

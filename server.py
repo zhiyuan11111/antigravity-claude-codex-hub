@@ -1294,17 +1294,18 @@ class AppServerBridge:
                 if ev:
                     enqueued.add(tgt)
 
-            # 3) Optional room toggle: auto @Antigravity to review every Codex completion
-            if room.get("autoMentionAgOnCodexDone") and "antigravity" not in enqueued:
+            # 3) Optional room toggle: auto-wake room commander to review every Codex completion
+            cur_commander, _ = room_roles(room)
+            if room.get("autoMentionAgOnCodexDone") and cur_commander != "codex" and cur_commander not in enqueued:
                 self.hub.enqueue_wake_event(
                     room_id,
                     "codex",
-                    "antigravity",
+                    cur_commander,
                     reason="auto_review",
                     summary_text=f"Codex 已完成一轮执行（`{turn_id[:8]}`，已开启自动验收提醒）：\n\n{summary_body}",
                     task_id=linked_task_id or turn_id,
                     relay_round=relay_round,
-                    dedup_key=f"codex_done:{turn_id}",
+                    dedup_key=f"codex_done:{turn_id}:{cur_commander}",
                 )
         except Exception as exc:
             log_err(f"Codex completion wake enqueue failed: {exc}")
@@ -1323,8 +1324,8 @@ class AppServerBridge:
         max_hops = int(item.get("maxRelayHops") or 0)
         hop_tag = f"第 {hop_num}/{max_hops} 跳" if max_hops > 0 else f"第 {hop_num} 跳 · 无上限"
         reason = str(ev.get("reason") or "task_completed")
-        swarm_wake = reason == "swarm_board_mention" and tgt == "antigravity"
-        if swarm_wake and item["room"].get("agEngine") != room.get("agEngine"):
+        swarm_wake = reason == "swarm_board_mention" and tgt in ("antigravity", "claude", "codex")
+        if swarm_wake and tgt == "antigravity" and item["room"].get("agEngine") != room.get("agEngine"):
             return
         agy_cli_wake = (tgt == "antigravity") and (room.get("agEngine") == "agy_cli")
         commander, executor = room_roles(room)
@@ -1459,7 +1460,12 @@ class AppServerBridge:
                     record_notice()
             elif tgt == "claude":
                 cl_eng = str(room.get("claudeEngine") or "desktop")
-                wake_prompt_cl = f"[{src_lbl} @Claude 唤醒 · {hop_tag}]\n\n{summary}"
+                wake_prompt_cl = (
+                    f"[Swarm 留言板 @coordinator 唤醒 · 来源：{src_lbl} · {hop_tag}]\n{summary}\n\n"
+                    "请查看对应留言板帖子，按总指挥职责跟进进展、验收或继续调度。"
+                    if swarm_wake
+                    else f"[{src_lbl} @Claude 唤醒 · {hop_tag}]\n\n{summary}"
+                )
                 task = self.hub.create_task(
                     room_id=room_id,
                     target="claude",
@@ -1479,12 +1485,18 @@ class AppServerBridge:
                         )
                         wake_claude_desktop(trigger)
             elif tgt == "codex":
+                wake_prompt_cx = (
+                    f"[Swarm 留言板 @coordinator 唤醒 · 来源：{src_lbl} · {hop_tag}]\n{summary}\n\n"
+                    "请查看对应留言板帖子，按总指挥职责跟进进展、验收或继续调度。"
+                    if swarm_wake
+                    else f"[{src_lbl} @Codex 唤醒 · {hop_tag}]\n\n{summary}"
+                )
                 self.hub.create_task(
                     room_id=room_id,
                     target="codex",
                     kind=kind,
                     sender=f"wake:{ev['sourceAgent']}",
-                    prompt=f"[{src_lbl} @Codex 唤醒 · {hop_tag}]\n\n{summary}",
+                    prompt=wake_prompt_cx,
                     status="pending",
                     handoff_status="queued_for_codex",
                     relay_round=relay_round,
@@ -3186,7 +3198,7 @@ TOOLS: list[dict[str, Any]] = [
                 "roomId": {"type": "string", "description": "Optional room bound to this thread."},
                 "cwd": {"type": "string"},
                 "model": {"type": "string"},
-                "effort": {"type": "string", "enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]},
+                "effort": {"type": "string", "enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"]},
                 "sender": {
                     "type": "string",
                     "enum": ["antigravity", "panel"],
@@ -3314,7 +3326,7 @@ TOOLS: list[dict[str, Any]] = [
                 "kind": {"type": "string", "enum": ["orchestrate", "plan", "review", "implement", "custom"], "default": "plan"},
                 "pipelineMode": {"type": "string", "enum": ["free", "plan_then_exec", "auto_relay", "plan_then_ag", "auto_relay_ag"]},
                 "model": {"type": "string", "description": "Optional model override."},
-                "effort": {"type": "string", "enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]},
+                "effort": {"type": "string", "enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"]},
                 "wakeClaude": {"type": "boolean", "description": "If target is claude and Claude is not in standby loop, gently paste a trigger into the already-open Claude window."},
                 "sender": {"type": "string", "enum": ["antigravity", "panel"], "default": "antigravity"},
                 "wait_ms": {"type": "integer", "minimum": 0, "maximum": 120000, "default": 0},
@@ -3485,7 +3497,8 @@ TOOLS: list[dict[str, Any]] = [
                 "maxRelayHops": {"type": "integer", "minimum": 0},
                 "agEngine": {"type": "string", "enum": ["ide_chat", "agy_cli"]},
                 "agIdeConversationId": {"type": "string"},
-                "agExecutor": {"type": "string", "enum": ["codex", "claude", "auto"]},
+                "commander": {"type": "string", "enum": ["antigravity", "claude", "codex"]},
+                "agExecutor": {"type": "string", "enum": ["codex", "claude", "antigravity", "auto"]},
                 "claudeEngine": {"type": "string", "enum": ["desktop", "cli"]},
                 "claudePermMode": {"type": "string", "enum": ["readonly_plan", "full_access"]},
                 "claudeCliSessionId": {"type": "string"},
@@ -6136,16 +6149,32 @@ def dispatch_tool(
             state["deletedRoomId"] = room_id
             return state
 
+        cur_before = bridge.hub.get_or_create_room(room_id)
+        req_commander = args.get("commander")
+        req_default_target = args.get("defaultTarget")
+        req_ag_executor = args.get("agExecutor")
+        if req_commander is not None:
+            clean_cmd = str(req_commander).strip().lower()
+            if clean_cmd in ("antigravity", "claude", "codex"):
+                req_commander = clean_cmd
+                # Decision #1: switching commander automatically syncs defaultTarget unless explicitly specified
+                if req_default_target is None:
+                    req_default_target = clean_cmd
+                cur_exec = str(req_ag_executor or cur_before.get("agExecutor") or "codex").strip().lower()
+                if cur_exec == clean_cmd:
+                    req_ag_executor = "auto"
+
         updated = bridge.hub.update_room(
             room_id,
             pipelineMode=args.get("pipelineMode"),
-            defaultTarget=args.get("defaultTarget"),
+            defaultTarget=req_default_target,
+            commander=req_commander,
             agModel=args.get("agModel"),
             agEffort=args.get("agEffort"),
             agConversationId=args.get("agConversationId"),
             agEngine=args.get("agEngine"),
             agIdeConversationId=args.get("agIdeConversationId"),
-            agExecutor=args.get("agExecutor"),
+            agExecutor=req_ag_executor,
             agOrchestrateMode=args.get("agOrchestrateMode"),
             agPermMode=args.get("agPermMode"),
             codexModel=args.get("codexModel"),

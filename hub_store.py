@@ -40,10 +40,11 @@ DEFAULT_CWD = os.environ.get("CODEX_HUB_DEFAULT_CWD", "").strip() or os.getcwd()
 DEFAULT_AG_MODEL = "gemini-4-neon-high"
 VALID_PIPELINE_MODES = {"free", "plan_then_exec", "auto_relay", "plan_then_ag", "auto_relay_ag"}
 VALID_TARGETS = {"antigravity", "claude", "codex", "dot", "gemini"}
+VALID_COMMANDERS = {"antigravity", "claude", "codex"}
 VALID_AG_ORCH_MODES = {"auto_orchestrate", "confirm_before_dispatch"}
 VALID_AG_PERM_MODES = {"readonly_commander", "full_access"}
 VALID_AG_ENGINES = {"ide_chat", "agy_cli"}
-VALID_AG_EXECUTORS = {"codex", "claude", "auto"}
+VALID_AG_EXECUTORS = {"codex", "claude", "antigravity", "auto"}
 VALID_CLAUDE_ENGINES = {"desktop", "cli"}
 VALID_CLAUDE_PERM_MODES = {"readonly_plan", "full_access"}
 VALID_CODEX_ENGINES = {"app_server", "cli"}
@@ -376,7 +377,7 @@ SWARM_CHANNEL_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 VALID_WAKE_MODES = {"auto", "manual"}
 VALID_VIEW_MODES = {"collab", "bridge", "claude", "rollout"}
 VALID_LAYOUT_MODES = {"auto", "portrait", "landscape"}
-VALID_EFFORTS = {"", "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"}
+VALID_EFFORTS = {"", "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"}
 
 
 def ide_wake_marker(wake_id: str) -> str:
@@ -436,7 +437,18 @@ def extract_mentions(text: str, *, exclude_sender: str = "") -> list[str]:
 
 
 def room_roles(room: dict[str, Any]) -> tuple[str, str]:
-    """Return the commander and implementer for the configured pipeline."""
+    """Return the (commander, executor) pair for the room's configured roles."""
+    explicit_cmd = str(room.get("commander") or "").strip().lower()
+    if explicit_cmd in VALID_COMMANDERS:
+        cmd = explicit_cmd
+        exec_pref = str(room.get("agExecutor") or "").strip().lower()
+        if exec_pref in ("antigravity", "claude", "codex") and exec_pref != cmd:
+            return cmd, exec_pref
+        if cmd == "antigravity":
+            return "antigravity", "claude" if room.get("viewMode") == "claude" else "codex"
+        if cmd == "codex":
+            return "codex", "antigravity" if room.get("viewMode") == "bridge" else "claude"
+        return "claude", "antigravity" if room.get("viewMode") == "claude" else "codex"
     target = room.get("defaultTarget")
     pipeline = room.get("pipelineMode")
     if target in ("claude", "codex") and pipeline in ("plan_then_ag", "auto_relay_ag"):
@@ -450,9 +462,11 @@ def default_task_kind(room: dict[str, Any], target: str) -> str:
     commander, executor = room_roles(room)
     if target in ("dot", "gemini"):
         return "custom"
+    if target == commander:
+        return "orchestrate" if target == "antigravity" else "plan"
     if target == "antigravity":
-        return "implement" if executor == "antigravity" else "orchestrate"
-    if target == commander or (target == "claude" and room.get("claudePermMode") != "full_access"):
+        return "implement" if executor == "antigravity" or room.get("agPermMode") == "full_access" else "orchestrate"
+    if target == "claude" and room.get("claudePermMode") != "full_access":
         return "plan"
     return "implement"
 
@@ -461,12 +475,12 @@ def dispatch_role_error(room: dict[str, Any], target: str, kind: str) -> str:
     if target in ("dot", "gemini"):
         return ""
     commander, executor = room_roles(room)
-    if executor == "antigravity" and target != "antigravity" and kind not in ("plan", "review"):
+    if executor == "antigravity" and target != "antigravity" and room.get("agExecutor") != "auto" and kind not in ("plan", "review"):
         return (
             f"角色串台拦截：当前频道由 {commander.capitalize()} 指挥、Antigravity 实施。"
             "请求其他端协助时请指定 plan 或 review。"
         )
-    if kind == "implement" and target == commander and target != "antigravity":
+    if kind == "implement" and target == commander and target != "antigravity" and room.get("agExecutor") != "auto":
         return f"{target.capitalize()} 在当前流水线中负责规划，请将实施交给 {executor.capitalize()}。"
     if target == "antigravity" and kind == "implement" and executor != "antigravity" and room.get("agPermMode") != "full_access":
         return "当前 Antigravity 权限为只读；实施任务须使用频道配置的实施端。"
@@ -704,6 +718,7 @@ class HubStore:
                 ("relay_round", "INTEGER NOT NULL DEFAULT 0"),
                 ("worktree_base_repo", "TEXT NOT NULL DEFAULT ''"),
                 ("worktree_branch", "TEXT NOT NULL DEFAULT ''"),
+                ("commander", "TEXT NOT NULL DEFAULT ''"),
             ]
             for col_name, col_def in migrations:
                 if col_name not in existing_cols:
@@ -857,6 +872,11 @@ class HubStore:
             "pipelineMode": row["pipeline_mode"],
             "wakeMode": row["wake_mode"],
             "defaultTarget": row["default_target"] if "default_target" in keys and row["default_target"] else "antigravity",
+            "commander": (
+                row["commander"]
+                if "commander" in keys and row["commander"] in VALID_COMMANDERS
+                else ""
+            ),
             "codexModel": row["codex_model"] if "codex_model" in keys else "",
             "codexEffort": row["codex_effort"] if "codex_effort" in keys else "",
             "codexServiceTier": row["codex_service_tier"] if "codex_service_tier" in keys else "",
@@ -1010,7 +1030,15 @@ class HubStore:
             row = conn.execute("SELECT * FROM rooms WHERE id = ?", (room_id,)).fetchone()
             if row is None:
                 raise ValueError(f"Room has been deleted: {room_id}")
-            return self._row_to_room(row)
+            result_room = self._row_to_room(row)
+        if "commander = ?" in updates and result_room.get("commander") in VALID_COMMANDERS:
+            try:
+                self.sync_swarm_coordinator_vendor(
+                    room_id, str(result_room["commander"]), announce_handoff=True
+                )
+            except Exception:
+                pass
+        return result_room
 
     def get_room(self, room_id: str) -> dict[str, Any] | None:
         with closing(self._connect()) as conn:
@@ -1077,6 +1105,7 @@ class HubStore:
             "wakeMode": "wake_mode",
             "default_target": "default_target",
             "defaultTarget": "default_target",
+            "commander": "commander",
             "codex_model": "codex_model",
             "codexModel": "codex_model",
             "codex_effort": "codex_effort",
@@ -1154,6 +1183,10 @@ class HubStore:
                 raise ValueError(f"Invalid pipelineMode: {val!r}")
             if col == "default_target" and val not in VALID_TARGETS:
                 raise ValueError(f"Invalid defaultTarget: {val!r}")
+            if col == "commander":
+                val = str(val or "").strip().lower()
+                if val and val not in VALID_COMMANDERS:
+                    raise ValueError(f"Invalid commander: {val!r}")
             if col == "ag_orchestrate_mode" and val not in VALID_AG_ORCH_MODES:
                 raise ValueError(f"Invalid agOrchestrateMode: {val!r}")
             if col == "ag_perm_mode" and val not in VALID_AG_PERM_MODES:
@@ -1232,7 +1265,15 @@ class HubStore:
                 )
             if row is None:
                 raise ValueError(f"Room has been deleted: {room_id}")
-            return self._row_to_room(row)
+            result_room = self._row_to_room(row)
+        if "commander = ?" in updates and result_room.get("commander") in VALID_COMMANDERS:
+            try:
+                self.sync_swarm_coordinator_vendor(
+                    room_id, str(result_room["commander"]), announce_handoff=True
+                )
+            except Exception:
+                pass
+        return result_room
 
     def set_codex_room_permissions(
         self, room_id: str, thread_id: str, approval: str, sandbox: str,
@@ -3475,29 +3516,110 @@ class HubStore:
                 for r in conn.execute("SELECT name FROM swarm_members WHERE room_id = ?", (room_id,)).fetchall()
             }
             if "coordinator" not in existing:
-                ag_eng = str(room.get("agEngine") or "ide_chat")
-                ag_ref = str(room.get("agIdeConversationId") if ag_eng == "ide_chat" else room.get("agConversationId") or "")
+                cmd_vendor, _ = room_roles(room)
+                c_eng, c_model, c_eff, c_perm, c_ref = self._coordinator_profile_for_vendor(room, cmd_vendor)
                 conn.execute(
                     """
                     INSERT OR IGNORE INTO swarm_members
                         (room_id, name, role, vendor, engine, model, effort, perm_mode, session_ref,
                          workspace_mode, workspace_path, state, channels_json, parked_mentions_only,
                          created_at_ms, updated_at_ms)
-                    VALUES (?, 'coordinator', 'coordinator', 'antigravity', ?, ?, ?, ?, ?, 'inherit', ?, 'waiting', '["main"]', 1, ?, ?)
+                    VALUES (?, 'coordinator', 'coordinator', ?, ?, ?, ?, ?, ?, 'inherit', ?, 'waiting', '["main"]', 1, ?, ?)
                     """,
                     (
                         room_id,
-                        ag_eng,
-                        str(room.get("agModel") or DEFAULT_AG_MODEL),
-                        str(room.get("agEffort") or ""),
-                        str(room.get("agPermMode") or "readonly_commander"),
-                        ag_ref,
+                        cmd_vendor,
+                        c_eng,
+                        c_model,
+                        c_eff,
+                        c_perm,
+                        c_ref,
                         str(room.get("cwd") or DEFAULT_CWD),
                         ts,
                         ts,
                     ),
                 )
         return room
+
+    @staticmethod
+    def _coordinator_profile_for_vendor(room: dict[str, Any], vendor: str) -> tuple[str, str, str, str, str]:
+        v = str(vendor or "antigravity").strip().lower()
+        if v == "claude":
+            return (
+                str(room.get("claudeEngine") or "cli"),
+                str(room.get("claudeModel") or "claude-opus-5-5"),
+                str(room.get("claudeEffort") or ""),
+                str(room.get("claudePermMode") or "readonly_plan"),
+                str(room.get("claudeCliSessionId") or ""),
+            )
+        if v == "codex":
+            return (
+                str(room.get("codexEngine") or "app_server"),
+                str(room.get("codexModel") or "gpt-6.3-astra"),
+                str(room.get("codexEffort") or ""),
+                "full_access",
+                str(room.get("codexCliSessionId") or room.get("codexThreadId") or ""),
+            )
+        ag_eng = str(room.get("agEngine") or "ide_chat")
+        ag_ref = str(room.get("agIdeConversationId") if ag_eng == "ide_chat" else room.get("agConversationId") or "")
+        return (
+            ag_eng,
+            str(room.get("agModel") or DEFAULT_AG_MODEL),
+            str(room.get("agEffort") or ""),
+            str(room.get("agPermMode") or "readonly_commander"),
+            ag_ref,
+        )
+
+    def sync_swarm_coordinator_vendor(
+        self,
+        room_id: str,
+        commander: str,
+        *,
+        announce_handoff: bool = True,
+    ) -> dict[str, Any]:
+        """Seamlessly switch the Swarm `coordinator` member to the new commander vendor without interrupting workers."""
+        new_vendor = str(commander or "antigravity").strip().lower()
+        if new_vendor not in VALID_COMMANDERS:
+            new_vendor = "antigravity"
+        room = self.get_or_create_room(room_id)
+        ts = now_ms()
+        old_vendor = ""
+        updated = False
+        c_eng, c_model, c_eff, c_perm, c_ref = self._coordinator_profile_for_vendor(room, new_vendor)
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT vendor FROM swarm_members WHERE room_id = ? AND name = 'coordinator'",
+                (room_id,),
+            ).fetchone()
+            if row is not None:
+                old_vendor = str(row["vendor"] or "antigravity").strip().lower()
+                conn.execute(
+                    """
+                    UPDATE swarm_members
+                    SET vendor = ?, engine = ?, model = ?, effort = ?, perm_mode = ?, session_ref = ?, updated_at_ms = ?
+                    WHERE room_id = ? AND name = 'coordinator'
+                    """,
+                    (new_vendor, c_eng, c_model, c_eff, c_perm, c_ref, ts, room_id),
+                )
+                updated = True
+        if updated and announce_handoff and room.get("swarmEnabled") and old_vendor and old_vendor != new_vendor:
+            lbl = {"antigravity": "Antigravity", "claude": "Claude", "codex": "Codex"}
+            old_lbl = lbl.get(old_vendor, old_vendor)
+            new_lbl = lbl.get(new_vendor, new_vendor)
+            try:
+                self.add_swarm_post(
+                    room_id,
+                    "coordinator",
+                    f"👑 总指挥平滑交接：{old_lbl} → {new_lbl}（运行中成员保持不断线，后续 @coordinator 与验收汇总均自动路由至 {new_lbl}）。",
+                    channel="main",
+                    mentions=[],
+                    mirror_to_messages=True,
+                    author_vendor=new_vendor,
+                )
+            except Exception:
+                pass
+        return {"updated": updated, "oldVendor": old_vendor, "newVendor": new_vendor}
 
     def upsert_swarm_member(
         self,

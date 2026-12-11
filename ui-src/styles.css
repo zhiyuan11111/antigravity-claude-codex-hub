@@ -3130,6 +3130,40 @@ body[data-theme="light"] .route-target-opt.active {
   border-color: rgba(129, 140, 248, 0.5);
   color: var(--text-1);
 }
+.route-target-cmd-btn {
+  font-size: 10px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid rgba(250, 204, 21, 0.34);
+  background: rgba(250, 204, 21, 0.1);
+  color: #fde68a;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+.route-target-cmd-btn:hover {
+  background: rgba(250, 204, 21, 0.22);
+  border-color: rgba(250, 204, 21, 0.62);
+  color: #fef9c3;
+}
+.route-target-cmd-badge {
+  font-size: 10px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid rgba(250, 204, 21, 0.45);
+  background: rgba(250, 204, 21, 0.16);
+  color: #fde047;
+  font-weight: 600;
+  white-space: nowrap;
+}
+:root[data-theme="light"] .route-target-cmd-btn,
+body[data-theme="light"] .route-target-cmd-btn,
+:root[data-theme="light"] .route-target-cmd-badge,
+body[data-theme="light"] .route-target-cmd-badge {
+  color: #92400e;
+  border-color: rgba(217, 119, 6, 0.4);
+  background: rgba(251, 191, 36, 0.16);
+}
 .route-pop-foot {
   padding-top: 6px;
   border-top: 1px solid var(--border);
@@ -7234,6 +7268,66 @@ body[data-persona-style="minimal"] .shell-dock-letter { display: grid; }
   overflow: hidden;
   text-overflow: ellipsis;
   font-weight: 650;
+}
+
+.shell-dock-agent-wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.shell-dock-agent-wrap .shell-dock-agent {
+  width: 100%;
+}
+
+.shell-dock-cmd-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  max-width: 100%;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.03);
+  color: var(--text-3);
+  font: inherit;
+  font-size: 10px;
+  line-height: 1.35;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: border-color 120ms ease, background 120ms ease, color 120ms ease, box-shadow 120ms ease;
+}
+
+.shell-dock-cmd-btn:hover {
+  border-color: rgba(250, 204, 21, 0.48);
+  background: rgba(250, 204, 21, 0.12);
+  color: #fde68a;
+}
+
+.shell-dock-cmd-btn.is-active {
+  border-color: rgba(250, 204, 21, 0.56);
+  background: rgba(250, 204, 21, 0.16);
+  color: #fde047;
+  font-weight: 650;
+  box-shadow: 0 0 10px rgba(250, 204, 21, 0.15);
+  cursor: default;
+}
+
+:root[data-theme="light"] .shell-dock-cmd-btn:hover,
+body[data-theme="light"] .shell-dock-cmd-btn:hover,
+:root[data-theme="light"] .shell-dock-cmd-btn.is-active,
+body[data-theme="light"] .shell-dock-cmd-btn.is-active {
+  color: #92400e;
+  border-color: rgba(217, 119, 6, 0.48);
+  background: rgba(251, 191, 36, 0.2);
+}
+
+.commander-card-seg .seg-btn.active {
+  border-color: rgba(250, 204, 21, 0.52);
+  box-shadow: inset 0 0 0 1px rgba(250, 204, 21, 0.2);
 }
 
 .shell-dock-agent-meta {

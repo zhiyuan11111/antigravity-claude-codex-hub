@@ -636,6 +636,7 @@ class DotBridgeManager:
             steps = list(info.get("steps") or [])
             task_id = str(info.get("taskId") or req_id)
             started_ms = int(info.get("startedAtMs") or _now_ms())
+            structured_steps: list[dict[str, Any]] = []
             if steps:
                 formatted_steps: list[str] = []
                 for st in steps:
@@ -645,6 +646,13 @@ class DotBridgeManager:
                     ts_val = int(st.get("tsMs") or started_ms)
                     clock = time.strftime("%H:%M:%S", time.localtime(ts_val / 1000.0))
                     formatted_steps.append(f"[{clock}] {txt}")
+                    structured_steps.append(
+                        {
+                            "seq": int(st.get("seq") or 0),
+                            "tsMs": ts_val,
+                            "text": txt,
+                        }
+                    )
                 latest_text = "\n\n".join(formatted_steps)
             else:
                 latest_text = "已送达云端 Dot，正在处理中…"
@@ -657,6 +665,7 @@ class DotBridgeManager:
                     "title": f"Dot 进度 ({len(steps)} 条更新)" if steps else "Dot 思考中",
                     "meta": req_id,
                     "text": latest_text,
+                    "steps": structured_steps,
                     "taskId": task_id,
                     "tsMs": int(steps[-1]["tsMs"]) if steps else started_ms,
                     "running": True,

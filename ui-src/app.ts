@@ -191,6 +191,11 @@ interface FeedItem {
     sizeBytes: number;
     isLog?: boolean;
   }>;
+  dotSteps?: Array<{
+    seq: number;
+    tsMs: number;
+    text: string;
+  }>;
   localImages?: Array<{
     name: string;
     dataUrl: string;
@@ -5455,9 +5460,9 @@ function buildDotProgressCard(item: FeedItem): HTMLElement {
     .map((s) => s.trim())
     .filter(Boolean);
   const entries = rawChunks.length ? rawChunks : ["已送达云端 Dot，正在处理中…"];
-  const isWaitingOnly = rawChunks.length <= 1 && /正在处理中/.test(entries[0]);
+  const isWaitingOnly = rawChunks.length <= 1 && /(?:正在处理中|等待下一条阶段进展)/.test(entries[0]);
   const key = item.key || item.meta || "dot-progress";
-  const collapsed = !isRunning && collapsedDotProgressKeys.has(key);
+  const collapsed = collapsedDotProgressKeys.has(key);
 
   card.className = `dot-progress-card${isRunning ? " is-running" : " is-done"}${collapsed ? " is-collapsed" : ""}`;
   if (item.meta) card.title = `请求 ID: ${item.meta}`;
@@ -5495,7 +5500,6 @@ function buildDotProgressCard(item: FeedItem): HTMLElement {
         handoffProgBtn.textContent = "转交中…";
         const latestSlice = entries
           .slice(-3)
-          .map((e) => `${e.clock ? `[${e.clock}] ` : ""}${e.text}`)
           .join("\n\n")
           .slice(0, 3600);
         const handoffPrompt = `Dot 在任务执行中回报了以下最新进展（原任务仍在后台运行），请总指挥审阅并在需要时直接拍板回复 Dot：\n\n${latestSlice}`;
@@ -7239,6 +7243,15 @@ function applyCollabRoomState(
       const kRaw = String(raw.kind || "reasoning");
       const k: FeedItem["kind"] =
         kRaw === "tool" || kRaw === "reasoning" || kRaw === "error" ? kRaw : "assistant";
+      const rawSteps = Array.isArray(raw.steps)
+        ? (raw.steps as Array<Record<string, unknown>>)
+            .map((st) => ({
+              seq: Number(st.seq || 0),
+              tsMs: normalizeTsMs(st.tsMs),
+              text: String(st.text || "").trim(),
+            }))
+            .filter((st) => Boolean(st.text))
+        : [];
       parsedDotLive.push({
         key: String(raw.id || raw.key || `dotlive:${parsedDotLive.length}`),
         kind: k,
@@ -7250,6 +7263,7 @@ function applyCollabRoomState(
         tsMs: normalizeTsMs(raw.tsMs),
         text: String(raw.text || ""),
         running: raw.running !== false,
+        dotSteps: rawSteps.length ? rawSteps : undefined,
         radarCwd: typeof raw.radarCwd === "string" ? raw.radarCwd : (typeof dotEv.radarCwd === "string" ? dotEv.radarCwd : ""),
         radar: Array.isArray(raw.radar)
           ? (raw.radar as FeedItem["radar"])
@@ -7597,6 +7611,124 @@ function updateOptimisticUserBubble(
   if (found) Object.assign(found, patch);
 }
 
+interface DotParsedStep {
+  tsMs: number;
+  rawEntry: string;
+}
+
+function parseDotProgressSteps(item: FeedItem): DotParsedStep[] {
+  if (Array.isArray(item.dotSteps) && item.dotSteps.length > 0) {
+    return item.dotSteps
+      .filter((s) => Boolean(s.text && s.text.trim()))
+      .map((s) => {
+        const ts = normalizeTsMs(s.tsMs || item.tsMs);
+        const clock = formatTimeClock(ts);
+        return { tsMs: ts, rawEntry: `[${clock}] ${s.text.trim()}` };
+      })
+      .sort((a, b) => a.tsMs - b.tsMs);
+  }
+  const chunks = (item.text || "")
+    .split(/\n{2,}/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (!chunks.length) return [];
+  const parsed: Array<{ h: number; m: number; s: number; rawEntry: string } | null> = chunks.map((ch) => {
+    const m = ch.match(/^\[(\d{2}):(\d{2}):(\d{2})\]\s*[\s\S]*$/);
+    if (!m) return null;
+    return { h: Number(m[1]), m: Number(m[2]), s: Number(m[3]), rawEntry: ch };
+  });
+  if (parsed.some((p) => p === null)) return [];
+  let anchorMs = item.tsMs || Date.now();
+  const resolved: DotParsedStep[] = new Array(parsed.length);
+  for (let i = parsed.length - 1; i >= 0; i--) {
+    const p = parsed[i]!;
+    const d = new Date(anchorMs);
+    d.setHours(p.h, p.m, p.s, 0);
+    let cand = d.getTime();
+    if (cand > anchorMs + 60_000) {
+      cand -= 24 * 3600 * 1000;
+    }
+    resolved[i] = { tsMs: cand, rawEntry: p.rawEntry };
+    anchorMs = cand;
+  }
+  return resolved;
+}
+
+function segmentDotProgressItem(
+  item: FeedItem,
+  convBreaks: Array<{ tsMs: number; sender: SenderKind }>,
+  maxConvTs: number
+): Array<{ item: FeedItem; sortTs: number }> {
+  const steps = parseDotProgressSteps(item);
+  if (!steps.length) {
+    const sortTs = item.running ? Math.max(item.tsMs, maxConvTs + 1) : item.tsMs;
+    return [{ item, sortTs }];
+  }
+
+  const hasBreakBetween = (prevTs: number, nextTs: number): boolean => {
+    for (const b of convBreaks) {
+      if (b.tsMs > prevTs + 1500 && b.tsMs < nextTs - 500) return true;
+      if (b.sender !== "dot" && b.tsMs >= prevTs - 500 && b.tsMs <= nextTs) return true;
+    }
+    return false;
+  };
+
+  const segments: DotParsedStep[][] = [];
+  let cur: DotParsedStep[] = [steps[0]];
+  for (let i = 1; i < steps.length; i++) {
+    if (hasBreakBetween(steps[i - 1].tsMs, steps[i].tsMs)) {
+      segments.push(cur);
+      cur = [steps[i]];
+    } else {
+      cur.push(steps[i]);
+    }
+  }
+  segments.push(cur);
+
+  const lastStepTs = steps[steps.length - 1].tsMs;
+  const hasConvAfterLast = convBreaks.some(
+    (b) => b.tsMs > lastStepTs + 1500 || (b.sender !== "dot" && b.tsMs > lastStepTs + 300)
+  );
+  const out: Array<{ item: FeedItem; sortTs: number }> = [];
+
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i];
+    const firstTs = seg[0].tsMs;
+    const endTs = seg[seg.length - 1].tsMs;
+    const isActiveTail = Boolean(item.running) && i === segments.length - 1 && !hasConvAfterLast;
+    const segKey = segments.length === 1 && !hasConvAfterLast ? item.key : `${item.key}:seg:${firstTs}`;
+    const segItem: FeedItem = {
+      ...item,
+      key: segKey,
+      tsMs: endTs,
+      text: seg.map((s) => s.rawEntry).join("\n\n"),
+      running: isActiveTail,
+      radar: isActiveTail ? item.radar : [],
+      radarCwd: isActiveTail ? item.radarCwd : "",
+    };
+    const sortTs = isActiveTail ? Math.max(endTs, maxConvTs + 1) : endTs;
+    out.push({ item: segItem, sortTs });
+  }
+
+  if (item.running && hasConvAfterLast) {
+    const tailTs = Math.max(maxConvTs + 1, lastStepTs + 1);
+    out.push({
+      item: {
+        ...item,
+        key: `${item.key}:live-tail`,
+        tsMs: tailTs,
+        text: "主任务仍在云端持续执行，等待下一条阶段进展…",
+        running: true,
+        radar: item.radar,
+        radarCwd: item.radarCwd,
+      },
+      sortTs: tailTs,
+    });
+  }
+
+  return out;
+}
+
 function buildMergedCollabItems(
   bridgeList: FeedItem[],
   bridgeIdx: Map<string, number>,
@@ -7610,6 +7742,7 @@ function buildMergedCollabItems(
   liveGeminiList: FeedItem[] = []
 ): FeedItem[] {
   const merged: Array<{ item: FeedItem; order: number; ts: number }> = [];
+  const archivedDotProgress: FeedItem[] = [];
   const seenKeys = new Set<string>();
   const completedAgTaskIds = new Set<string>();
   const completedClaudeTaskIds = new Set<string>();
@@ -7651,6 +7784,10 @@ function buildMergedCollabItems(
         completedGeminiTaskIds.add(ci.taskId);
       }
     }
+    if (ci.sender === "dot" && ci.kind === "reasoning") {
+      archivedDotProgress.push(ci);
+      continue;
+    }
     merged.push({ item: ci, order: ord++, ts: ci.tsMs });
   }
   for (const li of liveCodexList) {
@@ -7667,11 +7804,27 @@ function buildMergedCollabItems(
     if (cli.taskId && completedClaudeTaskIds.has(cli.taskId)) continue;
     merged.push({ item: cli, order: ord++, ts: cli.tsMs });
   }
-  const liveDotTailTs = merged.reduce((mx, m) => Math.max(mx, m.ts || 0), 0);
+  const convBreaks = merged
+    .filter(
+      (m) =>
+        m.item.kind === "user" ||
+        m.item.kind === "assistant" ||
+        m.item.kind === "error" ||
+        m.item.kind === "approval_gate"
+    )
+    .map((m) => ({ tsMs: m.ts, sender: m.item.sender }))
+    .sort((a, b) => a.tsMs - b.tsMs);
+  const maxConvTs = merged.reduce((mx, m) => Math.max(mx, m.ts || 0), 0);
+  for (const ad of archivedDotProgress) {
+    for (const seg of segmentDotProgressItem(ad, convBreaks, maxConvTs)) {
+      merged.push({ item: seg.item, order: ord++, ts: seg.sortTs });
+    }
+  }
   for (const di of liveDotList) {
     if (di.taskId && completedDotTaskIds.has(di.taskId)) continue;
-    const sortTs = di.running ? Math.max(di.tsMs, liveDotTailTs + 1) : di.tsMs;
-    merged.push({ item: di, order: ord++, ts: sortTs });
+    for (const seg of segmentDotProgressItem(di, convBreaks, maxConvTs)) {
+      merged.push({ item: seg.item, order: ord++, ts: seg.sortTs });
+    }
   }
   for (const gi of liveGeminiList) {
     if (gi.taskId && completedGeminiTaskIds.has(gi.taskId)) continue;

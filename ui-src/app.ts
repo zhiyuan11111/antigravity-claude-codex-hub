@@ -838,17 +838,17 @@ const els = {
   bpPlannerEnabledBtn: document.getElementById("bpPlannerEnabledBtn") as HTMLButtonElement,
   bpPlannerFields: document.getElementById("bpPlannerFields") as HTMLElement,
   bpPlannerVendor: document.getElementById("bpPlannerVendor") as HTMLSelectElement,
-  bpPlannerModel: document.getElementById("bpPlannerModel") as HTMLInputElement,
+  bpPlannerModel: document.getElementById("bpPlannerModel") as HTMLSelectElement,
   bpImplVendor: document.getElementById("bpImplVendor") as HTMLSelectElement,
-  bpImplModel: document.getElementById("bpImplModel") as HTMLInputElement,
+  bpImplModel: document.getElementById("bpImplModel") as HTMLSelectElement,
   bpImplCount: document.getElementById("bpImplCount") as HTMLSelectElement,
   bpImplWs: document.getElementById("bpImplWs") as HTMLSelectElement,
   bpVerifierEnabledBtn: document.getElementById("bpVerifierEnabledBtn") as HTMLButtonElement,
   bpVerifierFields: document.getElementById("bpVerifierFields") as HTMLElement,
   bpVerifierVendor: document.getElementById("bpVerifierVendor") as HTMLSelectElement,
-  bpVerifierModel: document.getElementById("bpVerifierModel") as HTMLInputElement,
+  bpVerifierModel: document.getElementById("bpVerifierModel") as HTMLSelectElement,
   bpHelperVendor: document.getElementById("bpHelperVendor") as HTMLSelectElement,
-  bpHelperModel: document.getElementById("bpHelperModel") as HTMLInputElement,
+  bpHelperModel: document.getElementById("bpHelperModel") as HTMLSelectElement,
   tzUtc8Btn: document.getElementById("tzUtc8Btn") as HTMLButtonElement,
   tzLocalBtn: document.getElementById("tzLocalBtn") as HTMLButtonElement,
   agModelField: document.getElementById("agModelField") as HTMLElement,
@@ -2419,6 +2419,7 @@ function populateAgModelSelect(): void {
   }
   els.agModelSelect.value = activeId;
   els.agEffortSelect.value = agEffort;
+  refreshBlueprintModelSelects();
 }
 
 function populateAgSessionSelect(): void {
@@ -2618,6 +2619,7 @@ function populateModelSelect(): void {
   }
   els.codexModelSelect.value = codexModel;
   populateEffortSelect();
+  refreshBlueprintModelSelects();
 }
 
 function applyThreadPermissions(raw: unknown): void {
@@ -14286,16 +14288,84 @@ function defaultModelForVendor(v: string): string {
   return "gpt-6.3-astra";
 }
 
+function getBlueprintModelOptionsForVendor(vendor: string): Array<{ id: string; label: string }> {
+  const v = (vendor || "").trim().toLowerCase();
+  if (v === "antigravity") {
+    const src = agModels.length ? agModels : FALLBACK_AG_MODELS;
+    return src.map((m) => ({
+      id: m.id,
+      label: m.displayName === m.id ? m.id : `${m.displayName} (${m.id})`,
+    }));
+  }
+  if (v === "claude") {
+    return [
+      { id: "claude-opus-5-5", label: "Claude Opus 5.5 (claude-opus-5-5)" },
+      { id: "claude-sonnet-5-5", label: "Claude Sonnet 5.5 (claude-sonnet-5-5)" },
+      { id: "claude-haiku-5-5", label: "Claude Haiku 5.5 (claude-haiku-5-5)" },
+      { id: "opus", label: "Claude Opus 最新别名 (opus)" },
+      { id: "sonnet", label: "Claude Sonnet 最新别名 (sonnet)" },
+      { id: "haiku", label: "Claude Haiku 最新别名 (haiku)" },
+    ];
+  }
+  const src = codexModels.length ? codexModels : FALLBACK_MODELS;
+  return src.map((m) => ({
+    id: m.id,
+    label: m.displayName === m.id ? m.id : `${m.displayName} (${m.id})`,
+  }));
+}
+
+function populateBlueprintModelSelect(
+  sel: HTMLSelectElement,
+  vendor: string,
+  desiredModel: string
+): void {
+  const opts = getBlueprintModelOptionsForVendor(vendor);
+  const val = (desiredModel || "").trim() || defaultModelForVendor(vendor);
+  sel.innerHTML = "";
+  for (const item of opts) {
+    const opt = document.createElement("option");
+    opt.value = item.id;
+    opt.textContent = item.label;
+    sel.appendChild(opt);
+  }
+  if (val && !opts.some((o) => o.id === val)) {
+    const customOpt = document.createElement("option");
+    customOpt.value = val;
+    customOpt.textContent = val;
+    sel.appendChild(customOpt);
+  }
+  sel.value = val;
+}
+
+function refreshBlueprintModelSelects(): void {
+  if (!els.bpPlannerModel || !els.bpImplModel || !els.bpVerifierModel || !els.bpHelperModel) return;
+  const bp = swarmBlueprintBundle?.effective;
+  populateBlueprintModelSelect(
+    els.bpPlannerModel,
+    els.bpPlannerVendor.value || bp?.planner?.vendor || "claude",
+    els.bpPlannerModel.value || bp?.planner?.model || ""
+  );
+  populateBlueprintModelSelect(
+    els.bpImplModel,
+    els.bpImplVendor.value || bp?.implementer?.vendor || "codex",
+    els.bpImplModel.value || bp?.implementer?.model || ""
+  );
+  populateBlueprintModelSelect(
+    els.bpVerifierModel,
+    els.bpVerifierVendor.value || bp?.verifier?.vendor || "claude",
+    els.bpVerifierModel.value || bp?.verifier?.model || ""
+  );
+  populateBlueprintModelSelect(
+    els.bpHelperModel,
+    els.bpHelperVendor.value || bp?.helpers?.vendor || "antigravity",
+    els.bpHelperModel.value || bp?.helpers?.model || DEFAULT_AG_MODEL
+  );
+}
+
 function applySwarmBlueprintBundle(bundle: SwarmBlueprintBundle): void {
   swarmBlueprintBundle = bundle;
   const bp = bundle.effective;
   if (!bp) return;
-  const activeEl = document.activeElement;
-  const editingBlueprintInput =
-    activeEl === els.bpPlannerModel ||
-    activeEl === els.bpImplModel ||
-    activeEl === els.bpVerifierModel ||
-    activeEl === els.bpHelperModel;
 
   els.bpScopeBadge.textContent = bundle.useGlobal ? "跟随全局" : "本频道自定义";
   els.bpScopeBadge.classList.toggle("custom", !bundle.useGlobal);
@@ -14314,22 +14384,26 @@ function applySwarmBlueprintBundle(bundle: SwarmBlueprintBundle): void {
   els.bpPlannerEnabledBtn.classList.toggle("active", Boolean(bp.planner?.enabled));
   els.bpPlannerEnabledBtn.textContent = bp.planner?.enabled ? "开启" : "关闭";
   els.bpPlannerFields.classList.toggle("hidden", !bp.planner?.enabled);
-  els.bpPlannerVendor.value = bp.planner?.vendor || "claude";
-  if (!editingBlueprintInput) els.bpPlannerModel.value = bp.planner?.model || "";
+  const plVendor = bp.planner?.vendor || "claude";
+  els.bpPlannerVendor.value = plVendor;
+  populateBlueprintModelSelect(els.bpPlannerModel, plVendor, bp.planner?.model || "");
 
-  els.bpImplVendor.value = bp.implementer?.vendor || "codex";
-  if (!editingBlueprintInput) els.bpImplModel.value = bp.implementer?.model || "";
+  const implVendor = bp.implementer?.vendor || "codex";
+  els.bpImplVendor.value = implVendor;
+  populateBlueprintModelSelect(els.bpImplModel, implVendor, bp.implementer?.model || "");
   els.bpImplCount.value = String(bp.implementer?.count || 2);
   els.bpImplWs.value = bp.implementer?.workspace || "share";
 
   els.bpVerifierEnabledBtn.classList.toggle("active", Boolean(bp.verifier?.enabled));
   els.bpVerifierEnabledBtn.textContent = bp.verifier?.enabled ? "开启" : "关闭";
   els.bpVerifierFields.classList.toggle("hidden", !bp.verifier?.enabled);
-  els.bpVerifierVendor.value = bp.verifier?.vendor || "claude";
-  if (!editingBlueprintInput) els.bpVerifierModel.value = bp.verifier?.model || "";
+  const verVendor = bp.verifier?.vendor || "claude";
+  els.bpVerifierVendor.value = verVendor;
+  populateBlueprintModelSelect(els.bpVerifierModel, verVendor, bp.verifier?.model || "");
 
-  els.bpHelperVendor.value = bp.helpers?.vendor || "antigravity";
-  if (!editingBlueprintInput) els.bpHelperModel.value = bp.helpers?.model || DEFAULT_AG_MODEL;
+  const helpVendor = bp.helpers?.vendor || "antigravity";
+  els.bpHelperVendor.value = helpVendor;
+  populateBlueprintModelSelect(els.bpHelperModel, helpVendor, bp.helpers?.model || DEFAULT_AG_MODEL);
 }
 
 function collectBlueprintFromForm(presetOverride?: string): SwarmBlueprint {
@@ -14444,19 +14518,19 @@ els.bpVerifierEnabledBtn.onclick = () => {
   void saveSwarmBlueprint(false, next ? "✓ 已开启独立验收员" : "✓ 已关闭独立验收员");
 };
 els.bpPlannerVendor.onchange = () => {
-  els.bpPlannerModel.value = defaultModelForVendor(els.bpPlannerVendor.value);
+  populateBlueprintModelSelect(els.bpPlannerModel, els.bpPlannerVendor.value, defaultModelForVendor(els.bpPlannerVendor.value));
   void saveSwarmBlueprint(false);
 };
 els.bpImplVendor.onchange = () => {
-  els.bpImplModel.value = defaultModelForVendor(els.bpImplVendor.value);
+  populateBlueprintModelSelect(els.bpImplModel, els.bpImplVendor.value, defaultModelForVendor(els.bpImplVendor.value));
   void saveSwarmBlueprint(false);
 };
 els.bpVerifierVendor.onchange = () => {
-  els.bpVerifierModel.value = defaultModelForVendor(els.bpVerifierVendor.value);
+  populateBlueprintModelSelect(els.bpVerifierModel, els.bpVerifierVendor.value, defaultModelForVendor(els.bpVerifierVendor.value));
   void saveSwarmBlueprint(false);
 };
 els.bpHelperVendor.onchange = () => {
-  els.bpHelperModel.value = defaultModelForVendor(els.bpHelperVendor.value);
+  populateBlueprintModelSelect(els.bpHelperModel, els.bpHelperVendor.value, defaultModelForVendor(els.bpHelperVendor.value));
   void saveSwarmBlueprint(false);
 };
 els.bpImplCount.onchange = () => void saveSwarmBlueprint(false);

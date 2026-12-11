@@ -15,7 +15,7 @@
       <div class="boot-splash-card">
         <div class="boot-splash-heading">
           <h1 id="bootSplashTitle">多端协同台</h1>
-          <span class="boot-splash-version">v4.3.0</span>
+          <span class="boot-splash-version">v4.3.1</span>
         </div>
         <p class="boot-splash-subtitle">Antigravity · Claude · Codex · Dot</p>
         <div class="boot-splash-progress" aria-hidden="true"></div>
@@ -1240,7 +1240,10 @@
                     </select>
                     <svg class="select-caret" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"></polyline></svg>
                   </div>
-                  <input id="bpPlannerModel" class="input-sm" type="text" placeholder="模型（如 claude-opus-5-5）" />
+                  <div class="select-wrap">
+                    <select id="bpPlannerModel" class="thread-select" aria-label="会前规划模型"></select>
+                    <svg class="select-caret" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"></polyline></svg>
+                  </div>
                 </div>
               </div>
 
@@ -1258,7 +1261,10 @@
                     </select>
                     <svg class="select-caret" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"></polyline></svg>
                   </div>
-                  <input id="bpImplModel" class="input-sm" type="text" placeholder="模型（如 gpt-6.2-sol）" />
+                  <div class="select-wrap">
+                    <select id="bpImplModel" class="thread-select" aria-label="主实施成员模型"></select>
+                    <svg class="select-caret" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"></polyline></svg>
+                  </div>
                   <div class="select-wrap">
                     <select id="bpImplCount" class="thread-select" title="默认并发实施人数">
                       <option value="1">1 人并发</option>
@@ -1293,7 +1299,10 @@
                     </select>
                     <svg class="select-caret" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"></polyline></svg>
                   </div>
-                  <input id="bpVerifierModel" class="input-sm" type="text" placeholder="模型（如 claude-opus-5-5）" />
+                  <div class="select-wrap">
+                    <select id="bpVerifierModel" class="thread-select" aria-label="独立验收员模型"></select>
+                    <svg class="select-caret" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"></polyline></svg>
+                  </div>
                 </div>
               </div>
 
@@ -1311,7 +1320,10 @@
                     </select>
                     <svg class="select-caret" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"></polyline></svg>
                   </div>
-                  <input id="bpHelperModel" class="input-sm" type="text" placeholder="gemini-4-neon-high" />
+                  <div class="select-wrap">
+                    <select id="bpHelperModel" class="thread-select" aria-label="辅助成员模型"></select>
+                    <svg class="select-caret" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"></polyline></svg>
+                  </div>
                 </div>
               </div>
 

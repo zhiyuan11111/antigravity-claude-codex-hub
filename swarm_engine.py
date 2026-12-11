@@ -284,7 +284,7 @@ class SwarmEngine:
             "defaults": {
                 "antigravity": DEFAULT_AG_MODEL,
                 "claude": "claude-opus-5-5",
-                "codex": "gpt-6.2-sol",
+                "codex": "gpt-6.3-astra",
             },
             "rules": [
                 "Antigravity Worker 默认模型永久锁定为 gemini-4-neon-high（除非用户明确点名其他模型）。",

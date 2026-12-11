@@ -152,7 +152,7 @@ SWARM_BLUEPRINT_PRESETS: dict[str, dict[str, Any]] = {
         },
         "implementer": {
             "vendor": "codex",
-            "model": "gpt-6.2-sol",
+            "model": "gpt-6.3-astra",
             "count": 2,
             "workspace": "share",
             "permMode": "full_access",
@@ -183,7 +183,7 @@ SWARM_BLUEPRINT_PRESETS: dict[str, dict[str, Any]] = {
         },
         "implementer": {
             "vendor": "codex",
-            "model": "gpt-6.2-sol",
+            "model": "gpt-6.3-astra",
             "count": 3,
             "workspace": "share",
             "permMode": "full_access",
@@ -191,7 +191,7 @@ SWARM_BLUEPRINT_PRESETS: dict[str, dict[str, Any]] = {
         "verifier": {
             "enabled": True,
             "vendor": "codex",
-            "model": "gpt-6.2-sol",
+            "model": "gpt-6.3-astra",
             "workspace": "inherit",
         },
         "helpers": {
@@ -214,7 +214,7 @@ SWARM_BLUEPRINT_PRESETS: dict[str, dict[str, Any]] = {
         },
         "implementer": {
             "vendor": "codex",
-            "model": "gpt-6.2-sol",
+            "model": "gpt-6.3-astra",
             "count": 1,
             "workspace": "share",
             "permMode": "full_access",

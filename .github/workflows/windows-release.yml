@@ -1,18 +1,25 @@
 name: Windows desktop release
 on:
+  workflow_dispatch:
   push:
-    tags: ['v4.5.0']
+    branches: [main]
+    paths: ['.github/workflows/windows-release.yml']
+
+env:
+  RELEASE_TAG: v4.5.0
 
 permissions:
   contents: read
 
 jobs:
   package:
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.event.head_commit.message, 'Publish Windows v4.5.0')
     runs-on: windows-2022
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
+          ref: refs/tags/v4.5.0
           persist-credentials: false
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
@@ -22,7 +29,7 @@ jobs:
         shell: pwsh
         run: |
           $version = (Get-Content -Raw -Encoding utf8 plugin.json | ConvertFrom-Json).version
-          if ("v$version" -ne $env:GITHUB_REF_NAME) { throw 'Plugin and release versions differ' }
+          if ("v$version" -ne $env:RELEASE_TAG) { throw 'Plugin and release versions differ' }
           python -B -X utf8 desktop/build.py dist/MultiAIHub
       - name: Package and launch with a fresh profile
         run: python -B -X utf8 desktop/package.py dist/MultiAIHub dist/MultiAIHub-Windows-x64.zip
@@ -45,6 +52,7 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
+          ref: refs/tags/v4.5.0
           persist-credentials: false
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
@@ -57,5 +65,5 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" dist/MultiAIHub-Windows-x64.zip dist/SHA256.txt \
-            --verify-tag --title "多端协同台 $GITHUB_REF_NAME" --notes-file desktop/RELEASE.md
+          gh release create "$RELEASE_TAG" dist/MultiAIHub-Windows-x64.zip dist/SHA256.txt \
+            --verify-tag --title "多端协同台 $RELEASE_TAG" --notes-file desktop/RELEASE.md

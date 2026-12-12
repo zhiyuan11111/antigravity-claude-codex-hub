@@ -30,3 +30,9 @@ Thumbs.db
 # Locally compiled optional WFP lock helper binary
 ClaudeCliWfpLock.exe
 ClaudeCliWfpLock.cs
+
+# Local desktop builds and personal handover notes
+/dist/
+/HANDOVER.md
+/desktop-link.json
+/standalone_token.txt

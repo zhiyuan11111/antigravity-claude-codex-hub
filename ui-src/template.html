@@ -15,7 +15,7 @@
       <div class="boot-splash-card">
         <div class="boot-splash-heading">
           <h1 id="bootSplashTitle">多端协同台</h1>
-          <span class="boot-splash-version">v4.4.0</span>
+          <span class="boot-splash-version">v4.5.0</span>
         </div>
         <p class="boot-splash-subtitle">Antigravity · Claude · Codex · Dot</p>
         <div class="boot-splash-progress" aria-hidden="true"></div>
@@ -86,6 +86,10 @@
         </div>
 
         <div class="header-actions">
+          <button id="modelCenterBtn" class="icon-btn compact-btn" type="button" title="模型中心与协作审批">模型</button>
+          <button id="openTerminalBtn" class="icon-btn square" type="button" title="打开当前频道终端" aria-label="终端" aria-haspopup="dialog">
+            <svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="1.5" y="3" width="17" height="14" rx="2"/><path d="m5 7 3 3-3 3m5 0h5"/></svg>
+          </button>
           <button id="headerRefreshBtn" class="icon-btn square" type="button" title="刷新消息与会话" aria-label="刷新">
             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
               <polyline points="23 4 23 10 17 10"></polyline>
@@ -131,6 +135,12 @@
             </button>
             <div id="tabAddPopover" class="tab-add-popover hidden" role="group" aria-label="添加对话标签页"></div>
           </div>
+          <button id="roomHistoryOpen" class="tab-action-btn" type="button" aria-haspopup="dialog" title="查找频道历史记录" aria-label="历史记录">
+            <svg aria-hidden="true" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M3 4v6h6M3.5 10a9 9 0 1 1 1.2 7M12 7v5l3 2"/>
+            </svg>
+            <span>历史</span>
+          </button>
           <button id="splitToggleBtn" class="tab-action-btn split-btn" type="button" title="宽屏多栏分屏切换（单栏 / 2栏 / 3栏）" aria-label="切换分屏">
             <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
               <rect x="3" y="4" width="18" height="16" rx="2"></rect>
@@ -159,13 +169,14 @@
         </div>
         <div id="swarmChanPills" class="swarm-chan-pills hidden"></div>
         <div id="swarmLiveStrip" class="sw-live-strip hidden">
-          <span id="swarmLiveStatus" class="sw-work-status">运行中</span>
+          <button type="button" id="swarmLiveStatus" class="sw-work-status" aria-haspopup="dialog" disabled>运行中</button>
           <strong id="swarmLiveTitle" class="sw-live-title"></strong>
           <span id="swarmLiveMetrics" class="sw-live-metrics"></span>
         </div>
         <div id="swarmLiveWorkers" class="sw-live-workers hidden" aria-label="蜂群运行成员"></div>
         <div class="swarm-subbar-actions">
-          <button id="swarmKickoffBtn" class="swarm-kickoff-btn" type="button" title="按当前蓝图派群">✦ 派群</button>
+          <button id="swarmApprovalBtn" class="swarm-kickoff-btn hidden" type="button" aria-haspopup="dialog">待批</button>
+          <button id="swarmKickoffBtn" class="swarm-kickoff-btn" type="button" aria-haspopup="dialog" title="按蓝图规划、分工，或使用 AG 原生蜂群">✦ 派群</button>
           <button id="swarmQuickAddBtn" class="swarm-quick-add" type="button" title="在当前频道添加蜂群成员">+ 成员</button>
         </div>
       </div>
@@ -210,7 +221,7 @@
             </span>
             <span class="quota-head-actions">
               <button id="editPlanExpiryBtn" class="ghost-link-btn" type="button" title="设置各端套餐到期时间">到期日</button>
-              <button id="refreshQuotaBtn" class="ghost-link-btn" type="button" title="刷新 Antigravity 与本地额度">↻ 刷新</button>
+              <button id="refreshQuotaBtn" class="ghost-link-btn" type="button" title="重新读取用量和额度">↻ 刷新</button>
             </span>
           </div>
           <div id="quotaExpiryEditor" class="quota-expiry-editor hidden">
@@ -244,10 +255,12 @@
                 <path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"></path>
                 <path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"></path>
               </svg>
-              <span>Token 用量</span>
+              <span id="usageViewTitle">当前会话用量</span>
             </span>
-            <span id="popTotalExact" class="tele-pop-exact">0 tok</span>
+            <span id="popTotalExact" class="tele-pop-exact">—</span>
+            <button id="refreshUsageBtn" class="ghost-link-btn" type="button" title="重新读取用量和额度">↻ 刷新</button>
           </div>
+          <div id="popUsageStatus" class="tele-usage-status" role="status">正在读取用量…</div>
 
           <div class="tele-pop-rows">
             <div class="tele-pop-row">
@@ -266,19 +279,24 @@
               <span class="tele-row-k">输出</span>
               <span id="popOutput" class="tele-row-v">0 tok</span>
             </div>
+            <div id="popUnclassifiedRow" class="tele-pop-row hidden" title="已计入总量，来源没有提供输入或输出拆分">
+              <span class="tele-row-k">未分类</span>
+              <span id="popUnclassified" class="tele-row-v">—</span>
+            </div>
           </div>
 
           <div class="tele-pop-totals">
             <div class="tele-total-col">
-              <div class="tele-total-label">今日用量</div>
+              <div class="tele-total-label">今日全局</div>
               <div class="tele-total-val"><strong id="popTodayBig">0</strong><span>Token</span></div>
             </div>
             <div class="tele-total-col">
-              <div class="tele-total-label">本月用量</div>
+              <div class="tele-total-label">本月全局</div>
               <div class="tele-total-val"><strong id="popMonthBig">0</strong><span>Token</span></div>
             </div>
           </div>
 
+          <div id="popUsageScope" class="tele-usage-scope"></div>
           <div class="tele-pop-models">
             <div class="tele-models-head">
               <span class="tele-models-title">各模型详细统计</span>
@@ -415,7 +433,7 @@
                   <path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"></path>
                   <path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"></path>
                 </svg>
-                <span id="teleTotalVal">0 tok</span>
+                <span id="teleTotalVal">— tok</span>
                 <span class="tele-sep">·</span>
                 <span class="tele-cache-text">缓存 <strong id="teleCacheVal">0%</strong></span>
               </button>
@@ -514,6 +532,58 @@
       </div>
     </div>
 
+    <dialog id="roomHistory" aria-labelledby="roomHistoryTitle">
+      <header>
+        <h2 id="roomHistoryTitle">历史记录</h2>
+        <button type="button" id="roomHistoryClose">关闭</button>
+      </header>
+      <form id="roomHistorySearch" autocomplete="off">
+        <select id="roomHistoryChannel" aria-label="选择频道"></select>
+        <input id="roomHistoryQuery" type="search" aria-label="搜索历史记录" placeholder="搜索内容或发送者" maxlength="160" autofocus/>
+        <button type="submit">搜索</button>
+        <label><input type="checkbox" id="roomHistoryLogs"/> 包含工具与推理日志</label>
+      </form>
+      <section id="roomHistoryResults" aria-label="历史消息" tabindex="0"></section>
+      <footer>
+        <span role="status" id="roomHistoryStatus"></span>
+        <button id="roomHistoryNewer" type="button" disabled>较新</button>
+        <button id="roomHistoryOlder" type="button" disabled>更早</button>
+      </footer>
+    </dialog>
+
+    <dialog id="swarmFlowDialog" class="sw-flow" aria-labelledby="swarmFlowTitle">
+      <header>
+        <h2 id="swarmFlowTitle">派群</h2>
+        <button type="button" id="swarmFlowClose" class="icon-btn compact-btn">关闭</button>
+      </header>
+      <div id="swarmFlowRoom" class="sw-flow-meta"></div>
+      <div class="sw-flow-policy">
+        <span id="swarmFlowPolicyText"></span>
+        <button id="swarmFlowPolicyBtn" type="button" class="icon-btn compact-btn">审批设置</button>
+      </div>
+      <form id="swarmFlowForm">
+        <div class="sw-flow-row">
+          <label>派群方式
+            <select id="swarmFlowMode">
+              <option value="meeting">协同台 · 先规划</option>
+              <option value="direct">协同台 · 直接派单</option>
+              <option value="native">AG 原生 · /swarm（可选）</option>
+              <option value="council">多人协商 · 提案与互评</option>
+            </select>
+          </label>
+          <label>实施人数<select id="swarmFlowCount"></select></label>
+        </div>
+        <div class="sw-flow-meta" id="swarmFlowPlan"></div>
+        <label>本轮目标<textarea id="swarmFlowGoal" required rows="2" placeholder="说明交付内容和不能改动的范围"></textarea></label>
+        <label id="swarmFlowAssignments"><span id="swarmFlowTaskLabel">逐人分工</span><textarea id="swarmFlowTasks" rows="4" placeholder="每人一行，写明负责的文件或模块"></textarea></label>
+        <label>验收标准<textarea id="swarmFlowCriteria" rows="2" placeholder="例如指定测试和预期结果"></textarea></label>
+        <footer>
+          <button id="swarmFlowSubmit" class="icon-btn primary" type="submit">提交</button>
+        </footer>
+      </form>
+      <section id="swarmFlowApprovals"></section>
+      <div id="swarmFlowMessage" role="status" aria-live="polite"></div>
+    </dialog>
     <div id="settingsModal" class="settings-modal hidden" role="dialog" aria-modal="true" aria-labelledby="settingsTitle">
       <div id="settingsBackdrop" class="settings-backdrop"></div>
       <section class="settings-sheet">
@@ -759,7 +829,7 @@
               <div class="settings-field">
                 <div class="segmented full">
                   <button id="codexEngineAppBtn" class="seg-btn active" type="button" title="连接常驻 codex app-server，支持多轮实时插话 (turn/steer) 与交互审批">App-Server (常驻)</button>
-                  <button id="codexEngineCliBtn" class="seg-btn" type="button" title="每频道独立运行原生 codex exec --json 子进程，强制禁用 Fast 模式，适合多频道蜂群并发">Codex CLI (exec)</button>
+                  <button id="codexEngineCliBtn" class="seg-btn" type="button" title="每频道独立运行 codex exec --json，速度档位可在「模型与外观」中选择或跟随配置">Codex CLI (exec)</button>
                 </div>
                 <div id="codexAppSessionWrap" style="margin-top: 4px;">
                   <div class="thread-row">
@@ -801,7 +871,7 @@
                   <div class="peer-session-card">
                     <div class="peer-session-meta">
                       <span id="codexCliDot" class="peer-dot online"></span>
-                      <span id="codexCliInfo" class="peer-session-text">Codex CLI 就绪（--disable fast_mode）</span>
+                      <span id="codexCliInfo" class="peer-session-text">Codex CLI 就绪</span>
                     </div>
                     <div class="peer-session-actions">
                       <button id="resetCodexCliBtn" class="icon-btn compact-btn" type="button" title="重置当前频道的 Codex CLI 会话上下文">重置会话</button>
@@ -1105,6 +1175,27 @@
             <div class="settings-section">
               <div class="settings-section-title">角色分工与流转</div>
 
+              <div id="agOrchestrateField" class="settings-field">
+                <div class="settings-label" id="dispatchPolicyLabel">本频道派单审批</div>
+                <div class="segmented full" role="group" aria-labelledby="dispatchPolicyLabel" aria-describedby="dispatchPolicyHint">
+                  <button id="agOrchAutoBtn" class="seg-btn" type="button">自动批准</button>
+                  <button id="agOrchConfirmBtn" class="seg-btn" type="button">派单前确认</button>
+                  <button id="agOrchStepBtn" class="seg-btn" type="button">逐轮确认</button>
+                </div>
+                <div class="settings-desc" id="dispatchPolicyHint" role="status"></div>
+                <div class="settings-desc">仅影响后续新请求。已有待批卡需单独处理。合入、推送和文件还原仍需另行确认。</div>
+              </div>
+
+              <div id="workerCommitField" class="settings-field sw-commit-policy">
+                <div class="settings-label">本频道执行员 · 本地提交</div>
+                <div class="segmented full" role="group" aria-label="执行员本地提交方式">
+                  <button type="button" data-commit-policy="manual" class="seg-btn" disabled>手动核对</button>
+                  <button type="button" data-commit-policy="auto" class="seg-btn" disabled>自动提交</button>
+                  <button type="button" data-commit-policy="auto_review" class="seg-btn" disabled>自动提交并送验</button>
+                </div>
+                <div class="settings-desc" role="status"></div>
+              </div>
+
               <div id="commanderField" class="settings-field">
                 <div class="settings-label">当前总指挥（普通 + 蜂群统一主控）</div>
                 <div class="segmented full target-card-seg commander-card-seg">
@@ -1138,18 +1229,11 @@
                 <div id="agExecHint" class="settings-desc">决定总指挥派单时的默认执行端。</div>
               </div>
 
-              <div id="agOrchestrateField" class="settings-field">
-                <div class="settings-label">总指挥编排方式</div>
+              <div id="agCliPermWrap" class="settings-field">
+                <div class="settings-label">总指挥自身权限 (agy CLI)</div>
                 <div class="segmented full">
-                  <button id="agOrchAutoBtn" class="seg-btn active" type="button">全自动总包</button>
-                  <button id="agOrchConfirmBtn" class="seg-btn" type="button">确认后派发</button>
-                </div>
-                <div id="agCliPermWrap">
-                  <div class="settings-label" style="margin-top: 6px;">总指挥自身权限 (agy CLI)</div>
-                  <div class="segmented full">
-                    <button id="agPermReadonlyBtn" class="seg-btn active" type="button">只读指挥</button>
-                    <button id="agPermFullBtn" class="seg-btn" type="button">全权限改代码</button>
-                  </div>
+                  <button id="agPermReadonlyBtn" class="seg-btn active" type="button">只读指挥</button>
+                  <button id="agPermFullBtn" class="seg-btn" type="button">全权限改代码</button>
                 </div>
               </div>
 
@@ -1174,8 +1258,8 @@
               <div class="settings-section-title">自动接力</div>
               <div class="settings-row-inline">
                 <div>
-                  <div id="autoMentionAgLabel" class="settings-label">执行端完成后自动 @AG 验收</div>
-                  <div id="autoMentionAgDesc" class="settings-desc">直发或桌面端执行完也自动唤醒总指挥</div>
+                  <div id="autoMentionAgLabel" class="settings-label">执行端完成后自动向指挥汇报</div>
+                  <div id="autoMentionAgDesc" class="settings-desc">指挥只跟进和转述结果，派单者不参加验收。</div>
                 </div>
                 <button id="autoMentionAgToggleBtn" class="pill-toggle" type="button">关闭</button>
               </div>
@@ -1210,11 +1294,29 @@
                 </div>
               </div>
 
+              <div class="settings-row-inline">
+                <div>
+                  <label class="settings-label" for="swarmMaxWorkersSelect">单频道蜂群席位上限</label>
+                  <div class="settings-desc" id="swarmSeatHint" role="status">正在读取可用席位…</div>
+                </div>
+                <div class="select-wrap" style="width: 126px; flex: 0 0 auto;">
+                  <select id="swarmMaxWorkersSelect" class="thread-select" aria-describedby="swarmSeatHint">
+                    <option value="32" selected>32 席（默认）</option>
+                  </select>
+                  <svg class="select-caret" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <polyline points="6 9 12 15 18 9"></polyline>
+                  </svg>
+                </div>
+              </div>
+              <div class="settings-desc">可设 1–64 席。规划、执行和验收成员退场后才释放席位。总指挥、叙事员和巡检员不占席。调高上限不会自动派人。</div>
+
               <div class="bp-presets" role="group" aria-label="快捷蜂群预设">
+                <button id="modelCenterSettings" type="button" class="bp-preset-chip">模型与审批设置</button>
+                <button class="bp-preset-chip" data-bp-preset="independent" type="button">独立 · 纯 Codex</button>
                 <button class="bp-preset-chip active" data-bp-preset="trio_classic" type="button">三端经典</button>
                 <button class="bp-preset-chip" data-bp-preset="codex_parallel" type="button">Codex 集群</button>
                 <button class="bp-preset-chip" data-bp-preset="claude_review_heavy" type="button">深度双审</button>
-                <button class="bp-preset-chip" data-bp-preset="ag_native_swarm" type="button">纯 AG 蜂群</button>
+                <button class="bp-preset-chip" data-bp-preset="ag_native_swarm" type="button" title="由协同台调度全 AG 成员。使用原生 /swarm 请打开派群。">全 AG · 协同台调度</button>
               </div>
               <div id="bpPresetDesc" class="settings-desc">Claude 会前规划，2 名 Codex 成员在独立工作树并发实施，Claude 只读验收，Antigravity 辅助</div>
 
@@ -1237,6 +1339,7 @@
                       <option value="claude">Claude CLI</option>
                       <option value="antigravity">Antigravity</option>
                       <option value="codex">Codex CLI</option>
+                      <option value="api">API / 本地模型</option>
                     </select>
                     <svg class="select-caret" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"></polyline></svg>
                   </div>
@@ -1262,6 +1365,7 @@
                       <option value="codex">Codex CLI</option>
                       <option value="claude">Claude CLI</option>
                       <option value="antigravity">Antigravity</option>
+                      <option value="api">API / 本地模型</option>
                     </select>
                     <svg class="select-caret" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"></polyline></svg>
                   </div>
@@ -1276,12 +1380,8 @@
                 </div>
                 <div class="bp-slot-grid" style="margin-top: 6px;">
                   <div class="select-wrap">
-                    <select id="bpImplCount" class="thread-select" title="默认并发实施人数">
-                      <option value="1">1 人并发</option>
+                    <select id="bpImplCount" class="thread-select" aria-label="默认并发实施人数" title="默认并发实施人数" aria-describedby="bpCapacityHint">
                       <option value="2" selected>2 人并发</option>
-                      <option value="3">3 人并发</option>
-                      <option value="4">4 人并发</option>
-                      <option value="6">6 人并发</option>
                     </select>
                     <svg class="select-caret" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"></polyline></svg>
                   </div>
@@ -1293,19 +1393,22 @@
                     <svg class="select-caret" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"></polyline></svg>
                   </div>
                 </div>
+                <div id="bpCapacityHint" class="settings-desc" role="status"></div>
               </div>
 
               <div class="bp-slot">
                 <div class="bp-slot-head">
-                  <span class="settings-label">独立验收员（只读）</span>
+                  <span class="settings-label">自动分配独立验收员（只读）</span>
                   <button id="bpVerifierEnabledBtn" class="pill-toggle active" type="button">开启</button>
                 </div>
+                <div class="settings-desc">派单者、规划员和执行员不参加验收。默认每 4 名执行员配 1 名独立验收员，可使用相同模型的独立会话。关闭自动分配后，合入前需手动交验。</div>
                 <div id="bpVerifierFields" class="bp-slot-grid bp-slot-grid-3">
                   <div class="select-wrap">
                     <select id="bpVerifierVendor" class="thread-select">
                       <option value="claude">Claude CLI</option>
                       <option value="codex">Codex CLI</option>
                       <option value="antigravity">Antigravity</option>
+                      <option value="api">API / 本地模型</option>
                     </select>
                     <svg class="select-caret" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"></polyline></svg>
                   </div>
@@ -1331,6 +1434,7 @@
                       <option value="antigravity" selected>Antigravity</option>
                       <option value="claude">Claude CLI</option>
                       <option value="codex">Codex CLI</option>
+                      <option value="api">API / 本地模型</option>
                     </select>
                     <svg class="select-caret" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"></polyline></svg>
                   </div>
@@ -1346,21 +1450,6 @@
               </div>
 
               <div class="settings-divider"></div>
-              <div class="settings-row-inline">
-                <label class="settings-label" for="swarmMaxWorkersSelect">单频道蜂群活跃上限</label>
-                <div class="select-wrap" style="width: 112px; flex: 0 0 auto;">
-                  <select id="swarmMaxWorkersSelect" class="thread-select">
-                    <option value="4">4 人</option>
-                    <option value="6">6 人</option>
-                    <option value="8" selected>8 人 (默认)</option>
-                    <option value="12">12 人</option>
-                    <option value="16">16 人</option>
-                  </select>
-                  <svg class="select-caret" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                    <polyline points="6 9 12 15 18 9"></polyline>
-                  </svg>
-                </div>
-              </div>
               <div class="settings-row-inline">
                 <div>
                   <div class="settings-label">自动挂载总览叙事员</div>

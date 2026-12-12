@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Standalone Native Desktop App & Web/LAN Server for 多端协同台 (v4.4.0).
+"""Standalone Native Desktop App & Web/LAN Server for 多端协同台 (v4.5.0).
 
 Uses native Windows WebView2 via `pywebview` (zero Edge browser profile, zero browser
 welcome/settings popups, native Win32 dark titlebar + custom icon + dedicated taskbar AppID
@@ -35,6 +35,7 @@ from hub_http_server import (
     HubStandaloneServer,
     get_or_create_standalone_token,
     get_standalone_runtime_info,
+    _data_dir,
 )
 
 
@@ -109,7 +110,7 @@ def _find_app_browser() -> str:
 def _launch_browser_app_fallback(url: str) -> bool:
     """Fallback launcher if pywebview isn't installed (suppresses browser first-run popups)."""
     browser = _find_app_browser()
-    profile_dir = Path.home() / ".codex-hub-desktop-app"
+    profile_dir = _data_dir() / "app-browser"
     profile_dir.mkdir(parents=True, exist_ok=True)
     if browser:
         cmd = [
@@ -145,7 +146,7 @@ def _launch_browser_app_fallback(url: str) -> bool:
 def _find_desktop_venv_python() -> str:
     if os.name != "nt":
         return ""
-    base = Path.home() / ".gemini" / "antigravity" / "plugin_data" / "codex-app-bridge" / "desktop-venv" / "Scripts"
+    base = _data_dir() / "desktop-venv" / "Scripts"
     for exe in ("pythonw.exe", "python.exe"):
         p = base / exe
         if p.is_file():
@@ -186,7 +187,7 @@ def launch_desktop_window(url: str, *, port: int = DEFAULT_STANDALONE_PORT, toke
     return _launch_browser_app_fallback(url)
 
 
-APP_USER_MODEL_ID = "Antigravity.MultiAiHub.Desktop.v4"
+APP_USER_MODEL_ID = "MultiAIHub.Independent.Desktop.v1"
 
 
 def _set_windows_app_user_model_id() -> None:
@@ -329,7 +330,7 @@ def _run_native_webview_window(
     import webview
 
     ico_path = Path(__file__).with_name("hub_icon.ico")
-    wv_storage = Path.home() / ".gemini" / "antigravity" / "plugin_data" / "codex-app-bridge" / "webview2-profile"
+    wv_storage = _data_dir() / "webview2-profile"
     wv_storage.mkdir(parents=True, exist_ok=True)
     quitting = {"flag": False}
 
@@ -410,7 +411,7 @@ def run_standalone_native(host: str, port: int, *, headless_daemon: bool = False
                 pass
 
     bridge = AppServerBridge()
-    bridge.mark_ui_host()
+    bridge._gateway_boot_started = True
     srv = HubStandaloneServer(
         bridge,
         dispatch_tool,
@@ -424,6 +425,10 @@ def run_standalone_native(host: str, port: int, *, headless_daemon: bool = False
     if not srv.start():
         raise RuntimeError(f"无法监听 {host}:{port}（端口可能已被占用）")
 
+    bridge.mark_ui_host()
+    # HTTP desktop hosts do not pass through McpStdioServer.run(). They need
+    # the same lease renewal and durable handoff consumer as the IDE host.
+    bridge.start_handoff_watcher()
     info = get_standalone_runtime_info()
     ico_path = Path(__file__).with_name("hub_icon.ico")
     tray = WindowsTrayIcon(
@@ -460,13 +465,14 @@ def run_standalone_native(host: str, port: int, *, headless_daemon: bool = False
             while not stop_flag:
                 time.sleep(0.4)
     finally:
+        bridge.stop_waits()
         tray.stop()
         srv.stop()
 
 
 def main() -> None:
     _set_windows_app_user_model_id()
-    parser = argparse.ArgumentParser(description="多端协同台独立原生桌面软件 (v4.4.0)")
+    parser = argparse.ArgumentParser(description="多端协同台独立原生桌面软件 (v4.5.0)")
     parser.add_argument("--daemon", action="store_true", help="仅后台常驻服务 + 系统托盘（不主动弹窗）")
     parser.add_argument("--no-window", action="store_true", help="同 --daemon，前台无窗口运行")
     parser.add_argument("--window-only", action="store_true", help="仅打开原生 WebView2 窗口连接到已有后台")
@@ -489,7 +495,10 @@ def main() -> None:
         return
 
     # Single-instance check: if daemon is already alive on :port, just bring its window to front (or open a native viewer)!
-    if _health_check(port):
+    health = _health_check(port)
+    if health and health.get("service") != "codex-app-bridge-standalone" and not health.get("hubDesktop"):
+        raise RuntimeError(f"端口 {port} 已被另一服务占用，请指定不同端口。")
+    if health:
         if args.daemon or args.no_window:
             return
         if _request_existing_show_window(port, tok):

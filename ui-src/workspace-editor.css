@@ -1,0 +1,123 @@
+/* Local workspace editor hosted in a separate dialog so Git refreshes preserve selection. */
+.git-panel-wrap, .hub-editor {
+  --text: var(--text-1);
+  --muted: var(--text-2);
+  --border: var(--border-strong);
+  --bg: var(--surface-1);
+}
+.git-panel-wrap .git-commit-row { flex-wrap: wrap; }
+.git-panel-wrap .git-commit-row > select { width: 0; flex: 1 1 120px; }
+.git-panel-wrap .git-diff-line[tabindex]:focus-visible,
+.git-panel-wrap .git-diff-line[tabindex]:hover { outline: 1px solid var(--accent); outline-offset: -1px; }
+.git-panel-wrap .git-file-list > .git-head-actions { flex: 0 0 auto; }
+.git-panel-wrap .git-file-list > .git-head-actions > input { margin-inline-start: 3px; }
+.git-panel-wrap .git-file-list > div:not(.git-head-actions) {
+  overflow-wrap: anywhere;
+  font-size: 11px;
+  font-family: var(--font-mono);
+}
+.git-panel-wrap .git-diff-head button { padding: 2px 5px; }
+.git-panel-wrap .git-sec-head { overflow-wrap: anywhere; }
+.git-panel-wrap .git-sec-head .git-stat-badges { white-space: nowrap; }
+.hub-editor {
+  width: min(1120px, 96vw);
+  height: min(780px, 91vh);
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  color: var(--text);
+  background: var(--bg, #151d2b);
+  box-shadow: 0 24px 84px #0006;
+  font-size: 13px;
+}
+.hub-editor[open], .hub-editor-main, .hub-editor-side, .hub-editor-content {
+  display: flex;
+  min-width: 0;
+  min-height: 0;
+}
+.hub-editor::backdrop { background: #070b16a6; }
+.hub-editor[open], .hub-editor-side, .hub-editor-content { flex-direction: column; }
+.hub-editor-top, .hub-editor-controls, .hub-editor-info {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  padding: 10px 14px;
+  gap: 8px;
+}
+.hub-editor-top, .hub-editor-controls { border-bottom: 1px solid var(--border); }
+.hub-editor-top strong, .hub-editor-controls span, .hub-editor-info span {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.hub-editor-main, .hub-editor-content { flex: 1; }
+.hub-editor-side { width: min(27%, 300px); border-right: 1px solid var(--border); }
+.hub-editor-tree { overflow: auto; padding: 6px; }
+.hub-editor-tree button {
+  display: block;
+  width: 100%;
+  cursor: pointer;
+  color: inherit;
+  text-align: left;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  padding: 6px 8px;
+  background: transparent;
+  border: none;
+  border-radius: 6px;
+}
+.hub-editor-tree button:hover, .hub-editor-tree button.active { background: #818cf833; }
+.hub-editor textarea {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  width: 100%;
+  box-sizing: border-box;
+  margin: 0;
+  border-radius: 0;
+  border: 0;
+  padding: 14px;
+  color: inherit;
+  background: #0d142526;
+  white-space: pre;
+  resize: none;
+  overflow: auto;
+  font: 13px/20px ui-monospace, Consolas, monospace;
+  tab-size: 4;
+}
+.hub-editor textarea:focus { outline: 1px solid #818cf880; outline-offset: -1px; }
+.hub-editor-info { color: var(--muted); font-size: 12px; border-top: 1px solid var(--border); }
+.hub-editor-info .editor-error { color: var(--err); white-space: normal; }
+.hub-editor input[type="number"] { width: 82px; }
+.hub-editor [hidden] { display:none !important; }
+.hub-editor input[type="search"] { min-width:0; flex:1; width:0; }
+.hub-editor-source,.hub-editor-preview { flex:1; min-height:0; min-width:0; overflow:auto; }
+.hub-editor-source .cm-editor { min-height:0; }
+.hub-editor-source .cm-search input { color:inherit; background:var(--surface-1); }
+.hub-editor-preview iframe { display:block; width:100%; height:100%; border:0; }
+.hub-editor-preview img {
+  display:block; margin:auto; max-height:100%; max-width:100%; object-fit:contain; cursor:zoom-in;
+  background:repeating-conic-gradient(#81889821 0% 25%,transparent 0% 50%) 50%/16px 16px;
+}
+.hub-editor-preview img.actual { max-width:none; max-height:none; cursor:zoom-out; }
+.hub-editor-table { width:max-content; min-width:100%; border-collapse:collapse; user-select:text; }
+.hub-editor-table :is(td,th) { min-width:72px; max-width:420px; border:1px solid var(--border); padding:6px 10px; white-space:pre-wrap; overflow-wrap:anywhere; }
+.hub-editor-table th { position:sticky; top:0; background:var(--surface-1); text-align:start; }
+.hub-editor-table tr:nth-child(even) { background:var(--surface-2); }
+.hub-archive-entry {
+  display:flex; width:100%; justify-content:space-between; padding:7px 12px; text-align:left;
+  background:transparent; border:0; border-bottom:1px solid var(--border-subtle); color:inherit;
+  overflow-wrap:anywhere; cursor:pointer;
+}
+.hub-archive-entry small { white-space:nowrap; color:var(--muted); }
+.hub-archive-entry:hover { background:var(--accent-soft); }
+.hub-archive-entry:disabled { color:var(--muted); cursor:default; }
+.hub-archive-text { white-space:pre; user-select:text; margin:10px; }
+.hub-editor .cm-editor textarea { width:auto; flex:0; min-height:0; padding:0; }
+@media (max-width: 620px) {
+  .hub-editor-main { flex-direction: column; }
+  .hub-editor-side { width: 100%; border: 0; border-bottom: 1px solid var(--border); max-height: 27%; }
+}

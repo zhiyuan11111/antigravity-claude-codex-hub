@@ -38,13 +38,14 @@ import urllib.parse
 import urllib.request
 import uuid
 
-from hub_store import DEFAULT_CWD, DEFAULT_DB_PATH, HubStore
+from hub_store import DEFAULT_CWD, DEFAULT_DB_PATH, HubStore, swarm_capacity
 
 DEFAULT_REMOTE_PORT = 8766
 DEFAULT_PUBLIC_URL = ""
-DEFAULT_LOCAL_CONFIG_PATH = Path.home() / ".dots-bridge" / "remote_hub_config.json"
-DEFAULT_OAUTH_DB_PATH = Path.home() / ".dots-bridge" / "data" / "remote_hub_oauth.sqlite3"
-DEFAULT_TRACE_LOG_PATH = Path.home() / ".dots-bridge" / "logs" / "remote_hub_mcp.log"
+_REMOTE_DATA = Path(os.environ["COLLAB_DESKTOP_HOME"]) / "remote" if os.environ.get("COLLAB_DESKTOP_HOME") else Path.home() / ".dots-bridge"
+DEFAULT_LOCAL_CONFIG_PATH = _REMOTE_DATA / "remote_hub_config.json"
+DEFAULT_OAUTH_DB_PATH = _REMOTE_DATA / "data" / "remote_hub_oauth.sqlite3"
+DEFAULT_TRACE_LOG_PATH = _REMOTE_DATA / "logs" / "remote_hub_mcp.log"
 _TRACE_LOCK = threading.Lock()
 
 PERMISSION_LEVELS = (
@@ -1341,9 +1342,10 @@ class RemoteHubToolEngine:
             try:
                 if hasattr(self.hub, "list_swarm_members"):
                     mems = self.hub.list_swarm_members(room_id, include_killed=False, ensure=False)
+                    swarm_info.update(swarm_capacity(room, mems))
                     swarm_info["activeMembers"] = [
                         {"name": m["name"], "vendor": m["vendor"], "role": m["role"], "state": m["state"]}
-                        for m in mems[:12]
+                        for m in mems
                     ]
                 if hasattr(self.hub, "read_swarm_board"):
                     board = self.hub.read_swarm_board(room_id, since=0, channel="*", limit=200)

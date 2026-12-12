@@ -1,0 +1,34 @@
+.hub-pty{width:min(1080px,95vw);height:min(740px,88vh);background:#10151f;color:#e7edf7;border:1px solid #49566f;border-radius:14px;padding:0;overflow:hidden;box-shadow:0 24px 88px #0008}
+.hub-pty[open]{display:flex;flex-direction:column}
+.hub-pty::backdrop{background:#070d19a8}
+.hub-pty header,.hub-pty footer:not([hidden]){display:flex;align-items:center;gap:10px;padding:10px 14px;background:#202939;flex-wrap:wrap}
+.hub-pty header span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;font:12px Consolas,monospace;color:#a3b4ce}
+.hub-pty button{border:1px solid #ffffff35;padding:6px 10px;color:inherit;border-radius:7px;background:#384560;cursor:pointer}
+.hub-pty button:hover,.hub-pty [data-run]{background:#365d9a}
+.hub-pty-screen{flex:1;min-height:0;padding:10px;overflow:hidden}
+.hub-pty-screen>div{height:100%}
+.hub-pty footer label{flex:1 0 min(360px,100%);font-size:12px}
+.hub-pty textarea{display:block;width:100%;margin-top:6px;resize:vertical;padding:5px;background:#10151f;color:#bed4f8;box-sizing:border-box}
+.hub-pty [hidden]{display:none!important}
+.hub-pty nav,.hub-pty .pty-tabs { display:flex; min-width:0; gap:6px; align-items:center; }
+.hub-pty nav { padding:7px 12px; background:#191f2d; }
+.hub-pty button { flex-shrink:0; }
+.hub-pty .pty-tabs { flex:1; overflow-x:auto; }
+.hub-pty .pty-tabs button { color:#b6c3d8; border-color:transparent; background:transparent; }
+.hub-pty .pty-tabs [aria-pressed="true"] { color:#f4f7ff; background:#284779; border-color:#588be4; }
+.hub-pty .pty-notice { padding:7px 12px; color:#f5ca81; }
+.hub-pty-picker {
+  width:min(490px,92vw); max-height:84dvh; margin:auto; padding:16px; border:1px solid #49566f;
+  border-radius:14px; color:#e7edf7; background:#131c2a; font-size:13px;
+}
+.hub-pty-picker p { margin:0 0 10px; }
+.hub-pty-picker::backdrop { background:#090d19ab; }
+.hub-pty-picker button {
+  display:block; width:100%; text-align:left; overflow-wrap:anywhere; margin-top:6px;
+  border:1px solid #ffffff25; padding:9px; color:inherit; border-radius:7px; background:#293752; cursor:pointer;
+}
+.hub-pty-picker button:hover { background:#365d9a; }
+@media (max-width:520px) {
+  .hub-pty button { padding:5px; font-size:11px; }
+  .hub-pty header, .hub-pty nav { padding:6px; gap:5px; }
+}

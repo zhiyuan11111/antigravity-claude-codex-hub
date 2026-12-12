@@ -318,6 +318,8 @@ class IdeConversationBridge:
         return title
 
     def list_conversations(self, limit: int = 25, force: bool = False) -> list[dict[str, Any]]:
+        if os.environ.get("COLLAB_DESKTOP_HOME") and not force:
+            return []
         now_m = time.monotonic()
         with self._lock:
             ts, cached = self._list_cache

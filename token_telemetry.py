@@ -1,14 +1,10 @@
 #!/usr/bin/env python3
-"""Fast, zero-dependency token telemetry collector for Codex + Claude collaboration.
-
-Reads Codex's native SQLite indices (`state_5.sqlite`, `thread_history_1.sqlite`)
-and seeks directly to rollout tails / byte-offsets + O(log N) timestamp bisection
-so warm queries across gigabytes of rollouts stay under ~5ms.
-"""
+"""Read cached provider call records and reconcile them with room task receipts."""
 
 from __future__ import annotations
 
-from bisect import bisect_left, bisect_right
+from collections import defaultdict
+from contextlib import closing
 import base64
 from datetime import datetime, timedelta, timezone
 import hashlib
@@ -19,6 +15,8 @@ import sqlite3
 import threading
 import time
 from typing import Any
+
+from usage_reconciliation import ledger_remainders
 
 
 MODEL_DISPLAY_MAP: dict[str, str] = {
@@ -117,11 +115,14 @@ def _parse_iso_ts_s(ts_str: str | None) -> float | None:
 def _extract_usage_dict(raw: Any) -> dict[str, int] | None:
     if not isinstance(raw, dict):
         return None
-    inp = int(raw.get("input_tokens") or 0)
-    cached = int(raw.get("cached_input_tokens") or 0)
-    out = int(raw.get("output_tokens") or 0)
-    reasoning = int(raw.get("reasoning_output_tokens") or 0)
-    total = int(raw.get("total_tokens") or (inp + out))
+    try:
+        inp = max(0, int(raw.get("input_tokens") or 0))
+        cached = max(0, int(raw.get("cached_input_tokens") or 0))
+        out = max(0, int(raw.get("output_tokens") or 0))
+        reasoning = max(0, int(raw.get("reasoning_output_tokens") or 0))
+        total = max(0, int(raw.get("total_tokens") or (inp + out)))
+    except (TypeError, ValueError, OverflowError):
+        return None
     if total <= 0 and inp <= 0 and out <= 0:
         return None
     return {
@@ -160,25 +161,6 @@ def _sub_usage(curr: dict[str, int], base: dict[str, int]) -> dict[str, int]:
     }
 
 
-def _probe_rollout_timestamp(fh: Any, offset: int, size: int) -> tuple[int, float] | None:
-    fh.seek(max(0, offset - 1))
-    if offset and fh.read(1) != b"\n":
-        fh.readline()
-    for _ in range(12):
-        pos = fh.tell()
-        if pos >= size:
-            break
-        try:
-            obj = json.loads(fh.readline(size - pos))
-        except (ValueError, RecursionError):
-            continue
-        if isinstance(obj, dict):
-            ts = _parse_iso_ts_s(obj.get("timestamp"))
-            if ts is not None:
-                return pos, ts
-    return None
-
-
 def _local_usage_boundaries(tz_mode: str) -> tuple[datetime, datetime]:
     tz = timezone(timedelta(hours=8)) if (tz_mode or "utc8").lower() == "utc8" else None
     now = datetime.now(tz)
@@ -194,13 +176,11 @@ class TokenTelemetryCollector:
     def __init__(self, codex_home: Path) -> None:
         self._codex_home = codex_home
         self._lock = threading.RLock()
-        self._tail_cache: dict[str, tuple[int, int, dict[str, Any]]] = {}
-        self._boundary_cache: dict[tuple[str, str], tuple[tuple[int, int], dict[str, int]]] = {}
-        self._turn_cache: dict[str, dict[str, Any]] = {}
-        self._turn_ctx_cache: dict[str, tuple[str, str]] = {}
-        self._last_thread_rate: dict[str, float] = {}
+        self._codex_indexes: dict[str, dict[str, Any]] = {}
+        self._codex_file_locks: dict[str, threading.Lock] = {}
         self._threads_cache: tuple[float, list[dict[str, Any]]] = (0.0, [])
         self._claude_jsonl_cache: dict[str, tuple[int, int, list[dict[str, Any]]]] = {}
+        self._usage_read_errors: set[str] = set()
         self._ag_jsonl_cache: dict[str, tuple[int, int, list[dict[str, Any]]]] = {}
         self._ag_brain_scan_cache: tuple[float, int, int, tuple[int, int, list[dict[str, Any]]]] | None = None
         self._claude_cli_scan_cache: tuple[float, int, int, tuple[int, int, list[dict[str, Any]], set[str]]] | None = None
@@ -767,6 +747,7 @@ class TokenTelemetryCollector:
             return cached[2]
 
         by_id: dict[tuple[str, str], dict[str, Any]] = {}
+        invalid = False
         try:
             with path.open("r", encoding="utf-8", errors="replace") as fh:
                 for line in fh:
@@ -792,6 +773,7 @@ class TokenTelemetryCollector:
                             )
                         )
                     except (ValueError, TypeError, OverflowError):
+                        invalid = True
                         continue
                     gross_in = inp + c_rd + c_wr
                     tot = gross_in + out
@@ -805,11 +787,13 @@ class TokenTelemetryCollector:
                         digest = hashlib.sha256(json.dumps(contents, sort_keys=True).encode("utf-8")).hexdigest()
                         ident = f"content:{digest}"
                     ts_s = _parse_iso_ts_s(obj.get("timestamp"))
+                    if ts_s is None:
+                        invalid = True
                     by_id[(session_id, ident)] = {
                         "sessionId": session_id,
                         "usageId": ident,
-                        "ts": int(ts_s if ts_s is not None else st.st_mtime),
-                        "tsMs": int((ts_s if ts_s is not None else st.st_mtime) * 1000),
+                        "ts": int(ts_s or 0),
+                        "tsMs": int((ts_s or 0) * 1000),
                         "model": model_name,
                         "input_tokens": gross_in,
                         "cached_input_tokens": c_rd,
@@ -822,6 +806,7 @@ class TokenTelemetryCollector:
 
         recs = list(by_id.values())
         with self._lock:
+            (self._usage_read_errors.add if invalid else self._usage_read_errors.discard)(key)
             self._claude_jsonl_cache[key] = (mtime_ns, size, recs)
         return recs
 
@@ -843,7 +828,7 @@ class TokenTelemetryCollector:
     def _scan_claude_cli_jsonl(
         self, month_epoch: int, today_epoch: int,
     ) -> tuple[int, int, list[dict[str, Any]], set[str]]:
-        """Merge usage from the most recently modified Claude CLI transcripts (15s TTL cached)."""
+        """Read all transcripts modified in the reporting period, deduplicating copies."""
         now_m = time.monotonic()
         with self._lock:
             cc = self._claude_cli_scan_cache
@@ -862,7 +847,9 @@ class TokenTelemetryCollector:
         files.sort(key=lambda row: (row[0], str(row[1])), reverse=True)
         by_id: dict[tuple[str, str], dict[str, Any]] = {}
         covered: set[str] = set()
-        for _, path in files[:200]:
+        for mtime_ns, path in files:
+            if mtime_ns // 1_000_000_000 < month_epoch:
+                break
             for rec in self._read_claude_jsonl_records(path):
                 key = (rec["sessionId"], rec["usageId"])
                 covered.add(key[0])
@@ -876,50 +863,6 @@ class TokenTelemetryCollector:
         with self._lock:
             self._claude_cli_scan_cache = (time.monotonic(), month_epoch, today_epoch, result)
         return result
-
-    @staticmethod
-    def _covered_legacy_claude_rows(
-        ledger: list[dict[str, Any]], entries: list[dict[str, Any]],
-    ) -> set[int]:
-        """Match old per-turn ledger totals to contiguous, unclaimed calls from a single session."""
-        legacy = [row for row in ledger if row["provider"].lower() == "claude" and not row.get("sessionId")]
-        if not legacy:
-            return set()
-        earliest = min(row["tsMs"] - max(120_000, int(row.get("durationMs") or 0) + 30_000) for row in legacy)
-        sessions: dict[str, list[dict[str, Any]]] = {}
-        for rec in entries:
-            if rec["tsMs"] >= earliest:
-                sessions.setdefault(rec["sessionId"], []).append(rec)
-        ends: list[tuple[int, str, int]] = []
-        for sid, records in sessions.items():
-            records.sort(key=lambda rec: rec["tsMs"])
-            ends.extend((rec["tsMs"], sid, idx) for idx, rec in enumerate(records))
-        ends.sort()
-        times = [end[0] for end in ends]
-        claimed: set[tuple[str, int]] = set()
-        covered: set[int] = set()
-        for row in legacy:
-            span = max(120_000, int(row.get("durationMs") or 0) + 30_000)
-            wanted = (row["inputTokens"], row["cachedInputTokens"], row["outputTokens"])
-            ts = row["tsMs"]
-            near = ends[bisect_left(times, ts - span):bisect_right(times, ts + 15_000)]
-            for _, sid, end in sorted(near, key=lambda entry: abs(entry[0] - ts)):
-                total = [0, 0, 0]
-                for index in range(end, -1, -1):
-                    rec = sessions[sid][index]
-                    if (sid, index) in claimed or rec["tsMs"] < ts - span:
-                        break
-                    for n, key in enumerate(("input_tokens", "cached_input_tokens", "output_tokens")):
-                        total[n] += rec[key]
-                    if tuple(total) == wanted:
-                        covered.add(row["id"])
-                        claimed.update((sid, i) for i in range(index, end + 1))
-                        break
-                    if any(actual > expected for actual, expected in zip(total, wanted)):
-                        break
-                if row["id"] in covered:
-                    break
-        return covered
 
     @staticmethod
     def _parse_iso_float(raw: Any) -> float:
@@ -1415,6 +1358,12 @@ class TokenTelemetryCollector:
         global _CODEX_PLAN_EXPIRY_CACHE
         with self._lock:
             self._threads_cache = (0.0, [])
+            # Rollout indexes are validated against file identity, mtime and size
+            # on every read. Keep them to avoid re-scanning gigabytes on refresh.
+            self._ag_brain_scan_cache = None
+            self._claude_cli_scan_cache = None
+            self._session_stats_cache.clear()
+            self._ctx_breakdown_cache.clear()
         _CODEX_PLAN_EXPIRY_CACHE = (0.0, None)
 
     def _probe_freshest_disk_codex_quota(self, best_ts: int) -> tuple[int, dict[str, Any] | None]:
@@ -1456,23 +1405,37 @@ class TokenTelemetryCollector:
                 best_q = q
         return best_ts, best_q
 
-    def _list_codex_threads(self, force: bool = False) -> list[dict[str, Any]]:
+    def _list_codex_threads(
+        self, force: bool = False, *, bound_ids: set[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        # Never reuse a full plugin thread index for a standalone request. Poll
+        # and startup callers without a binding cannot trigger disk discovery.
+        desktop = bool(os.environ.get("COLLAB_DESKTOP_HOME"))
+        if desktop and not bound_ids:
+            return []
         now = time.monotonic()
         with self._lock:
             ts, cached = self._threads_cache
-            if not force and now - ts < 2.5 and cached:
+            if bound_ids is None and not desktop and not force and now - ts < 2.5 and cached:
                 return cached
         conn = _open_ro_sqlite(self._codex_home / "state_5.sqlite")
         if conn is None:
+            if (self._codex_home / "state_5.sqlite").is_file():
+                with self._lock:
+                    self._usage_read_errors.add("codex:threads")
             return []
         try:
-            rows = conn.execute(
-                """
-                SELECT id, model, tokens_used, created_at, updated_at, rollout_path
-                FROM threads
-                ORDER BY updated_at DESC
-                """
-            ).fetchall()
+            query = "SELECT id, model, tokens_used, created_at, updated_at, rollout_path FROM threads"
+            if bound_ids is not None:
+                ids = sorted(bound_ids or ())
+                rows = []
+                for start in range(0, len(ids), 500):
+                    chunk = ids[start:start + 500]
+                    placeholders = ",".join("?" for _ in chunk)
+                    rows.extend(conn.execute(query + f" WHERE id IN ({placeholders})", chunk))
+                rows.sort(key=lambda r: int(r["updated_at"] or 0), reverse=True)
+            else:
+                rows = conn.execute(query + " ORDER BY updated_at DESC").fetchall()
             out = [
                 {
                     "id": str(r["id"] or ""),
@@ -1485,180 +1448,381 @@ class TokenTelemetryCollector:
                 for r in rows
             ]
             with self._lock:
-                self._threads_cache = (now, out)
+                if not desktop and bound_ids is None:
+                    self._threads_cache = (now, out)
+                self._usage_read_errors.discard("codex:threads")
             return out
-        except Exception:
+        except (sqlite3.Error, ValueError, TypeError, OverflowError):
+            with self._lock:
+                self._usage_read_errors.add("codex:threads")
             return []
         finally:
             conn.close()
 
-    def _read_rollout_tail(self, raw_path: str) -> dict[str, Any]:
-        path = _clean_win_path(raw_path)
-        if path is None or not path.is_file():
-            return {}
+    @staticmethod
+    def _codex_quota(rl: dict[str, Any], sampled_at: int) -> dict[str, Any] | None:
         try:
-            st = path.stat()
-            mtime_ns, size = st.st_mtime_ns, st.st_size
-        except OSError:
-            return {}
+            prim = rl.get("primary") or {}
+            if prim.get("used_percent") is None:
+                return None
+            used = round(float(prim["used_percent"]), 1)
+            sec = rl.get("secondary") or {}
+            sec_used = round(float(sec["used_percent"]), 1) if sec.get("used_percent") is not None else None
+            credits = rl.get("credits") or {}
+            balance = credits.get("balance") if credits.get("has_credits") else None
+            try:
+                balance = round(float(balance), 1) if balance is not None else None
+            except (TypeError, ValueError):
+                balance = None
+            return {
+                "usedPct": used, "remainingPct": round(max(0.0, 100 - used), 1),
+                "windowMinutes": int(prim.get("window_minutes") or 0),
+                "resetsAt": int(prim.get("resets_at") or 0),
+                "secondaryUsedPct": sec_used,
+                "secondaryRemainingPct": round(max(0.0, 100 - sec_used), 1) if sec_used is not None else None,
+                "secondaryWindowMinutes": int(sec.get("window_minutes") or 0),
+                "secondaryResetsAt": int(sec.get("resets_at") or 0),
+                "planType": str(rl.get("plan_type") or ""),
+                "creditsBalance": balance, "sampledAt": sampled_at,
+            }
+        except (AttributeError, ValueError, TypeError, OverflowError):
+            return None
 
+    @staticmethod
+    def _add_codex_usage(base: dict[str, int], delta: dict[str, int]) -> dict[str, int]:
+        return {k: base.get(k, 0) + delta[k] for k in _zero_usage()}
+
+    def _index_codex_event(self, idx: dict[str, Any], obj: dict[str, Any], offset: int) -> None:
+        kind = obj.get("type")
+        pl = obj.get("payload")
+        if not isinstance(pl, dict):
+            return
+        event = pl.get("type") if kind == "event_msg" else ""
+        ts = _parse_iso_ts_s(obj.get("timestamp"))
+        if kind == "response_item" and pl.get("type") in ("function_call_output", "custom_tool_call_output"):
+            idx["previousTime"] = ts
+            return
+        is_count = event == "token_count"
+        if kind not in ("turn_context", "token_usage_record") and event not in ("task_started", "token_count"):
+            return
+        tid = str(pl.get("turn_id") or "").strip()
+        if (tid and tid != idx["latestTurnId"]) or (event == "task_started" and not tid):
+            idx["latestTurnId"] = tid
+            idx["latestTurnUsage"] = idx["turnTotals"].get(tid)
+            idx["previousTime"] = None
+            idx["recentTokPerSec"] = 0.0
+            idx["anonymousTotal"] = _zero_usage()
+            idx["rates"].pop("", None)
+            idx["lastEffort"] = ""
+        tid = tid or idx["latestTurnId"]
+        if kind == "turn_context":
+            model = str(pl.get("model") or "").strip()
+            effort = str(pl.get("effort") or "").strip()
+            cm = pl.get("collaboration_mode")
+            if not effort and isinstance(cm, dict) and isinstance(cm.get("settings"), dict):
+                effort = str(cm["settings"].get("reasoning_effort") or "").strip()
+            idx["lastModel"] = model or idx["lastModel"]
+            idx["lastEffort"] = effort or idx["lastEffort"]
+            if tid:
+                idx["contexts"][tid] = (idx["lastModel"], idx["lastEffort"])
+            return
+        if event == "task_started":
+            return
+
+        info = pl.get("info") if is_count else pl
+        if is_count and isinstance(pl.get("rate_limits"), dict):
+            quota = self._codex_quota(pl["rate_limits"], int(ts or idx["mtime"]))
+            if quota:
+                idx["quota"] = quota
+        if not isinstance(info, dict):
+            return
+        win = info.get("model_context_window")
+        if isinstance(win, int) and win > 0:
+            idx["contextWindow"] = win
+        current = _extract_usage_dict(info.get("total_token_usage" if is_count else "thread_token_usage"))
+        call = _extract_usage_dict(info.get("last_token_usage" if is_count else "usage"))
+        turn = _extract_usage_dict(info.get("turn_token_usage"))
+        if not current and not call and not turn:
+            if any(
+                isinstance(raw, dict) and any(v for v in raw.values())
+                for raw in (info.get("total_token_usage"), info.get("thread_token_usage"),
+                            info.get("last_token_usage"), info.get("usage"), info.get("turn_token_usage"))
+            ):
+                idx["invalid"] = True
+            return
+        model = str(info.get("model") or pl.get("model") or idx["lastModel"]).strip()
+        prior = idx["total"]
+        before_turn = idx["turnTotals"].get(tid) if tid else idx["anonymousTotal"]
+        records = idx["records"]
+        partial = False
+
+        # CLI token_count and API token_usage_record can use *different* running
+        # totals after compaction. Track each counter independently. Associate
+        # their matching call payloads once, even when a tool delays the echo.
+        last = records[-1] if records else None
+        ts_ms = int(ts * 1000) if ts else 0
+        source_prior = idx["sourceTotals"].get(kind)
+        if current:
+            idx["sourceTotals"][kind] = current
+        response_id = str(pl.get("response_id") or "") if not is_count else ""
+        if response_id:
+            if response_id in idx["responseIds"]:
+                return
+            idx["responseIds"].add(response_id)
+        if last and current and source_prior == current:
+            return
+        same_turn = bool(last and (not tid or not last["turnId"] or tid == last["turnId"]))
+        same_call = bool(call and call == idx["last"])
+        mirror = bool(
+            last and same_turn and not idx["paired"] and idx["lastKind"] != kind
+            and same_call and (turn or last.get("turnUsage")) and current
+            and (is_count or not before_turn or turn == before_turn)
+        )
+        # Some versions write just a turn total, then a token_count carrying
+        # the first thread watermark (including history absent from this file).
+        pair = bool(
+            last and idx["lastKind"] != kind
+            and (not current or not idx["hasWatermark"])
+            and (not tid or not last["turnId"] or tid == last["turnId"])
+            and abs(ts_ms - last["tsMs"]) <= 2000
+            and ((call or turn) == idx["last"] or (turn and turn == before_turn)
+                 or (is_count and not call and ts_ms and ts_ms == last["tsMs"]))
+        )
+        if current:
+            idx["hasWatermark"] = True
+        if last and (mirror or pair or (current and prior["total_tokens"] == current["total_tokens"])):
+            idx["paired"] = True
+            if is_count and current:
+                records[-1] = {**last, "cliUsage": current, "cliTsMs": ts_ms}
+            if pair and current:
+                idx["total"] = current
+                records[-1] = {**records[-1], "threadUsage": current,
+                               "partialStart": last["partialStart"] or current["total_tokens"] > prior["total_tokens"]}
+            if not is_count and tid and (not last["turnId"] or last["turnId"] == tid):
+                if current:
+                    idx["total"] = current
+                records[-1] = {**records[-1], "turnId": tid, "model": model or last["model"],
+                               "threadUsage": current or records[-1]["threadUsage"], "turnUsage": turn}
+                idx["turnTotals"][tid] = turn or before_turn or self._add_codex_usage({}, last)
+                idx["latestTurnUsage"] = idx["turnTotals"][tid]
+                idx["contexts"][tid] = (model, idx["lastEffort"])
+                idx["lastModel"] = model
+            idx["lastKind"] = kind
+            return
+        if source_prior and idx["lastKind"] != kind and idx["paired"]:
+            prior = source_prior
+        if current and prior["total_tokens"] and current["total_tokens"] > prior["total_tokens"]:
+            delta = _sub_usage(current, prior)
+            if call and call["total_tokens"] <= delta["total_tokens"]:
+                partial = call["total_tokens"] < delta["total_tokens"]
+                delta = call
+        elif current:
+            # A rollout may start partway through a thread or after a counter reset.
+            # Never book an unseen historical prefix against the first visible timestamp.
+            delta = call or turn or current
+            partial = delta["total_tokens"] < current["total_tokens"]
+        elif turn:
+            if before_turn and turn["total_tokens"] <= before_turn["total_tokens"]:
+                return
+            delta = _sub_usage(turn, before_turn) if before_turn else (call or turn)
+        else:
+            delta = call
+        if not delta or delta["total_tokens"] <= 0:
+            return
+
+        idx["lastKind"] = kind
+        idx["paired"] = False
+        idx["last"] = call or delta
+        idx["total"] = current or self._add_codex_usage(prior, delta)
+        idx["lastModel"] = model
+        accumulated = turn or self._add_codex_usage(before_turn or {}, delta)
+        idx["latestTurnUsage"] = accumulated
+        if tid:
+            idx["turnTotals"][tid] = accumulated
+            idx["contexts"][tid] = (model, idx["lastEffort"])
+        else:
+            idx["anonymousTotal"] = accumulated
+            idx["hasAnonymous"] = True
+
+        prev = idx["previousTime"]
+        idx["previousTime"] = ts
+        if ts and prev and 0.25 <= ts - prev <= 60 and idx["last"]["output_tokens"] >= 15:
+            speed = idx["last"]["output_tokens"] / (ts - prev)
+            if speed <= 350:
+                samples = (*idx["rates"].get(tid, ())[-5:], speed)
+                idx["rates"][tid] = samples
+                idx["recentTokPerSec"] = round(sorted(samples)[len(samples) // 2], 1)
+        records.append({
+            **delta, "tsMs": ts_ms, "model": model, "turnId": tid,
+            "offset": offset, "partialStart": partial, "threadUsage": idx["total"],
+            "turnUsage": turn, "cliUsage": current if is_count else None, "cliTsMs": ts_ms if is_count else 0,
+        })
+
+    @staticmethod
+    def _codex_lines(fh: Any, size: int):
+        """Yield only telemetry events. Skip huge unrelated tool/image bodies in bounded reads."""
+        while fh.tell() < size:
+            offset = fh.tell()
+            prefix = fh.readline(min(65536, size - offset))
+            if not prefix:
+                break
+            candidate = any(tag in prefix for tag in (
+                b'"token_count"', b'"token_usage_record"', b'"turn_context"', b'"task_started"',
+                b'"custom_tool_call_output"', b'"function_call_output"',
+            ))
+            parts = [prefix] if candidate else []
+            chunk = prefix
+            while not chunk.endswith(b"\n") and fh.tell() < size:
+                chunk = fh.readline(min(262144, size - fh.tell()))
+                if not chunk:
+                    break
+                if candidate and b'"response_item"' not in prefix:
+                    parts.append(chunk)
+            closed = chunk.endswith(b"\n")
+            if not candidate and closed:
+                continue
+            obj = None
+            if parts:
+                try:
+                    obj = json.loads(b"".join(parts))
+                except (ValueError, RecursionError):
+                    pass
+            if not closed and obj is None:
+                # An in-progress final line will be retried after its next append.
+                fh.seek(offset)
+                break
+            if isinstance(obj, dict):
+                yield offset, obj
+            elif b'"token_count"' in prefix or b'"token_usage_record"' in prefix:
+                yield offset, None
+
+    def _codex_rollout_index(self, raw_path: str) -> dict[str, Any]:
+        """Share one append-aware index across tail, period, model and per-turn readers."""
+        path = _clean_win_path(raw_path)
+        if path is None:
+            return {}
         key = str(path)
         with self._lock:
-            cached = self._tail_cache.get(key)
-            if cached and cached[0] == mtime_ns and cached[1] == size:
-                return cached[2]
-
-        total_usage: dict[str, int] | None = None
-        last_usage: dict[str, int] | None = None
-        latest_turn_id = ""
-        latest_turn_usage: dict[str, int] | None = None
-        rate_limits_info: dict[str, Any] | None = None
-        context_window = 258400
-        recent_rate = 0.0
-        last_model = ""
-        last_effort = ""
-
-        # Read up to 192 KB first; expand to 512 KB if no token event or rate pair found in 192 KB.
-        for window_bytes in (196608, 524288):
-            try:
+            lock = self._codex_file_locks.setdefault(key, threading.Lock())
+        try:
+            with lock:
+                st = path.stat()
+                identity = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+                with self._lock:
+                    old = self._codex_indexes.get(key)
+                if old and old["identity"] == identity:
+                    return old
                 with path.open("rb") as fh:
-                    start = max(0, size - window_bytes)
-                    fh.seek(start)
-                    data = fh.read()
-                lines = data.decode("utf-8", errors="replace").splitlines()
-                if start > 0 and lines:
-                    lines = lines[1:]
-            except OSError:
-                break
+                    st = os.fstat(fh.fileno())
+                    size = st.st_size
+                    identity = (st.st_dev, st.st_ino, st.st_mtime_ns, size)
+                    resume = bool(old and old["identity"][:2] == identity[:2] and old["size"] < size)
+                    if resume:
+                        # Detect truncate + rewrite on the same inode, even when the file grew.
+                        fh.seek(max(0, old["offset"] - 256))
+                        resume = fh.read(min(256, old["offset"])) == old["anchor"]
+                    if resume:
+                        idx = dict(old)
+                        for name in ("records", "turnTotals", "contexts", "rates", "sourceTotals", "responseIds"):
+                            idx[name] = old[name].copy()
+                    else:
+                        idx = {
+                            "records": [], "turnTotals": {}, "contexts": {}, "rates": {},
+                            "sourceTotals": {}, "responseIds": set(), "paired": False,
+                            "invalid": False, "hasWatermark": False, "lastKind": "",
+                            "total": _zero_usage(), "last": _zero_usage(), "previousTime": None,
+                            "latestTurnId": "", "latestTurnUsage": None, "lastModel": "", "lastEffort": "",
+                            "quota": None, "contextWindow": 258400, "recentTokPerSec": 0.0,
+                            "anonymousTotal": _zero_usage(), "hasAnonymous": False, "offset": 0,
+                        }
+                    idx.update(identity=identity, size=size, mtime=st.st_mtime)
+                    fh.seek(idx["offset"])
+                    for offset, obj in self._codex_lines(fh, size):
+                        if obj is None:
+                            idx["invalid"] = True
+                            continue
+                        try:
+                            self._index_codex_event(idx, obj, offset)
+                        except (TypeError, ValueError, OverflowError):
+                            idx["invalid"] = True
+                    idx["offset"] = fh.tell()
+                    fh.seek(max(0, idx["offset"] - 256))
+                    idx["anchor"] = fh.read(min(256, idx["offset"]))
+                with self._lock:
+                    self._codex_indexes[key] = idx
+                    (self._usage_read_errors.add if idx["invalid"] else self._usage_read_errors.discard)("cx:" + key)
+                return idx
+        except OSError:
+            with self._lock:
+                self._codex_indexes.pop(key, None)
+            return {}
 
-            last_tool_out_ts: float | None = None
-            rates: list[float] = []
+    def _codex_usage_records(self, raw_path: str) -> list[dict[str, Any]]:
+        """Observed call deltas in file order. Treat these shared snapshots as read-only."""
+        return self._codex_rollout_index(raw_path).get("records", [])
 
-            for line in lines:
-                if '"token_count"' not in line and '"token_usage_record"' not in line and '"turn_context"' not in line and '"custom_tool_call_output"' not in line and '"function_call_output"' not in line:
+    def resolve_cli_receipts(self, rows: list[dict[str, Any]]) -> None:
+        """Resolve exec snapshots only by the same session, counters and time.
+
+        Never subtract adjacent task receipts. Another client may have used
+        the thread in between. A turn's last call supplies its final usage.
+        """
+        groups: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for row in rows:
+            sid = row.get("sessionId")
+            if sid and row["provider"] == "codex" and (not row.get("turnId") or row.get("pending")):
+                groups[sid].append(row)
+        if not groups:
+            return
+        for thread in self._list_codex_threads(bound_ids=set(groups)):
+            sid = thread["id"]
+            if sid not in groups or not thread["rollout_path"]:
+                continue
+            idx = self._codex_rollout_index(thread["rollout_path"])
+            if not idx:
+                continue
+            finals = {r["turnId"]: r for r in idx["records"] if r["turnId"]}
+            fields = ("input_tokens", "cached_input_tokens", "output_tokens")
+            matches: dict[tuple[int, ...], list[dict[str, Any]]] = defaultdict(list)
+            for rec in finals.values():
+                if not rec.get("turnUsage"):
                     continue
-                try:
-                    obj = json.loads(line)
-                except json.JSONDecodeError:
+                keys = {tuple(counter[k] for k in fields) for counter in
+                        (rec.get("cliUsage"), rec.get("threadUsage"), rec.get("turnUsage")) if counter}
+                for key in keys:
+                    matches[key].append(rec)
+            for row in groups[sid]:
+                values = (row["inputTokens"], row["cachedInputTokens"], row["outputTokens"])
+                choices = [
+                    rec for rec in matches.get(values, ())
+                    if (not row.get("turnId") or rec["turnId"] == row["turnId"])
+                    and abs(row["tsMs"] - (rec.get("cliTsMs") or rec["tsMs"])) <= 120_000
+                ]
+                if len(choices) != 1:
                     continue
-                otype = obj.get("type")
-                payload = obj.get("payload") if isinstance(obj.get("payload"), dict) else {}
+                rec = choices[0]
+                inp, cache, out = (rec["turnUsage"][k] for k in fields)
+                row.update(inputTokens=inp, cachedInputTokens=cache, outputTokens=out,
+                           totalTokens=inp + out, turnId=rec["turnId"], pending=False,
+                           tokPerSec=round(out / max(0.25, row["durationMs"] / 1000.0), 1))
 
-                if otype == "response_item" and payload.get("type") in ("custom_tool_call_output", "function_call_output"):
-                    last_tool_out_ts = _parse_iso_ts_s(obj.get("timestamp"))
-                elif otype == "turn_context":
-                    if payload.get("model"):
-                        last_model = str(payload["model"])
-                    eff_val = str(payload.get("effort") or "").strip()
-                    if not eff_val:
-                        cm = payload.get("collaboration_mode")
-                        if isinstance(cm, dict) and isinstance(cm.get("settings"), dict):
-                            eff_val = str(cm["settings"].get("reasoning_effort") or "").strip()
-                    if eff_val:
-                        last_effort = eff_val
-                elif otype == "event_msg" and payload.get("type") == "token_count":
-                    info = payload.get("info") if isinstance(payload.get("info"), dict) else {}
-                    tu = _extract_usage_dict(info.get("total_token_usage"))
-                    lu = _extract_usage_dict(info.get("last_token_usage"))
-                    if tu:
-                        total_usage = tu
-                    if lu:
-                        last_usage = lu
-                    if isinstance(info.get("model_context_window"), int) and info["model_context_window"] > 0:
-                        context_window = info["model_context_window"]
-                    rl = payload.get("rate_limits")
-                    if isinstance(rl, dict):
-                        prim = rl.get("primary") if isinstance(rl.get("primary"), dict) else {}
-                        sec = rl.get("secondary") if isinstance(rl.get("secondary"), dict) else {}
-                        creds = rl.get("credits") if isinstance(rl.get("credits"), dict) else {}
-                        if prim.get("used_percent") is not None:
-                            try:
-                                used_pct = round(float(prim["used_percent"]), 1)
-                                bal_val = None
-                                if creds.get("has_credits") and creds.get("balance") is not None:
-                                    try:
-                                        bal_val = round(float(creds["balance"]), 1)
-                                    except (ValueError, TypeError):
-                                        bal_val = None
-                                sec_used: float | None = None
-                                sec_rem: float | None = None
-                                sec_win = 0
-                                sec_reset = 0
-                                if sec.get("used_percent") is not None:
-                                    try:
-                                        sec_used = round(float(sec["used_percent"]), 1)
-                                        sec_rem = round(max(0.0, 100.0 - sec_used), 1)
-                                        sec_win = int(sec.get("window_minutes") or 0)
-                                        sec_reset = int(sec.get("resets_at") or 0)
-                                    except (ValueError, TypeError):
-                                        sec_used = None
-                                rl_ts = _parse_iso_ts_s(obj.get("timestamp"))
-                                sampled_at = int(rl_ts) if rl_ts is not None else int(mtime_ns // 1_000_000_000)
-                                rate_limits_info = {
-                                    "usedPct": used_pct,
-                                    "remainingPct": round(max(0.0, 100.0 - used_pct), 1),
-                                    "windowMinutes": int(prim.get("window_minutes") or 0),
-                                    "resetsAt": int(prim.get("resets_at") or 0),
-                                    "secondaryUsedPct": sec_used,
-                                    "secondaryRemainingPct": sec_rem,
-                                    "secondaryWindowMinutes": sec_win,
-                                    "secondaryResetsAt": sec_reset,
-                                    "planType": str(rl.get("plan_type") or ""),
-                                    "creditsBalance": bal_val,
-                                    "sampledAt": sampled_at,
-                                }
-                            except (ValueError, TypeError):
-                                pass
-                elif otype == "token_usage_record":
-                    tu = _extract_usage_dict(payload.get("thread_token_usage"))
-                    lu = _extract_usage_dict(payload.get("usage"))
-                    turn_tu = _extract_usage_dict(payload.get("turn_token_usage"))
-                    rec_tid = str(payload.get("turn_id") or "").strip()
-                    if rec_tid:
-                        latest_turn_id = rec_tid
-                    if turn_tu:
-                        latest_turn_usage = turn_tu
-                    if tu:
-                        total_usage = tu
-                    if lu:
-                        last_usage = lu
-                        rec_ts = _parse_iso_ts_s(obj.get("timestamp"))
-                        out_toks = lu["output_tokens"]
-                        if rec_ts and last_tool_out_ts and out_toks >= 20:
-                            dt = rec_ts - last_tool_out_ts
-                            if 0.3 <= dt <= 60.0:
-                                rates.append(out_toks / dt)
-                        last_tool_out_ts = rec_ts
+    def _read_rollout_tail(self, raw_path: str) -> dict[str, Any]:
+        idx = self._codex_rollout_index(raw_path)
+        return {k: idx[k] for k in (
+            "total", "last", "latestTurnId", "latestTurnUsage", "quota", "contextWindow",
+            "recentTokPerSec", "lastModel", "lastEffort", "size",
+        )} if idx else {}
 
-            if rates:
-                # Use median/trimmed recent rate for stability
-                rates_sorted = sorted(rates[-6:])
-                recent_rate = round(rates_sorted[len(rates_sorted) // 2], 1)
-
-            if total_usage is not None and recent_rate > 0 and latest_turn_usage is not None and rate_limits_info is not None:
-                break
-
-        result = {
-            "total": total_usage or _zero_usage(),
-            "last": last_usage or _zero_usage(),
-            "latestTurnId": latest_turn_id,
-            "latestTurnUsage": latest_turn_usage,
-            "quota": rate_limits_info,
-            "contextWindow": context_window,
-            "recentTokPerSec": recent_rate,
-            "lastModel": last_model,
-            "lastEffort": last_effort,
-            "size": size,
-        }
-        with self._lock:
-            self._tail_cache[key] = (mtime_ns, size, result)
-        return result
+    def _thread_rows(self, thread_id: str) -> list[dict[str, Any]]:
+        if os.environ.get("COLLAB_DESKTOP_HOME"):
+            return self._list_codex_threads(bound_ids={thread_id})
+        return self._list_codex_threads()
 
     def get_rollout_tail_info(self, thread_id: str) -> dict[str, Any]:
         """Fast (mtime,size)-cached tail read for an active Codex thread."""
         if not thread_id:
             return {}
-        threads = self._list_codex_threads()
+        threads = self._thread_rows(thread_id)
         t_row = next((t for t in threads if t["id"] == thread_id), None)
         if not t_row or not t_row.get("rollout_path"):
             return {}
@@ -1668,89 +1832,21 @@ class TokenTelemetryCollector:
         """Return cached or fallback tok/s rate for a Codex thread."""
         if not thread_id:
             return 0.0
-        with self._lock:
-            cached = self._last_thread_rate.get(thread_id)
-            if cached and cached > 0:
-                return float(cached)
-        threads = self._list_codex_threads()
+        threads = self._thread_rows(thread_id)
         t_row = next((t for t in threads if t["id"] == thread_id), None)
         if not t_row or not t_row.get("rollout_path"):
             return 0.0
         return self._fallback_thread_rate(thread_id, t_row["rollout_path"])
 
     def _usage_before_utc_iso(self, raw_path: str, cutoff_iso: str) -> dict[str, int]:
-        path = _clean_win_path(raw_path)
         cutoff = _parse_iso_ts_s(cutoff_iso)
-        if path is None or cutoff is None:
-            return _zero_usage()
-        cache_key = (str(path), cutoff_iso)
-        baseline = _zero_usage()
-        try:
-            with path.open("rb") as fh:
-                stat = os.fstat(fh.fileno())
-                identity = (stat.st_mtime_ns, stat.st_size)
-                with self._lock:
-                    cached = self._boundary_cache.get(cache_key)
-                    if cached is not None and cached[0] == identity:
-                        return cached[1]
-                # Use only a confirmed at/after-cutoff timestamp as the upper bound.
-                lo, hi = 0, stat.st_size
-                end = hi
-                while hi - lo > 4096:
-                    mid = (lo + hi) // 2
-                    probe = _probe_rollout_timestamp(fh, mid, stat.st_size)
-                    if probe is None or probe[0] >= hi:
-                        hi = mid
-                        continue
-                    pos, ts = probe
-                    if ts < cutoff:
-                        lo = pos + 1
-                    else:
-                        end = hi = pos
-
-                fragment = b""
-                while end > 0:
-                    start = max(0, end - 98304)
-                    fh.seek(start)
-                    lines = (fh.read(end - start) + fragment).split(b"\n")
-                    fragment = lines.pop(0) if start else b""
-                    end = start
-                    for line in reversed(lines):
-                        if b'"token_count"' not in line and b'"token_usage_record"' not in line:
-                            continue
-                        try:
-                            obj = json.loads(line)
-                            if not isinstance(obj, dict):
-                                continue
-                            ts = _parse_iso_ts_s(obj.get("timestamp"))
-                            payload = obj.get("payload")
-                            if ts is None or ts >= cutoff or not isinstance(payload, dict):
-                                continue
-                            raw = None
-                            if obj.get("type") == "event_msg" and payload.get("type") == "token_count":
-                                info = payload.get("info")
-                                raw = info.get("total_token_usage") if isinstance(info, dict) else None
-                            elif obj.get("type") == "token_usage_record":
-                                raw = payload.get("thread_token_usage")
-                            usage = _extract_usage_dict(raw)
-                        except (ValueError, TypeError, OverflowError, RecursionError):
-                            continue
-                        if usage:
-                            baseline = usage
-                            end = 0
-                            break
-        except OSError:
-            return baseline
-
-        with self._lock:
-            self._boundary_cache[cache_key] = (identity, baseline)
-        return baseline
+        if cutoff is not None:
+            for row in reversed(self._codex_usage_records(raw_path)):
+                if 0 < row["tsMs"] < int(cutoff * 1000):
+                    return row["threadUsage"]
+        return _zero_usage()
 
     def _read_turn_context_at(self, fh: Any, start_off: int, turn_id: str) -> tuple[str, str]:
-        with self._lock:
-            cached = self._turn_ctx_cache.get(turn_id)
-            if cached is not None:
-                return cached
         model_val = ""
         effort_val = ""
         try:
@@ -1781,9 +1877,6 @@ class TokenTelemetryCollector:
                         break
         except OSError:
             pass
-        if model_val or effort_val:
-            with self._lock:
-                self._turn_ctx_cache[turn_id] = (model_val, effort_val)
         return model_val, effort_val
 
     def get_turns_model_map(self, thread_id: str, turn_ids: list[str]) -> dict[str, dict[str, str]]:
@@ -1792,18 +1885,7 @@ class TokenTelemetryCollector:
             return {}
         unique_ids = list(dict.fromkeys(t for t in turn_ids if t))
         out: dict[str, dict[str, str]] = {}
-        missing: list[str] = []
-        with self._lock:
-            for tid in unique_ids:
-                cached = self._turn_ctx_cache.get(tid)
-                if cached is not None:
-                    out[tid] = {"model": cached[0], "effort": cached[1]}
-                else:
-                    missing.append(tid)
-        if not missing:
-            return out
-
-        threads = self._list_codex_threads()
+        threads = self._thread_rows(thread_id)
         t_row = next((t for t in threads if t["id"] == thread_id), None)
         if not t_row or not t_row.get("rollout_path"):
             return out
@@ -1811,6 +1893,16 @@ class TokenTelemetryCollector:
         if rollout_path is None or not rollout_path.is_file():
             return out
 
+        contexts = self._codex_rollout_index(str(rollout_path)).get("contexts", {})
+        missing = []
+        for tid in unique_ids:
+            model, effort = contexts.get(tid, ("", ""))
+            if model or effort:
+                out[tid] = {"model": model, "effort": effort}
+            else:
+                missing.append(tid)
+        if not missing:
+            return out
         offsets: dict[str, int] = {}
         th_conn = _open_ro_sqlite(self._codex_home / "thread_history_1.sqlite")
         if th_conn is not None:
@@ -1846,13 +1938,15 @@ class TokenTelemetryCollector:
         active_turn_ids: set[str] | None = None,
     ) -> dict[str, dict[str, Any]]:
         """Return exact per-turn token usage & generation speed for displayed turns."""
+        from bisect import bisect_right
+
         if not thread_id or not turns_raw:
             return {}
         turn_ids = [str(t.get("id") or "") for t in turns_raw if isinstance(t, dict) and t.get("id")]
         if not turn_ids:
             return {}
 
-        threads = self._list_codex_threads()
+        threads = self._thread_rows(thread_id)
         t_row = next((t for t in threads if t["id"] == thread_id), None)
         if not t_row or not t_row.get("rollout_path"):
             return {}
@@ -1860,15 +1954,12 @@ class TokenTelemetryCollector:
         if rollout_path is None or not rollout_path.is_file():
             return {}
 
-        try:
-            st_roll = rollout_path.stat()
-            file_size = st_roll.st_size
-            file_mtime = st_roll.st_mtime
-        except OSError:
+        idx_data = self._codex_rollout_index(str(rollout_path))
+        if not idx_data:
             return {}
-
+        file_size = idx_data["size"]
+        file_mtime = idx_data["mtime"]
         turn_meta_db: dict[str, dict[str, Any]] = {}
-        all_offsets: list[int] = []
         th_conn = _open_ro_sqlite(self._codex_home / "thread_history_1.sqlite")
         if th_conn is not None:
             try:
@@ -1876,234 +1967,168 @@ class TokenTelemetryCollector:
                     """
                     SELECT turn_id, status, started_at, completed_at, duration_ms,
                            rollout_byte_offset, rollout_end_byte_offset
-                    FROM thread_turns
-                    WHERE thread_id = ?
-                    ORDER BY rollout_byte_offset ASC
+                    FROM thread_turns WHERE thread_id = ? ORDER BY rollout_byte_offset ASC
                     """,
                     (thread_id,),
                 ).fetchall()
-                for r in rows:
-                    d = dict(r)
-                    turn_meta_db[str(r["turn_id"])] = d
-                    off_v = int(d.get("rollout_byte_offset") or 0)
-                    if off_v > 0:
-                        all_offsets.append(off_v)
-            except Exception:
+                turn_meta_db = {str(r["turn_id"]): dict(r) for r in rows}
+            except sqlite3.Error:
                 pass
             finally:
                 th_conn.close()
 
-        all_offsets.sort()
+        starts = sorted((int(v["rollout_byte_offset"]), tid) for tid, v in turn_meta_db.items()
+                        if v.get("rollout_byte_offset") is not None)
+        offsets = [entry[0] for entry in starts]
+        totals = idx_data["turnTotals"]
+        contexts = idx_data["contexts"]
+        if idx_data["hasAnonymous"]:
+            # Legacy token_count events can lack a turn_id. Use byte ranges only
+            # for those records, and never discard a line starting exactly at the offset.
+            totals = totals.copy()
+            contexts = contexts.copy()
+            for row in idx_data["records"]:
+                if row["turnId"]:
+                    continue
+                position = bisect_right(offsets, row["offset"]) - 1
+                if position >= 0:
+                    target = starts[position][1]
+                    end = turn_meta_db[target].get("rollout_end_byte_offset")
+                    if end and row["offset"] >= end:
+                        continue
+                elif not starts and len(turn_ids) == 1 and len(idx_data["records"]) == 1:
+                    target = turn_ids[0]
+                else:
+                    continue
+                totals[target] = self._add_codex_usage(totals.get(target, {}), row)
+                contexts.setdefault(target, (row["model"], ""))
 
         result: dict[str, dict[str, Any]] = {}
-        try:
-            with rollout_path.open("rb") as fh:
-                for idx, turn in enumerate(turns_raw):
-                    tid = str(turn.get("id") or "")
-                    if not tid:
-                        continue
-                    db_m = turn_meta_db.get(tid) or {}
-                    start_off = int(db_m.get("rollout_byte_offset") or 0)
-                    raw_end = db_m.get("rollout_end_byte_offset")
-                    end_off = int(raw_end) if raw_end is not None else 0
-                    if end_off <= start_off:
-                        next_start = 0
-                        for cand in all_offsets:
-                            if cand > start_off:
-                                next_start = cand
-                                break
-                        if next_start <= start_off:
-                            for nxt in turns_raw[idx + 1:]:
-                                nxt_tid = str(nxt.get("id") or "")
-                                nxt_m = turn_meta_db.get(nxt_tid) or {}
-                                cand = int(nxt_m.get("rollout_byte_offset") or 0)
-                                if cand > start_off:
-                                    next_start = cand
-                                    break
-                        end_off = next_start if next_start > start_off else file_size
+        for idx, turn in enumerate(turns_raw):
+            tid = str(turn.get("id") or "")
+            if not tid:
+                continue
+            db_m = turn_meta_db.get(tid) or {}
+            start_off = int(db_m.get("rollout_byte_offset") or 0)
+            end_off = int(db_m.get("rollout_end_byte_offset") or 0)
+            if end_off <= start_off:
+                pos = bisect_right(offsets, start_off)
+                end_off = offsets[pos] if tid in turn_meta_db and pos < len(offsets) else file_size
+            is_closed = bool(
+                db_m.get("completed_at") or turn.get("completedAt")
+                or db_m.get("status") in ("completed", "interrupted", "failed")
+                or turn.get("status") in ("completed", "interrupted", "failed")
+            )
+            turn_usage = totals.get(tid)
+            turn_model, turn_effort = contexts.get(tid, ("", ""))
+            call_rates = list(idx_data["rates"].get(tid, ()))
+            # Compute realistic generation speed (output_tokens / active LLM generation seconds)
+            items = turn.get("items") or []
+            cmd_ms = 0
+            agent_ms = 0
+            min_ts_ms: int | None = None
+            max_ts_ms: int | None = None
+            for it in items:
+                if not isinstance(it, dict):
+                    continue
+                for tk in ("startedAtMs", "completedAtMs"):
+                    tv = it.get(tk)
+                    if isinstance(tv, (int, float)) and tv > 0:
+                        iv = int(tv)
+                        if min_ts_ms is None or iv < min_ts_ms:
+                            min_ts_ms = iv
+                        if max_ts_ms is None or iv > max_ts_ms:
+                            max_ts_ms = iv
+                if it.get("type") == "commandExecution" and isinstance(it.get("durationMs"), (int, float)):
+                    cmd_ms += int(it["durationMs"])
+                elif it.get("type") == "agentMessage":
+                    s_ms = it.get("startedAtMs")
+                    e_ms = it.get("completedAtMs")
+                    if isinstance(s_ms, (int, float)) and isinstance(e_ms, (int, float)) and e_ms > s_ms:
+                        agent_ms += int(e_ms - s_ms)
 
-                    is_closed = bool(
-                        db_m.get("completed_at")
-                        or turn.get("completedAt")
-                        or db_m.get("status") in ("completed", "interrupted")
-                        or (turn.get("status") in ("completed", "interrupted") and end_off < file_size)
-                    )
-                    if is_closed:
-                        with self._lock:
-                            cached = self._turn_cache.get(tid)
-                            if cached is not None:
-                                result[tid] = cached
-                                if cached.get("tokPerSec", 0) > 0:
-                                    self._last_thread_rate[thread_id] = float(cached["tokPerSec"])
-                                continue
+            raw_s_at = db_m.get("started_at") or turn.get("startedAt")
+            started_at_ms = 0
+            if isinstance(raw_s_at, (int, float)) and raw_s_at > 0:
+                iv = int(raw_s_at)
+                started_at_ms = iv * 1000 if iv < 10**11 else iv
+            elif min_ts_ms is not None:
+                started_at_ms = min_ts_ms
 
-                    # Scan backwards from end_off toward start_off (up to 8 MB in 512 KB chunks);
-                    # skip decoding any chunk lacking b'"token_usage_record"' (e.g. large base64 images).
-                    turn_usage: dict[str, int] | None = None
-                    call_rates: list[float] = []
-                    cursor_end = end_off
-                    tid_bytes = tid.encode("utf-8")
-                    for _win in range(16):
-                        read_from = max(start_off, cursor_end - 524288)
-                        read_len = max(0, cursor_end - read_from)
-                        if read_len <= 0:
-                            break
-                        fh.seek(read_from)
-                        raw_chunk = fh.read(read_len)
-                        if b'"token_usage_record"' not in raw_chunk or tid_bytes not in raw_chunk:
-                            if read_from <= start_off:
-                                break
-                            cursor_end = min(end_off, read_from + 4096)
-                            continue
-                        lines = raw_chunk.decode("utf-8", errors="replace").splitlines()
-                        if read_from > 0 and lines:
-                            lines = lines[1:]
+            raw_c_at = db_m.get("completed_at") or turn.get("completedAt")
+            completed_at_ms = 0
+            if isinstance(raw_c_at, (int, float)) and raw_c_at > 0:
+                iv = int(raw_c_at)
+                completed_at_ms = iv * 1000 if iv < 10**11 else iv
 
-                        prev_tool_ts: float | None = None
-                        for line in lines:
-                            if '"token_usage_record"' not in line and '"custom_tool_call_output"' not in line and '"function_call_output"' not in line:
-                                continue
-                            try:
-                                obj = json.loads(line)
-                            except json.JSONDecodeError:
-                                continue
-                            otype = obj.get("type")
-                            payload = obj.get("payload") if isinstance(obj.get("payload"), dict) else {}
-                            if otype == "response_item" and payload.get("type") in ("custom_tool_call_output", "function_call_output"):
-                                prev_tool_ts = _parse_iso_ts_s(obj.get("timestamp"))
-                            elif otype == "token_usage_record" and payload.get("turn_id") == tid:
-                                tu = _extract_usage_dict(payload.get("turn_token_usage"))
-                                lu = _extract_usage_dict(payload.get("usage"))
-                                if tu:
-                                    turn_usage = tu
-                                if lu and lu["output_tokens"] >= 15:
-                                    rec_ts = _parse_iso_ts_s(obj.get("timestamp"))
-                                    if rec_ts and prev_tool_ts:
-                                        dt = rec_ts - prev_tool_ts
-                                        if 0.25 <= dt <= 60.0:
-                                            call_rates.append(lu["output_tokens"] / dt)
-                                    prev_tool_ts = rec_ts
+            dur_ms = int(db_m.get("duration_ms") or turn.get("durationMs") or 0)
+            if dur_ms <= 0 and completed_at_ms > started_at_ms > 0:
+                dur_ms = completed_at_ms - started_at_ms
+            if dur_ms <= 0 and min_ts_ms is not None and max_ts_ms is not None and max_ts_ms > min_ts_ms:
+                dur_ms = max_ts_ms - min_ts_ms
+            if dur_ms <= 0 and started_at_ms > 0 and max_ts_ms is not None and max_ts_ms > started_at_ms:
+                dur_ms = max_ts_ms - started_at_ms
 
-                        if turn_usage is not None or read_from <= start_off:
-                            break
-                        cursor_end = min(end_off, read_from + 4096)
+            raw_open = (not is_closed) and (idx == len(turns_raw) - 1) and (end_off >= file_size)
+            is_latest_open = bool(
+                raw_open
+                and (
+                    (active_turn_ids and tid in active_turn_ids)
+                    or (time.time() - file_mtime) <= 180.0
+                )
+            )
+            if raw_open and not is_latest_open and dur_ms <= 0 and started_at_ms > 0:
+                mtime_ms = int(file_mtime * 1000)
+                if mtime_ms > started_at_ms:
+                    dur_ms = mtime_ms - started_at_ms
 
-                    # Compute realistic generation speed (output_tokens / active LLM generation seconds)
-                    items = turn.get("items") or []
-                    cmd_ms = 0
-                    agent_ms = 0
-                    min_ts_ms: int | None = None
-                    max_ts_ms: int | None = None
-                    for it in items:
-                        if not isinstance(it, dict):
-                            continue
-                        for tk in ("startedAtMs", "completedAtMs"):
-                            tv = it.get(tk)
-                            if isinstance(tv, (int, float)) and tv > 0:
-                                iv = int(tv)
-                                if min_ts_ms is None or iv < min_ts_ms:
-                                    min_ts_ms = iv
-                                if max_ts_ms is None or iv > max_ts_ms:
-                                    max_ts_ms = iv
-                        if it.get("type") == "commandExecution" and isinstance(it.get("durationMs"), (int, float)):
-                            cmd_ms += int(it["durationMs"])
-                        elif it.get("type") == "agentMessage":
-                            s_ms = it.get("startedAtMs")
-                            e_ms = it.get("completedAtMs")
-                            if isinstance(s_ms, (int, float)) and isinstance(e_ms, (int, float)) and e_ms > s_ms:
-                                agent_ms += int(e_ms - s_ms)
-
-                    raw_s_at = db_m.get("started_at") or turn.get("startedAt")
-                    started_at_ms = 0
-                    if isinstance(raw_s_at, (int, float)) and raw_s_at > 0:
-                        iv = int(raw_s_at)
-                        started_at_ms = iv * 1000 if iv < 10**11 else iv
-                    elif min_ts_ms is not None:
-                        started_at_ms = min_ts_ms
-
-                    raw_c_at = db_m.get("completed_at") or turn.get("completedAt")
-                    completed_at_ms = 0
-                    if isinstance(raw_c_at, (int, float)) and raw_c_at > 0:
-                        iv = int(raw_c_at)
-                        completed_at_ms = iv * 1000 if iv < 10**11 else iv
-
-                    dur_ms = int(db_m.get("duration_ms") or turn.get("durationMs") or 0)
-                    if dur_ms <= 0 and completed_at_ms > started_at_ms > 0:
-                        dur_ms = completed_at_ms - started_at_ms
-                    if dur_ms <= 0 and min_ts_ms is not None and max_ts_ms is not None and max_ts_ms > min_ts_ms:
-                        dur_ms = max_ts_ms - min_ts_ms
-                    if dur_ms <= 0 and started_at_ms > 0 and max_ts_ms is not None and max_ts_ms > started_at_ms:
-                        dur_ms = max_ts_ms - started_at_ms
-
-                    raw_open = (not is_closed) and (idx == len(turns_raw) - 1) and (end_off >= file_size)
-                    is_latest_open = bool(
-                        raw_open
-                        and (
-                            (active_turn_ids and tid in active_turn_ids)
-                            or (time.time() - file_mtime) <= 180.0
-                        )
-                    )
-                    if raw_open and not is_latest_open and dur_ms <= 0 and started_at_ms > 0:
-                        mtime_ms = int(file_mtime * 1000)
-                        if mtime_ms > started_at_ms:
-                            dur_ms = mtime_ms - started_at_ms
-                    turn_model, turn_effort = self._read_turn_context_at(fh, start_off, tid)
-
-                    if not turn_usage:
-                        if started_at_ms > 0 or dur_ms > 0 or turn_model:
-                            result[tid] = {
-                                "turnId": tid,
-                                "model": turn_model,
-                                "effort": turn_effort,
-                                "totalTokens": 0,
-                                "tokPerSec": 0.0,
-                                "startedAtMs": started_at_ms,
-                                "durationMs": dur_ms,
-                                "running": is_latest_open,
-                            }
-                        continue
-
-                    out_toks = turn_usage["output_tokens"]
-                    if call_rates:
-                        call_rates.sort()
-                        tok_per_sec = round(call_rates[len(call_rates) // 2], 1)
-                    else:
-                        if dur_ms > cmd_ms + 300:
-                            gen_s = max(0.5, (dur_ms - cmd_ms) / 1000.0)
-                        elif agent_ms > 250 and out_toks / (agent_ms / 1000.0) <= 350.0:
-                            gen_s = max(0.5, agent_ms / 1000.0)
-                        else:
-                            gen_s = 0.0
-                        tok_per_sec = round(out_toks / gen_s, 1) if (out_toks > 0 and gen_s > 0) else 0.0
-                        if tok_per_sec > 350.0:
-                            tok_per_sec = self._last_thread_rate.get(thread_id, 0.0)
-
-                    inp = turn_usage["input_tokens"]
-                    cached = turn_usage["cached_input_tokens"]
-                    entry = {
+            if not turn_usage:
+                if started_at_ms > 0 or dur_ms > 0 or turn_model:
+                    result[tid] = {
                         "turnId": tid,
                         "model": turn_model,
                         "effort": turn_effort,
-                        "totalTokens": turn_usage["total_tokens"],
-                        "inputTokens": inp,
-                        "uncachedInputTokens": max(0, inp - cached),
-                        "cachedInputTokens": cached,
-                        "outputTokens": out_toks,
-                        "cacheHitPct": round(cached / inp * 100.0, 1) if inp > 0 else 0.0,
-                        "tokPerSec": tok_per_sec,
+                        "totalTokens": 0,
+                        "tokPerSec": 0.0,
                         "startedAtMs": started_at_ms,
                         "durationMs": dur_ms,
                         "running": is_latest_open,
                     }
-                    result[tid] = entry
-                    if tok_per_sec > 0:
-                        with self._lock:
-                            self._last_thread_rate[thread_id] = tok_per_sec
-                    if is_closed:
-                        with self._lock:
-                            self._turn_cache[tid] = entry
-        except OSError:
-            pass
+                continue
+
+            out_toks = turn_usage["output_tokens"]
+            if call_rates:
+                call_rates.sort()
+                tok_per_sec = round(call_rates[len(call_rates) // 2], 1)
+            else:
+                if dur_ms > cmd_ms + 300:
+                    gen_s = max(0.5, (dur_ms - cmd_ms) / 1000.0)
+                elif agent_ms > 250 and out_toks / (agent_ms / 1000.0) <= 350.0:
+                    gen_s = max(0.5, agent_ms / 1000.0)
+                else:
+                    gen_s = 0.0
+                tok_per_sec = round(out_toks / gen_s, 1) if (out_toks > 0 and gen_s > 0) else 0.0
+                if tok_per_sec > 350.0:
+                    tok_per_sec = 0.0
+
+            inp = turn_usage["input_tokens"]
+            cached = turn_usage["cached_input_tokens"]
+            entry = {
+                "turnId": tid,
+                "model": turn_model,
+                "effort": turn_effort,
+                "totalTokens": turn_usage["total_tokens"],
+                "inputTokens": inp,
+                "uncachedInputTokens": max(0, inp - cached),
+                "cachedInputTokens": cached,
+                "outputTokens": out_toks,
+                "cacheHitPct": round(cached / inp * 100.0, 1) if inp > 0 else 0.0,
+                "tokPerSec": tok_per_sec,
+                "startedAtMs": started_at_ms,
+                "durationMs": dur_ms,
+                "running": is_latest_open,
+            }
+            result[tid] = entry
         return result
 
     def get_turn_start_ms(self, thread_id: str, turn_id: str) -> int:
@@ -2131,7 +2156,7 @@ class TokenTelemetryCollector:
         """Detect an active Codex Desktop/CLI turn that started outside this bridge process."""
         if not thread_id:
             return None
-        threads = self._list_codex_threads()
+        threads = self._thread_rows(thread_id)
         raw_path = ""
         for t in threads:
             if t["id"] == thread_id:
@@ -2204,77 +2229,26 @@ class TokenTelemetryCollector:
             th_conn.close()
 
     def _fallback_thread_rate(self, thread_id: str, raw_path: str) -> float:
-        with self._lock:
-            cached = self._last_thread_rate.get(thread_id)
-            if cached and cached > 0:
-                return cached
-        path = _clean_win_path(raw_path)
-        if path is None or not path.is_file():
+        idx = self._codex_rollout_index(raw_path)
+        if not idx:
             return 0.0
-        # Quick 1-shot lookup from latest completed turn in thread_turns
+        if idx["recentTokPerSec"]:
+            return float(idx["recentTokPerSec"])
+        tid = idx["latestTurnId"]
+        usage = idx["latestTurnUsage"]
+        if not tid or not usage:
+            return 0.0
         th_conn = _open_ro_sqlite(self._codex_home / "thread_history_1.sqlite")
         if th_conn is not None:
             try:
                 row = th_conn.execute(
-                    """
-                    SELECT turn_id, duration_ms, rollout_byte_offset, rollout_end_byte_offset
-                    FROM thread_turns
-                    WHERE thread_id = ? AND duration_ms > 500 AND rollout_end_byte_offset IS NOT NULL
-                    ORDER BY rollout_byte_offset DESC
-                    LIMIT 1
-                    """,
-                    (thread_id,),
+                    "SELECT duration_ms FROM thread_turns WHERE thread_id = ? AND turn_id = ? AND duration_ms > 500",
+                    (thread_id, tid),
                 ).fetchone()
                 if row:
-                    r_end = int(row["rollout_end_byte_offset"] or 0)
-                    r_start = int(row["rollout_byte_offset"] or 0)
-                    dur_ms = int(row["duration_ms"] or 0)
-                    tid = str(row["turn_id"] or "")
-                    if r_end > r_start and dur_ms > 500:
-                        with path.open("rb") as fh:
-                            read_from = max(r_start, r_end - 262144)
-                            fh.seek(read_from)
-                            lines = fh.read(r_end - read_from).decode("utf-8", errors="replace").splitlines()
-                            if read_from > 0 and lines:
-                                lines = lines[1:]
-                        rates: list[float] = []
-                        prev_ts: float | None = None
-                        out_toks = 0
-                        for ln in lines:
-                            if '"token_usage_record"' not in ln and '"custom_tool_call_output"' not in ln and '"function_call_output"' not in ln:
-                                continue
-                            try:
-                                obj = json.loads(ln)
-                            except json.JSONDecodeError:
-                                continue
-                            otype = obj.get("type")
-                            pl = obj.get("payload") if isinstance(obj.get("payload"), dict) else {}
-                            if otype == "response_item" and pl.get("type") in ("custom_tool_call_output", "function_call_output"):
-                                prev_ts = _parse_iso_ts_s(obj.get("timestamp"))
-                            elif otype == "token_usage_record" and pl.get("turn_id") == tid:
-                                tu = _extract_usage_dict(pl.get("turn_token_usage"))
-                                lu = _extract_usage_dict(pl.get("usage"))
-                                if tu:
-                                    out_toks = tu["output_tokens"]
-                                if lu and lu["output_tokens"] >= 15:
-                                    rec_ts = _parse_iso_ts_s(obj.get("timestamp"))
-                                    if rec_ts and prev_ts:
-                                        dt = rec_ts - prev_ts
-                                        if 0.25 <= dt <= 60.0:
-                                            rates.append(lu["output_tokens"] / dt)
-                                    prev_ts = rec_ts
-                        if rates:
-                            rates.sort()
-                            val = round(rates[len(rates) // 2], 1)
-                        elif out_toks > 0:
-                            val = round(out_toks / max(1.0, dur_ms / 1000.0), 1)
-                        else:
-                            val = 0.0
-                        if val > 0:
-                            with self._lock:
-                                self._last_thread_rate[thread_id] = val
-                            return val
-            except Exception:
+                    rate = round(usage["output_tokens"] / (row["duration_ms"] / 1000.0), 1)
+                    return rate if 0 < rate <= 350 else 0.0
+            except sqlite3.Error:
                 pass
             finally:
                 th_conn.close()
@@ -2296,6 +2270,7 @@ class TokenTelemetryCollector:
             return cached[2]
 
         records: list[dict[str, Any]] = []
+        invalid = False
         try:
             with tp.open("r", encoding="utf-8", errors="replace") as fh:
                 for line in fh:
@@ -2307,17 +2282,25 @@ class TokenTelemetryCollector:
                         continue
                     if not isinstance(obj, dict) or obj.get("type") != "PLANNER_RESPONSE":
                         continue
-                    uncached = int(obj.get("input_tokens") or 0)
-                    cache_rd = int(obj.get("cache_read_tokens") or 0)
-                    out_tok = int(obj.get("output_tokens") or 0)
+                    try:
+                        uncached = max(0, int(obj.get("input_tokens") or 0))
+                        cache_rd = max(0, int(obj.get("cache_read_tokens") or 0))
+                        out_tok = max(0, int(obj.get("output_tokens") or 0))
+                    except (TypeError, ValueError, OverflowError):
+                        invalid = True
+                        continue
                     gross_inp = uncached + cache_rd
                     tot = gross_inp + out_tok
                     if tot <= 0:
                         continue
                     model = str(obj.get("model") or "").strip() or "antigravity"
                     ts_epoch = _parse_iso_ts_s(obj.get("created_at")) or 0.0
+                    if not ts_epoch:
+                        invalid = True
                     records.append(
                         {
+                            "sessionId": tp.parents[2].name,
+                            "tsMs": int(ts_epoch * 1000),
                             "model": model,
                             "input_tokens": gross_inp,
                             "cached_input_tokens": cache_rd,
@@ -2330,6 +2313,7 @@ class TokenTelemetryCollector:
             return []
 
         with self._lock:
+            (self._usage_read_errors.add if invalid else self._usage_read_errors.discard)(ckey)
             self._ag_jsonl_cache[ckey] = (mtime_ns, size, records)
         return records
 
@@ -2338,7 +2322,7 @@ class TokenTelemetryCollector:
         month_epoch: int,
         today_epoch: int,
     ) -> tuple[int, int, list[dict[str, Any]]]:
-        """Scan ~/.gemini/antigravity/brain/* transcripts modified this month (mtime+size + 5s TTL cached)."""
+        """Retain per-conversation records so CLI and IDE overlap can be reconciled."""
         now_m = time.monotonic()
         with self._lock:
             bc = self._ag_brain_scan_cache
@@ -2347,72 +2331,47 @@ class TokenTelemetryCollector:
         brain_root = Path.home() / ".gemini" / "antigravity" / "brain"
         if not brain_root.is_dir():
             return 0, 0, []
-        today_add = 0
-        month_add = 0
-        by_model: dict[str, dict[str, Any]] = {}
-        try:
-            for entry in brain_root.iterdir():
-                if not entry.is_dir():
-                    continue
-                tp = entry / ".system_generated" / "logs" / "transcript.jsonl"
-                if not tp.is_file():
-                    continue
-                try:
-                    if int(tp.stat().st_mtime) < month_epoch:
-                        continue
-                except OSError:
-                    continue
-                recs = self._read_ag_transcript_usage_records(tp)
-                conv_models: set[str] = set()
-                for r in recs:
-                    ts = float(r.get("ts") or 0.0)
-                    tot = int(r["total_tokens"])
-                    if ts >= month_epoch:
-                        month_add += tot
-                        if ts >= today_epoch:
-                            today_add += tot
-                        m = r["model"]
-                        conv_models.add(m)
-                        b = by_model.get(m)
-                        if b is None:
-                            b = {
-                                "model": m,
-                                "input_tokens": 0,
-                                "cached_input_tokens": 0,
-                                "output_tokens": 0,
-                                "total_tokens": 0,
-                                "_tps_sum": 0.0,
-                                "_tps_cnt": 0,
-                            }
-                            by_model[m] = b
-                        b["input_tokens"] += int(r["input_tokens"])
-                        b["cached_input_tokens"] += int(r["cached_input_tokens"])
-                        b["output_tokens"] += int(r["output_tokens"])
-                        b["total_tokens"] += tot
-                if conv_models:
-                    try:
-                        ags = self._sample_ag_session_stats(entry.name) or {}
-                        ag_tps = float(ags.get("sessionTps") or ags.get("latestTps") or 0.0)
-                        if ag_tps > 0:
-                            for m in conv_models:
-                                b = by_model.get(m)
-                                if b is not None:
-                                    b["_tps_sum"] += ag_tps
-                                    b["_tps_cnt"] += 1
-                    except Exception:
-                        pass
-        except OSError:
-            pass
-        out_rows: list[dict[str, Any]] = []
-        for b in by_model.values():
-            cnt = int(b.pop("_tps_cnt", 0))
-            tps_sum = float(b.pop("_tps_sum", 0.0))
-            b["avg_tps"] = round(tps_sum / cnt, 1) if cnt > 0 else 0.0
-            out_rows.append(b)
-        result = (today_add, month_add, out_rows)
+        records: list[dict[str, Any]] = []
+        for tp in brain_root.glob("*/.system_generated/logs/transcript.jsonl"):
+            try:
+                if tp.stat().st_mtime >= month_epoch:
+                    records.extend(self._read_ag_transcript_usage_records(tp))
+            except OSError:
+                continue
+        result = (
+            sum(r["total_tokens"] for r in records if r["ts"] >= today_epoch),
+            sum(r["total_tokens"] for r in records if r["ts"] >= month_epoch),
+            records,
+        )
         with self._lock:
             self._ag_brain_scan_cache = (time.monotonic(), month_epoch, today_epoch, result)
         return result
+
+    @staticmethod
+    def _desktop_thread_bindings(hub_store: Any, room_id: str, room: dict[str, Any] | None) -> tuple[set[str], set[str]]:
+        """Return the standalone app's Codex session allowlist and this room's subset."""
+        ids: set[str] = set()
+        own: set[str] = set()
+        if hub_store is not None and hasattr(hub_store, "_connect"):
+            # Use a single read-only projection. Enumerating the whole member
+            # object graph would also run HubStore's expired-warning cleanup.
+            with closing(hub_store._connect()) as conn:
+                bindings = conn.execute("""
+                    SELECT id, codex_thread_id FROM rooms WHERE codex_thread_id <> ''
+                    UNION ALL SELECT id, codex_cli_session_id FROM rooms WHERE codex_cli_session_id <> ''
+                    UNION ALL SELECT room_id, session_ref FROM swarm_members
+                         WHERE vendor='codex' AND role <> 'coordinator' AND session_ref <> ''
+                """)
+                for rid, raw in bindings:
+                    sid = str(raw or "").strip()
+                    if sid:
+                        ids.add(sid)
+                        if rid == room_id:
+                            own.add(sid)
+        elif room and room.get("id", room_id) == room_id:
+            own = {str(room[k]).strip() for k in ("codexThreadId", "codexCliSessionId") if room.get(k)}
+            ids.update(own)
+        return ids, own
 
     def get_summary(
         self,
@@ -2424,7 +2383,8 @@ class TokenTelemetryCollector:
         tz_mode: str = "utc8",
         room: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Compute current session + today + month + per-model breakdown in <5ms warm."""
+        """Combine room and calendar statistics from reconciled provider usage."""
+        as_of_ms = time.time_ns() // 1_000_000
         if room is None and hub_store is not None and room_id:
             try:
                 room = hub_store.get_or_create_room(room_id)
@@ -2433,10 +2393,24 @@ class TokenTelemetryCollector:
         today_utc, month_utc = _local_usage_boundaries(tz_mode)
         today_epoch = int(today_utc.timestamp())
         month_epoch = int(month_utc.timestamp())
-        today_iso = today_utc.strftime("%Y-%m-%dT%H:%M:%S.000Z")
-        month_iso = month_utc.strftime("%Y-%m-%dT%H:%M:%S.000Z")
-
-        threads = self._list_codex_threads()
+        desktop = bool(os.environ.get("COLLAB_DESKTOP_HOME")) or getattr(hub_store, "shared_desktop", False) is True
+        warnings: set[str] = set()
+        bound_here: set[str] = set()
+        if desktop:
+            try:
+                bound_all, bound_here = self._desktop_thread_bindings(hub_store, room_id, room)
+            except (OSError, sqlite3.Error, TypeError, ValueError):
+                bound_all = set()
+                warnings.add("无法确认本机线程绑定，仅显示独立库的用量账本。")
+            if active_thread_id not in bound_here:
+                if active_thread_id:
+                    live_override = None
+                active_thread_id = next((sid for sid in (
+                    (room or {}).get("codexThreadId"), (room or {}).get("codexCliSessionId")
+                ) if sid and sid in bound_here), "")
+            threads = self._list_codex_threads(bound_ids=bound_all) if bound_all else []
+        else:
+            threads = self._list_codex_threads()
 
         # Current session Codex totals
         session_usage = _zero_usage()
@@ -2478,306 +2452,236 @@ class TokenTelemetryCollector:
                 b["_rates"].append(rate)
 
         view_mode = str(room.get("viewMode") or "collab") if room else "collab"
+        thread_only = view_mode == "rollout" or (
+            view_mode == "bridge" and bool(active_thread_id) and active_thread_id != (room or {}).get("codexThreadId")
+        )
         include_codex_session = view_mode != "claude"
         include_claude_session = view_mode not in ("bridge", "rollout")
-        include_ag_session = view_mode != "rollout"
+        include_ag_session = not thread_only
+        if not include_codex_session:
+            live_override = None
+        if not include_ag_session:
+            ag_live_override = None
 
-        # Collect all session IDs belonging to this room, including active & retired Swarm sub-agents.
-        swarm_members: list[dict[str, Any]] = []
-        if hub_store is not None and room_id:
+        # Build one native stream per provider/session. Only a room's own streams
+        # feed its session. Calendar totals cover all locally observable sessions.
+        native: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+        rates: dict[tuple[str, str], float] = {}
+        room_sids: dict[str, set[str]] = defaultdict(set)
+        enabled = {"codex": include_codex_session, "claude": include_claude_session,
+                   "antigravity": include_ag_session}
+        for provider, sid in (
+            ("codex", active_thread_id), ("codex", (room or {}).get("codexCliSessionId")),
+            ("claude", (room or {}).get("claudeCliSessionId")),
+            ("antigravity", (room or {}).get("agIdeConversationId")
+             if (room or {}).get("agEngine") != "agy_cli" else ""),
+        ):
+            if sid:
+                room_sids[provider].add(str(sid).strip())
+        if desktop:
+            room_sids["codex"] = bound_here
+        if thread_only:
+            room_sids["codex"] = {active_thread_id} if active_thread_id else set()
+        elif not desktop and hub_store is not None and room_id:
             try:
-                swarm_members = hub_store.list_swarm_members(room_id, include_killed=True, ensure=False)
+                for sm in hub_store.list_swarm_members(room_id, include_killed=True, ensure=False):
+                    sid = str(sm.get("sessionRef") or "").strip()
+                    if sid and sm.get("role") != "coordinator":
+                        room_sids[str(sm.get("vendor") or "").lower()].add(sid)
             except Exception:
-                swarm_members = []
-        room_codex_sids: set[str] = set()
-        if active_thread_id:
-            room_codex_sids.add(str(active_thread_id).strip())
-        if room:
-            cli_cx_sid = str(room.get("codexCliSessionId") or "").strip()
-            if cli_cx_sid:
-                room_codex_sids.add(cli_cx_sid)
-        active_cl_sid = str((room or {}).get("claudeCliSessionId") or "").strip()
-        room_claude_sids: list[str] = [active_cl_sid] if active_cl_sid else []
-        for sm in swarm_members:
-            sm_sid = str(sm.get("sessionRef") or "").strip()
-            if not sm_sid:
-                continue
-            sm_vendor = str(sm.get("vendor") or "").lower()
-            if sm_vendor == "codex":
-                room_codex_sids.add(sm_sid)
-            elif sm_vendor == "claude" and sm_sid not in room_claude_sids:
-                room_claude_sids.append(sm_sid)
-        counted_codex_sids: set[str] = set()
+                warnings.add("蜂群成员列表不可用，部分成员用量可能缺失。")
 
-        today_total = 0
-        month_total = 0
+        today_total = month_total = 0
+        today_ms, month_ms = today_epoch * 1000, month_epoch * 1000
+        latest_ledger_rate = 0.0
         quota_info: dict[str, Any] | None = None
+        claude_quota_info: dict[str, Any] | None = None
         best_quota_ts = -1
-        codex_rpath = ""
-        codex_last_u: dict[str, int] = _zero_usage()
-        codex_eff_model = ""
-
+        codex_rpath = codex_eff_model = ""
+        codex_last_u = _zero_usage()
+        codex_active_usage = _zero_usage()
+        indexed_models: dict[str, str] = {}
+        # An index can supply a lifetime count, but never a fabricated input/output
+        # split. Only assign it to a period when the whole thread began within it.
+        fallback: dict[str, tuple[int, int, str]] = {}
         for t in threads:
-            tid = t["id"]
-            rpath = t["rollout_path"]
-            model_id = t["model"] or "codex"
-            created_at = t["created_at"]
-            updated_at = t["updated_at"]
+            tid, rpath = t["id"], t["rollout_path"]
             is_active = bool(active_thread_id and tid == active_thread_id)
-            is_room_codex = tid in room_codex_sids
-
-            if not is_active and not is_room_codex and updated_at < month_epoch:
-                continue
-
-            tail = self._read_rollout_tail(rpath) if rpath else {}
+            if tid not in room_sids["codex"] and t["updated_at"] < month_epoch:
+                try:
+                    path = _clean_win_path(rpath)
+                    if not path or path.stat().st_mtime < month_epoch:
+                        continue
+                except OSError:
+                    continue
+            key = ("codex", tid)
+            indexed_models[tid] = t["model"] or "codex"
+            tail: dict[str, Any] = {}
+            calls: list[dict[str, Any]] = []
+            if rpath:
+                try:
+                    tail = self._read_rollout_tail(rpath)
+                    calls = self._codex_usage_records(rpath)
+                except (OSError, ValueError, TypeError, OverflowError, sqlite3.Error):
+                    warnings.add("部分 Codex 日志暂时不可读。")
             tail_q = tail.get("quota")
             if isinstance(tail_q, dict):
-                q_ts = int(tail_q.get("sampledAt") or updated_at or 0)
+                q_ts = int(tail_q.get("sampledAt") or t["updated_at"] or 0)
                 if quota_info is None or q_ts > best_quota_ts or (q_ts == best_quota_ts and is_active):
-                    quota_info = tail_q
-                    best_quota_ts = q_ts
+                    quota_info, best_quota_ts = tail_q, q_ts
+            eff_model = tail.get("lastModel") or t["model"] or "codex"
             tot = tail.get("total") or _zero_usage()
-            if tot["total_tokens"] == 0 and t["tokens_used"] > 0:
-                tot = {
-                    "input_tokens": t["tokens_used"],
-                    "cached_input_tokens": 0,
-                    "output_tokens": 0,
-                    "reasoning_output_tokens": 0,
-                    "total_tokens": t["tokens_used"],
-                }
-            eff_model = tail.get("lastModel") or model_id
-            rate = float(tail.get("recentTokPerSec") or 0.0)
-
+            if calls:
+                native[key] = calls
+                if any(c.get("partialStart") for c in calls):
+                    fallback[tid] = (int(tot["total_tokens"]), t["created_at"], "codex")
+                    warnings.add("个别 Codex 会话缺少早期明细，未将未知历史用量计入当日。")
+            elif t["tokens_used"] or tot["total_tokens"]:
+                fallback[tid] = (int(tot["total_tokens"] or t["tokens_used"]), t["created_at"], eff_model)
+            rate = float(tail.get("recentTokPerSec") or 0)
             if is_active:
-                last_u = tail.get("last") or _zero_usage()
-                codex_rpath = rpath
-                codex_last_u = dict(last_u)
-                codex_eff_model = eff_model
+                codex_rpath, codex_eff_model = rpath, eff_model
+                codex_active_usage = dict(tot)
+                codex_last_u = dict(tail.get("last") or _zero_usage())
                 context_window = int(tail.get("contextWindow") or 258400)
-                context_tokens = int(last_u.get("total_tokens") or 0)
+                context_tokens = int(codex_last_u["total_tokens"])
                 if context_window > 0 and context_tokens > 0:
                     context_used_pct = round(min(100.0, context_tokens / context_window * 100.0), 1)
-                if rate > 0:
+                if rate <= 0 and rpath:
+                    rate = self._fallback_thread_rate(tid, rpath)
+                if include_codex_session and rate > 0:
                     current_rate = rate
-                    with self._lock:
-                        self._last_thread_rate[tid] = rate
-                elif rpath:
-                    fb_rate = self._fallback_thread_rate(tid, rpath)
-                    if fb_rate > 0:
-                        current_rate = fb_rate
-                        rate = fb_rate
+            if rate > 0:
+                rates[key] = rate
 
-            if include_codex_session and is_room_codex:
-                session_usage["input_tokens"] += tot["input_tokens"]
-                session_usage["cached_input_tokens"] += tot["cached_input_tokens"]
-                session_usage["output_tokens"] += tot["output_tokens"]
-                session_usage["reasoning_output_tokens"] += tot["reasoning_output_tokens"]
-                session_usage["total_tokens"] += tot["total_tokens"]
-                _add_model_bucket(session_models, eff_model, "codex", tot, rate)
-                counted_codex_sids.add(tid)
-
-            if updated_at >= month_epoch:
-                if created_at >= month_epoch:
-                    m_delta = tot
-                else:
-                    m_base = self._usage_before_utc_iso(rpath, month_iso)
-                    m_delta = _sub_usage(tot, m_base)
-                month_total += m_delta["total_tokens"]
-                _add_model_bucket(month_models, eff_model, "codex", m_delta, rate)
-
-            if updated_at >= today_epoch:
-                if created_at >= today_epoch:
-                    t_delta = tot
-                else:
-                    t_base = self._usage_before_utc_iso(rpath, today_iso)
-                    t_delta = _sub_usage(tot, t_base)
-                today_total += t_delta["total_tokens"]
-
-        # Account-level Codex rate_limits may be newer in an actively-writing CLI/Swarm rollout on disk.
-        best_quota_ts, disk_q = self._probe_freshest_disk_codex_quota(best_quota_ts)
-        if disk_q is not None:
-            quota_info = disk_q
-
-        # Merge Claude & Antigravity ledger entries from hub.sqlite3
-        latest_ledger_rate = 0.0
-        claude_quota_info: dict[str, Any] | None = None
-        recorded_cli_sessions: set[str] = set()
-        try:
-            claude_quota_info = hub_store.get_claude_quota()
+        if not desktop:
             try:
-                from claude_cli_guard import refresh_claude_oauth_quota_async
+                best_quota_ts, disk_q = self._probe_freshest_disk_codex_quota(best_quota_ts)
+                if disk_q is not None:
+                    quota_info = disk_q
+            except (OSError, ValueError, TypeError):
+                pass
+        if hub_store is not None:
+            try:
+                claude_quota_info = hub_store.get_claude_quota()
+                if not desktop:
+                    from claude_cli_guard import refresh_claude_oauth_quota_async
 
-                refresh_claude_oauth_quota_async(hub_store, min_interval_sec=180.0)
+                    refresh_claude_oauth_quota_async(hub_store, min_interval_sec=180.0)
             except Exception:
                 pass
-            cli_t_add, cli_m_add, cli_extra, claude_jsonl_sids = self._scan_claude_cli_jsonl(month_epoch, today_epoch)
-            covered_claude_sids: set[str] = set()
-            claude_session_groups: list[tuple[str, list[dict[str, Any]]]] = []
-            if include_claude_session:
-                for csid in room_claude_sids:
-                    cpath = self._find_claude_cli_jsonl_path(csid)
-                    if cpath is None:
-                        continue
-                    crecs = [rec for rec in self._read_claude_jsonl_records(cpath) if rec["sessionId"] == csid]
-                    if crecs:
-                        covered_claude_sids.add(csid)
-                        claude_session_groups.append((csid, crecs))
 
-            room_ledger = hub_store.list_token_ledger(since_ms=0, room_id=room_id)
-            for row in room_ledger:
-                if str(row.get("model") or "").strip() == "<synthetic>":
-                    continue
-                prov = str(row.get("provider") or "").lower()
-                row_sid = str(row.get("sessionId") or "").strip()
-                if prov == "claude" and not include_claude_session:
-                    continue
-                if prov == "claude" and (
-                    (row_sid and row_sid in covered_claude_sids)
-                    or (not row_sid and active_cl_sid and active_cl_sid in covered_claude_sids)
-                ):
-                    if float(row.get("tokPerSec") or 0) > 0:
-                        latest_ledger_rate = float(row["tokPerSec"])
-                    continue
-                if prov == "antigravity" and not include_ag_session:
-                    continue
-                if prov == "codex" and (not include_codex_session or (row_sid and row_sid in counted_codex_sids)):
-                    continue
-                u = {
-                    "input_tokens": row["inputTokens"],
-                    "cached_input_tokens": row["cachedInputTokens"],
-                    "output_tokens": row["outputTokens"],
-                    "reasoning_output_tokens": 0,
-                    "total_tokens": row["totalTokens"],
-                }
-                session_usage["input_tokens"] += u["input_tokens"]
-                session_usage["cached_input_tokens"] += u["cached_input_tokens"]
-                session_usage["output_tokens"] += u["output_tokens"]
-                session_usage["total_tokens"] += u["total_tokens"]
-                _add_model_bucket(session_models, row["model"], row["provider"], u, row["tokPerSec"])
-                if float(row.get("tokPerSec") or 0) > 0:
-                    latest_ledger_rate = float(row["tokPerSec"])
-
-            for csid, crecs in claude_session_groups:
-                cl_stats_tmp = self._sample_claude_session_stats(csid) or {}
-                cl_tps_val = float(cl_stats_tmp.get("sessionTps") or cl_stats_tmp.get("latestTps") or latest_ledger_rate or 0.0)
-                cl_by_m: dict[str, dict[str, int]] = {}
-                for r in crecs:
-                    m = r["model"]
-                    bm = cl_by_m.get(m)
-                    if bm is None:
-                        bm = _zero_usage()
-                        cl_by_m[m] = bm
-                    bm["input_tokens"] += int(r["input_tokens"])
-                    bm["cached_input_tokens"] += int(r["cached_input_tokens"])
-                    bm["output_tokens"] += int(r["output_tokens"])
-                    bm["total_tokens"] += int(r["total_tokens"])
-                for m, u in cl_by_m.items():
-                    session_usage["input_tokens"] += u["input_tokens"]
-                    session_usage["cached_input_tokens"] += u["cached_input_tokens"]
-                    session_usage["output_tokens"] += u["output_tokens"]
-                    session_usage["total_tokens"] += u["total_tokens"]
-                    _add_model_bucket(session_models, m, "claude", u, cl_tps_val)
-
-            # Also include active room's Antigravity IDE conversation (transcript.jsonl) in current session!
-            if include_ag_session and room and str(room.get("agEngine") or "ide_chat") != "agy_cli":
-                ag_ide_cid_s = str(room.get("agIdeConversationId") or "").strip()
-                if ag_ide_cid_s:
-                    ag_tp = Path.home() / ".gemini" / "antigravity" / "brain" / ag_ide_cid_s / ".system_generated" / "logs" / "transcript.jsonl"
-                    ag_recs = self._read_ag_transcript_usage_records(ag_tp)
-                    if ag_recs:
-                        ag_stats_tmp = self._sample_ag_session_stats(ag_ide_cid_s) or {}
-                        ag_tps_val = float(ag_stats_tmp.get("sessionTps") or ag_stats_tmp.get("latestTps") or 0.0)
-                        ag_by_m: dict[str, dict[str, int]] = {}
-                        for r in ag_recs:
-                            m = r["model"]
-                            bm = ag_by_m.get(m)
-                            if bm is None:
-                                bm = _zero_usage()
-                                ag_by_m[m] = bm
-                            bm["input_tokens"] += int(r["input_tokens"])
-                            bm["cached_input_tokens"] += int(r["cached_input_tokens"])
-                            bm["output_tokens"] += int(r["output_tokens"])
-                            bm["total_tokens"] += int(r["total_tokens"])
-                        for m, u in ag_by_m.items():
-                            session_usage["input_tokens"] += u["input_tokens"]
-                            session_usage["cached_input_tokens"] += u["cached_input_tokens"]
-                            session_usage["output_tokens"] += u["output_tokens"]
-                            session_usage["total_tokens"] += u["total_tokens"]
-                            _add_model_bucket(session_models, m, "antigravity", u, ag_tps_val)
-
-            month_ledger = hub_store.list_token_ledger(since_ms=month_epoch * 1000, room_id=None)
-            covered_legacy = self._covered_legacy_claude_rows(month_ledger, cli_extra)
-            for row in month_ledger:
-                if str(row.get("model") or "").strip() == "<synthetic>":
-                    continue
-                if row["provider"].lower() == "claude" and (
-                    row.get("sessionId") in claude_jsonl_sids or row["id"] in covered_legacy
-                ):
-                    continue
-                u = {
-                    "input_tokens": row["inputTokens"],
-                    "cached_input_tokens": row["cachedInputTokens"],
-                    "output_tokens": row["outputTokens"],
-                    "reasoning_output_tokens": 0,
-                    "total_tokens": row["totalTokens"],
-                }
-                month_total += u["total_tokens"]
-                if row["tsMs"] >= today_epoch * 1000:
-                    today_total += u["total_tokens"]
-                _add_model_bucket(month_models, row["model"], row["provider"], u, row["tokPerSec"])
-
-            today_total += cli_t_add
-            month_total += cli_m_add
-            cli_month_by_m: dict[str, dict[str, Any]] = {}
-            cli_month_sids_by_m: dict[str, set[str]] = {}
-            for rec in cli_extra:
-                if rec["ts"] < month_epoch:
-                    continue
-                m_key = rec["model"]
-                bm = cli_month_by_m.get(m_key)
-                if bm is None:
-                    bm = _zero_usage()
-                    cli_month_by_m[m_key] = bm
-                bm["input_tokens"] += int(rec["input_tokens"])
-                bm["cached_input_tokens"] += int(rec["cached_input_tokens"])
-                bm["output_tokens"] += int(rec["output_tokens"])
-                bm["total_tokens"] += int(rec["total_tokens"])
-                sid_val = str(rec.get("sessionId") or "").strip()
-                if sid_val:
-                    cli_month_sids_by_m.setdefault(m_key, set()).add(sid_val)
-            for m_key, u in cli_month_by_m.items():
-                tps_vals: list[float] = []
-                for sid_val in cli_month_sids_by_m.get(m_key, set()):
+        # Isolate each source. A bad transcript must not suppress other providers
+        # or prevent reading the durable receipts.
+        def read_streams(provider: str) -> None:
+            if provider == "claude":
+                _, _, records, _ = self._scan_claude_cli_jsonl(month_epoch, today_epoch)
+            else:
+                _, _, records = self._scan_ag_ide_brain_jsonl(month_epoch, today_epoch)
+            for rec in records:
+                native[(provider, rec["sessionId"])].append(rec)
+            for sid in room_sids[provider]:
+                key = (provider, sid)
+                if not native.get(key):
+                    # A room may remain active across a calendar boundary.
+                    if provider == "claude":
+                        path = self._find_claude_cli_jsonl_path(sid)
+                        if path:
+                            native[key] = [r for r in self._read_claude_jsonl_records(path) if r["sessionId"] == sid]
+                    else:
+                        path = Path.home() / ".gemini" / "antigravity" / "brain" / sid
+                        native[key] = self._read_ag_transcript_usage_records(
+                            path / ".system_generated" / "logs" / "transcript.jsonl"
+                        )
+                if native.get(key):
                     try:
-                        cs = self._sample_claude_session_stats(sid_val) or {}
-                        ct = float(cs.get("sessionTps") or cs.get("latestTps") or 0.0)
-                        if ct > 1.5:
-                            tps_vals.append(ct)
-                    except Exception:
+                        stats = (self._sample_claude_session_stats(sid) if provider == "claude"
+                                 else self._sample_ag_session_stats(sid)) or {}
+                        rates[key] = float(stats.get("sessionTps") or stats.get("latestTps") or 0)
+                    except (OSError, ValueError, TypeError, OverflowError):
                         pass
-                avg_cl_tps = round(sum(tps_vals) / len(tps_vals), 1) if tps_vals else 0.0
-                _add_model_bucket(month_models, m_key, "claude", u, avg_cl_tps)
 
-            # Also include Antigravity IDE conversations across ~/.gemini/antigravity/brain/* in today/month totals
-            ag_t_add, ag_m_add, ag_extra = self._scan_ag_ide_brain_jsonl(month_epoch, today_epoch)
-            today_total += ag_t_add
-            month_total += ag_m_add
-            for rec in ag_extra:
-                _add_model_bucket(
-                    month_models,
-                    rec["model"],
-                    "antigravity",
-                    {
-                        "input_tokens": rec["input_tokens"],
-                        "cached_input_tokens": rec["cached_input_tokens"],
-                        "output_tokens": rec["output_tokens"],
-                        "reasoning_output_tokens": 0,
-                        "total_tokens": rec["total_tokens"],
-                    },
-                    float(rec.get("avg_tps") or 0.0),
-                )
-        except Exception:
-            pass
+        for provider in (() if desktop else ("claude", "antigravity")):
+            try:
+                read_streams(provider)
+            except Exception:
+                warnings.add(f"部分 {provider} 日志无法读取，已保留其他来源的统计。")
+        if getattr(self, "_usage_read_errors", None):
+            warnings.add("部分日志或用量记录读取失败，已跳过异常项。")
+
+        def read_ledger(rid: str | None, start: int) -> list[dict[str, Any]]:
+            if hub_store is None:
+                return []
+            try:
+                entries = hub_store.list_token_ledger(since_ms=start, room_id=rid)
+                if any(row.get("pending") for row in entries):
+                    warnings.add("部分 Codex 续接回执尚未匹配单轮明细，已暂时排除会话累计数。")
+                return entries
+            except Exception:
+                warnings.add("用量账本暂时不可用，当前仅显示可核对的用量。")
+                return []
+
+        room_ledger = read_ledger(room_id, 0) if room_id else []
+        if thread_only:
+            room_ledger = [r for r in room_ledger if active_thread_id and r.get("sessionId") == active_thread_id
+                           and r["provider"] == "codex"]
+        month_ledger = read_ledger(None, month_ms)
+        # Avoid room-level history and month-level native streams masking one another.
+        for row in reversed(room_ledger):
+            if enabled.get(row["provider"], True) and row.get("tokPerSec"):
+                latest_ledger_rate = float(row["tokPerSec"])
+                break
+
+        def aggregate(session: bool, rows: list[dict[str, Any]]) -> None:
+            nonlocal today_total, month_total
+            streams = native if not session else {
+                key: recs for key, recs in native.items()
+                if enabled.get(key[0], True) and key[1] in room_sids[key[0]]
+            }
+            counted: dict[str, int] = defaultdict(int)
+
+            def add(provider: str, sid: str, model: str, u: dict[str, Any], ts: int, rate: float) -> None:
+                nonlocal today_total, month_total
+                if provider == "codex" and sid in fallback:
+                    counted[sid] += u["total_tokens"]
+                if session:
+                    for field in session_usage:
+                        session_usage[field] += int(u.get(field) or 0)
+                    _add_model_bucket(session_models, model, provider, u, rate)
+                elif ts >= month_ms:
+                    month_total += u["total_tokens"]
+                    if ts >= today_ms:
+                        today_total += u["total_tokens"]
+                    _add_model_bucket(month_models, model, provider, u, rate)
+
+            for (provider, sid), calls in streams.items():
+                rate = rates.get((provider, sid), 0.0)
+                for rec in calls:
+                    ts = rec["tsMs"]
+                    if not ts:
+                        warnings.add("部分调用缺少时间，未计入今日或本月。")
+                    model = rec.get("model") or (indexed_models.get(sid) if provider == "codex" else None)
+                    add(provider, sid, model or provider, rec, ts, rate)
+            for row in ledger_remainders(streams, rows, warnings):
+                provider = row["provider"].lower()
+                if session and not enabled.get(provider, True):
+                    continue
+                add(provider, row.get("sessionId") or "", row["model"], {
+                    "input_tokens": row["inputTokens"], "cached_input_tokens": row["cachedInputTokens"],
+                    "output_tokens": row["outputTokens"], "total_tokens": row["totalTokens"],
+                }, row["tsMs"], row["tokPerSec"])
+            for sid, (total, created, model) in fallback.items():
+                if session and (not include_codex_session or sid not in room_sids["codex"]):
+                    continue
+                remaining = total - counted[sid]
+                if remaining <= 0:
+                    continue
+                warnings.add("部分 Codex 线程仅有累计数，无法确认的日期和输入输出拆分已留空。")
+                if session or created >= month_epoch:
+                    add("codex", sid, model, {**_zero_usage(), "total_tokens": remaining}, created * 1000, 0.0)
+
+        aggregate(True, room_ledger)
+        aggregate(False, month_ledger)
 
         # Build per-provider real context breakdown snapshots (cached by file mtime+size)
         ctx_by_provider: dict[str, dict[str, Any]] = {}
@@ -2795,10 +2699,10 @@ class TokenTelemetryCollector:
         except Exception:
             pass
 
-        if room:
+        if room and not thread_only:
             try:
                 cl_sid = str(room.get("claudeCliSessionId") or "").strip()
-                if cl_sid:
+                if cl_sid and not desktop:
                     cl_snap = self._sample_claude_context(cl_sid)
                     if cl_snap:
                         ctx_by_provider["claude"] = cl_snap
@@ -2807,7 +2711,7 @@ class TokenTelemetryCollector:
             try:
                 ag_eng = str(room.get("agEngine") or "ide_chat")
                 ag_ide_cid = str(room.get("agIdeConversationId") or "").strip()
-                if ag_eng != "agy_cli" and ag_ide_cid:
+                if not desktop and ag_eng != "agy_cli" and ag_ide_cid:
                     ag_snap = self._sample_ag_ide_context(ag_ide_cid, str(room.get("agModel") or ""))
                     if ag_snap:
                         ctx_by_provider["antigravity"] = ag_snap
@@ -2870,12 +2774,12 @@ class TokenTelemetryCollector:
         stats_by_provider: dict[str, dict[str, Any]] = {}
         try:
             if codex_rpath:
-                cs = self._sample_codex_session_stats(codex_rpath, session_usage)
+                cs = self._sample_codex_session_stats(codex_rpath, codex_active_usage)
                 if cs:
                     stats_by_provider["codex"] = cs
         except Exception:
             pass
-        if room:
+        if room and not thread_only and not desktop:
             try:
                 cl_sid = str(room.get("claudeCliSessionId") or "").strip()
                 if cl_sid:
@@ -2914,7 +2818,7 @@ class TokenTelemetryCollector:
             items = sorted(buckets.values(), key=lambda x: x["totalTokens"], reverse=True)
             grand = sum(x["totalTokens"] for x in items) or 1
             out_list: list[dict[str, Any]] = []
-            for b in items[:12]:
+            for b in items:
                 inp = b["inputTokens"]
                 cached = b["cachedInputTokens"]
                 rates_list = b.pop("_rates", [])
@@ -2943,19 +2847,29 @@ class TokenTelemetryCollector:
         ag_quota_info: dict[str, Any] | None = None
         try:
             import agy_bridge
-            ag_quota_info = agy_bridge.get_agy_quota_cached(force_refresh=False)
+            ag_quota_info = agy_bridge.peek_agy_quota() if desktop else agy_bridge.get_agy_quota_cached(force_refresh=False)
         except Exception:
             ag_quota_info = None
 
-        if quota_info is not None:
+        if quota_info is not None and not desktop:
             codex_plan_exp = _read_codex_plan_expiry()
             if codex_plan_exp is not None:
                 quota_info = dict(quota_info)
                 quota_info["planExpiresAt"] = codex_plan_exp
 
         return {
+            "roomId": room_id,
+            "threadId": active_thread_id or "",
+            "asOfMs": as_of_ms,
+            "incomplete": bool(warnings),
+            "warnings": sorted(warnings),
+            "currentTokPerSecLive": any(
+                bool(live and live.get("running") and float(live.get("tokPerSec") or 0) > 0)
+                for live in (ag_live_override, live_override)
+            ),
             "session": {
                 "totalTokens": s_total,
+                "unclassifiedTokens": max(0, s_total - s_inp - s_out),
                 "inputTokens": s_inp,
                 "uncachedInputTokens": max(0, s_inp - s_cached),
                 "cachedInputTokens": s_cached,

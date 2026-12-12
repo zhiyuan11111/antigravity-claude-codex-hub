@@ -210,7 +210,10 @@ def _hydrate_task_payload(store: HubStore, task: dict[str, Any]) -> dict[str, An
     _LAST_ACTIVE_TASK_ID = task["id"]
     is_full_exec = room.get("claudePermMode") == "full_access" and task.get("kind") == "implement"
     is_claude_commands_ag = _claude_commands_antigravity(room) and task.get("kind") == "plan"
-    if is_claude_commands_ag:
+    if task.get("kind") == "coordinate":
+        instr = ("你是派单指挥，仅跟进进度并转述独立验收员的结论。"
+                 "请调用 claude_submit_plan 提交状态摘要，requestCodexHandoff=false。")
+    elif is_claude_commands_ag:
         instr = (
             "你当前处于「Claude 指挥 Antigravity 实施」流程：你担任架构师与总指挥，负责分析代码并制定精确实施计划与验收标准。"
             "分析过程中可调用 claude_report_progress 汇报进展，完成后务必调用 claude_submit_plan(taskId=..., planMarkdown=完整方案, handoffPromptForCodex=给 Antigravity 的明确实施指令)，"
@@ -221,7 +224,7 @@ def _hydrate_task_payload(store: HubStore, task: dict[str, Any]) -> dict[str, An
             "你已领取 Antigravity 派发的**全权限落地执行任务**。你拥有 claude_read_workspace_file / claude_list_workspace_dir / "
             "claude_write_file / claude_edit_file / claude_run_command 全套读写与命令执行权限（传入当前 taskId）。"
             "请直接修改代码、运行命令验证，在关键节点调用 claude_report_progress 汇报，全部完成后务必调用 "
-            "claude_submit_plan(taskId=..., planMarkdown=完整实施与验收汇报, requestCodexHandoff=false) 提交结果，宿主将自动 @Antigravity 验收。"
+            "claude_submit_plan(taskId=..., planMarkdown=实施结果与自检证据, requestCodexHandoff=false) 提交结果，宿主会通知指挥跟进。"
         )
     else:
         instr = (
@@ -592,6 +595,8 @@ def dispatch_tool(store: HubStore, name: str, args: dict[str, Any]) -> Any:
         if existing_task is None:
             return {"ok": False, "error": "任务未被当前 Desktop 会话领取，或已结束。"}
         existing_room = store.get_room(existing_task["roomId"])
+        if existing_task.get("kind") == "coordinate":
+            req_handoff = False
         is_claude_exec = bool(
             existing_task
             and (
@@ -678,7 +683,7 @@ def dispatch_tool(store: HubStore, name: str, args: dict[str, Any]) -> Any:
             ag_cmd_summary = (
                 f"【Claude 指挥派单 → 请 Antigravity 按方案落地实施】（任务 `{task_id}`，消息 `#{plan_seq}`）：\n\n"
                 f"{handoff_prompt or clip_plan}\n\n"
-                "请在当前工作区完成实施与验证；完成后在回复中写 `@claude` 汇报结果供 Claude 复核。"
+                "请在当前工作区完成实施与验证；完成后在回复中写 `@claude` 汇报进度，交由独立验收员复核。"
             )
             ev = store.enqueue_wake_event(
                 task["roomId"],

@@ -25,19 +25,38 @@ def build_worker_startup_prompt(
     primary_channel: str,
     channels: list[str],
     board_head: int,
+    readonly: bool = False,
+    host_commit: bool = False,
+    auto_commit: bool = False,
 ) -> str:
     ws_note = (
         f"独立 git worktree 隔离工作区：`{workspace_path}`（分支 `{workspace_branch}`）。"
-        "请直接在此工作区编辑并 `git commit` 你的改动，严禁越界修改主仓库目录。"
+        "只编辑本席文件，完成后在本分支 git commit。若 Git 索引不可写或未设置提交身份，不要反复提权、删锁或更改全局配置。"
+        "保留原工作树，最终回复以 [handoff] 开头，列出文件和原因，等待用户在频道顶部确认本地提交。"
+        "正常提交成功后才按 [done] 报告提交号，严禁越界修改主仓库目录。"
         if workspace_mode == "share" and workspace_path
         else f"共享主工作区：`{workspace_path}`（`inherit`）。仅修改 brief 中明确归你负责的文件，严禁与其他成员撞文件。"
     )
+    if host_commit:
+        ws_note = (f"独立 git worktree：`{workspace_path}`（分支 `{workspace_branch}`）。"
+                   + ("只编辑本席文件，由协同台核对交付清单并提交。" if auto_commit else
+                      "只编辑本席文件。保留未提交改动，由用户核对后在协同台提交。"))
+    if readonly or role == "verifier":
+        ws_note = f"只读工作区：`{workspace_path}`。仅可检查文件和汇报，禁止修改、提交或运行写入命令。"
     role_rule = (
         "你的职责是 **验收/审查员 (Verifier)**：只读核查代码、跑测试/构建或目视复核，严禁自己直接改作者的文件；发现问题请 `@作者名` 在留言板列出精确位置和复现方式。"
         if role == "verifier"
         else "你的职责是 **执行 Worker**：聚焦完成下方 brief 指定交付物，按需通过 `hub_read_board` 引用 `#seq` 查看前序报告。"
     )
     ch_str = ", ".join(f"#{c}" for c in channels)
+    finish = ("本席由用户确认提交。只在最终回复用 `[handoff] <变更、验证与剩余事项>` 交接一次，不重复上板。"
+              if host_commit else "最终交付请以 `@目标 [done] <简明中文总结>` 开头。")
+    delivery = ("协同台会记录最终交接。等待用户确认前请保持工作树原样，不要直接交验。"
+                if host_commit else "缺少发帖工具时直接在最终回复写明 `@目标 [done] ...`，协同台会自动代发。"
+                "若指定了验收员，完成后只向 @coordinator [done] 交单，宿主自动转交验收。")
+    if auto_commit:
+        finish = "已完成且可交付的修改在最终回复提供 [commit] 和 [files] 清单。"
+        delivery = "由协同台处理提交和交验。"
     return (
         f"【多端异构 Swarm v3.0 · 成员身份：`{member_name}`（{vendor} / {role}）】\n"
         f"- 所属频道：「{room_name}」（`roomId=\"{room_id}\"`）\n"
@@ -48,10 +67,10 @@ def build_worker_startup_prompt(
         "1. **语言铁律（强制简体中文）**：所有留言板发帖（`hub_post_message`）、阶段进度与最终汇报**必须使用简体中文**撰写（仅保留代码标识、文件路径、提交哈希、`@成员` 及 `[done]`/`[progress]`/`[error]` 协议标记），严禁输出整段英文汇报。\n"
         f"2. **用 `hub_post_message(roomId=\"{room_id}\", channel=\"{primary_channel}\", asMember=\"{member_name}\", text=...)` 在公共板汇报**；"
         "如果需要看更早记录，用 `hub_read_board`。\n"
-        "3. **`@name` 是唤醒门铃，不是抄送**：只 `@` 下一步需要接手的人（例如 `@verifier` 或 `@coordinator`）；最终交付请以 `@目标 [done] <简明中文总结>` 开头。\n"
+        f"3. 只 `@` 下一步需要接手的人。{finish}\n"
         "4. **精简引用 `#seq`**：引用他人结论请写 `#4` / `#12`，严禁整段复制粘贴长报告。\n"
         "5. **视觉变更截图规范**（仅 UI/画面任务需要）：若生成了展示进展的截图，请在帖子中单独一行写出：`Screenshot: <绝对路径> | 改动说明（10字内）`。\n"
-        "6. **如果当前环境未直接暴露 `hub_post_message` 工具**：直接在你的最终回复中按同样中文格式写明 `@目标 [done] ...`，协同台会自动代发上板并唤醒对方。\n\n"
+        f"6. {delivery}仅有进度时用 [progress]。\n"
         "## 你的任务简报 (Brief)\n"
         f"{brief.strip()}\n"
     )
@@ -63,6 +82,7 @@ def build_worker_wake_prompt(
     member_name: str,
     primary_channel: str,
     posts: list[dict[str, Any]],
+    auto_commit: bool = False,
 ) -> str:
     lines: list[str] = [
         f"【Swarm 留言板唤醒 · 你是 `{member_name}`（`roomId=\"{room_id}\"`）】",
@@ -73,11 +93,16 @@ def build_worker_wake_prompt(
         ch = p.get("channel") or "main"
         ch_tag = f" [#{ch}]" if ch != "main" else ""
         lines.append(f"#{p['seq']}{ch_tag} @{p['author']}:")
-        lines.append(str(p.get("text") or "").strip()[:3000])
+        lines.append(str(p.get("text") or "").strip())
         lines.append("")
+    if auto_commit:
+        lines.append("请按本轮自动提交规则处理返修，在最终回复交付，不重复发帖。")
+        return "\n".join(lines)
     lines.append(
         f"请处理上述指派，并通过 `hub_post_message(roomId=\"{room_id}\", channel=\"{primary_channel}\", asMember=\"{member_name}\", text=...)` 用**简体中文**回复下一步负责人（仅保留代码/路径/哈希与 `@目标 [done] ...` 协议标记，严禁整段英文汇报）。"
     )
+    lines.append("缺少发帖工具时直接输出完整终报。交验任务严格按 [pass] 或 [rework] 协议逐项回复。"
+                 "返修留有未提交文件时仅一次 [handoff] 交接，不重复提权或删除锁，禁止用旧提交标记 [done]。")
     return "\n".join(lines)
 
 
@@ -113,7 +138,7 @@ def build_narrator_startup_prompt(
         '  "headline": "一句话总结总目标与当前进展。",\n'
         '  "running_summary": "当前正在运行的成员在做什么、推进到哪。",\n'
         '  "phase": {"label": "执行中", "index": 2, "total": 4},\n'
-        '  "now": {"coordinator": "统筹验收中", "codex-map": "修改地形碰撞"},\n'
+        '  "now": {"coordinator": "汇总独立验收结论", "codex-map": "修改地形碰撞"},\n'
         '  "threads": [\n'
         '    {"id": "t-core", "title": "按交付成果分组", "goal": "交付目标", "now": "当前动作", "workstreams": ["ws-1"], "attention": []}\n'
         "  ],\n"

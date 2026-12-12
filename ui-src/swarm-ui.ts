@@ -1,4 +1,8 @@
+import { memberActions } from "./member-actions";
+import { profileOptions } from "./model-center";
 import { SwarmGraph } from "./swarm-graph";
+import { SwarmFlow, swarmResultLabel, type SwarmApproval } from "./swarm-flow";
+import { batchTasks, countOptions, occupiesSeat, swarmCapacity } from "./swarm-capacity";
 import {
   avatar, button, el, elapsed, hasMemberWarning, personaFor, postTime, record, records, roleLabels, stateLabels,
   summaryText, svg, swarmWorking, threadsFrom, workTotals, type SwarmThread, type WorkState, type Workstream,
@@ -28,13 +32,22 @@ export interface SwarmMember {
   activeStartedMs: number;
   quotaError?: string;
   lastError?: string;
+  localCommitAllowed?: boolean;
+  localCommitState?: "pending" | "checking" | "read_only";
+  ownedFiles?: string[];
+  reviewStatus?: string;
+  reviewer?: string;
+  reviewHead?: string;
+  reviewNote?: string;
+  reviewAttempt?: number;
+  reviewTicket?: number;
+  reviewSeq?: number;
   updatedAtMs?: number;
   createdAtMs?: number;
-  createdAtMs?: number;
-  updatedAtMs?: number;
   worktreeStatus?: {
     exists: boolean;
     branch: string;
+    headSha?: string;
     dirtyCount: number;
     dirtyFiles: string[];
     unmergedCount: number;
@@ -88,6 +101,8 @@ export interface SwarmBlueprintBundle {
 
 export interface SwarmStateBundle {
   roomId: string;
+  revision?: string;
+  liveRevision?: string;
   title?: string;
   swarmEnabled: boolean;
   swarmDone: boolean;
@@ -98,6 +113,12 @@ export interface SwarmStateBundle {
   boardHead: number;
   channels: SwarmChannel[];
   members: SwarmMember[];
+  fileConflicts?: Array<{path:string; members:string[]}>;
+  council?: {
+    planId:string; phase:string; panel:string[]; round:number; received:number; expected:number; n:number; note:string;
+    workers?:string[]; replacements:Array<{from:string; to:string; phase:string; note:string}>;
+  } | null;
+  pendingApprovals?: SwarmApproval[];
   posts?: SwarmBoardPost[];
   liveItems?: Array<Record<string, unknown>>;
   overview?: {
@@ -113,6 +134,13 @@ export type SwarmTab = "chat" | "overview" | "board" | "roster" | "graph" | "git
 export interface SwarmUiHost {
   callTool: (name: string, args: Record<string, unknown>) => Promise<Record<string, unknown>>;
   getRoomId: () => string;
+  getRoomContext: () => { name: string; cwd: string; commander: string; confirm: boolean; policyLabel: string };
+  deliverNative: (result: Record<string, unknown>, roomId: string) => Promise<string>;
+  getSeatLimit: () => number;
+  openSeatSettings: (opener: HTMLElement) => void;
+  createDialogCommitField: () => HTMLElement;
+  releaseDialogCommitField: () => void;
+  openPolicySettings: (opener: HTMLElement) => void;
   getDefaultVendor?: () => "codex" | "claude" | "antigravity";
   showHint: (text: string, ttlMs?: number) => void;
   fetchImagePreview: (path: string, maxWidth?: number) => Promise<{ dataUrl: string; width?: number; height?: number; sizeBytes?: number; name?: string }>;
@@ -137,7 +165,16 @@ const VENDOR_MODELS: Record<string, string[]> = {
   codex: ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra", "gpt-6.1-sol", "gpt-6-luna"],
 };
 
+const reservedNames = new Set(["codex", "claude", "ag", "antigravity", "gemini", "dot", "user", "panel", "coordinator", "all"]);
+const reviewLabels: Record<string, string> = {
+  none: "尚未验收", pending: "待验收", in_review: "验收中", changes_requested: "需修改",
+  approved: "验收通过", merged: "已合入", blocked: "验收受阻",
+};
+const emptyMemberDraft = () => ({ name: "", vendor: "", role: "worker", workspace: "", model: "", effort: "", channel: "", brief: "" });
+
 export class SwarmUiController {
+  private readonly flow: SwarmFlow;
+  private roomGeneration = 0;
   private activeTab: SwarmTab = "chat";
   private docked = false;
   private wide = false;
@@ -157,10 +194,12 @@ export class SwarmUiController {
   private memberVendor = "";
   private showCustomHtml = false;
   private addDrawerOpen = false;
-  private addDraft = { name: "", vendor: "", role: "worker", workspace: "inherit", model: "", effort: "", channel: "", brief: "" };
+  private addDraft = emptyMemberDraft();
   private feedbackDraft = "";
   private feedbackDefault = false;
   private readonly memberActionsInFlight = new Set<string>();
+  private commitDialog: HTMLDialogElement | null = null;
+  private syncCommitDialog: (() => void) | null = null;
   private readonly openMemberLogs = new Set<string>();
   private readonly memberDiffs = new Map<string, string>();
   private readonly expandedThreads = new Set<string>();
@@ -181,7 +220,7 @@ export class SwarmUiController {
   private readonly wideToggle = document.getElementById("swarmWideToggle") as HTMLButtonElement;
   private readonly chanBar = document.getElementById("swarmChanPills")!;
   private readonly liveStrip = document.getElementById("swarmLiveStrip")!;
-  private readonly liveStatus = document.getElementById("swarmLiveStatus")!;
+  private readonly liveStatus = document.getElementById("swarmLiveStatus") as HTMLButtonElement;
   private readonly liveTitle = document.getElementById("swarmLiveTitle")!;
   private readonly liveMetrics = document.getElementById("swarmLiveMetrics")!;
   private readonly liveWorkers = document.getElementById("swarmLiveWorkers")!;
@@ -205,6 +244,8 @@ export class SwarmUiController {
   private readonly graphLoad = el("div", "sw-board-load hidden");
   private readonly drawerSlot = el("div", "sw-drawer-slot hidden");
   private readonly drawerToggle = button("+ 添加", "sw-control sw-roster-add");
+  private readonly seatsButton = button("正在读取席位…", "ghost-link-btn sw-seat-status");
+  private updateDrawerCapacity?: () => void;
   private readonly clearVendor = button("清除端筛选", "sw-control hidden");
   private readonly graph: SwarmGraph;
 
@@ -222,14 +263,7 @@ export class SwarmUiController {
     }
 
     this.wideToggle.onclick = () => this.host.toggleWide(!this.wide);
-    document.getElementById("swarmKickoffBtn")!.onclick = () => {
-      const bp = this.state?.blueprint?.effective;
-      const lbl = bp?.label || "默认蓝图";
-      const pace = bp?.kickoffMode === "direct_spawn" ? "直接拆分开工" : "先开短会再派人";
-      this.setTab("chat");
-      this.host.insertComposerPrefix("请按当前默认蜂群蓝图（" + lbl + " · " + pace + "）开会并派群推进以下目标：\n");
-      this.host.showHint("已载入「" + lbl + "」派群指令，补全目标后发送", 2800);
-    };
+    this.flow = new SwarmFlow(host);
     const quickAdd = document.getElementById("swarmQuickAddBtn") as HTMLButtonElement;
     quickAdd.onclick = () => {
       this.setTab("roster", quickAdd);
@@ -253,10 +287,32 @@ export class SwarmUiController {
   }
 
   public getBlueprintBundle(): SwarmBlueprintBundle | null { return this.state?.blueprint || null; }
+  public syncBlueprint(bundle: SwarmBlueprintBundle) {
+    if (!this.state || this.state.roomId !== this.host.getRoomId()) return;
+    this.state.revision = undefined;
+    this.state.blueprint = bundle;
+    this.flow.sync(this.state);
+  }
+
+  public syncCapacity(bp?: SwarmBlueprint) {
+    const ready = this.state?.roomId === this.host.getRoomId();
+    const seats = ready ? swarmCapacity([...this.members.values()], this.host.getSeatLimit(), bp) : null;
+    this.seatsButton.textContent = seats
+      ? `席位 ${seats.used} / ${seats.limit} · 可新增 ${seats.available} 人 · 调整上限`
+      : "正在读取席位…";
+    this.seatsButton.classList.toggle("sw-seat-warning", seats?.available === 0);
+    for (const badge of document.querySelectorAll<HTMLElement>('[data-swarm-count="roster"]')) {
+      badge.textContent = seats ? String(seats.used) : "";
+      badge.title = seats ? `已占 ${seats.used} / ${seats.limit} 席，含规划和验收，不含指挥及辅助成员` : "";
+    }
+    this.updateDrawerCapacity?.();
+    return seats;
+  }
   public getTab(): SwarmTab { return this.activeTab; }
   public getSelectedChannel(): string { return this.selectedChannel; }
 
   public getLiveMemberNames(): string[] {
+    if (this.state?.roomId !== this.host.getRoomId()) return [];
     return [...new Set([...this.members.values()].filter(m => m.state !== "killed")
       .flatMap(m => m.groupName ? [m.name, m.groupName] : [m.name]))];
   }
@@ -293,8 +349,8 @@ export class SwarmUiController {
     this.workspaceStatus.classList.toggle("hidden", this.activeTab === "graph" || this.activeTab === "git");
     if (this.activeTab === "git") {
       this.workspaceTitle.textContent = "变更与时光机";
-    } else if (this.state?.swarmTitle) {
-      this.workspaceTitle.textContent = this.state.swarmTitle;
+    } else if (this.state?.title) {
+      this.workspaceTitle.textContent = this.state.title;
     } else {
       this.workspaceTitle.textContent = "蜂群";
     }
@@ -328,6 +384,21 @@ export class SwarmUiController {
     this.setTab("roster", opener);
     this.renderMembers();
     this.scrollToMember(name);
+  }
+
+  public revisions(roomId: string) {
+    const s = this.state;
+    return s?.roomId === roomId && s.revision ? { swarmRevision:s.revision, liveRevision:s.liveRevision } : {};
+  }
+
+  public applyStream(raw: unknown): void {
+    const delta = raw as Partial<SwarmStateBundle>;
+    const s = this.state;
+    if (!s || s.roomId !== this.host.getRoomId() || delta?.roomId !== s.roomId ||
+        !s.revision || s.revision !== delta.revision || !Array.isArray(delta.liveItems)) return;
+    s.liveItems = delta.liveItems;
+    s.liveRevision = delta.liveRevision;
+    if (this.activeTab === "roster" && this.focusedMember) this.renderActive();
   }
 
   public getSyncedBoardSeq(roomId: string): number {
@@ -364,12 +435,12 @@ export class SwarmUiController {
     row?.focus({ preventScroll: true });
   }
 
-  public applyState(raw: unknown): void {
+  public applyState(raw: unknown, roomRewound = false): void {
     if (!raw || typeof raw !== "object") return;
     const next = raw as SwarmStateBundle;
     if (next.roomId !== this.host.getRoomId()) return;
     const roomChanged = this.state?.roomId !== next.roomId;
-    const rewound = !roomChanged && (this.state?.boardHead || 0) > next.boardHead;
+    const rewound = roomRewound || (!roomChanged && (this.state?.boardHead || 0) > next.boardHead);
     if (roomChanged || rewound) {
       this.postsBySeq.clear();
       this.posts = [];
@@ -381,27 +452,35 @@ export class SwarmUiController {
       this.resetGraphOnUpdate = true;
       this.lastDigest = "";
       this.highlighted = 0;
-      if (roomChanged) this.resetRoomControls();
+      this.resetRoomControls();
     }
     this.state = next;
+    this.flow.sync(next);
     if (roomChanged || rewound) this.renderHistoryStatus();
     this.members = new Map((next.members || []).map(m => [m.name, m]));
     this.mergePosts(next.posts || []);
     this.threads = threadsFrom(record(next.overview?.view), next.members || [], this.posts);
     this.workspaceTitle.textContent = next.title || "蜂群";
     this.workspaceTitle.title = this.workspaceTitle.textContent;
-    this.workspaceStatus.textContent = next.swarmDone ? "已结项" : "运行中";
+    this.workspaceStatus.textContent = next.swarmDone ? "已结项" : !next.swarmEnabled ? "未启用" :
+      (next.members || []).some(m => m.state === "working") ? "运行中" : "待命";
     this.workspaceStatus.dataset.tone = (next.members || []).some(hasMemberWarning) ? "warning" : next.swarmDone ? "done" : "live";
-    for (const badge of document.querySelectorAll<HTMLElement>("[data-swarm-count]")) {
-      badge.textContent = String(badge.dataset.swarmCount === "board" ? this.boardHead() : this.activeMembers().length);
+    for (const badge of document.querySelectorAll<HTMLElement>('[data-swarm-count="board"]')) {
+      badge.textContent = String(this.boardHead());
     }
+    this.syncCapacity(next.blueprint?.effective);
     this.renderLiveStrip();
+    this.syncCommitDialog?.();
     this.renderChannels();
     this.renderActive(roomChanged || rewound);
     if (this.activeTab !== "chat") void this.loadHistory();
   }
 
-  private resetRoomControls() {
+  public resetRoomControls() {
+    if (this.state) this.state.revision = undefined;
+    this.roomGeneration++;
+    this.closeCommitDialog();
+    this.flow.reset();
     this.selectedChannel = "*";
     this.focusedMember = "";
     this.memberVendor = "";
@@ -418,10 +497,11 @@ export class SwarmUiController {
     this.memberSearch.value = "";
     this.boardDone.checked = false;
     this.addDrawerOpen = false;
-    this.addDraft = { name: "", vendor: "", role: "worker", workspace: "inherit", model: "", effort: "", channel: "", brief: "" };
+    this.addDraft = emptyMemberDraft();
     this.drawerToggle.setAttribute("aria-expanded", "false");
     this.drawerToggle.textContent = "+ 添加";
     this.drawerSlot.classList.add("hidden");
+    this.updateDrawerCapacity = undefined;
     this.drawerSlot.replaceChildren();
     this.feedbackDraft = "";
     const feedbackInput = this.feedback.querySelector("input[type=text]");
@@ -430,10 +510,6 @@ export class SwarmUiController {
 
   private boardHead(): number {
     return Math.max(this.state?.boardHead || 0, this.posts[this.posts.length - 1]?.seq || 0);
-  }
-
-  private activeMembers() {
-    return [...this.members.values()].filter(m => m.state !== "killed");
   }
 
   private mergePosts(posts: SwarmBoardPost[]): void {
@@ -496,8 +572,11 @@ export class SwarmUiController {
     const digest = JSON.stringify([
       selected, this.postsRevision, this.boardHead(), this.state.swarmDone,
       [...this.members.values()].map(m => [m.name,m.role,m.vendor,m.state,m.model,m.brief,m.lastPostSeq,m.activeStartedMs,
-        m.groupName,m.quotaError,m.lastError,hasMemberWarning(m),m.worktreeStatus?.dirtyCount,m.worktreeStatus?.unmergedCount]),
-      selected === "roster" ? this.state.liveItems : null,
+        m.workspacePath,m.workspaceBranch,m.reviewStatus,m.reviewer,m.reviewHead,m.reviewAttempt,m.reviewSeq,m.reviewNote,
+        m.groupName,m.quotaError,m.lastError,hasMemberWarning(m),m.localCommitAllowed,m.localCommitState,
+        m.worktreeStatus?.dirtyCount,m.worktreeStatus?.unmergedCount,m.worktreeStatus?.headSha]),
+      selected === "roster" && this.focusedMember
+        ? this.state.liveItems?.filter(item => item.memberName === this.focusedMember) : null,
       selected === "overview" || selected === "graph" ? view : null,
     ]);
     if (!force && digest === this.lastDigest) return;
@@ -545,9 +624,37 @@ export class SwarmUiController {
     this.liveStrip.classList.toggle("hidden", !enabled);
     this.liveWorkers.classList.toggle("hidden", !enabled || !working.length);
     this.subbar.classList.toggle("has-swarm-live", enabled);
-    this.liveStatus.textContent = this.state?.swarmDone ? "已结项" : "运行中";
-    this.liveStatus.dataset.tone = warnings.length ? "warning" : this.state?.swarmDone ? "done" : "live";
-    this.liveStatus.title = warnings.map(m => m.name + " · " + (m.quotaError || m.lastError)).join("\n");
+    const pending = all.filter(m => m.role === "worker" && m.state !== "killed" && m.state !== "working" &&
+      !["approved","merged","in_review","superseded"].includes(m.reviewStatus || ""));
+    const needsCommit = pending.filter(m => m.localCommitAllowed !== false &&
+      (m.worktreeStatus?.dirtyCount || m.localCommitState === "checking"));
+    const checking = needsCommit.some(m => !m.worktreeStatus);
+    const fileCount = needsCommit.reduce((sum,m) => sum + (m.worktreeStatus?.dirtyCount || 0),0);
+    const submitted = pending.filter(m => m.worktreeStatus?.unmergedCount && !m.worktreeStatus.dirtyCount &&
+      ["pending","none"].includes(m.reviewStatus || "none"));
+    const reviewing = all.filter(m => m.role === "worker" && m.state !== "killed" && m.reviewStatus === "in_review");
+    const decisions = all.filter(m => m.role === "worker" && m.state !== "killed" && m.reviewSeq &&
+      ["approved","changes_requested","merged"].includes(m.reviewStatus || "") && !needsCommit.includes(m));
+    const rework = decisions.filter(m => m.reviewStatus === "changes_requested");
+    const approvedCount = decisions.filter(m => m.reviewStatus === "approved").length;
+    const queue = [...needsCommit,...submitted,...reviewing,...decisions];
+    this.liveStatus.disabled = !queue.length || !!this.state?.swarmDone;
+    this.liveStatus.onclick = this.liveStatus.disabled ? null : () => this.openCommitQueue(queue);
+    this.liveStatus.textContent = this.state?.swarmDone ? "已结项" :
+      needsCommit.length ? (checking ? "核对交接中" : needsCommit.length + " 席待提交 · " + fileCount + " 个文件") :
+      submitted.length ? submitted.length + " 席待交验" : reviewing.length ? reviewing.length + " 席验收中" :
+      working.length ? "运行中" : rework.length ? rework.length + " 席需返修" :
+      warnings.some(m => m.lastError?.startsWith("[handoff]")) ? "交接待处理" :
+      approvedCount ? approvedCount + " 席验收通过" : decisions.length ? decisions.length + " 席已合入" :
+      this.state?.swarmEnabled ? "待命" : "未启用";
+    this.liveStatus.dataset.tone = needsCommit.length || rework.length || warnings.length ? "warning" : this.state?.swarmDone ? "done" : "live";
+    this.workspaceStatus.textContent = this.liveStatus.textContent;
+    this.workspaceStatus.dataset.tone = this.liveStatus.dataset.tone;
+    this.liveStatus.title = [...needsCommit.map(m => m.name + " · 查看文件和原分支，提交前需确认"),
+      ...submitted.map(m => m.name + " · 已有本地提交，待发起独立验收"),
+      ...reviewing.map(m => m.name + " · 交验 #" + m.reviewTicket + " · @" + m.reviewer),
+      ...decisions.map(m => m.name + " · " + reviewLabels[m.reviewStatus!] + " · 回执 #" + m.reviewSeq),
+      ...warnings.map(m => m.name + " · " + (m.quotaError || m.lastError))].join("\n");
     this.liveTitle.textContent = this.state?.title || "蜂群";
     this.liveTitle.title = this.liveTitle.textContent;
     const metrics = [
@@ -764,8 +871,16 @@ export class SwarmUiController {
   }
 
   private mention(name: string) {
+    if (name && !this.canMention(name)) {
+      this.host.showHint("成员已退场、名称与主端冲突或频道已变化，已拦截点名。", 3600);
+      return;
+    }
     this.setTab("chat");
     this.host.insertComposerPrefix(name ? "@" + name + " " : "");
+  }
+
+  private canMention(name: string): boolean {
+    return this.getLiveMemberNames().includes(name) && (name === "coordinator" || !reservedNames.has(name.toLowerCase()));
   }
 
   private progress(done: number, total: number, state: WorkState) {
@@ -1021,12 +1136,14 @@ export class SwarmUiController {
     this.memberSearch.oninput = () => this.renderMembers();
     this.drawerToggle.setAttribute("aria-expanded","false");
     this.drawerToggle.onclick = () => this.toggleDrawer(!this.addDrawerOpen);
+    this.seatsButton.title = "规划、执行及验收成员退场后释放席位，点击打开蜂群设置";
+    this.seatsButton.onclick = () => this.host.openSeatSettings(this.seatsButton);
     this.clearVendor.onclick = () => {
       this.memberVendor = "";
       this.renderMembers();
       this.memberSearch.focus();
     };
-    this.pages.roster.append(toolbar,this.clearVendor,this.drawerSlot,this.memberList);
+    this.pages.roster.append(toolbar,this.seatsButton,this.clearVendor,this.drawerSlot,this.memberList);
   }
 
   private toggleDrawer(open: boolean) {
@@ -1059,7 +1176,8 @@ export class SwarmUiController {
     const visibleLive = live.filter(matches);
     if (visibleLive.length) {
       const section = el("section","sw-roster-section");
-      section.append(el("h3","sw-kicker","活跃成员 " + live.length));
+      const helpers = live.filter(m => !occupiesSeat(m.role)).length;
+      section.append(el("h3","sw-kicker",`在场成员 ${live.length}${helpers ? `（含 ${helpers} 名辅助成员）` : ""}`));
       for (const m of visibleLive) section.append(this.buildMember(m,latest.get(m.name)));
       this.memberList.append(section);
     }
@@ -1104,7 +1222,11 @@ export class SwarmUiController {
     const name = el("strong","","@" + member.name);
     name.title = member.name;
     const role = isCoordinator ? roleLabels.coordinator : member.brief || roleLabels[member.role] || member.role;
-    const brief = el("span","sw-member-brief",role);
+    // These labels occupy one and two lines. Keep the full text in the tooltip
+    // and expanded row without shaping entire reports in every collapsed card.
+    const preview = (text: string, max: number) => text.length > max
+      ? text.slice(0, max).replace(/[\uD800-\uDBFF]$/, "") + "…" : text;
+    const brief = el("span","sw-member-brief",preview(role, 72));
     brief.title = role;
     identity.append(name,brief);
     const meta = el("span","sw-member-meta");
@@ -1119,10 +1241,10 @@ export class SwarmUiController {
       meta.append(timer);
     }
     top.append(identity,meta);
-    const summary = el("span","sw-member-summary",
-      summaryText(post?.text || member.lastError || member.quotaError || member.brief || "") ||
-        (member.state === "killed" ? "已退场" : member.state === "working" ? "正在执行" : "待命中"));
-    summary.title = summary.textContent || "";
+    const fullSummary = summaryText(post?.text || member.lastError || member.quotaError || member.brief || "") ||
+      (member.state === "killed" ? "已退场" : member.state === "working" ? "正在执行" : "待命中");
+    const summary = el("span","sw-member-summary",preview(fullSummary, 144));
+    summary.title = fullSummary;
     body.append(top,summary);
     heading.append(photo,body);
     heading.onclick = () => {
@@ -1140,34 +1262,289 @@ export class SwarmUiController {
   ): Promise<boolean> {
     const key = m.roomId + "/" + m.name;
     if (control.disabled || this.memberActionsInFlight.has(key) || m.roomId !== this.host.getRoomId()) return false;
+    const generation = this.roomGeneration;
+    const current = () => generation === this.roomGeneration && m.roomId === this.host.getRoomId();
     this.memberActionsInFlight.add(key);
     control.disabled = true;
     try {
       const result = await this.host.callTool("hub_swarm", { ...args, roomId:m.roomId, name:m.name });
-      if (result.ok === false) throw new Error(String(result.error || failure));
-      if (m.roomId === this.host.getRoomId() && (args.action === "merge" || args.action === "kill")) this.memberDiffs.delete(m.name);
-      this.host.showHint(result.queued ? "已交由蜂群主节点处理" : success(result), 2800);
-      if (m.roomId === this.host.getRoomId()) await this.host.refreshRoom();
+      if (!current()) return false;
+      if (result.ok !== true) throw new Error(String(result.error || failure));
+      if (!result.queued && ["merge", "kill", "commit_worker"].includes(String(args.action))) this.memberDiffs.delete(m.name);
+      this.host.showHint(swarmResultLabel(result, success(result)), 3400);
       return true;
     } catch (err) {
-      this.host.showHint(failure + " · " + String(err),5000);
+      if (current()) this.host.showHint(failure + " · " + String(err),5000);
       return false;
     } finally {
+      if (current()) {
+        try { await this.host.refreshRoom(); }
+        catch { if (current()) this.host.showHint("成员状态刷新失败，请手动刷新核对结果。", 4000); }
+      }
       this.memberActionsInFlight.delete(key);
       control.disabled = false;
     }
   }
 
+  private closeCommitDialog() {
+    const dialog = this.commitDialog;
+    if (!dialog) return;
+    this.commitDialog = null;
+    this.host.releaseDialogCommitField();
+    this.syncCommitDialog = null;
+    dialog.close();
+    dialog.remove();
+  }
+
+  private openCommitQueue(queue: SwarmMember[], direct = "") {
+    if (this.commitDialog || !queue.length) return;
+    const generation = this.roomGeneration, roomId = this.host.getRoomId();
+    const dialog = el("dialog","sw-commit-dialog sw-commit-queue");
+    const current = () => this.commitDialog === dialog && dialog.open &&
+      this.roomGeneration === generation && roomId === this.host.getRoomId();
+    dialog.setAttribute("aria-label","本地提交与交验");
+    const close = button("关闭");
+    const dismiss = () => { if (this.commitDialog === dialog) this.closeCommitDialog(); };
+    close.onclick = dismiss;
+    dialog.onclose = dismiss;
+    const heading = el("div","sw-commit-title");
+    heading.append(el("strong","","本地提交与交验"),close);
+    const list = el("div","sw-commit-list");
+    const feedback = el("div","sw-commit-feedback");
+    feedback.setAttribute("role","status");
+    const reviewAll = button("","sw-control sw-primary");
+    const footer = el("div","sw-commit-title sw-commit-footer");
+    footer.append(feedback,reviewAll);
+    dialog.append(heading,this.host.createDialogCommitField(),list,footer);
+
+    // Each seat owns its form. Polls must not replace the modal or an active input.
+    type Seat = { member: SwarmMember; section: HTMLElement; phase: string; head: string;
+      ticket?: number; submitted?: boolean; serial: number };
+    const seats: Seat[] = queue.map(member => ({member, section:el("section","sw-commit-seat"),
+      phase:member.reviewStatus || "none", head:member.worktreeStatus?.headSha || member.reviewHead || "",
+      ticket:member.reviewTicket, serial:0}));
+    const key = (s: Seat) => roomId + "/" + s.member.name;
+    const unchanged = (s: Seat) => {
+      const m = this.members.get(s.member.name);
+      return m && m.roomId === roomId && s.member.createdAtMs === m.createdAtMs &&
+        m.workspaceBranch === s.member.workspaceBranch && m.state !== "killed" && m.state !== "working";
+    };
+    const ready = () => seats.filter(s => s.phase === "pending" && s.member.reviewer && s.head &&
+      (s.submitted || s.member.worktreeStatus?.dirtyCount === 0) && !this.memberActionsInFlight.has(key(s)));
+    let reviewing = 0;
+    const updateFooter = () => {
+      if (reviewing) return;
+      const n = ready().length;
+      reviewAll.hidden = !n;
+      reviewAll.disabled = !n;
+      reviewAll.textContent = "送独立验收 · " + n + " 席";
+      feedback.textContent = n ? "仅送已提交版本给原只读验收员，会消耗模型用量。不会合入或推送。" :
+        seats.some(s => s.phase === "in_review") ? "已交验。回执会在这里更新，可关闭窗口继续工作。" :
+        "关闭窗口会保留未提交改动。提交和验收都不会自动合入或推送。";
+    };
+    const refresh = () => {
+      if (this.roomGeneration !== generation || this.host.getRoomId() !== roomId) return;
+      void this.host.refreshRoom().catch(() => {
+        if (current()) feedback.textContent = "刷新失败，请稍后重新打开核对结果。";
+      });
+    };
+    const send = async (batch: Seat[], afterCommit = false) => {
+      // Separate "提交并送验" confirmations can finish while another seat is awaiting its ticket.
+      if ((!afterCommit && (reviewing || !current())) || !batch.length ||
+          generation !== this.roomGeneration || roomId !== this.host.getRoomId()) return;
+      if (!batch.every(s => unchanged(s) && ready().includes(s))) {
+        feedback.textContent = "席位已变化，请重新打开核对。";
+        return;
+      }
+      reviewing++;
+      batch.forEach(s => this.memberActionsInFlight.add(key(s)));
+      reviewAll.disabled = true;
+      reviewAll.textContent = "送验中…";
+      feedback.textContent = "正在核对提交号并创建交验编号…";
+      const targets = batch.map(s => ({name:s.member.name,headSha:s.head,reviewer:s.member.reviewer}));
+      let error = "";
+      try {
+        const result = await this.host.callTool("hub_swarm",{roomId,action:"review",targets});
+        if (result.ok !== true || !Array.isArray(result.receipts))
+          throw new Error(String(result.error || "未收到交验编号，请刷新核对。"));
+        const receipts = result.receipts;
+        for (const s of batch) {
+          const rec = receipts.find(r => r.name === s.member.name && r.reviewHead === s.head && r.reviewer === s.member.reviewer);
+          if (!rec?.reviewTicket) throw new Error("交验回执不完整，请刷新核对。");
+          s.phase = "in_review";
+          s.ticket = Number(rec.reviewTicket);
+          if (current()) paint(s);
+        }
+        if (!current() && this.roomGeneration === generation)
+          this.host.showHint("已交验 " + batch.map(s => "#" + s.ticket).join("、"),4000);
+      } catch (e) { error = "送验失败 · " + String(e); }
+      finally {
+        reviewing--;
+        batch.forEach(s => this.memberActionsInFlight.delete(key(s)));
+        if (current()) {
+          updateFooter();
+          if (error) {
+            feedback.textContent = error;
+            for (const s of batch) {
+              const progress = s.section.querySelector(".sw-commit-progress");
+              if (progress) progress.textContent = error;
+            }
+          }
+        } else if (error && this.roomGeneration === generation) this.host.showHint(error,5000);
+        refresh();
+      }
+    };
+    reviewAll.onclick = () => void send(ready());
+
+    const paint = (s: Seat) => {
+      const m = s.member, tree = m.worktreeStatus;
+      const dirty = s.submitted ? 0 : tree?.dirtyCount || 0;
+      const decided = ["approved","merged"].includes(s.phase) ||
+        (!dirty && ["changes_requested","blocked"].includes(s.phase) && !(direct === m.name && !tree));
+      const reviewingSeat = s.phase === "in_review";
+      const inspectable = !decided && !reviewingSeat && m.localCommitAllowed !== false &&
+        (!!dirty || (!tree && direct === m.name && !s.submitted));
+      const label = reviewingSeat ? "验收中 · #" + s.ticket : decided ?
+        (reviewLabels[s.phase] || s.phase) + (m.reviewSeq ? " · 回执 #" + m.reviewSeq : "") :
+        dirty ? dirty + " 个文件未提交" : s.submitted || tree ? "已提交，待交验" : "正在核对";
+      const line = el("div","sw-commit-title");
+      const inspect = button(inspectable ? "核对提交" : "查看成员","sw-control" + (inspectable ? " sw-primary" : ""));
+      const detail = el("div","sw-commit-body");
+      const note = el("p","sw-commit-progress");
+      note.setAttribute("role","status");
+      line.append(el("strong","","@" + m.name + " · " + label),inspect);
+      s.section.replaceChildren(line,el("p","",[m.workspaceBranch,s.head.slice(0,12),
+        m.reviewer && "验收 @" + m.reviewer].filter(Boolean).join(" · ")),detail,note);
+      if (dirty) detail.append(el("pre","",(tree?.dirtyFiles || []).join("\n")));
+      else if (decided && m.reviewNote) detail.append(el("p","sw-review-result",m.reviewNote));
+      const serial = ++s.serial;
+      const active = () => current() && s.serial === serial;
+      inspect.onclick = async () => {
+        if (!active() || inspect.disabled || this.memberActionsInFlight.has(key(s))) return;
+        if (!inspectable) { dismiss(); this.openMember(m.name,this.liveStatus); return; }
+        if (!unchanged(s)) { note.textContent = "席位已变化，请重新核对。"; return; }
+        inspect.disabled = true;
+        inspect.textContent = "核对中…";
+        note.textContent = "正在核对原分支和文件内容…";
+        try {
+          const result = await this.host.callTool("hub_swarm",{roomId,action:"commit_preview",name:m.name});
+          if (!active()) return;
+          if (!unchanged(s) || result.ok !== true || !result.previewId || !Array.isArray(result.files) ||
+              !result.files.length || result.branch !== m.workspaceBranch || (s.head && s.head !== result.headSha))
+            throw new Error(String(result.error || "工作树已变化，请重新打开核对。"));
+          const files = result.files;
+          const resultId = result.previewId;
+          const message = el("input","input-sm");
+          message.setAttribute("aria-label","提交说明");
+          message.value = "保存 " + m.name + " 的工作树改动";
+          const cancel = button("取消");
+          const save = button("仅提交 " + files.length + " 个文件","sw-control sw-primary");
+          const both = button("提交并送验","sw-control sw-primary");
+          const actions = el("div","sw-mem-management-actions");
+          actions.append(cancel,save);
+          if (m.reviewer) actions.append(both);
+          const tip = "仅提交到此分支，署名 MultiAIHub " + m.name + "。" +
+            (m.reviewer ? "送验会启动只读验收员并消耗模型用量。" : "");
+          detail.replaceChildren(el("pre","",files.join("\n")),message,el("p","",tip),actions);
+          inspect.hidden = true;
+          note.textContent = "";
+          cancel.onclick = () => { if (active() && !cancel.disabled) paint(s); };
+          message.oninput = () => { save.disabled = both.disabled = !message.value.trim(); };
+          const submit = async (alsoReview: boolean) => {
+            if (!active() || save.disabled || !message.value.trim() || this.memberActionsInFlight.has(key(s))) return;
+            if (!unchanged(s)) { note.textContent = "席位已变化，请重新核对。"; return; }
+            this.memberActionsInFlight.add(key(s));
+            save.disabled = both.disabled = cancel.disabled = message.disabled = true;
+            (alsoReview ? both : save).textContent = "提交中…";
+            note.textContent = "正在提交并复核文件，关闭窗口不会取消本次提交。";
+            try {
+              const result = await this.host.callTool("hub_swarm",{roomId,name:m.name,action:"commit_worker",
+                previewId:resultId,commitMessage:message.value.trim()});
+              if (result.ok !== true || !result.commitSha) throw new Error(String(result.error || "未收到提交号。"));
+              s.head = String(result.commitSha);
+              s.ticket = undefined;
+              s.phase = "pending";
+              s.submitted = true;
+              this.memberDiffs.delete(m.name);
+              if (active()) paint(s);
+              else if (this.roomGeneration === generation) this.host.showHint("已本地提交 " + s.head.slice(0,12),4000);
+            } catch (e) {
+              const error = "提交未确认 · " + String(e);
+              if (active()) {
+                note.textContent = error;
+                cancel.disabled = false;
+                cancel.textContent = "返回核对";
+                save.hidden = both.hidden = true;
+              } else if (this.roomGeneration === generation) this.host.showHint(error,5000);
+            } finally {
+              this.memberActionsInFlight.delete(key(s));
+              if (current()) updateFooter();
+            }
+            if (s.submitted && alsoReview) await send([s],true);
+            else refresh();
+          };
+          save.onclick = () => void submit(false);
+          both.onclick = () => void submit(true);
+        } catch (e) {
+          if (active()) {
+            inspect.disabled = false;
+            inspect.textContent = "重新核对";
+            note.textContent = "无法核对 · " + String(e);
+          }
+        }
+      };
+      if (direct === m.name && inspectable) {
+        direct = "";
+        inspect.click();
+      }
+    };
+    document.body.append(dialog);
+    this.commitDialog = dialog;
+    dialog.showModal();
+    seats.forEach(s => { list.append(s.section); paint(s); });
+    updateFooter();
+    close.focus({preventScroll:true});
+    this.syncCommitDialog = () => {
+      if (!current() || reviewing) return;
+      let changed = false;
+      for (const s of seats) {
+        const m = this.members.get(s.member.name);
+        if (!m || !unchanged(s) || this.memberActionsInFlight.has(key(s))) continue;
+        const next = m.reviewStatus || "none";
+        if (s.phase === "in_review" && !["approved","changes_requested","blocked","merged"].includes(next)) continue;
+        if (s.submitted && (m.reviewHead ? s.head !== m.reviewHead : next === "blocked")) continue;
+        if (next === s.phase && (s.submitted || !!m.worktreeStatus === !!s.member.worktreeStatus)) continue;
+        if (s.ticket && m.reviewTicket && s.ticket !== m.reviewTicket) continue;
+        s.member = m;
+        s.phase = next;
+        s.ticket = m.reviewTicket || s.ticket;
+        if (!s.submitted) s.head = m.worktreeStatus?.headSha || m.reviewHead || s.head;
+        paint(s);
+        changed = true;
+      }
+      if (changed) updateFooter();
+    };
+  }
+
   private buildMemberDetail(m: SwarmMember, isCoordinator: boolean): HTMLElement {
     const detail = el("div","sw-mem-detail");
+    if (isCoordinator) detail.append(el("p","settings-desc","指挥负责派单、协调和转述结果，不参加验收。"));
     const actions = el("div","sw-mem-management-actions");
     if (m.state !== "killed") {
+      const transferred = m.reviewStatus === "superseded";
+      if (!isCoordinator && this.state) {
+        const generation = this.roomGeneration;
+        memberActions(this.host, this.state, m, actions, detail, () => this.roomGeneration === generation);
+      }
       const mention = button("@" + m.name + " 点名", "sw-control");
       mention.dataset.rosterControl = "mention";
+      mention.disabled = transferred || !this.canMention(m.name);
+      if (mention.disabled) mention.title = "此名称与主端或保留身份冲突，无法直接点名。";
       mention.onclick = () => this.mention(m.name);
       actions.append(mention);
-      if (!isCoordinator && m.state !== "working") {
-        const models = [...new Set([m.model, ...(VENDOR_MODELS[m.vendor] || [])].filter(Boolean))];
+      if (!isCoordinator && m.state !== "working" && !transferred) {
+        const choices = m.vendor === "api" ? profileOptions.map(p => p.id) : VENDOR_MODELS[m.vendor] || [];
+        const models = [...new Set([m.model, ...choices].filter(Boolean))];
         if (models.length) {
           const field = el("label", "sw-model-field");
           const select = el("select", "sw-model-select");
@@ -1175,7 +1552,7 @@ export class SwarmUiController {
           const optgroup = el("optgroup");
           optgroup.label = "可用模型";
           for (const modelId of models) {
-            const option = el("option","",modelId);
+            const option = el("option","",profileOptions.find(p => p.id === modelId)?.label || modelId);
             option.value = modelId;
             option.selected = modelId === m.model;
             optgroup.append(option);
@@ -1192,6 +1569,49 @@ export class SwarmUiController {
           detail.append(field);
         }
       }
+      if (!isCoordinator) {
+        const ws = m.workspaceMode === "share" ? "独立工作树" : "共享主目录";
+        detail.append(el("p", "sw-member-info", [ws, m.workspaceBranch, m.workspacePath || this.host.getRoomContext().cwd].filter(Boolean).join(" · ")));
+        if (m.role === "worker" && m.workspaceMode === "share" && m.workspaceBranch && m.permMode === "full_access" && m.localCommitAllowed !== false
+            && (!m.worktreeStatus || m.worktreeStatus.dirtyCount > 0) && ["waiting","stopped"].includes(m.state)
+            && !["in_review","approved","superseded","merged"].includes(m.reviewStatus || "")) {
+          const commit = button("本地提交", "sw-control sw-primary");
+          commit.dataset.rosterControl = "commit";
+          commit.title = "核对本席文件清单，确认后由协同台提交到原工作树分支";
+          commit.onclick = () => this.openCommitQueue([m],m.name);
+          actions.append(commit);
+        }
+        if (m.lastError && m.state !== "working" && !transferred && !m.lastError.startsWith("[handoff]")) {
+          const retry = button("重试启动");
+          retry.dataset.rosterControl = "retry";
+          retry.onclick = () => void this.runMemberAction(m, retry, { action: "retry" }, () => "正在重试 @" + m.name, "重试失败");
+          actions.append(retry);
+        }
+      }
+      if (m.role === "worker" && (m.permMode !== "readonly_plan" || m.reviewer || transferred)) {
+        const status = m.reviewStatus || "none";
+        const tree = m.worktreeStatus;
+        const pending = ["pending","none"].includes(status) && m.state !== "working";
+        const localHead = pending && tree?.unmergedCount && !tree.dirtyCount ? tree.headSha?.slice(0,12) : "";
+        const stage = tree?.dirtyCount && (pending || m.localCommitState === "pending") ? "待本地提交 " + tree.dirtyCount + " 项" :
+          localHead ? "已本地提交 " + localHead + "，待交验" : reviewLabels[status] || status;
+        const label = [transferred ? "已转交，保留原工作区" : stage, m.reviewer && "@" + m.reviewer,
+          m.reviewSeq && ["approved","merged","changes_requested"].includes(status) ? `回执 #${m.reviewSeq}` : "",
+          m.reviewHead?.slice(0, 10), m.reviewAttempt && "第 " + m.reviewAttempt + " 次",
+          localHead && m.reviewNote?.startsWith("已本地提交 " + localHead) ? "" : m.reviewNote].filter(Boolean).join(" · ");
+        detail.append(el("p", "sw-member-info", label));
+        if (m.state !== "working" && !["in_review","merged","superseded"].includes(status)) {
+          const review = button(status === "none" || status === "pending" ? "提交验收" : "重新交验");
+          review.dataset.rosterControl = "review";
+          if (tree?.dirtyCount || m.localCommitState === "checking") {
+            review.disabled = true;
+            review.title = "请先在原工作树提交变更，再发起独立验收。";
+          }
+          review.onclick = () => void this.runMemberAction(m, review, { action: "review" },
+            () => "已提交独立验收，请查看验收结论。", "交验失败");
+          actions.append(review);
+        }
+      }
       if (m.workspaceMode === "share" && m.workspaceBranch) {
         const diff = button("差异");
         const output = el("pre","sw-diff-output hidden");
@@ -1202,23 +1622,36 @@ export class SwarmUiController {
         }
         diff.dataset.rosterControl = "diff";
         diff.onclick = async () => {
+          const generation = this.roomGeneration;
+          if (this.host.getRoomId() !== m.roomId) return;
           diff.disabled = true;
           try {
             const result = await this.host.callTool("hub_swarm", { action:"merge", roomId:m.roomId, name:m.name, mergeMode:"diff" });
-            if (result.ok === false) throw new Error(String(result.error || "读取差异失败"));
-            if (this.host.getRoomId() !== m.roomId) return;
-            this.memberDiffs.set(m.name, String(result.diffStat || "暂无工作区差异。"));
+            if (result.ok !== true) throw new Error(String(result.error || "读取差异失败"));
+            if (generation !== this.roomGeneration || this.host.getRoomId() !== m.roomId) return;
+            const dirty = Number(result.dirtyCount || 0);
+            const files = Array.isArray(result.dirtyFiles) ? result.dirtyFiles.join("\n") : "";
+            const text = [dirty && `尚有 ${dirty} 个未提交文件，可在成员详情核对并本地提交。\n${files}`, result.diffStat,
+              !result.unmergedCount && !result.diffStat && "无可合入提交。"].filter(Boolean).join("\n");
+            this.memberDiffs.set(m.name, text || "暂无差异摘要。");
             this.renderMembers();
           } catch (err) {
-            this.host.showHint("读取差异失败 · " + String(err),4200);
+            if (generation === this.roomGeneration) this.host.showHint("读取差异失败 · " + String(err),4200);
           } finally {
             diff.disabled = false;
           }
         };
         const merge = button("合入");
         merge.dataset.rosterControl = "merge";
-        merge.onclick = () => void this.runMemberAction(m,merge,{action:"merge",mergeMode:"merge"},
-          r => "合入完成（" + String(r.mergedCommits ?? 0) + " 个提交）","合入拦截");
+        const reason = m.state === "working" ? "成员仍在执行" : m.worktreeStatus?.dirtyCount ? "有未提交文件" :
+          m.reviewStatus !== "approved" ? "需要独立验收通过" : !m.reviewHead ? "缺少已验收提交" : "";
+        merge.disabled = !!reason;
+        merge.title = reason || "合入已验收的提交";
+        merge.onclick = () => {
+          if (reason || !window.confirm(`合入 @${m.name} 已验收的提交 ${m.reviewHead?.slice(0, 10)}？\n分支 ${m.workspaceBranch}`)) return;
+          void this.runMemberAction(m,merge,{action:"merge",mergeMode:"merge"},
+            r => Number(r.mergedCommits) > 0 ? "合入完成（" + String(r.mergedCommits) + " 个提交）" : "无可合入内容。","合入拦截");
+        };
         actions.append(diff,merge);
         detail.append(output);
       }
@@ -1229,12 +1662,10 @@ export class SwarmUiController {
           r => r.interrupted ? "已中断 " + m.name : "当前没有运行中的任务","中断失败");
         actions.append(stop);
       }
-      if (hasMemberWarning(m) && m.state !== "working") {
+      if (hasMemberWarning(m) && m.state !== "working" && !m.localCommitState) {
         const clearWarn = button("清除告警");
         clearWarn.dataset.rosterControl = "clear-warning";
         clearWarn.onclick = () => {
-          m.quotaError = "";
-          m.lastError = "";
           void this.runMemberAction(m, clearWarn, { action: "clear_warning" }, () => "已清除 " + m.name + " 的历史告警", "清除告警失败");
         };
         actions.append(clearWarn);
@@ -1242,7 +1673,11 @@ export class SwarmUiController {
       if (!isCoordinator) {
         const kill = button("退场","sw-control sw-danger");
         kill.dataset.rosterControl = "kill";
-        kill.onclick = () => void this.runMemberAction(m,kill,{action:"kill",force:false},() => "已回收 " + m.name,"退场拦截");
+        kill.onclick = () => {
+          if (window.confirm(`让成员 @${m.name} 退场并回收其独立工作树？`)) {
+            void this.runMemberAction(m,kill,{action:"kill",force:false},() => "已回收 " + m.name,"退场拦截");
+          }
+        };
         actions.append(kill);
       }
     }
@@ -1289,6 +1724,7 @@ export class SwarmUiController {
           <div class="select-wrap">
             <select id="swAddVendor" class="thread-select">
               <option value="codex">Codex CLI (exec)</option>
+              <option value="api">API / 本地模型</option>
               <option value="claude">Claude Code CLI</option>
               <option value="antigravity">Antigravity (Neon High)</option>
             </select>
@@ -1335,13 +1771,21 @@ export class SwarmUiController {
           <span class="sw-field-lbl">子频道（可选）</span>
           <input id="swAddChannel" class="input-sm" type="text" placeholder="留空为 main" />
         </label>
+        <label class="sw-field">
+          <span class="sw-field-lbl">本次添加人数</span>
+          <select id="swAddCount" class="thread-select" aria-describedby="swAddCapacity"></select>
+        </label>
       </div>
       <label class="sw-field">
         <span class="sw-field-lbl">公开任务简报</span>
         <textarea id="swAddBrief" class="sw-add-brief" rows="3" placeholder="写明负责文件、禁改边界与验收标准..."></textarea>
       </label>
+      <label class="sw-field hidden" id="swAddTasksField">
+        <span class="sw-field-lbl">独立分工（每人一行，按编号分配）</span>
+        <textarea id="swAddTasks" class="sw-add-brief" rows="3" placeholder="每行写明一人的工作范围。留空时按项目路径自动分片。"></textarea>
+      </label>
       <div class="sw-add-foot">
-        <span class="settings-desc">首次添加成员时，按设置自动挂载叙事员和巡检员</span>
+        <span class="settings-desc" id="swAddCapacity" role="status"></span>
         <button id="swAddSubmitBtn" class="icon-btn compact-btn primary" type="button">加入并启动</button>
       </div>
     `;
@@ -1353,18 +1797,26 @@ export class SwarmUiController {
     const effortSel = box.querySelector("#swAddEffort") as HTMLSelectElement;
     const chInput = box.querySelector("#swAddChannel") as HTMLInputElement;
     const briefInput = box.querySelector("#swAddBrief") as HTMLTextAreaElement;
+    const countSel = box.querySelector("#swAddCount") as HTMLSelectElement;
+    const tasksInput = box.querySelector("#swAddTasks") as HTMLTextAreaElement;
+    const tasksField = box.querySelector("#swAddTasksField") as HTMLElement;
+    const capacityHint = box.querySelector("#swAddCapacity") as HTMLElement;
+    const submitBtn = box.querySelector("#swAddSubmitBtn") as HTMLButtonElement;
+    const drawerRoom = this.host.getRoomId();
+    let submitting = false;
+    countOptions(countSel, n => `${n} 人`);
 
     const populateAddModels = (v: string, desired: string) => {
-      const list = VENDOR_MODELS[v] || VENDOR_MODELS.codex;
+      const list = v==="api" ? profileOptions.map(p=>p.id) : VENDOR_MODELS[v] || VENDOR_MODELS.codex;
       modelSel.innerHTML = "";
       const defOpt = document.createElement("option");
       defOpt.value = "";
       defOpt.textContent = v === "antigravity" ? "默认 (gemini-4-neon-high)" : `跟随默认 (${list[0] || ""})`;
-      modelSel.appendChild(defOpt);
+      if(v!=="api") modelSel.appendChild(defOpt);
       for (const mid of list) {
         const opt = document.createElement("option");
         opt.value = mid;
-        opt.textContent = mid;
+        opt.textContent = profileOptions.find(p=>p.id===mid)?.label || mid;
         modelSel.appendChild(opt);
       }
       if (desired && !list.includes(desired)) {
@@ -1373,7 +1825,7 @@ export class SwarmUiController {
         ex.textContent = desired;
         modelSel.appendChild(ex);
       }
-      modelSel.value = desired;
+      modelSel.value = desired || (v==="api" ? list[0] || "" : "");
     };
     const populateAddEfforts = (v: string, desired: string) => {
       const effs: Array<[string, string]> =
@@ -1410,17 +1862,52 @@ export class SwarmUiController {
     const defVendor = bpImpl?.vendor || this.host.getDefaultVendor?.();
     const initialVendor =
       this.addDraft.vendor ||
-      (defVendor && ["codex", "claude", "antigravity"].includes(defVendor) ? defVendor : "codex");
+      (defVendor && ["codex", "claude", "antigravity","api"].includes(defVendor) ? defVendor : "codex");
     nameInput.value = this.addDraft.name;
     vendorSel.value = initialVendor;
     roleSel.value = this.addDraft.role || "worker";
-    wsSel.value = this.addDraft.workspace || bpImpl?.workspace || "share";
+    const defaultWorkspace = () => roleSel.value === "worker" ? bpImpl?.workspace || "share" :
+      roleSel.value === "verifier" ? this.state?.blueprint?.effective?.verifier?.workspace || "inherit" : "inherit";
+    wsSel.value = this.addDraft.workspace || defaultWorkspace();
     populateAddModels(initialVendor, this.addDraft.model || (bpImpl?.model && initialVendor === bpImpl.vendor ? bpImpl.model : ""));
     populateAddEfforts(initialVendor, this.addDraft.effort || (bpImpl?.effort && initialVendor === bpImpl.vendor ? bpImpl.effort : ""));
     chInput.value = this.addDraft.channel;
     briefInput.value = this.addDraft.brief;
 
+    const updateCapacity = () => {
+      const available = swarmCapacity([...this.members.values()], this.host.getSeatLimit()).available;
+      const seated = occupiesSeat(roleSel.value);
+      const ready = drawerRoom === this.host.getRoomId() && this.state?.roomId === drawerRoom;
+      const count = seated ? Number(countSel.value) : 1;
+      const insufficient = seated && count > available;
+      const base = nameInput.value.trim().toLowerCase() || "成员";
+      const lines = tasksInput.value.split(/\r?\n/).filter(x => x.trim()).length;
+      for (const option of countSel.options) option.disabled = Number(option.value) > (seated ? available : 1);
+      countSel.disabled = !seated || !ready || submitting || !available;
+      tasksField.classList.toggle("hidden", count === 1);
+      capacityHint.classList.toggle("sw-seat-warning", insufficient || (count > 1 && lines !== count));
+      capacityHint.textContent = !ready ? "正在读取本频道席位…"
+        : !seated ? "辅助成员不占席，每次添加一人。"
+        : insufficient ? `仅剩 ${available} 席，请调整上限或让已完成成员退场。`
+        : count > 1 ? `${base}-1 至 ${base}-${count} · ${lines ? `已填 ${lines} / ${count} 行分工` : "按项目路径自动分片"}`
+        : `可新增 ${available} 人。批量添加会按编号分配任务。`;
+      if (ready) capacityHint.textContent += " " + (wsSel.value === "inherit" ? "共享 " : "独立工作树，基于 ") +
+        (this.host.getRoomContext().cwd || "当前频道目录");
+      if (ready && count > 1) capacityHint.textContent +=
+        `。各成员分别消耗模型用量。` + (wsSel.value === "inherit"
+          ? "共享工作目录，请避免同时改写同一文件。"
+          : `将创建 ${count} 份独立工作树，请检查剩余磁盘空间。`);
+      submitBtn.disabled = !ready || insufficient || submitting;
+      submitBtn.textContent = submitting ? "正在提交…" : this.host.getRoomContext().confirm ?
+        "提交审批" : count > 1 ? `启动 ${count} 人` : "加入并启动";
+    };
+    this.updateDrawerCapacity = updateCapacity;
+    countSel.onchange = tasksInput.oninput = updateCapacity;
+    updateCapacity();
+
     const syncDraft = () => {
+      if (!occupiesSeat(roleSel.value)) countSel.value = "1";
+      updateCapacity();
       this.addDraft = {
         name: nameInput.value,
         vendor: vendorSel.value,
@@ -1438,7 +1925,7 @@ export class SwarmUiController {
       populateAddEfforts(vendorSel.value, "");
       syncDraft();
     };
-    roleSel.onchange = syncDraft;
+    roleSel.onchange = () => { wsSel.value = defaultWorkspace(); syncDraft(); };
     wsSel.onchange = syncDraft;
     modelSel.onchange = syncDraft;
     effortSel.onchange = syncDraft;
@@ -1457,12 +1944,12 @@ export class SwarmUiController {
           nameInput.value = "verifier";
           vendorSel.value = "claude";
           roleSel.value = "verifier";
-          wsSel.value = "inherit";
+          wsSel.value = defaultWorkspace();
         } else if (p === "ag-res") {
           nameInput.value = "researcher";
           vendorSel.value = "antigravity";
           roleSel.value = "worker";
-          wsSel.value = "inherit";
+          wsSel.value = defaultWorkspace();
         }
         populateAddModels(vendorSel.value, vendorSel.value === "antigravity" ? "gemini-4-neon-high" : "");
         populateAddEfforts(vendorSel.value, "");
@@ -1470,8 +1957,9 @@ export class SwarmUiController {
         briefInput.focus();
       };
     });
-    const submitBtn = box.querySelector("#swAddSubmitBtn") as HTMLButtonElement;
     submitBtn.onclick = async () => {
+      updateCapacity();
+      if (submitBtn.disabled) return;
       const name = (box.querySelector("#swAddName") as HTMLInputElement).value.trim().toLowerCase();
       const vendor = (box.querySelector("#swAddVendor") as HTMLSelectElement).value;
       const role = (box.querySelector("#swAddRole") as HTMLSelectElement).value;
@@ -1480,21 +1968,41 @@ export class SwarmUiController {
       const effort = (box.querySelector("#swAddEffort") as HTMLSelectElement).value.trim();
       const chRaw = (box.querySelector("#swAddChannel") as HTMLInputElement).value.trim();
       const brief = (box.querySelector("#swAddBrief") as HTMLTextAreaElement).value.trim();
+      if (vendor==="api" && !model) { this.host.showHint("请在模型中心配置模型并选择。",3000); return; }
       if (!name) {
         this.host.showHint("请输入小写英文成员名（如 codex-map）", 3000);
+        return;
+      }
+      if (reservedNames.has(name)) {
+        this.host.showHint("此名称与主端或系统身份冲突，请改用其他成员名。", 3600);
         return;
       }
       if (!brief && role !== "narrator" && role !== "monitor") {
         this.host.showHint("请输入该成员的任务简报", 3000);
         return;
       }
-      submitBtn.disabled = true;
       const roomId = this.host.getRoomId();
+      const n = occupiesSeat(role) ? Number(countSel.value) : 1;
+      if (!/^[a-z0-9][a-z0-9_-]{0,23}$/.test(n > 1 ? `${name}-${n}` : name)) {
+        this.host.showHint("代号仅限小写字母、数字、下划线和连字符，以字母或数字开头，含编号最多 24 个字符。", 4000);
+        return;
+      }
+      let tasks: string[];
+      try {
+        tasks = batchTasks(tasksInput.value, n);
+      } catch (err) {
+        this.host.showHint(String(err), 4000);
+        return;
+      }
+      submitting = true;
+      updateCapacity();
       try {
         const res = await this.host.callTool("hub_swarm", {
           action: "add",
           roomId,
           name,
+          n,
+          ...(tasks.length ? { tasks } : {}),
           vendor,
           role,
           workspace,
@@ -1503,21 +2011,30 @@ export class SwarmUiController {
           ...(chRaw ? { channels: [chRaw] } : {}),
           brief,
         });
-        if (res.ok === false) throw new Error(String(res.error || "添加成员失败"));
-        if (roomId !== this.host.getRoomId()) return;
+        if (roomId !== this.host.getRoomId() || !this.drawerSlot.contains(box)) return;
+        if (res.ok !== true || (!res.queued && res.phase !== "awaiting_approval" && (!Array.isArray(res.added) || res.added.length !== n))) {
+          throw new Error(String(res.error || "后端未确认全部成员，请核对成员列表后再操作。"));
+        }
         const helpers = Array.isArray(res.autoAttachedHelpers) && res.autoAttachedHelpers.length
           ? `（已自动挂载 ${res.autoAttachedHelpers.join(" + ")}）`
           : "";
         this.toggleDrawer(false);
+        this.updateDrawerCapacity = undefined;
         this.drawerSlot.replaceChildren();
         this.drawerToggle.focus({ preventScroll: true });
-        this.addDraft = { name: "", vendor: "", role: "worker", workspace: "inherit", model: "", effort: "", channel: "", brief: "" };
-        this.host.showHint(`✓ 已加入成员 @${name}${helpers}`, 3000);
-        await this.host.refreshRoom();
+        this.addDraft = emptyMemberDraft();
+        const added = n > 1 ? `${n} 人（${name}-1 至 ${name}-${n}）` : `成员 @${name}`;
+        this.host.showHint(swarmResultLabel(res, `已登记${added}${helpers}，请在成员页查看启动状态。`), 4600);
       } catch (err) {
-        this.host.showHint(`添加失败: ${String(err)}`, 4800);
+        if (roomId === this.host.getRoomId() && this.drawerSlot.contains(box)) {
+          this.host.showHint(`添加失败: ${String(err)}`, 4800);
+        }
       } finally {
-        submitBtn.disabled = false;
+        submitting = false;
+        updateCapacity();
+        if (roomId === this.host.getRoomId()) {
+          try { await this.host.refreshRoom(); } catch { this.host.showHint("成员列表刷新失败，请刷新核对席位。", 4000); }
+        }
       }
     };
     return box;

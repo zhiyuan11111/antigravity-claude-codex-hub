@@ -26,6 +26,14 @@ import time
 from typing import Any, Callable
 import urllib.parse
 
+_UI_INTENT = secrets.token_hex(32)
+
+
+def _require_panel(args: dict[str, Any]) -> None:
+    if not secrets.compare_digest(str(args.get("uiIntent") or "").encode(), _UI_INTENT.encode()):
+        raise PermissionError("请在协同台界面中确认该操作，旧版面板请刷新后重试。")
+
+
 DEFAULT_STANDALONE_HOST = os.environ.get("CODEX_HUB_HTTP_HOST", "127.0.0.1").strip() or "127.0.0.1"
 DEFAULT_STANDALONE_PORT = int(os.environ.get("CODEX_HUB_HTTP_PORT", "8768") or "8768")
 WS_MAGIC_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
@@ -35,7 +43,8 @@ _ACTIVE_SERVER: "HubStandaloneServer | None" = None
 
 
 def _data_dir() -> Path:
-    d = Path.home() / ".gemini" / "antigravity" / "plugin_data" / "codex-app-bridge"
+    home = os.environ.get("COLLAB_DESKTOP_HOME", "")
+    d = Path(home) if home else Path.home() / ".gemini" / "antigravity" / "plugin_data" / "codex-app-bridge"
     d.mkdir(parents=True, exist_ok=True)
     return d
 
@@ -208,7 +217,7 @@ _LOGIN_GATE_HTML = """<!doctype html>
 <body>
   <form class="card" method="GET" action="/">
     <h1>多端协同台 · 独立版</h1>
-    <p>请输入本地访问令牌（位于 <code>~/.gemini/antigravity/plugin_data/codex-app-bridge/standalone_token.txt</code>），或在桌面直接双击「多端协同台」快捷方式自动进入。</p>
+    <p>请输入本地访问令牌（位于 <code>%LOCALAPPDATA%/MultiAIHub/standalone_token.txt</code>（独立版）），或在桌面直接双击「多端协同台」快捷方式自动进入。</p>
     <input name="token" type="password" placeholder="输入访问令牌..." required autofocus />
     <button type="submit">解锁进入工作台</button>
   </form>
@@ -240,6 +249,8 @@ class HubStandaloneServer:
         self.version = version
         self.on_shutdown = on_shutdown
         self.on_show_window = on_show_window
+        from terminal_host import TerminalPool
+        self.terminals = TerminalPool()
         self.token = get_or_create_standalone_token()
         self._httpd: ThreadingHTTPServer | None = None
         self._server_thread: threading.Thread | None = None
@@ -273,6 +284,8 @@ class HubStandaloneServer:
         while not self._stop_event.is_set():
             time.sleep(0.35)
             tick += 1
+            if tick % 60 == 0:
+                self.terminals.expire()
             if self.ws_client_count() <= 0:
                 continue
             try:
@@ -361,8 +374,12 @@ class HubStandaloneServer:
                 if extra_headers:
                     for k, v in extra_headers.items():
                         self.send_header(k, v)
-                self.end_headers()
-                self.wfile.write(body)
+                try:
+                    self.end_headers()
+                    self.wfile.write(body)
+                except ConnectionError:
+                    # A tab may have closed during an in-flight poll. Do not retry a response.
+                    self.close_connection = True
 
             def _send_json(self, status: int, obj: dict[str, Any]) -> None:
                 raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
@@ -402,6 +419,8 @@ class HubStandaloneServer:
                         {
                             "ok": True,
                             "mode": "standalone",
+                            "hubDesktop": True,
+                            "independent": bool(os.environ.get("COLLAB_DESKTOP_HOME")),
                             "version": parent.version,
                             "pid": os.getpid(),
                             "host": parent.host,
@@ -430,6 +449,7 @@ class HubStandaloneServer:
                         return
                     bootstrap = {
                         "mode": "standalone",
+                        "independent": bool(os.environ.get("COLLAB_DESKTOP_HOME")),
                         "version": parent.version,
                         "token": parent.token,
                         "rpcUrl": "/api/rpc",
@@ -500,7 +520,38 @@ class HubStandaloneServer:
                     return
 
                 try:
-                    result = parent.dispatch_fn(parent.bridge, tool_name, tool_args, request_meta={"standalone": True})
+                    if tool_name == "collab_set_pipeline" and tool_args.get("action") in ("terminal","workspace_editor","model_center","desktop_policy"):
+                        # This transport-only operation is deliberately absent from MCP.
+                        host = self.headers.get("Host", "")
+                        if (self.client_address[0] not in ("127.0.0.1", "::1")
+                                or host not in (f"127.0.0.1:{parent.port}", f"localhost:{parent.port}")
+                                or self.headers.get("Origin") != "http://" + host
+                                or not secrets.compare_digest(self.headers.get("Authorization", ""),
+                                                              "Bearer " + parent.token)):
+                            raise PermissionError("此操作仅限已登录的本机独立窗口。")
+                        _require_panel(tool_args)
+                        if tool_args["action"] in ("model_center","desktop_policy"):
+                            from model_gateway import model_center
+                            result = model_center(parent.bridge.hub, tool_args)
+                        elif tool_args["action"] == "terminal":
+                            result = parent.terminals.handle(parent.bridge.hub, tool_args)
+                        else:
+                            from workspace_editor import workspace_editor
+                            rid = str(tool_args.get("roomId") or "")
+                            room = parent.bridge.hub.get_room(rid) if rid else None
+                            if not room or not room["cwd"]:
+                                raise ValueError("频道未绑定工作区。")
+                            op = str(tool_args.get("operation") or "")
+                            if op == "save" and tool_args.get("workspace") != room["cwd"]:
+                                raise ValueError("工作区已经变更，请重新打开文件。")
+                            if op == "save" and not isinstance(tool_args.get("text"), str):
+                                raise ValueError("缺少要保存的文本。")
+                            result = workspace_editor(room["cwd"], operation=op, workspace=str(tool_args.get("workspace") or ""),
+                                path=str(tool_args.get("path") or ""), text=str(tool_args.get("text") or ""),
+                                revision=str(tool_args.get("revision") or ""), archive_index=tool_args.get("archiveIndex"),
+                                query=str(tool_args.get("query") or ""))
+                    else:
+                        result = parent.dispatch_fn(parent.bridge, tool_name, tool_args, request_meta={"standalone": True})
                     self._send_json(200, {"ok": True, "result": result})
                 except Exception as exc:
                     self._send_json(200, {"ok": False, "isError": True, "error": str(exc)})
@@ -581,6 +632,7 @@ class HubStandaloneServer:
                 daemon_threads = True
 
             self._httpd = _ReusableThreadingHTTPServer((self.host, self.port), self._make_handler())
+            self.port = self._httpd.server_port
         except OSError:
             return False
 
@@ -608,6 +660,7 @@ class HubStandaloneServer:
 
     def stop(self) -> None:
         self._stop_event.set()
+        self.terminals.expire(shutdown=True)
         self.is_running = False
         with self._ws_lock:
             clients = list(self._ws_clients)

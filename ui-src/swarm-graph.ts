@@ -222,8 +222,9 @@ function stackedHivePositions(count: number, pitch: number): Point[] {
   }));
 }
 
-function progressAt(item: Workstream, posts: SwarmBoardPost[], live: boolean): number {
+function progressAt(item: Workstream, posts: SwarmBoardPost[], live: boolean, frame: number): number {
   if (live) return item.done;
+  if (item.reviewedAt !== undefined) return item.reviewedAt && frame >= item.reviewedAt ? item.done : 0;
   const refs = new Set(item.refs);
   const matching = posts.filter(p => p.isDone && (refs.size ? refs.has(p.seq) : item.owners.includes(p.author)));
   return Math.min(item.total, matching.length);
@@ -256,7 +257,7 @@ function drawHive(
     const point = centers[index + 1];
     const group = svg("g", { transform: "translate(" + point.x + " " + point.y + ")", class: "sw-hive-cell", "data-thread": thread.id });
     const owners = [...new Set(thread.work.flatMap(w => w.owners))];
-    const done = thread.work.reduce((sum, w) => sum + progressAt(w, posts, live), 0);
+    const done = thread.work.reduce((sum, w) => sum + progressAt(w, posts, live, frame), 0);
     const count = workTotals(thread.work).total;
     finished += done;
     const refs = new Set(thread.work.flatMap(w => w.refs));

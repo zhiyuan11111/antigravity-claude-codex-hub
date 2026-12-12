@@ -1,0 +1,61 @@
+name: Windows desktop release
+on:
+  push:
+    tags: ['v4.5.0']
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - name: Check tag and build from source
+        shell: pwsh
+        run: |
+          $version = (Get-Content -Raw -Encoding utf8 plugin.json | ConvertFrom-Json).version
+          if ("v$version" -ne $env:GITHUB_REF_NAME) { throw 'Plugin and release versions differ' }
+          python -B -X utf8 desktop/build.py dist/MultiAIHub
+      - name: Package and launch with a fresh profile
+        run: python -B -X utf8 desktop/package.py dist/MultiAIHub dist/MultiAIHub-Windows-x64.zip
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: desktop
+          path: |
+            dist/MultiAIHub-Windows-x64.zip
+            dist/SHA256.txt
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 2
+
+  publish:
+    needs: package
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: desktop
+          path: dist
+      - name: Check SHA-256
+        working-directory: dist
+        run: sha256sum -c SHA256.txt
+      - name: Publish verified Windows build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/MultiAIHub-Windows-x64.zip dist/SHA256.txt \
+            --verify-tag --title "多端协同台 $GITHUB_REF_NAME" --notes-file desktop/RELEASE.md

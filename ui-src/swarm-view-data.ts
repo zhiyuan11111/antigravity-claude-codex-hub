@@ -108,6 +108,7 @@ export interface Workstream {
   note: string;
   owners: string[];
   refs: number[];
+  reviewedAt?: number;
   state: WorkState;
   done: number;
   total: number;
@@ -162,13 +163,34 @@ export function threadsFrom(
   const work = records(view.workstreams).map(streamFrom);
   if (!work.length) {
     const completed = new Set(posts.filter(p => p.isDone).map(p => p.author));
+    const assigned = new Set(members.map(m => m.reviewer).filter(Boolean));
     for (const m of members) {
       if (m.role !== "worker" && m.role !== "verifier") continue;
+      if (m.reviewStatus === "superseded" || (m.role === "verifier" && assigned.has(m.name))) continue;
       if (m.state === "killed" && !completed.has(m.name) && !m.lastPostSeq) continue;
       work.push(streamFrom({
         id: m.name, title: m.name, note: m.brief, owners: [m.name],
         state: completed.has(m.name) ? "done" : hasMemberWarning(m) ? "blocked" : m.state === "working" ? "active" : "queued",
       }, work.length));
+    }
+  }
+  // A delivery or narrator summary cannot replace the assigned verifier's signed result.
+  for (const item of work) {
+    const owners = new Set(item.owners.map(o => o.replace(/^@/, "").toLowerCase()));
+    const reviewed = members.filter(m => m.role === "worker" && m.reviewStatus && m.reviewStatus !== "none" &&
+      (owners.has(m.name) || (!!m.groupName && owners.has(m.groupName))));
+    if (!reviewed.length) continue;
+    const passed = reviewed.every(m => m.reviewStatus === "approved" || m.reviewStatus === "merged");
+    item.reviewedAt = passed ? Math.max(...reviewed.map(m => m.reviewSeq || 0)) : 0;
+    if (passed) {
+      item.state = "done";
+      item.done = item.total;
+    } else {
+      item.done = Math.min(item.done, Math.max(0, item.total - 1));
+      if (reviewed.some(m => m.state === "working")) item.state = "active";
+      else if (reviewed.some(m => ["changes_requested","blocked","superseded"].includes(m.reviewStatus!) ||
+               m.state === "killed" || hasMemberWarning(m))) item.state = "blocked";
+      else if (reviewed.some(m => m.reviewStatus === "in_review") || item.state === "done") item.state = "review";
     }
   }
   const byId = new Map(work.map(item => [item.id, item]));

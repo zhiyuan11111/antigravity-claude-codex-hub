@@ -2046,21 +2046,29 @@ class GeminiWebBridgeManager:
             }
             self._health_cache_ts = 0.0
 
-        clean_attachments = [str(p) for p in (attachments or []) if str(p or "").strip()]
-        worker = threading.Thread(
-            target=self._run_turn_worker,
-            kwargs={
-                "room_id": room_id,
-                "task_id": tid,
-                "prompt": prompt,
-                "ws_url": str(target["webSocketDebuggerUrl"]),
-                "sender": sender,
-                "attachments": clean_attachments,
-            },
-            name=f"gemini-web-{tid[:8]}",
-            daemon=True,
-        )
-        worker.start()
+        try:
+            clean_attachments = [str(p) for p in (attachments or []) if str(p or "").strip()]
+            worker = threading.Thread(
+                target=self._run_turn_worker,
+                kwargs={
+                    "room_id": room_id,
+                    "task_id": tid,
+                    "prompt": prompt,
+                    "ws_url": str(target["webSocketDebuggerUrl"]),
+                    "sender": sender,
+                    "attachments": clean_attachments,
+                },
+                name=f"gemini-web-{tid[:8]}",
+                daemon=True,
+            )
+            worker.start()
+        except Exception as exc:
+            with self._lock:
+                self._active.pop(tid, None)
+                self._health_cache_ts = 0.0
+            if task_id:
+                self.hub.fail_task(task_id, str(exc))
+            return {"ok": False, "error": str(exc)}
         return {"ok": True, "taskId": tid, "sender": sender}
 
     def _run_turn_worker(

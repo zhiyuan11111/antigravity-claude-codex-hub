@@ -3,13 +3,15 @@
 
 from __future__ import annotations
 
-from contextlib import closing
+from collections.abc import Callable, Iterator
+from contextlib import closing, contextmanager, nullcontext
 import datetime as _dt
 import json
 import os
 from pathlib import Path
 import re
 import sqlite3
+import threading
 from threading import Event
 import time
 from typing import Any
@@ -20,7 +22,7 @@ except Exception:
     _ZoneInfo = None  # type: ignore[assignment]
 
 
-DEFAULT_DB_PATH = (
+PLUGIN_DB_PATH = (
     Path.home()
     / ".gemini"
     / "antigravity"
@@ -28,11 +30,46 @@ DEFAULT_DB_PATH = (
     / "codex-app-bridge"
     / "hub.sqlite3"
 )
+DESKTOP_HOME = os.environ.get("COLLAB_DESKTOP_HOME", "").strip()
+
+
+def resolve_hub_database(plugin_db: Path, desktop_home: str = "", override: str = "") -> Path:
+    """A paired plugin follows the desktop database. The desktop never needs the plugin."""
+    if desktop_home:
+        return Path(override) if override else Path(desktop_home) / "hub.sqlite3"
+    if override and Path(override).resolve() != plugin_db.resolve():
+        return Path(override)
+    link = plugin_db.with_name("desktop-link.json")
+    if not link.is_file():
+        return plugin_db
+    # Refuse to start a second empty database when the shared location is moved.
+    try:
+        config = json.loads(link.read_text(encoding="utf-8"))
+        target = Path(config["database"])
+        if not target.is_absolute() or target.name != "hub.sqlite3" or not target.is_file():
+            raise ValueError("共享数据库不可用")
+        with closing(sqlite3.connect(target.resolve().as_uri() + "?mode=ro", uri=True, timeout=5)) as conn:
+            identity = conn.execute("SELECT store_id FROM shared_store_identity WHERE id=1").fetchone()
+        if not identity or not identity[0] or identity[0] != config["storeId"]:
+            raise ValueError("共享数据库标识不一致")
+        return target.resolve()
+    except (KeyError, OSError, TypeError, ValueError, sqlite3.Error) as exc:
+        raise RuntimeError(f"无法连接已配对的多端协同台，请检查 {link} 和独立版数据目录。") from exc
+
+
+DEFAULT_DB_PATH = resolve_hub_database(PLUGIN_DB_PATH, DESKTOP_HOME, os.environ.get("COLLAB_HUB_DB", ""))
+PAIRED_PLUGIN = (not DESKTOP_HOME and DEFAULT_DB_PATH != PLUGIN_DB_PATH
+                 and PLUGIN_DB_PATH.with_name("desktop-link.json").is_file()
+                 and (not os.environ.get("COLLAB_HUB_DB") or
+                      Path(os.environ["COLLAB_HUB_DB"]).resolve() == PLUGIN_DB_PATH.resolve()))
+DESKTOP_DEFAULTS = bool(DESKTOP_HOME or PAIRED_PLUGIN)
 DEFAULT_ROOM_ID = "default"
 IDE_WAKE_CLAIM_MS = 45_000
 IDE_WAKE_RETRY_MS = 5_000
 SWARM_WAKE_RETRY_MS = 2_000
 SWARM_COMMAND_STALE_MS = 300_000
+SWARM_DEFAULT_MAX_WORKERS = 32
+SWARM_MAX_WORKERS = 64
 PENDING_WAKE_STATUSES = (
     "queued", "paused_hop_limit", "dispatching_ide", "awaiting_ide_host", "claimed", "deferred_ag", "failed",
 )
@@ -48,6 +85,15 @@ VALID_AG_EXECUTORS = {"codex", "claude", "antigravity", "auto"}
 VALID_CLAUDE_ENGINES = {"desktop", "cli"}
 VALID_CLAUDE_PERM_MODES = {"readonly_plan", "full_access"}
 VALID_CODEX_ENGINES = {"app_server", "cli"}
+VALID_CODEX_SERVICE_TIERS = ("", "default", "flex", "fast", "priority")
+SWARM_COORDINATION_RULE = (
+    "派单者、规划员和执行员均不得验收本次任务。总指挥只拆分、派单、跟进和转述结论，"
+    "禁止自行判定通过、驳回或代替验收员发帖。[done] 仅表示交付。"
+    "仅由指定的独立只读验收员按交验编号给出通过或返工结论。未获结论时如实报告待验收。"
+    "遇到工作树交接时用 hub_swarm(action='local_commits') 核对。自动提交仅处理新一轮有效的交付清单，"
+    "以宿主返回的真实提交号和独立交验编号为准。仍待本地提交时提示用户点击频道顶部「待提交」，"
+    "用户可选择保留未提交。结束本轮，不重复留言、代点界面、代提交或用旧版本交验。"
+)
 VALID_SWARM_ROLES = {"coordinator", "worker", "verifier", "narrator", "monitor"}
 
 _WARN_MONTH_MAP = {
@@ -266,7 +312,18 @@ SWARM_BLUEPRINT_PRESETS: dict[str, dict[str, Any]] = {
 }
 
 
+SWARM_BLUEPRINT_PRESETS["independent"] = {
+    "preset":"independent","label":"独立团队","desc":"纯 Codex 规划、实施、验收与巡检，可按角色改用其他已配置模型。",
+    "kickoffMode":"meeting_then_spawn",
+    "planner":{"enabled":True,"vendor":"codex","model":"gpt-6.3-astra","workspace":"inherit"},
+    "implementer":{"vendor":"codex","model":"gpt-6.3-astra","workspace":"share","permMode":"full_access","count":2},
+    "verifier":{"enabled":True,"vendor":"codex","model":"gpt-6.3-astra","workspace":"inherit"},
+    "helpers":{"autoNarrator":False,"autoMonitor":False,"vendor":"codex","model":"gpt-6.3-astra"},
+}
+
 def _default_vendor_model(vendor: str) -> str:
+    if vendor == "api":
+        return ""
     if vendor == "antigravity":
         return DEFAULT_AG_MODEL
     if vendor == "claude":
@@ -274,15 +331,23 @@ def _default_vendor_model(vendor: str) -> str:
     return "gpt-6.2-sol"
 
 
+def swarm_capacity(room: dict[str, Any], members: list[dict[str, Any]]) -> dict[str, int]:
+    """Seated roles retain their slot while waiting or stopped, until explicitly retired."""
+    limit = min(SWARM_MAX_WORKERS, max(1, int(room.get("swarmMaxWorkers") or SWARM_DEFAULT_MAX_WORKERS)))
+    used = sum(m["state"] != "killed" and m["role"] in ("worker", "verifier") for m in members)
+    return {"maxWorkers": limit, "usedWorkers": used, "availableWorkers": max(0, limit - used)}
+
+
 def sanitize_swarm_blueprint(raw: Any, fallback: dict[str, Any] | None = None) -> dict[str, Any]:
     """Normalize and validate a role-based Swarm default blueprint."""
-    base = json.loads(json.dumps(fallback or SWARM_BLUEPRINT_PRESETS["trio_classic"]))
+    base = json.loads(json.dumps(fallback or SWARM_BLUEPRINT_PRESETS["independent" if DESKTOP_DEFAULTS else "trio_classic"]))
     if not isinstance(raw, dict):
         return base
 
     preset_raw = str(raw.get("preset") or "").strip().lower()
-    if preset_raw in SWARM_BLUEPRINT_PRESETS and len(raw.keys()) <= 2:
-        return json.loads(json.dumps(SWARM_BLUEPRINT_PRESETS[preset_raw]))
+    if preset_raw in SWARM_BLUEPRINT_PRESETS and len(raw) <= 2:
+        # Apply a partial override (e.g. preset + implementer.count) on the requested preset.
+        base = json.loads(json.dumps(SWARM_BLUEPRINT_PRESETS[preset_raw]))
     if preset_raw in SWARM_BLUEPRINT_PRESETS:
         base["preset"] = preset_raw
     elif preset_raw == "custom":
@@ -293,7 +358,7 @@ def sanitize_swarm_blueprint(raw: Any, fallback: dict[str, Any] | None = None) -
 
     def _clean_vendor(v: Any, default_v: str) -> str:
         s = str(v or "").strip().lower()
-        return s if s in ("antigravity", "claude", "codex") else default_v
+        return s if s in ("antigravity", "claude", "codex", "api") else default_v
 
     def _clean_ws(w: Any, default_w: str) -> str:
         s = str(w or "").strip().lower()
@@ -317,10 +382,13 @@ def sanitize_swarm_blueprint(raw: Any, fallback: dict[str, Any] | None = None) -
 
     if isinstance(raw.get("implementer"), dict):
         im = raw["implementer"]
+        # A count-only edit must not reset the model, workspace or read-only permission.
+        if set(im) == {"count"}:
+            im = {**base["implementer"], **im}
         iv = _clean_vendor(im.get("vendor"), base["implementer"]["vendor"])
         imod = str(im.get("model") or "").strip() or _default_vendor_model(iv)
         try:
-            cnt = max(1, min(6, int(im.get("count", base["implementer"]["count"]))))
+            cnt = max(1, min(SWARM_MAX_WORKERS, int(im.get("count", base["implementer"]["count"]))))
         except (TypeError, ValueError):
             cnt = int(base["implementer"]["count"])
         base["implementer"] = {
@@ -383,7 +451,7 @@ def format_swarm_blueprint_summary(bp: dict[str, Any], orchestrate_mode: str = "
         f"  - 会前规划/调研端: {pl_s}\n"
         f"  - 主实施 Worker: {im_s}\n"
         f"  - 独立验收 Verifier: {vr_s}\n"
-        f"  - 辅助员: {hp_s}"
+        f"  - 辅助员: {hp_s}\n{SWARM_COORDINATION_RULE}"
     )
 SWARM_CHANNEL_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 VALID_WAKE_MODES = {"auto", "manual"}
@@ -470,11 +538,16 @@ def room_roles(room: dict[str, Any]) -> tuple[str, str]:
     return "antigravity", "claude" if room.get("viewMode") == "claude" or room.get("agExecutor") == "claude" else "codex"
 
 
-def default_task_kind(room: dict[str, Any], target: str) -> str:
+def default_task_kind(room: dict[str, Any], target: str, *, coordinator_turn: bool = False) -> str:
     commander, executor = room_roles(room)
     if target in ("dot", "gemini"):
         return "custom"
     if target == commander:
+        # In free collaboration a direct message to the commander isn't a request
+        # for a read-only plan. Keep delegated work and planning pipelines separate.
+        if (target == "codex" and coordinator_turn and room.get("pipelineMode") == "free"
+                and room.get("agExecutor") == "auto"):
+            return "orchestrate"
         return "orchestrate" if target == "antigravity" else "plan"
     if target == "antigravity":
         return "implement" if executor == "antigravity" or room.get("agPermMode") == "full_access" else "orchestrate"
@@ -483,7 +556,22 @@ def default_task_kind(room: dict[str, Any], target: str) -> str:
     return "implement"
 
 
+def plan_handoff_status(room: dict[str, Any], source: str) -> str:
+    """The pipeline and the current commander/executor must agree at every stage."""
+    commander, executor = room_roles(room)
+    if source != commander:
+        return "none"
+    mode = room.get("pipelineMode")
+    if executor == "antigravity" and source in ("claude", "codex"):
+        return {"plan_then_ag": "awaiting_approval_ag", "auto_relay_ag": "dispatched_to_ag"}.get(mode, "none")
+    if (source, executor) == ("claude", "codex"):
+        return {"plan_then_exec": "awaiting_approval", "auto_relay": "queued_for_codex"}.get(mode, "none")
+    return "none"
+
+
 def dispatch_role_error(room: dict[str, Any], target: str, kind: str) -> str:
+    if kind == "coordinate":
+        return "" if target == room_roles(room)[0] else "频道指挥已变更，原汇报失效。"
     if target in ("dot", "gemini"):
         return ""
     commander, executor = room_roles(room)
@@ -501,13 +589,32 @@ def dispatch_role_error(room: dict[str, Any], target: str, kind: str) -> str:
     return ""
 
 
+def swarm_post_targets(member: dict[str, Any], author: str, channel: str, mentions: set[str]) -> bool:
+    """Use the same targeting rules for durable delivery and immediate live dispatch."""
+    if member["name"] == author:
+        return False
+    worker = member["role"] in ("worker", "verifier")
+    return (
+        member["role"] == "narrator" or (worker and "all" in mentions)
+        or member["name"] in mentions
+        or bool(member["groupName"] and member["groupName"] in mentions)
+        or any(c != "main" and f"#{c}" in mentions for c in member["channels"])
+        or (worker and not member["parkedMentionsOnly"] and channel in member["channels"])
+    )
+
+
 class HubStore:
     """Process-safe SQLite WAL backend shared by Antigravity and Claude Desktop MCPs."""
 
     def __init__(self, db_path: str | Path | None = None) -> None:
+        self.codex_receipt_resolver: Callable[[list[dict[str, Any]]], None] | None = None
         env_path = os.environ.get("COLLAB_HUB_DB")
         self.db_path = Path(db_path or env_path or DEFAULT_DB_PATH)
+        if PAIRED_PLUGIN and self.db_path.resolve() == PLUGIN_DB_PATH.resolve():
+            self.db_path = DEFAULT_DB_PATH
+        self.shared_desktop = PAIRED_PLUGIN and self.db_path.resolve() == DEFAULT_DB_PATH.resolve()
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._poll = threading.local()
         self._init_db()
 
     def _connect(self) -> sqlite3.Connection:
@@ -521,6 +628,24 @@ class HubStore:
             conn.close()
             raise
         return conn
+
+    @contextmanager
+    def poll_reads(self):
+        """Reuse a read-only handle on this request thread. Never hold a transaction across calls."""
+        if getattr(self._poll, "reader", None) is not None:
+            yield
+            return
+        with closing(self._connect()) as reader:
+            reader.execute("PRAGMA query_only=ON")
+            self._poll.reader = reader
+            try:
+                yield
+            finally:
+                del self._poll.reader
+
+    def _reading(self):
+        reader = getattr(self._poll, "reader", None)
+        return nullcontext(reader) if reader is not None else closing(self._connect())
 
     def _init_db(self) -> None:
         with closing(self._connect()) as conn, conn:
@@ -579,6 +704,8 @@ class HubStore:
 
                 CREATE INDEX IF NOT EXISTS idx_tasks_room_status
                     ON tasks(room_id, target, status, created_at_ms);
+                CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);
+                CREATE INDEX IF NOT EXISTS idx_tasks_room_updated ON tasks(room_id, updated_at_ms DESC);
                 CREATE INDEX IF NOT EXISTS idx_tasks_handoff
                     ON tasks(handoff_status, updated_at_ms);
                 CREATE INDEX IF NOT EXISTS idx_messages_room_seq
@@ -671,12 +798,16 @@ class HubStore:
                 """
             )
             for table, column, definition in (
+                ("checkpoints", "workspace_cwd", "TEXT NOT NULL DEFAULT ''"),
                 ("tasks", "claim_token", "TEXT NOT NULL DEFAULT ''"),
                 ("tasks", "relay_round", "INTEGER NOT NULL DEFAULT 0"),
                 ("wake_events", "target_ide_conversation_id", "TEXT NOT NULL DEFAULT ''"),
                 ("wake_events", "ide_claim_token", "TEXT NOT NULL DEFAULT ''"),
                 ("wake_events", "relay_round", "INTEGER NOT NULL DEFAULT 0"),
                 ("token_ledger", "session_id", "TEXT NOT NULL DEFAULT ''"),
+                ("token_ledger", "usage_kind", "TEXT NOT NULL DEFAULT 'legacy'"),
+                ("token_ledger", "turn_id", "TEXT NOT NULL DEFAULT ''"),
+                ("token_ledger", "source_ids", "TEXT NOT NULL DEFAULT '[]'"),
                 ("codex_turn_owners", "relay_round", "INTEGER"),
                 ("codex_turn_owners", "task_id", "TEXT NOT NULL DEFAULT ''"),
             ):
@@ -718,10 +849,17 @@ class HubStore:
                 ("codex_cli_session_id", "TEXT NOT NULL DEFAULT ''"),
                 ("swarm_title", "TEXT NOT NULL DEFAULT ''"),
                 ("swarm_enabled", "INTEGER NOT NULL DEFAULT 0"),
-                ("swarm_max_workers", "INTEGER NOT NULL DEFAULT 8"),
+                ("swarm_max_workers", f"INTEGER NOT NULL DEFAULT {SWARM_DEFAULT_MAX_WORKERS}"),
                 ("swarm_auto_monitor", "INTEGER NOT NULL DEFAULT 1"),
                 ("swarm_auto_narrator", "INTEGER NOT NULL DEFAULT 1"),
                 ("swarm_done", "INTEGER NOT NULL DEFAULT 0"),
+                ("commander_generation", "INTEGER NOT NULL DEFAULT 0"),
+                ("rewind_at_ms", "INTEGER NOT NULL DEFAULT 0"),
+                ("maintenance_until_ms", "INTEGER NOT NULL DEFAULT 0"),
+                ("swarm_step_confirm", "INTEGER NOT NULL DEFAULT 0"),
+                ("swarm_commit_policy", "TEXT NOT NULL DEFAULT 'manual'"),
+                ("swarm_commit_generation", "INTEGER NOT NULL DEFAULT 0"),
+                ("maintenance_key", "TEXT NOT NULL DEFAULT ''"),
                 ("swarm_blueprint_json", "TEXT NOT NULL DEFAULT ''"),
                 ("tab_open", "INTEGER NOT NULL DEFAULT 1"),
                 ("auto_mention_ag_on_codex_done", "INTEGER NOT NULL DEFAULT 0"),
@@ -735,6 +873,15 @@ class HubStore:
             for col_name, col_def in migrations:
                 if col_name not in existing_cols:
                     conn.execute(f"ALTER TABLE rooms ADD COLUMN {col_name} {col_def}")
+
+            # The old schema did not distinguish an explicit 8 from the default 8.
+            # Migrate once under BEGIN IMMEDIATE so that choosing 8 later stays sticky.
+            if conn.execute("PRAGMA user_version").fetchone()[0] < 1:
+                conn.execute(
+                    "UPDATE rooms SET swarm_max_workers = ? WHERE swarm_max_workers = 8",
+                    (SWARM_DEFAULT_MAX_WORKERS,),
+                )
+                conn.execute("PRAGMA user_version = 1")
 
             rt_cols = {
                 row["name"]
@@ -761,6 +908,29 @@ class HubStore:
             conn.executescript(
                 """
                 BEGIN IMMEDIATE;
+                CREATE TABLE IF NOT EXISTS swarm_plans (
+                    room_id TEXT NOT NULL, planner TEXT NOT NULL, plan_id TEXT NOT NULL UNIQUE,
+                    request_json TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending',
+                    created_at_ms INTEGER NOT NULL, note TEXT NOT NULL DEFAULT '', PRIMARY KEY(room_id,planner)
+                );
+                CREATE TABLE IF NOT EXISTS swarm_work_sessions (
+                    room_id TEXT NOT NULL, session_ref TEXT NOT NULL, PRIMARY KEY(room_id,session_ref)
+                );
+                CREATE TABLE IF NOT EXISTS swarm_reviews (
+                    room_id TEXT NOT NULL, worker TEXT NOT NULL, verifier TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'pending', head_sha TEXT NOT NULL DEFAULT '',
+                    report_seq INTEGER NOT NULL DEFAULT 0, review_seq INTEGER NOT NULL DEFAULT 0,
+                    attempt INTEGER NOT NULL DEFAULT 0, note TEXT NOT NULL DEFAULT '',
+                    PRIMARY KEY(room_id,worker)
+                );
+                CREATE TABLE IF NOT EXISTS terminal_leases (
+                    room_id TEXT PRIMARY KEY, owner TEXT NOT NULL, expires_at_ms INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS swarm_approvals (
+                    id TEXT PRIMARY KEY, room_id TEXT NOT NULL, action TEXT NOT NULL,
+                    payload TEXT NOT NULL, binding TEXT NOT NULL, created_at_ms INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS swarm_approval_room ON swarm_approvals(room_id,created_at_ms);
                 CREATE TABLE IF NOT EXISTS swarm_members (
                     room_id TEXT NOT NULL,
                     name TEXT NOT NULL,
@@ -820,6 +990,13 @@ class HubStore:
                 CREATE INDEX IF NOT EXISTS idx_swarm_posts_room_chan
                     ON swarm_board_posts(room_id, channel, seq);
 
+                CREATE TABLE IF NOT EXISTS swarm_pending_wakes (
+                    room_id TEXT NOT NULL,
+                    member_name TEXT NOT NULL,
+                    seq INTEGER NOT NULL,
+                    PRIMARY KEY (room_id, member_name, seq)
+                );
+
                 CREATE TABLE IF NOT EXISTS swarm_commands (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     room_id TEXT NOT NULL,
@@ -853,16 +1030,18 @@ class HubStore:
             if "result_json" not in swarm_cmd_cols:
                 conn.execute("ALTER TABLE swarm_commands ADD COLUMN result_json TEXT NOT NULL DEFAULT ''")
             ts = now_ms()
-            conn.execute(
+            created_room = conn.execute(
                 """
                 INSERT OR IGNORE INTO rooms
                     (id, name, cwd, codex_thread_id, pipeline_mode, wake_mode,
                      default_target, ag_model, ag_orchestrate_mode, ag_perm_mode, ag_v2_migrated,
-                     claude_standby_until_ms, created_at_ms, updated_at_ms)
-                VALUES (?, ?, ?, '', 'plan_then_exec', 'auto', 'antigravity', ?, 'auto_orchestrate', 'readonly_commander', 1, 0, ?, ?)
+                     swarm_max_workers, claude_standby_until_ms, created_at_ms, updated_at_ms)
+                VALUES (?, ?, ?, '', 'plan_then_exec', 'auto', 'antigravity', ?, 'auto_orchestrate', 'readonly_commander', 1, ?, 0, ?, ?)
                 """,
-                (DEFAULT_ROOM_ID, "默认协同频道", DEFAULT_CWD, DEFAULT_AG_MODEL, ts, ts),
+                (DEFAULT_ROOM_ID, "默认协同频道", DEFAULT_CWD, DEFAULT_AG_MODEL, SWARM_DEFAULT_MAX_WORKERS, ts, ts),
             )
+            if created_room.rowcount and DESKTOP_DEFAULTS:
+                self._seed_global_helpers(conn, DEFAULT_ROOM_ID)
             conn.execute(
                 """
                 UPDATE rooms
@@ -940,8 +1119,16 @@ class HubStore:
             ),
             "codexCliSessionId": row["codex_cli_session_id"] if "codex_cli_session_id" in keys else "",
             "swarmTitle": row["swarm_title"] if "swarm_title" in keys else "",
+            "commanderGeneration": row["commander_generation"],
+            "rewindAtMs": row["rewind_at_ms"],
+            "commitPolicy": row["swarm_commit_policy"] if "swarm_commit_policy" in keys else "manual",
+            "commitGeneration": int(row["swarm_commit_generation"]) if "swarm_commit_generation" in keys else 0,
+            "dispatchPolicy": ("step" if row["swarm_step_confirm"] else "critical" if row["ag_orchestrate_mode"]=="confirm_before_dispatch" else "auto"),
             "swarmEnabled": bool(row["swarm_enabled"]) if "swarm_enabled" in keys else False,
-            "swarmMaxWorkers": int(row["swarm_max_workers"]) if "swarm_max_workers" in keys and row["swarm_max_workers"] else 8,
+            "swarmMaxWorkers": (
+                max(1, min(SWARM_MAX_WORKERS, int(row["swarm_max_workers"])))
+                if "swarm_max_workers" in keys and row["swarm_max_workers"] else SWARM_DEFAULT_MAX_WORKERS
+            ),
             "swarmAutoMonitor": bool(row["swarm_auto_monitor"]) if "swarm_auto_monitor" in keys else True,
             "swarmAutoNarrator": bool(row["swarm_auto_narrator"]) if "swarm_auto_narrator" in keys else True,
             "swarmDone": bool(row["swarm_done"]) if "swarm_done" in keys else False,
@@ -1000,6 +1187,23 @@ class HubStore:
             "tsMs": row["ts_ms"],
         }
 
+    @staticmethod
+    def _seed_global_helpers(conn: sqlite3.Connection, room_id: str) -> None:
+        if DESKTOP_DEFAULTS:
+            conn.execute("""UPDATE rooms SET commander='codex',default_target='codex',pipeline_mode='free',ag_executor='auto',
+                ag_engine='agy_cli',claude_engine='cli',codex_engine='cli',swarm_enabled=1,
+                swarm_auto_narrator=0,swarm_auto_monitor=0,ag_orchestrate_mode='confirm_before_dispatch'
+                WHERE id=?""",(room_id,))
+        row = conn.execute("SELECT swarm_global_blueprint_json FROM runtime_state WHERE id=1").fetchone()
+        if not row or not row[0]:
+            return
+        try:
+            hp = sanitize_swarm_blueprint(json.loads(row[0]))["helpers"]
+        except (ValueError, TypeError):
+            return
+        conn.execute("UPDATE rooms SET swarm_auto_monitor=?,swarm_auto_narrator=? WHERE id=?",
+                     (int(hp.get("autoMonitor",True)),int(hp.get("autoNarrator",True)),room_id))
+
     def _get_or_create_room_row(
         self, conn: sqlite3.Connection, room_id: str, cwd: str | None = None,
     ) -> sqlite3.Row:
@@ -1013,11 +1217,12 @@ class HubStore:
                 INSERT INTO rooms
                     (id, name, cwd, codex_thread_id, pipeline_mode, wake_mode,
                      default_target, ag_model, ag_orchestrate_mode, ag_perm_mode, ag_v2_migrated,
-                     claude_standby_until_ms, created_at_ms, updated_at_ms)
-                VALUES (?, ?, ?, '', 'plan_then_exec', 'auto', 'antigravity', ?, 'auto_orchestrate', 'readonly_commander', 1, 0, ?, ?)
+                     swarm_max_workers, claude_standby_until_ms, created_at_ms, updated_at_ms)
+                VALUES (?, ?, ?, '', 'plan_then_exec', 'auto', 'antigravity', ?, 'auto_orchestrate', 'readonly_commander', 1, ?, 0, ?, ?)
                 """,
-                (room_id, f"频道 {room_id}", cwd or DEFAULT_CWD, DEFAULT_AG_MODEL, ts, ts),
+                (room_id, f"频道 {room_id}", cwd or DEFAULT_CWD, DEFAULT_AG_MODEL, SWARM_DEFAULT_MAX_WORKERS, ts, ts),
             )
+            self._seed_global_helpers(conn,room_id)
             row = conn.execute("SELECT * FROM rooms WHERE id = ?", (room_id,)).fetchone()
         elif cwd and not row["cwd"]:
             conn.execute("UPDATE rooms SET cwd = ?, updated_at_ms = ? WHERE id = ?", (cwd, now_ms(), room_id))
@@ -1045,18 +1250,32 @@ class HubStore:
             row = conn.execute("SELECT * FROM rooms WHERE id = ?", (room_id,)).fetchone()
             if row is None:
                 raise ValueError(f"Room has been deleted: {room_id}")
-            result_room = self._row_to_room(row)
-        if "commander = ?" in updates and result_room.get("commander") in VALID_COMMANDERS:
-            try:
-                self.sync_swarm_coordinator_vendor(
-                    room_id, str(result_room["commander"]), announce_handoff=True
-                )
-            except Exception:
-                pass
-        return result_room
+            return self._row_to_room(row)
+
+    def codex_mcp_room(self, thread_id: str, turn_id: str = "") -> str:
+        """Resolve the calling thread, never the most recently viewed channel."""
+        if not thread_id:
+            raise PermissionError("蜂群工具调用缺少 Codex 线程身份。")
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                "SELECT id FROM rooms WHERE codex_thread_id = ? LIMIT 2", (thread_id,),
+            ).fetchall()
+            owner = conn.execute(
+                "SELECT room_id FROM codex_turn_owners WHERE thread_id = ? AND turn_id = ?",
+                (thread_id, turn_id),
+            ).fetchone() if turn_id else None
+            if owner is not None:
+                if owner["room_id"] and conn.execute(
+                    "SELECT 1 FROM rooms WHERE id = ? AND codex_thread_id = ?", (owner["room_id"], thread_id),
+                ).fetchone():
+                    return str(owner["room_id"])
+                raise PermissionError("Codex 轮次的频道绑定已失效。")
+            if len(rows) != 1:
+                raise PermissionError("Codex 线程尚未绑定频道或绑定不唯一。")
+            return str(rows[0]["id"])
 
     def get_room(self, room_id: str) -> dict[str, Any] | None:
-        with closing(self._connect()) as conn:
+        with self._reading() as conn:
             row = conn.execute("SELECT * FROM rooms WHERE id = ?", (room_id,)).fetchone()
             return self._row_to_room(row) if row else None
 
@@ -1214,6 +1433,10 @@ class HubStore:
                 raise ValueError(f"Invalid claudeEngine: {val!r}")
             if col == "claude_perm_mode" and val not in VALID_CLAUDE_PERM_MODES:
                 raise ValueError(f"Invalid claudePermMode: {val!r}")
+            if col == "codex_service_tier":
+                val = str(val).strip().lower()
+                if val not in VALID_CODEX_SERVICE_TIERS:
+                    raise ValueError(f"Invalid codexServiceTier: {val!r}")
             if col == "codex_engine" and val not in VALID_CODEX_ENGINES:
                 raise ValueError(f"Invalid codexEngine: {val!r}")
             if col == "wake_mode" and val not in VALID_WAKE_MODES:
@@ -1237,7 +1460,7 @@ class HubStore:
             if col in ("max_relay_hops", "relay_hop_count"):
                 val = max(0, int(val))
             if col == "swarm_max_workers":
-                val = max(1, min(32, int(val)))
+                val = max(1, min(SWARM_MAX_WORKERS, int(val)))
             if col in (
                 "codex_model",
                 "claude_model",
@@ -1251,20 +1474,27 @@ class HubStore:
                 "swarm_title",
             ):
                 val = str(val).strip()
+            if col=="ag_orchestrate_mode" and val=="auto_orchestrate":
+                updates.append("swarm_step_confirm = 0")
             updates.append(f"{col} = ?")
             values.append(val)
         ts = now_ms()
         tracks_ide_binding = "ag_ide_conversation_id = ?" in updates or "ag_engine = ?" in updates
         with closing(self._connect()) as conn, conn:
             previous = None
-            if tracks_ide_binding:
+            tracks_swarm = "swarm_done = ?" in updates or "swarm_enabled = ?" in updates
+            if tracks_ide_binding or tracks_swarm or "commander = ?" in updates or "cwd = ?" in updates:
                 conn.execute("BEGIN IMMEDIATE")
                 previous = conn.execute("SELECT * FROM rooms WHERE id = ?", (room_id,)).fetchone()
             if updates:
                 updates.append("updated_at_ms = ?")
                 conn.execute(f"UPDATE rooms SET {', '.join(updates)} WHERE id = ?", (*values, ts, room_id))
             row = conn.execute("SELECT * FROM rooms WHERE id = ?", (room_id,)).fetchone()
-            if previous and (
+            if previous and row and (previous["commander"] != row["commander"] or previous["cwd"] != row["cwd"]):
+                conn.execute("UPDATE rooms SET commander_generation=commander_generation+1 WHERE id=?", (room_id,))
+                conn.execute("DELETE FROM swarm_approvals WHERE room_id=?", (room_id,))
+                row = conn.execute("SELECT * FROM rooms WHERE id = ?", (room_id,)).fetchone()
+            if previous and row and (
                 previous["ag_ide_conversation_id"] != row["ag_ide_conversation_id"]
                 or previous["ag_engine"] != row["ag_engine"]
             ):
@@ -1280,6 +1510,8 @@ class HubStore:
                 )
             if row is None:
                 raise ValueError(f"Room has been deleted: {room_id}")
+            if tracks_swarm and (row["swarm_done"] or not row["swarm_enabled"]):
+                self._discard_swarm_wakes(conn, room_id)
             result_room = self._row_to_room(row)
         if "commander = ?" in updates and result_room.get("commander") in VALID_COMMANDERS:
             try:
@@ -1308,7 +1540,7 @@ class HubStore:
             return self._row_to_room(row)
 
     def list_rooms(self) -> list[dict[str, Any]]:
-        with closing(self._connect()) as conn, conn:
+        with self._reading() as conn:
             rows = conn.execute("SELECT * FROM rooms ORDER BY created_at_ms ASC, id ASC").fetchall()
             return [self._row_to_room(r) for r in rows]
 
@@ -1339,7 +1571,7 @@ class HubStore:
         )
         approval_params = ", ".join("?" for _ in approval_states)
         out: dict[str, dict[str, Any]] = {}
-        with closing(self._connect()) as conn, conn:
+        with self._reading() as conn:
             for r in conn.execute("SELECT id FROM rooms").fetchall():
                 out[r["id"]] = {
                     "latestSeq": 0,
@@ -1348,6 +1580,23 @@ class HubStore:
                     "activeClaudeStartedAtMs": 0,
                     "hasPendingApproval": False,
                 }
+            # One lightweight query for background channel indicators. Never fetch briefs,
+            # review history or worktree status just to paint a tab.
+            for meta in out.values():
+                meta["swarmSignals"] = []
+            for row in conn.execute("""
+                SELECT room_id, name, role, vendor, state, active_started_ms, updated_at_ms, quota_error, last_error
+                FROM swarm_members WHERE state != 'killed'
+                  AND (state='working' OR quota_error != '' OR last_error != '')
+            """):
+                meta = out.get(row["room_id"])
+                if meta is not None:
+                    meta["swarmSignals"].append({
+                        "name": row["name"], "role": row["role"], "vendor": row["vendor"],
+                        "state": row["state"], "activeStartedMs": row["active_started_ms"],
+                        "updatedAtMs": row["updated_at_ms"], "quotaError": row["quota_error"],
+                        "lastError": row["last_error"],
+                    })
             for r in conn.execute("SELECT room_id, MAX(seq) AS max_seq FROM messages GROUP BY room_id").fetchall():
                 rid = r["room_id"]
                 if rid in out:
@@ -1407,8 +1656,8 @@ class HubStore:
                      ag_context_tokens, ag_v2_migrated, ag_engine, ag_ide_conversation_id,
                      ag_executor, claude_engine, claude_perm_mode, claude_cli_session_id,
                      view_mode, time_zone_mode, codex_approval_policy, codex_sandbox,
-                     claude_standby_until_ms, created_at_ms, updated_at_ms)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 1, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, 0, ?, ?)
+                     swarm_max_workers, claude_standby_until_ms, created_at_ms, updated_at_ms)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 1, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, 0, ?, ?)
                 """,
                 (
                     new_id,
@@ -1436,10 +1685,12 @@ class HubStore:
                     base.get("timeZoneMode") or "utc8",
                     base.get("codexApprovalPolicy") or "",
                     base.get("codexSandbox") or "",
+                    SWARM_DEFAULT_MAX_WORKERS,
                     ts,
                     ts,
                 ),
             )
+            self._seed_global_helpers(conn,new_id)
             row = conn.execute("SELECT * FROM rooms WHERE id = ?", (new_id,)).fetchone()
             return self._row_to_room(row)
 
@@ -1457,6 +1708,212 @@ class HubStore:
             row = conn.execute("SELECT * FROM rooms WHERE id = ?", (room_id,)).fetchone()
             return self._row_to_room(row)
 
+    def _swarm_binding(self, conn: sqlite3.Connection, room_id: str) -> tuple[dict[str, Any], str]:
+        row = conn.execute("SELECT * FROM rooms WHERE id=?", (room_id,)).fetchone()
+        if not row:
+            raise ValueError("频道不存在或已删除。")
+        if row["maintenance_until_ms"] > now_ms():
+            raise ValueError("频道正在回退或删除，暂时不能派发。")
+        room = self._row_to_room(row)
+        keys = ("cwd", "dispatchPolicy", "commanderGeneration", "agOrchestrateMode", "agEngine", "agIdeConversationId",
+                "agPermMode", "claudePermMode", "codexSandbox", "codexApprovalPolicy", "swarmMaxWorkers",
+                "swarmAutoMonitor", "swarmAutoNarrator", "swarmBlueprintJson", "rewindAtMs")
+        ctx = {k: room.get(k) for k in keys}
+        ctx["owner"] = room_roles(room)[0]
+        if not ctx["swarmBlueprintJson"]:
+            ctx["global"] = conn.execute("SELECT swarm_global_blueprint_json FROM runtime_state WHERE id=1").fetchone()[0]
+        # resolve_room_swarm_blueprint overrides these two legacy copies with
+        # the room switches. Saving an unchanged effective blueprint must not
+        # invalidate the planner's reply or an existing approval.
+        key = "swarmBlueprintJson" if ctx["swarmBlueprintJson"] else "global"
+        if ctx[key]:
+            try:
+                bp = json.loads(ctx[key])
+            except (TypeError, ValueError):
+                bp = None
+            if isinstance(bp, dict) and isinstance(bp.get("helpers"), dict):
+                bp["helpers"].update(autoMonitor=room["swarmAutoMonitor"], autoNarrator=room["swarmAutoNarrator"])
+                ctx[key] = json.dumps(bp, ensure_ascii=False)
+        return room, json.dumps(ctx, sort_keys=True)
+
+    def request_swarm_approval(self, room_id: str, action: str, args: dict[str, Any], *,
+                               require_confirmation: bool = False) -> dict[str, Any] | None:
+        if action not in ("add", "kickoff", "native_swarm", "retry", "merge"):
+            raise ValueError("不是可审批的蜂群操作。")
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            room, binding = self._swarm_binding(conn, room_id)
+            automatic = not require_confirmation and action != "merge" and room["agOrchestrateMode"] == "auto_orchestrate"
+            allowed = ("_planId", "council", "goal", "title", "name", "brief", "role", "vendor", "model", "effort", "permMode",
+                       "workspace", "channels", "tasks", "n", "forceDirect", "fork", "acceptanceCriteria")
+            data = {k: args[k] for k in allowed if k in args}
+            if action == "merge":
+                # Only the internal snapshot may populate this card. An MCP caller cannot supply a ref or path.
+                plan = args["mergePlan"]
+                if not plan["entries"] or any(plan[k] != room[k] for k in ("cwd", "commanderGeneration", "relayRound")) or plan["roomId"] != room_id:
+                    raise ValueError("频道、总指挥或工作区已改变，请重新核对合入名单。")
+                data = {"mergePlan": plan}
+            if "n" in data and data["n"] is not None:
+                data["n"] = int(data["n"])
+                if not 1 <= data["n"] <= SWARM_MAX_WORKERS:
+                    raise ValueError("人数超出范围。")
+            if data.get("tasks") is not None and (not isinstance(data["tasks"], list)
+                    or len(data["tasks"]) > SWARM_MAX_WORKERS or not all(isinstance(v,str) for v in data["tasks"])):
+                raise ValueError("无效的分工清单。")
+            encoded = json.dumps(data, ensure_ascii=False, sort_keys=True)
+            ts = now_ms()
+            conn.execute("DELETE FROM swarm_approvals WHERE room_id=? AND (binding!=? OR created_at_ms<?)",
+                         (room_id, binding, ts - 86400000))
+            old = conn.execute("SELECT id FROM swarm_approvals WHERE room_id=? AND action=? AND payload=?",
+                               (room_id, action, encoded)).fetchone()
+            # A retry of an unchanged pre-switch request must return its card,
+            # never start it a second time under the new automatic policy.
+            if automatic and not old:
+                return None
+            item = old[0] if old else uuid.uuid4().hex
+            if not old:
+                conn.execute("INSERT INTO swarm_approvals VALUES (?,?,?,?,?,?)",
+                             (item, room_id, action, encoded, binding, ts))
+                conn.execute("UPDATE rooms SET updated_at_ms=? WHERE id=?", (ts,room_id))
+        return {"ok": True, "queued": True, "phase": "awaiting_approval", "approvalId": item}
+
+    def swarm_approval_rooms(self) -> set[str]:
+        with self._reading() as conn:
+            return {row[0] for row in conn.execute(
+                "SELECT DISTINCT room_id FROM swarm_approvals WHERE created_at_ms>=?", (now_ms()-86400000,))}
+
+    def pending_swarm_approvals(self, room_id: str) -> list[dict[str, Any]]:
+        with self._reading() as conn:
+            rows = conn.execute("""SELECT * FROM swarm_approvals WHERE room_id=? AND created_at_ms>=?
+                                    ORDER BY created_at_ms""", (room_id, now_ms()-86400000)).fetchall()
+            if not rows:
+                return []
+            room, binding = self._swarm_binding(conn, room_id)
+        from swarm_flow import reviewer_plan, worker_readonly as _worker_readonly
+        bp = self.resolve_room_swarm_blueprint(room_id)["effective"]
+        roster = self.list_swarm_members(room_id, ensure=False)
+        result = []
+        for row in rows:
+            if row["binding"] != binding:
+                continue
+            d = json.loads(row["payload"])
+            tasks = d.get("tasks") or []
+            action = row["action"]
+            if action == "merge":
+                plan = d["mergePlan"]
+                result.append({"id": row["id"], "action": action, "createdAtMs": row["created_at_ms"],
+                               "commander": room_roles(room)[0], "cwd": room["cwd"],
+                               "targetBranch": plan["targetBranch"], "targetHead": plan["targetHead"],
+                               "mergeMode": plan["mergeMode"],
+                               "entries": [{k: e[k] for k in ("name", "branch", "headSha", "unmergedCount", "reviewer",
+                                                              "reviewSeq", "reviewTicket", "diffStat")} for e in plan["entries"]]})
+                continue
+            role = d.get("role") or "worker"
+            slot = "verifier" if role == "verifier" else "helpers" if role in ("monitor","narrator") else "implementer"
+            defaults = bp.get(slot) or {}
+            num = len(tasks) or d.get("n") or (defaults.get("count", 1) if action == "kickoff" else 1)
+            base = str(d.get("name") or ("AG" if action == "native_swarm" else "impl"))
+            reviewers, warning = [], ""
+            if action == "kickoff":
+                used = {m["name"] for m in roster}
+                index = 1
+                while base in used or f"{base}-1" in used:
+                    index += 1
+                    base = f"impl{index}"
+                if bp.get("verifier",{}).get("enabled"):
+                    reviewers, _, warning = reviewer_plan(room, roster, num)
+            if action == "retry":
+                defaults = next((m for m in roster if m["name"] == base), {})
+                role = defaults.get("role") or role
+            settings = {**defaults, **{k:v for k,v in d.items() if v not in ("",None)}}
+            vendor = str(settings.get("vendor") or "antigravity")
+            if action == "native_swarm":
+                settings.update(vendor="antigravity", workspace="native", permMode="native", model="")
+            elif _worker_readonly(role, str(settings.get("permMode") or "full_access"), vendor, room):
+                settings["permMode"] = "readonly_plan"
+            names = [base] if num == 1 and not tasks else [f"{base}-{i+1}" for i in range(min(num, SWARM_MAX_WORKERS))]
+            result.append({**{k:v for k,v in settings.items() if not k.startswith("_")}, "names": names, "id": row["id"], "action": action, "n": num,
+                           "reviewers": reviewers, "warning": warning,
+                           "goal": d.get("goal") or d.get("brief") or d.get("name") or "",
+                           "tasks": tasks, "createdAtMs": row["created_at_ms"], "cwd": room["cwd"],
+                           "commander": room_roles(room)[0], "acceptanceCriteria": d.get("acceptanceCriteria") or ""})
+        return result
+
+    def take_swarm_approval(self, room_id: str, item: str, *, approve: bool) -> dict[str, Any]:
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT * FROM swarm_approvals WHERE id=? AND room_id=?", (item, room_id)).fetchone()
+            if not row:
+                raise ValueError("审批不存在、已处理或不属于当前频道。")
+            _, binding = self._swarm_binding(conn, room_id)
+            if approve and (row["binding"] != binding or row["created_at_ms"] < now_ms()-86400000):
+                raise ValueError("派发条件已更改或审批已过期，请重新申请。")
+            payload = json.loads(row["payload"])
+            if row["action"]=="turn":
+                from turn_control import resolve_turn
+                resolve_turn(conn,room_id,payload,approve)
+            if payload.get("_planId"):
+                changed = conn.execute("""UPDATE swarm_plans SET status=? WHERE room_id=? AND plan_id=?
+                                          AND status='awaiting_approval'""",
+                                       ("approved" if approve else "rejected", room_id, payload["_planId"])).rowcount
+                if approve and not changed:
+                    raise ValueError("该会议已被更新或终止，请刷新审批清单。")
+            conn.execute("DELETE FROM swarm_approvals WHERE id=?", (item,))
+            conn.execute("UPDATE rooms SET updated_at_ms=? WHERE id=?", (now_ms(),room_id))
+            return {**payload, "roomId": room_id, "action": row["action"]}
+
+    def terminal_rooms(self) -> set[str]:
+        with closing(self._connect()) as conn:
+            return {r[0] for r in conn.execute("SELECT room_id FROM terminal_leases WHERE expires_at_ms>?", (now_ms(),))}
+
+    def reserve_terminal(self, rid: str, cwd: str, owner: str) -> None:
+        # One live console per room. Other bridge processes share this guard.
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            ts = now_ms()
+            row = conn.execute("SELECT cwd,maintenance_until_ms FROM rooms WHERE id=?", (rid,)).fetchone()
+            if not row or row["cwd"] != cwd or row["maintenance_until_ms"] > ts:
+                raise ValueError("工作区已变更或频道正在维护，暂时无法打开终端。")
+            conn.execute("DELETE FROM terminal_leases WHERE expires_at_ms<=?", (ts,))
+            if not conn.execute("INSERT OR IGNORE INTO terminal_leases VALUES(?,?,?)", (rid, owner, ts+120000)).rowcount:
+                raise ValueError("另一后台已打开本频道终端。请在原窗口结束，或等待已退出的后台释放占用。")
+
+    def renew_terminal(self, rid: str, owner: str) -> bool:
+        with closing(self._connect()) as conn, conn:
+            return bool(conn.execute("""UPDATE terminal_leases SET expires_at_ms=? WHERE room_id=? AND owner=?
+                AND EXISTS(SELECT 1 FROM rooms WHERE id=? AND maintenance_until_ms<=?)""",
+                (now_ms()+120000, rid, owner, rid, now_ms())).rowcount)
+
+    def release_terminal(self, rid: str, owner: str) -> None:
+        with closing(self._connect()) as conn, conn:
+            conn.execute("DELETE FROM terminal_leases WHERE room_id=? AND owner=?", (rid, owner))
+
+    @staticmethod
+    def _require_idle(conn: sqlite3.Connection, rid: str) -> None:
+        if conn.execute("SELECT 1 FROM terminal_leases WHERE room_id=? AND expires_at_ms>?", (rid, now_ms())).fetchone():
+            raise ValueError("本频道仍有本地终端，请确认程序已完成，点「结束终端」后再试。")
+        if (conn.execute("SELECT 1 FROM swarm_members WHERE room_id=? AND state='working' LIMIT 1",(rid,)).fetchone()
+                or conn.execute("SELECT 1 FROM tasks WHERE room_id=? AND status IN ('in_progress','running') LIMIT 1",(rid,)).fetchone()
+                or conn.execute("SELECT 1 FROM swarm_commands WHERE room_id=? AND status='running' LIMIT 1",(rid,)).fetchone()):
+            raise ValueError("该频道有任务正在运行，请先停止或等其完成。")
+
+    @contextmanager
+    def room_maintenance(self, rid: str):
+        token = uuid.uuid4().hex
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            self._require_idle(conn, rid)
+            if not conn.execute("""UPDATE rooms SET maintenance_key=?,maintenance_until_ms=?
+                                  WHERE id=? AND maintenance_until_ms<=?""",
+                                (token, now_ms()+1800000, rid, now_ms())).rowcount:
+                raise ValueError("频道不存在或已有回退或删除操作在处理。")
+        try:
+            yield
+        finally:
+            with closing(self._connect()) as conn, conn:
+                conn.execute("UPDATE rooms SET maintenance_key='',maintenance_until_ms=0 WHERE id=? AND maintenance_key=?",
+                             (rid, token))
+
     def clear_room_messages(self, room_id: str) -> int:
         self.get_or_create_room(room_id)
         with closing(self._connect()) as conn, conn:
@@ -1468,12 +1925,18 @@ class HubStore:
         rid = (room_id or DEFAULT_ROOM_ID).strip() or DEFAULT_ROOM_ID
         with closing(self._connect()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
+            self._require_idle(conn, rid)
+            conn.execute("DELETE FROM terminal_leases WHERE room_id=?", (rid,))
             self._cancel_queued_wakes(conn, rid, now_ms())
             conn.execute(
                 "UPDATE swarm_commands SET status = 'failed', error = 'Room deleted', updated_at_ms = ? "
                 "WHERE room_id = ? AND status = 'pending'",
                 (now_ms(), rid),
             )
+            self._discard_swarm_wakes(conn, rid)
+            for table in ("swarm_work_sessions","swarm_reviews","swarm_members","swarm_board_posts","swarm_channels","swarm_commands",
+                          "wake_events","codex_turn_owners","checkpoints"):
+                conn.execute(f"DELETE FROM {table} WHERE room_id=?", (rid,))
             conn.execute("DELETE FROM messages WHERE room_id = ?", (rid,))
             conn.execute("DELETE FROM tasks WHERE room_id = ?", (rid,))
             if rid == DEFAULT_ROOM_ID:
@@ -1537,7 +2000,7 @@ class HubStore:
 
     def list_ag_sessions(self, limit: int = 30) -> list[dict[str, Any]]:
         capped = max(1, min(limit, 100))
-        with closing(self._connect()) as conn, conn:
+        with self._reading() as conn:
             rows = conn.execute(
                 "SELECT * FROM ag_sessions ORDER BY updated_at_ms DESC LIMIT ?",
                 (capped,),
@@ -1592,11 +2055,11 @@ class HubStore:
         }
 
     def get_ui_prefs(self) -> dict[str, Any]:
-        with closing(self._connect()) as conn:
+        with self._reading() as conn:
             return self._read_ui_prefs(conn)
 
     def get_global_swarm_blueprint(self) -> dict[str, Any]:
-        with closing(self._connect()) as conn, conn:
+        with self._reading() as conn:
             row = conn.execute(
                 "SELECT swarm_global_blueprint_json FROM runtime_state WHERE id = 1"
             ).fetchone()
@@ -1615,6 +2078,10 @@ class HubStore:
         payload = json.dumps(cleaned, ensure_ascii=False)
         with closing(self._connect()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
+            hp = cleaned["helpers"]
+            for col, key in (("swarm_auto_monitor","autoMonitor"), ("swarm_auto_narrator","autoNarrator")):
+                conn.execute(f"UPDATE rooms SET {col}=? WHERE swarm_blueprint_json='' AND {col}=?",
+                             (int(hp[key]),int(cur["helpers"][key])))
             conn.execute(
                 "UPDATE runtime_state SET swarm_global_blueprint_json = ? WHERE id = 1",
                 (payload,),
@@ -1798,11 +2265,8 @@ class HubStore:
                 room_override = None
                 use_global = True
         effective = json.loads(json.dumps(global_bp if use_global or room_override is None else room_override))
-        # Respect room-level autoMonitor/autoNarrator overrides cleanly
-        if "helpers" in effective and isinstance(effective["helpers"], dict):
-            if not use_global:
-                effective["helpers"]["autoMonitor"] = bool(effective["helpers"].get("autoMonitor", room.get("swarmAutoMonitor", True)))
-                effective["helpers"]["autoNarrator"] = bool(effective["helpers"].get("autoNarrator", room.get("swarmAutoNarrator", True)))
+        # These two switches are editable independently from the blueprint.
+        effective["helpers"].update(autoMonitor=room["swarmAutoMonitor"], autoNarrator=room["swarmAutoNarrator"])
         presets_meta = [
             {"id": k, "label": v["label"], "desc": v["desc"]}
             for k, v in SWARM_BLUEPRINT_PRESETS.items()
@@ -1935,7 +2399,7 @@ class HubStore:
             return prefs
 
     def get_last_active_room_id(self) -> str:
-        with closing(self._connect()) as conn, conn:
+        with self._reading() as conn:
             row = conn.execute(
                 "SELECT last_active_room_id FROM runtime_state WHERE id = 1"
             ).fetchone()
@@ -1964,7 +2428,7 @@ class HubStore:
             ).rowcount == 1
 
     def is_ui_bridge_alive(self, exclude_pid: int | None = None) -> bool:
-        with closing(self._connect()) as conn, conn:
+        with self._reading() as conn:
             row = conn.execute(
                 "SELECT ui_bridge_alive_until_ms, ui_bridge_pid FROM runtime_state WHERE id = 1"
             ).fetchone()
@@ -2161,6 +2625,15 @@ class HubStore:
         out["updatedAtMs"] = sampled
         return out
 
+    @contextmanager
+    def _ledger_write(self, conn: sqlite3.Connection | None) -> Iterator[sqlite3.Connection]:
+        if conn is not None:
+            yield conn
+            return
+        with closing(self._connect()) as owned, owned:
+            owned.execute("BEGIN IMMEDIATE")
+            yield owned
+
     def record_token_ledger(
         self,
         room_id: str,
@@ -2174,7 +2647,15 @@ class HubStore:
         ts_ms: int | None = None,
         session_id: str = "",
         api_duration_ms: int | None = None,
+        *,
+        estimated: bool = False,
+        turn_id: str = "",
+        source_ids: list[str] | None = None,
+        pending_codex_snapshot: bool = False,
+        _conn: sqlite3.Connection | None = None,
     ) -> dict[str, Any]:
+        """Record one turn. Gross input includes cache reads and writes, cached input is a subset."""
+        ids = list(dict.fromkeys(i.strip() for i in source_ids or [] if isinstance(i, str) and i.strip()))
         ts = ts_ms if ts_ms is not None else now_ms()
         inp = max(0, int(input_tokens))
         cached = max(0, min(inp, int(cached_input_tokens)))
@@ -2183,15 +2664,22 @@ class HubStore:
         dur = max(1, int(duration_ms))
         rate_dur_ms = int(api_duration_ms) if (api_duration_ms is not None and int(api_duration_ms) > 0) else dur
         rate = round(out / max(0.25, rate_dur_ms / 1000.0), 1) if out > 0 else 0.0
-        with closing(self._connect()) as conn, conn:
+        kind = "estimated" if estimated else "measured"
+        if pending_codex_snapshot and provider == "codex":
+            kind = "codex_snapshot"
+            rate = 0.0
+        with self._ledger_write(_conn) as conn:
             cur = conn.execute(
                 """
                 INSERT INTO token_ledger
                     (room_id, task_id, provider, model, input_tokens, cached_input_tokens,
-                     output_tokens, total_tokens, duration_ms, tok_per_sec, ts_ms, session_id)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     output_tokens, total_tokens, duration_ms, tok_per_sec, ts_ms, session_id,
+                     usage_kind, turn_id, source_ids)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (room_id or DEFAULT_ROOM_ID, task_id or "", provider or "claude", model or "Claude Sonnet 5.5", inp, cached, out, total, dur, rate, ts, session_id or ""),
+                (room_id or DEFAULT_ROOM_ID, task_id or "", provider or "claude", model or "Claude Sonnet 5.5",
+                 inp, cached, out, total, dur, rate, ts, session_id or "", kind,
+                 turn_id or "", json.dumps(ids)),
             )
             return {
                 "id": cur.lastrowid,
@@ -2199,6 +2687,9 @@ class HubStore:
                 "taskId": task_id or "",
                 "provider": provider or "claude",
                 "sessionId": session_id or "",
+                "turnId": turn_id or "",
+                "sourceIds": ids,
+                "estimated": bool(estimated),
                 "model": model or "Claude Sonnet 5.5",
                 "inputTokens": inp,
                 "cachedInputTokens": cached,
@@ -2209,6 +2700,26 @@ class HubStore:
                 "tsMs": ts,
             }
 
+    def record_ag_usage(
+        self, session_id: str, *, room_id: str, task_id: str, model: str,
+        usage: dict[str, Any], duration_ms: int,
+    ) -> tuple[int, int, int]:
+        """Commit the per-conversation high-water mark and the associated entry together."""
+        sid = (session_id or "").strip()
+        with self._ledger_write(None) as conn:
+            gross, cached, out = self.consume_ag_usage_delta(
+                sid, room_id=room_id, model=model,
+                cum_uncached_in=int(usage.get("input_tokens") or 0),
+                cum_cache_read=int(usage.get("cache_read_tokens") or 0),
+                cum_out=int(usage.get("output_tokens") or 0), _conn=conn,
+            )
+            if gross + out:
+                self.record_token_ledger(
+                    room_id, task_id, "antigravity", model, gross, out, duration_ms,
+                    cached_input_tokens=cached, session_id=sid, _conn=conn,
+                )
+            return gross, cached, out
+
     def consume_ag_usage_delta(
         self,
         session_id: str,
@@ -2218,6 +2729,7 @@ class HubStore:
         cum_uncached_in: int,
         cum_cache_read: int,
         cum_out: int,
+        _conn: sqlite3.Connection | None = None,
     ) -> tuple[int, int, int]:
         """Convert agy.exe session-cumulative usage into exact per-turn (gross_in, cache_read, out) deltas."""
         c_in = max(0, int(cum_uncached_in))
@@ -2228,45 +2740,18 @@ class HubStore:
             return (c_in + c_cache, c_cache, c_out)
 
         ts = now_ms()
-        with closing(self._connect()) as conn, conn:
-            conn.execute("BEGIN IMMEDIATE")
+        with self._ledger_write(_conn) as conn:
             row = conn.execute(
                 "SELECT uncached_input_tokens, cached_input_tokens, output_tokens FROM ag_session_usage WHERE session_id = ?",
                 (sid,),
             ).fetchone()
-            prev_in = prev_cache = prev_out = 0
-            has_prev = False
-            if row is not None:
-                prev_in = int(row["uncached_input_tokens"] or 0)
-                prev_cache = int(row["cached_input_tokens"] or 0)
-                prev_out = int(row["output_tokens"] or 0)
-                has_prev = True
-            else:
-                # Seed baseline from the latest legacy pre-v3.6.4 cumulative row (session_id='') if compatible.
-                legacy = conn.execute(
-                    """
-                    SELECT input_tokens, cached_input_tokens, output_tokens
-                    FROM token_ledger
-                    WHERE provider = 'antigravity' AND session_id = '' AND room_id = ? AND model = ?
-                    ORDER BY ts_ms DESC, id DESC LIMIT 1
-                    """,
-                    (room_id or DEFAULT_ROOM_ID, model or ""),
-                ).fetchone()
-                if legacy is not None:
-                    leg_gross = max(0, int(legacy["input_tokens"] or 0))
-                    leg_cache = max(0, min(leg_gross, int(legacy["cached_input_tokens"] or 0)))
-                    leg_uncached = max(0, leg_gross - leg_cache)
-                    leg_out = max(0, int(legacy["output_tokens"] or 0))
-                    if c_in >= leg_uncached and c_cache >= leg_cache and c_out >= leg_out:
-                        prev_in, prev_cache, prev_out = leg_uncached, leg_cache, leg_out
-                        has_prev = True
-
-            if has_prev and c_in >= prev_in and c_cache >= prev_cache and c_out >= prev_out:
-                d_in = c_in - prev_in
-                d_cache = c_cache - prev_cache
-                d_out = c_out - prev_out
-            else:
-                d_in, d_cache, d_out = c_in, c_cache, c_out
+            # Conversation IDs are the only reliable link between turns. Never subtract another
+            # member's usage on the basis of matching room/model, or rewind on a delayed result.
+            prev_in, prev_cache, prev_out = tuple(row) if row is not None else (0, 0, 0)
+            c_in, c_cache, c_out = max(prev_in, c_in), max(prev_cache, c_cache), max(prev_out, c_out)
+            d_in, d_cache, d_out = c_in - prev_in, c_cache - prev_cache, c_out - prev_out
+            if not (d_in or d_cache or d_out):
+                return (0, 0, 0)
 
             conn.execute(
                 """
@@ -2287,7 +2772,7 @@ class HubStore:
 
     def list_token_ledger(self, since_ms: int = 0, room_id: str | None = None) -> list[dict[str, Any]]:
         since = int(since_ms)
-        with closing(self._connect()) as conn, conn:
+        with self._reading() as conn:
             if room_id:
                 rows = conn.execute(
                     "SELECT * FROM token_ledger WHERE room_id = ? AND ts_ms >= ? ORDER BY ts_ms ASC, id ASC",
@@ -2295,7 +2780,7 @@ class HubStore:
                 ).fetchall()
                 legacy_ag_rows = (
                     conn.execute(
-                        "SELECT * FROM token_ledger WHERE room_id = ? AND provider = 'antigravity' AND session_id = '' ORDER BY ts_ms ASC, id ASC",
+                        "SELECT * FROM token_ledger WHERE room_id = ? AND provider = 'antigravity' AND session_id = '' AND usage_kind = 'legacy' ORDER BY ts_ms ASC, id ASC",
                         (room_id,),
                     ).fetchall()
                     if since > 0
@@ -2308,7 +2793,7 @@ class HubStore:
                 ).fetchall()
                 legacy_ag_rows = (
                     conn.execute(
-                        "SELECT * FROM token_ledger WHERE provider = 'antigravity' AND session_id = '' ORDER BY ts_ms ASC, id ASC"
+                        "SELECT * FROM token_ledger WHERE provider = 'antigravity' AND session_id = '' AND usage_kind = 'legacy' ORDER BY ts_ms ASC, id ASC"
                     ).fetchall()
                     if since > 0
                     else None
@@ -2317,7 +2802,7 @@ class HubStore:
         # Reconstruct exact per-turn deltas for legacy pre-v3.6.4 Antigravity rows (session_id='')
         # that stored cumulative session totals on every turn.
         ag_source = legacy_ag_rows if legacy_ag_rows is not None else [
-            r for r in rows if r["provider"] == "antigravity" and not (r["session_id"] or "")
+            r for r in rows if r["provider"] == "antigravity" and not r["session_id"] and r["usage_kind"] == "legacy"
         ]
         legacy_deltas: dict[int, tuple[int, int, int, int, float]] = {}
         prev_by_key: dict[tuple[str, str], tuple[int, int, int]] = {}
@@ -2355,6 +2840,12 @@ class HubStore:
                     "taskId": r["task_id"],
                     "provider": r["provider"],
                     "sessionId": r["session_id"],
+                    "turnId": r["turn_id"],
+                    "sourceIds": json.loads(r["source_ids"]),
+                    "pending": r["usage_kind"] == "codex_snapshot",
+                    "estimated": r["usage_kind"] == "estimated" or (
+                        r["usage_kind"] == "legacy" and r["provider"] == "claude"
+                    ),
                     "model": r["model"],
                     "inputTokens": di,
                     "cachedInputTokens": dc,
@@ -2365,15 +2856,30 @@ class HubStore:
                     "tsMs": int(r["ts_ms"]),
                 }
             )
+        resolver = getattr(self, "codex_receipt_resolver", None)
+        if resolver:
+            resolver(out_list)
+        for row in out_list:
+            if row["pending"]:
+                row.update(inputTokens=0, cachedInputTokens=0, outputTokens=0, totalTokens=0, tokPerSec=0.0)
         return out_list
 
     def get_task_token_map(self, room_id: str = DEFAULT_ROOM_ID) -> dict[str, dict[str, Any]]:
         rows = self.list_token_ledger(since_ms=0, room_id=room_id)
         out: dict[str, dict[str, Any]] = {}
+        # Match the session totals: only a provider-issued ID proves redelivery.
+        seen: set[tuple[str, str, str]] = set()
         for r in rows:
-            tid = r["taskId"]
+            tid = r["taskId"] or (r["turnId"] if r["provider"] == "codex" else "")
             if not tid:
                 continue
+            session = r.get("sessionId")
+            source_ids = ([r["turnId"]] if r["provider"] == "codex" and r.get("turnId") else r.get("sourceIds") or [])
+            if session and source_ids:
+                identities = {(r["provider"], session, ident) for ident in source_ids if ident}
+                if identities and identities <= seen:
+                    continue
+                seen.update(identities)
             prev = out.get(tid)
             if not prev:
                 out[tid] = {
@@ -2385,9 +2891,10 @@ class HubStore:
                     "totalTokens": r["totalTokens"],
                     "durationMs": r["durationMs"],
                     "tokPerSec": r["tokPerSec"],
-                    "estimated": r["provider"] == "claude",
+                    "estimated": r["estimated"],
                 }
             else:
+                prev["estimated"] = prev["estimated"] or r["estimated"]
                 prev["inputTokens"] += r["inputTokens"]
                 prev["cachedInputTokens"] += r["cachedInputTokens"]
                 prev["outputTokens"] += r["outputTokens"]
@@ -2442,6 +2949,38 @@ class HubStore:
         row = conn.execute("SELECT * FROM messages WHERE seq = ?", (cur.lastrowid,)).fetchone()
         return self._row_to_message(row)
 
+    def read_history_page(
+        self, room_id: str, *, before_seq: int = 0, query: str = "", include_logs: bool = False,
+    ) -> dict[str, Any]:
+        """Read older records without creating rooms or changing the live polling cursor."""
+        if not room_id.strip() or type(before_seq) is not int or not 0 <= before_seq < 2**63:
+            raise ValueError("历史记录的频道或位置无效")
+        if not isinstance(query, str) or len(query) > 160 or type(include_logs) is not bool:
+            raise ValueError("历史记录的搜索条件无效")
+        conditions = ["room_id = ?"]
+        params: list[Any] = [room_id]
+        if before_seq:
+            conditions.append("seq < ?")
+            params.append(before_seq)
+        if not include_logs:
+            conditions.append("kind NOT IN ('tool','reasoning')")
+        if query.strip():
+            # Match literal text, including SQL wildcards in code and filenames.
+            conditions.append("""(instr(lower(text), lower(?)) OR instr(lower(title), lower(?))
+                               OR instr(lower(sender_name), lower(?)))""")
+            params.extend([query.strip()] * 3)
+        size = 40
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                "SELECT seq, ts_ms AS tsMs, sender_name AS senderName, sender, kind, title, text "
+                "FROM messages WHERE " + " AND ".join(conditions) + " ORDER BY seq DESC LIMIT ?",
+                [*params, size + 1],
+            ).fetchall()
+        return {
+            "roomId": room_id, "records": [dict(row) for row in rows[:size]],
+            "nextBeforeSeq": rows[size - 1]["seq"] if len(rows) > size else 0,
+        }
+
     def read_messages(
         self,
         room_id: str = DEFAULT_ROOM_ID,
@@ -2450,7 +2989,7 @@ class HubStore:
     ) -> list[dict[str, Any]]:
         self.get_or_create_room(room_id)
         capped = max(1, min(limit, 300))
-        with closing(self._connect()) as conn, conn:
+        with self._reading() as conn:
             if after_seq > 0:
                 rows = conn.execute(
                     "SELECT * FROM messages WHERE room_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?",
@@ -2537,6 +3076,8 @@ class HubStore:
         with closing(self._connect()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
             room = self._get_or_create_room_row(conn, room_id)
+            if room["maintenance_until_ms"] > now_ms():
+                raise ValueError("正在回退或删除频道，暂时不能派单。")
             task_round = int(room["relay_round"]) if relay_round is None else relay_round
             conn.execute(
                 """
@@ -2590,7 +3131,7 @@ class HubStore:
                 return None
             next_hs = handoff_status
             if next_hs is None:
-                next_hs = "completed" if row["handoff_status"] == "dispatched_to_codex" else row["handoff_status"]
+                next_hs = "completed" if row["handoff_status"] == "dispatched_to_" + row["target"] else row["handoff_status"]
             conn.execute(
                 """
                 UPDATE tasks
@@ -2627,7 +3168,7 @@ class HubStore:
             updated = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
             return self._row_to_task(updated) if updated else None
 
-    def approve_director_dispatch(self, task_id: str, extra_note: str = "") -> dict[str, Any]:
+    def approve_director_dispatch(self, task_id: str, extra_note: str = "", *, room_id: str = "") -> dict[str, Any]:
         with closing(self._connect()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
@@ -2636,24 +3177,50 @@ class HubStore:
             room = conn.execute("SELECT * FROM rooms WHERE id = ?", (row["room_id"],)).fetchone()
             if room is None:
                 raise ValueError(f"Room has been deleted: {row['room_id']}")
-            error = dispatch_role_error(self._row_to_room(room), row["target"], row["kind"])
+            if (room_id and room_id != row["room_id"]) or row["relay_round"] != room["relay_round"]:
+                return {**self._row_to_task(row), "approvalApplied": False, "error": "审批频道或接力轮次已变更。"}
+            if row["target"] not in VALID_TARGETS:
+                raise ValueError("未知派单目标")
+            current = self._row_to_room(room)
+            if (row["handoff_status"] == "awaiting_dispatch_approval" and row["sender"] in ("claude", "codex")
+                    and row["sender"] != room_roles(current)[0]):
+                return {**self._row_to_task(row), "approvalApplied": False, "error": "发起审批的总指挥已变更。"}
+            error = dispatch_role_error(current, row["target"], row["kind"])
             if error:
                 return {**self._row_to_task(row), "approvalApplied": False, "error": error}
             prompt = str(row["prompt"] or "")
             if extra_note.strip():
                 prompt = (prompt + "\n\n用户补充说明：\n" + extra_note.strip()).strip()
-            next_status = "queued_for_codex" if row["target"] == "codex" else "dispatched_to_claude"
+            target = row["target"]
+            next_status = "queued_for_codex" if target == "codex" else f"dispatched_to_{target}"
+            status = "running" if target in ("gemini", "dot") else "pending"
+            if target == "antigravity" and room["ag_engine"] == "ide_chat":
+                if not room["ag_ide_conversation_id"]:
+                    return {**self._row_to_task(row), "approvalApplied": False, "error": "该频道尚未绑定 IDE 对话。"}
+                status = "awaiting_ide_host"
+                next_status = "queued_for_antigravity"
             ts = now_ms()
             changed = conn.execute(
                 """
                 UPDATE tasks
-                SET prompt = ?, status = 'pending', handoff_status = ?, updated_at_ms = ?
+                SET prompt = ?, status = ?, handoff_status = ?, updated_at_ms = ?
                 WHERE id = ? AND status = 'awaiting_approval'
                   AND handoff_status = 'awaiting_dispatch_approval'
                 """,
-                (prompt, next_status, ts, task_id),
+                (prompt, status, next_status, ts, task_id),
             ).rowcount > 0
             if changed:
+                if status == "awaiting_ide_host":
+                    wake = self._enqueue_wake(
+                        conn, row["room_id"], "panel", target, "approved_dispatch", prompt,
+                        task_id=task_id, dedup_key=f"approved_dispatch:{task_id}", relay_round=row["relay_round"],
+                    )
+                    if not wake:
+                        raise ValueError("无法排队转交至 IDE。")
+                    conn.execute(
+                        "UPDATE wake_events SET status = 'awaiting_ide_host', summary_text = ? WHERE id = ?",
+                        (f"{ide_wake_marker(wake['id'])}\n{prompt}", wake["id"]),
+                    )
                 conn.execute("UPDATE rooms SET updated_at_ms = ? WHERE id = ?", (ts, row["room_id"]))
                 row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
             return {**self._row_to_task(row), "approvalApplied": changed}
@@ -2684,6 +3251,7 @@ class HubStore:
                 """
                 SELECT t.id FROM tasks t JOIN rooms r ON r.id = t.room_id
                 WHERE t.target = 'claude' AND t.status = 'pending' AND r.claude_engine = 'desktop'
+                  AND r.maintenance_until_ms <= CAST(strftime('%s','now') AS INTEGER)*1000
                   AND (? IS NULL OR t.room_id = ?)
                 ORDER BY t.created_at_ms, t.id LIMIT 1
                 """,
@@ -2699,6 +3267,7 @@ class HubStore:
                 SELECT t.id FROM tasks t JOIN rooms r ON r.id = t.room_id
                 WHERE t.id = ? AND t.room_id = ? AND t.target = 'claude'
                   AND t.status = 'pending' AND r.claude_engine = 'cli'
+                  AND r.maintenance_until_ms <= CAST(strftime('%s','now') AS INTEGER)*1000
                   AND NOT EXISTS (
                       SELECT 1 FROM tasks running
                       WHERE running.room_id = t.room_id AND running.target = 'claude'
@@ -2711,7 +3280,7 @@ class HubStore:
 
     def list_pending_claude_cli_tasks(self) -> list[dict[str, Any]]:
         """List oldest pending Claude CLI task per idle room for UI-host pickup."""
-        with closing(self._connect()) as conn:
+        with self._reading() as conn:
             rows = conn.execute(
                 """
                 SELECT t.* FROM tasks t
@@ -2796,16 +3365,11 @@ class HubStore:
             row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
             if row is None:
                 raise ValueError(f"Task not found: {task_id}")
-            room = conn.execute("SELECT pipeline_mode FROM rooms WHERE id = ?", (row["room_id"],)).fetchone()
-            pipeline_mode = room["pipeline_mode"] if room else "plan_then_exec"
+            room = conn.execute("SELECT * FROM rooms WHERE id = ?", (row["room_id"],)).fetchone()
             handoff_status = "none"
-            if request_codex_handoff:
-                handoff_status = {
-                    "auto_relay": "queued_for_codex",
-                    "plan_then_exec": "awaiting_approval",
-                    "auto_relay_ag": "dispatched_to_ag",
-                    "plan_then_ag": "awaiting_approval_ag",
-                }.get(pipeline_mode, "none")
+            if (request_codex_handoff and room and row["kind"] == "plan"
+                    and row["relay_round"] == room["relay_round"]):
+                handoff_status = plan_handoff_status(self._row_to_room(room), "claude")
             ts = now_ms()
             changed = conn.execute(
                 """
@@ -2846,6 +3410,9 @@ class HubStore:
             conn.execute("BEGIN IMMEDIATE")
             room = conn.execute("SELECT * FROM rooms WHERE id = ?", (room_id,)).fetchone()
             if room is None or room["relay_round"] != relay_round:
+                return False
+            expected = "dispatched_to_ag" if auto else "awaiting_approval_ag"
+            if plan_handoff_status(self._row_to_room(room), "codex") != expected:
                 return False
             task_id = task_id or f"codex_plan_{turn_id}"
             ts = now_ms()
@@ -2890,7 +3457,7 @@ class HubStore:
             task_id=task_id, dedup_key=f"approve_ag:{task_id}", relay_round=relay_round,
         )
 
-    def approve_codex_handoff(self, task_id: str, extra_note: str = "") -> dict[str, Any]:
+    def approve_codex_handoff(self, task_id: str, extra_note: str = "", *, room_id: str = "") -> dict[str, Any]:
         with closing(self._connect()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
@@ -2903,9 +3470,10 @@ class HubStore:
             eligible = row["status"] == "completed" and (
                 (to_ag and target in ("claude", "codex")) or (handoff == "awaiting_approval" and target == "claude")
             )
-            if not eligible or room is None or row["relay_round"] != room["relay_round"]:
+            if (not eligible or room is None or row["relay_round"] != room["relay_round"]
+                    or (room_id and room_id != row["room_id"])):
                 return {**self._row_to_task(row), "approvalApplied": False}
-            if to_ag and (room["default_target"] != target or room["pipeline_mode"] not in ("plan_then_ag", "auto_relay_ag")):
+            if row["kind"] != "plan" or handoff != plan_handoff_status(self._row_to_room(room), target):
                 return {**self._row_to_task(row), "approvalApplied": False}
             plan = row["handoff_prompt"] or row["result_text"]
             note = "\n\n补充说明：\n" + extra_note.strip() if extra_note.strip() else ""
@@ -2943,10 +3511,28 @@ class HubStore:
                     results.append({"task": task})
             return results
 
-    def list_recent_tasks(self, room_id: str = DEFAULT_ROOM_ID, limit: int = 20) -> list[dict[str, Any]]:
+    def requeue_codex_dispatch(self, task_id: str) -> None:
+        """Retry a claimed CLI dispatch without consuming another relay hop."""
+        with closing(self._connect()) as conn, conn:
+            conn.execute(
+                """
+                UPDATE tasks SET handoff_status = 'queued_for_codex', updated_at_ms = ?
+                WHERE id = ? AND target = 'codex'
+                  AND status = 'pending' AND handoff_status = 'dispatched_to_codex'
+                """,
+                (now_ms(), task_id),
+            )
+
+    def list_recent_tasks(self, room_id: str = DEFAULT_ROOM_ID, limit: int = 20, *, compact: bool = False) -> list[dict[str, Any]]:
         self.get_or_create_room(room_id)
         capped = max(1, min(limit, 50))
-        with closing(self._connect()) as conn, conn:
+        with self._reading() as conn:
+            if compact:
+                return [dict(row) for row in conn.execute("""
+                    SELECT id, room_id AS roomId, target, kind, status, handoff_status AS handoffStatus,
+                           created_at_ms AS createdAtMs, updated_at_ms AS updatedAtMs
+                    FROM tasks WHERE room_id = ? ORDER BY updated_at_ms DESC LIMIT ?
+                """, (room_id, capped))]
             rows = conn.execute(
                 "SELECT * FROM tasks WHERE room_id = ? ORDER BY updated_at_ms DESC LIMIT ?",
                 (room_id, capped),
@@ -2957,6 +3543,8 @@ class HubStore:
         with closing(self._connect()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
             room = self._get_or_create_room_row(conn, room_id)
+            if room["maintenance_until_ms"] > now_ms():
+                raise ValueError("正在回退或删除频道，暂时不能派单。")
             ts = now_ms()
             relay_round = max(ts, int(room["relay_round"]) + 1)
             conn.execute(
@@ -3200,7 +3788,7 @@ class HubStore:
 
     def list_pending_ide_wakes(self, room_id: str | None = None) -> list[dict[str, Any]]:
         ts = now_ms()
-        with closing(self._connect()) as conn:
+        with self._reading() as conn:
             rows = conn.execute(
                 """
                 SELECT w.*, r.name AS room_name
@@ -3253,7 +3841,8 @@ class HubStore:
             params = (ts - IDE_WAKE_CLAIM_MS,)
         else:
             raise ValueError(f"Invalid IDE wake status: {new_status}")
-        with closing(self._connect()) as conn:
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
             changed = conn.execute(
                 f"""
                 UPDATE wake_events SET status = ?, ide_claim_token = ?, updated_at_ms = ?
@@ -3266,6 +3855,15 @@ class HubStore:
                 """,
                 (new_status, token, ts, wake_id, room_id, target_ide_cid, *params),
             ).rowcount > 0
+            if changed and new_status in ("dispatched", "cancelled", "superseded"):
+                sent = new_status == "dispatched"
+                conn.execute(
+                    """UPDATE tasks SET status = ?, handoff_status = ?, updated_at_ms = ?
+                       WHERE id = (SELECT task_id FROM wake_events WHERE id = ? AND reason = 'approved_dispatch')
+                         AND room_id = ? AND status = 'awaiting_ide_host'""",
+                    ("dispatched" if sent else "cancelled", "dispatched_to_antigravity" if sent else "cancelled",
+                     ts, wake_id, room_id),
+                )
         return {"ok": True, "wakeId": wake_id, "changed": changed, "claimed": changed and new_status == "claimed",
                 "claimToken": token if changed else "", "status": new_status}
 
@@ -3310,6 +3908,7 @@ class HubStore:
         label: str = "",
         sender: str = "",
         cwd: str = "",
+        workspace_cwd: str = "",
         git_ref: str = "",
         commit_sha: str = "",
         head_sha: str = "",
@@ -3322,9 +3921,9 @@ class HubStore:
         with closing(self._connect()) as conn, conn:
             conn.execute(
                 """
-                INSERT OR REPLACE INTO checkpoints
-                    (id, room_id, msg_seq, task_id, label, sender, cwd, git_ref, commit_sha, head_sha, branch, summary, created_at_ms)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO checkpoints
+                    (id, room_id, msg_seq, task_id, label, sender, cwd, workspace_cwd, git_ref, commit_sha, head_sha, branch, summary, created_at_ms)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     cid,
@@ -3334,6 +3933,7 @@ class HubStore:
                     (label or "")[:200],
                     sender or "",
                     cwd or "",
+                    workspace_cwd or "",
                     git_ref or "",
                     commit_sha or "",
                     head_sha or "",
@@ -3350,6 +3950,7 @@ class HubStore:
             "label": (label or "")[:200],
             "sender": sender or "",
             "cwd": cwd or "",
+            "workspaceCwd": workspace_cwd or "",
             "gitRef": git_ref or "",
             "commitSha": commit_sha or "",
             "headSha": head_sha or "",
@@ -3363,7 +3964,7 @@ class HubStore:
         with closing(self._connect()) as conn:
             rows = conn.execute(
                 """
-                SELECT id, room_id, msg_seq, task_id, label, sender, cwd, git_ref, commit_sha, head_sha, branch, summary, created_at_ms
+                SELECT id, room_id, msg_seq, task_id, label, sender, cwd, workspace_cwd, git_ref, commit_sha, head_sha, branch, summary, created_at_ms
                 FROM checkpoints
                 WHERE room_id = ?
                 ORDER BY created_at_ms DESC
@@ -3380,6 +3981,7 @@ class HubStore:
                     "label": r["label"],
                     "sender": r["sender"],
                     "cwd": r["cwd"],
+                    "workspaceCwd": r["workspace_cwd"],
                     "gitRef": r["git_ref"],
                     "commitSha": r["commit_sha"],
                     "headSha": r["head_sha"],
@@ -3390,15 +3992,15 @@ class HubStore:
                 for r in rows
             ]
 
-    def get_checkpoint(self, cp_id: str) -> dict[str, Any] | None:
+    def get_checkpoint(self, cp_id: str, room_id: str = DEFAULT_ROOM_ID) -> dict[str, Any] | None:
         with closing(self._connect()) as conn:
             r = conn.execute(
                 """
-                SELECT id, room_id, msg_seq, task_id, label, sender, cwd, git_ref, commit_sha, head_sha, branch, summary, created_at_ms
+                SELECT id, room_id, msg_seq, task_id, label, sender, cwd, workspace_cwd, git_ref, commit_sha, head_sha, branch, summary, created_at_ms
                 FROM checkpoints
-                WHERE id = ?
+                WHERE id = ? AND room_id = ?
                 """,
-                (cp_id,),
+                (cp_id, room_id),
             ).fetchone()
             if not r:
                 return None
@@ -3410,6 +4012,7 @@ class HubStore:
                 "label": r["label"],
                 "sender": r["sender"],
                 "cwd": r["cwd"],
+                "workspaceCwd": r["workspace_cwd"],
                 "gitRef": r["git_ref"],
                 "commitSha": r["commit_sha"],
                 "headSha": r["head_sha"],
@@ -3418,22 +4021,59 @@ class HubStore:
                 "createdAtMs": int(r["created_at_ms"]),
             }
 
-    def rewind_room_messages(self, room_id: str, to_seq: int) -> int:
+    def rewind_room_messages(
+        self, room_id: str, to_seq: int, *, expected_cwd: str | None = None, require_message: bool = False,
+        expected_max_seq: int | None = None, notice: str = "",
+    ) -> int:
         """Delete messages strictly after `to_seq`, cancel queued wakes, and advance relay_round."""
         ts = now_ms()
         with closing(self._connect()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
             room = self._get_or_create_room_row(conn, room_id)
+            self._require_idle(conn, room_id)
+            if expected_cwd is not None and room["cwd"] != expected_cwd:
+                raise ValueError("频道工作区已变更，未回退对话。")
+            if expected_max_seq is not None and conn.execute(
+                "SELECT COALESCE(MAX(seq), 0) FROM messages WHERE room_id = ?", (room_id,),
+            ).fetchone()[0] != expected_max_seq:
+                raise ValueError("处理期间频道消息已变更，请刷新后重试。")
+            if require_message and not conn.execute(
+                "SELECT 1 FROM messages WHERE room_id = ? AND seq = ?", (room_id, to_seq),
+            ).fetchone():
+                raise ValueError("该消息不存在或不属于当前频道，未回退对话。")
+            # Keep board sequence numbers monotonic. A rolled back instruction must
+            # not reappear on a later board read or be included in an AI brief.
+            conn.execute("""UPDATE swarm_board_posts SET text='（已回退）', mentions_json='[]',
+                            screenshots_json='[]',is_done=0,author='system'
+                            WHERE room_id=? AND seq IN (
+                              SELECT CAST(substr(meta,8) AS INTEGER) FROM messages
+                              WHERE room_id=? AND seq>? AND meta GLOB 'swarm:#[0-9]*:*')""",
+                         (room_id,room_id,int(to_seq)))
             deleted = conn.execute(
                 "DELETE FROM messages WHERE room_id = ? AND seq > ?",
                 (room_id, int(to_seq)),
             ).rowcount
             relay_round = max(ts, int(room["relay_round"]) + 1)
             conn.execute(
-                "UPDATE rooms SET relay_hop_count = 0, relay_round = ?, updated_at_ms = ? WHERE id = ?",
-                (relay_round, ts, room_id),
+                """UPDATE rooms SET relay_hop_count=0, relay_round=?,updated_at_ms=?,rewind_at_ms=?,
+                   commander_generation=commander_generation+1, codex_thread_id='',codex_cli_session_id='',
+                   claude_cli_session_id='',ag_ide_conversation_id='',ag_conversation_id='',ag_context_tokens=0,
+                   swarm_done=1 WHERE id=?""",
+                (relay_round, ts, ts, room_id),
             )
             self._cancel_queued_wakes(conn, room_id, ts)
+            self._discard_swarm_wakes(conn, room_id)
+            conn.execute("DELETE FROM swarm_reviews WHERE room_id=?", (room_id,))
+            conn.execute("UPDATE swarm_members SET session_ref='',last_read_seq=MAX(last_read_seq,parked_since_seq) WHERE room_id=?", (room_id,))
+            conn.execute("""UPDATE tasks SET status='cancelled',handoff_status='cancelled',updated_at_ms=?
+                            WHERE room_id=? AND (status='pending' OR status LIKE 'awaiting_%'
+                            OR handoff_status LIKE 'awaiting_%')""", (ts, room_id))
+            conn.execute("""UPDATE swarm_commands SET status='failed',error='已回退',updated_at_ms=?
+                            WHERE room_id=? AND status='pending'""", (ts, room_id))
+            if notice:
+                self._insert_message(
+                    conn, room_id, "system", "时光机", "relay_notice", notice, "", "checkpoint_rollback", None, ts,
+                )
             return int(deleted)
 
     def delete_task_and_messages_for_test(self, task_id: str) -> None:
@@ -3513,9 +4153,30 @@ class HubStore:
             "tsMs": int(row["ts_ms"] or 0),
         }
 
+    @staticmethod
+    def _remember_work_sessions(conn: sqlite3.Connection, room_id: str) -> None:
+        # Keep identity across commander changes, transfers and session resets. Model IDs are not identities.
+        conn.execute("""INSERT OR IGNORE INTO swarm_work_sessions (room_id,session_ref)
+                        SELECT room_id,session_ref FROM swarm_members
+                        WHERE room_id=? AND role IN ('coordinator','worker') AND session_ref<>''""", (room_id,))
+        row = conn.execute("SELECT * FROM rooms WHERE id=?", (room_id,)).fetchone()
+        if row:
+            room = HubStore._row_to_room(row)
+            refs = [room.get(key) for key in ("codexThreadId", "codexCliSessionId", "agConversationId",
+                                               "agIdeConversationId", "claudeCliSessionId")]
+            conn.executemany("INSERT OR IGNORE INTO swarm_work_sessions VALUES (?,?)",
+                             [(room_id, ref) for ref in refs if ref])
+
     def ensure_default_swarm_state(self, room_id: str = DEFAULT_ROOM_ID) -> dict[str, Any]:
         """Ensure `main` channel and default roster members (migrated from room's 3-end config) exist."""
         room = self.get_or_create_room(room_id)
+        # Most callers only read. Do not acquire the writer lock on every status refresh.
+        with self._reading() as conn:
+            if conn.execute("""
+                SELECT 1 WHERE EXISTS (SELECT 1 FROM swarm_channels WHERE room_id=? AND channel='main')
+                AND EXISTS (SELECT 1 FROM swarm_members WHERE room_id=? AND name='coordinator')
+            """, (room_id, room_id)).fetchone():
+                return room
         ts = now_ms()
         with closing(self._connect()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -3636,6 +4297,63 @@ class HubStore:
                 pass
         return {"updated": updated, "oldVendor": old_vendor, "newVendor": new_vendor}
 
+    @contextmanager
+    def _swarm_write(
+        self, room_id: str, conn: sqlite3.Connection | None = None,
+    ) -> Iterator[sqlite3.Connection]:
+        if conn is not None:
+            # The enclosing admission owns the transaction and all its startup posts.
+            yield conn
+            return
+        self.ensure_default_swarm_state(room_id)
+        with closing(self._connect()) as owned, owned:
+            owned.execute("BEGIN IMMEDIATE")
+            room = owned.execute("SELECT maintenance_until_ms FROM rooms WHERE id=?", (room_id,)).fetchone()
+            if not room or room[0] > now_ms():
+                raise ValueError("频道已删除或正在维护。")
+            yield owned
+
+    @contextmanager
+    def swarm_admission(
+        self, room_id: str, names: list[str], role: str, group_name: str = "",
+    ) -> Iterator[sqlite3.Connection]:
+        """Recheck and admit the whole batch in one transaction across UI and MCP hosts."""
+        if not 1 <= len(names) <= SWARM_MAX_WORKERS or len(set(names)) != len(names):
+            raise ValueError(f"每批可添加 1–{SWARM_MAX_WORKERS} 名成员，成员名不能重复。")
+        with self._swarm_write(room_id) as conn:
+            room = conn.execute("SELECT * FROM rooms WHERE id = ?", (room_id,)).fetchone()
+            if room is None:
+                raise ValueError(f"Room has been deleted: {room_id}")
+            if room["maintenance_until_ms"] > now_ms():
+                raise ValueError("正在回退或删除频道，暂时无法派单。")
+            live = conn.execute("SELECT name,group_name FROM swarm_members WHERE room_id=? AND state!='killed'", (room_id,))
+            if any(r["group_name"] in names or (group_name and group_name == r["name"]) for r in live):
+                raise ValueError("成员名与编组名冲突，请换名。")
+            if role in ("worker", "verifier"):
+                limit = self._row_to_room(room)["swarmMaxWorkers"]
+                used = conn.execute(
+                    """SELECT COUNT(*) FROM swarm_members WHERE room_id = ?
+                       AND role IN ('worker', 'verifier') AND state != 'killed'""", (room_id,),
+                ).fetchone()[0]
+                if used + len(names) > limit:
+                    raise ValueError(
+                        f"频道席位不足，已用 {used}/{limit}，本次需新增 {len(names)} 席。"
+                        "请在设置中调高上限或减少本次人数。"
+                    )
+            placeholders = ",".join("?" for _ in names)
+            duplicate = conn.execute(
+                f"SELECT name FROM swarm_members WHERE room_id = ? AND name IN ({placeholders}) LIMIT 1",
+                (room_id, *names),
+            ).fetchone()
+            if duplicate:
+                raise ValueError(f"成员名 {duplicate['name']} 已被使用，请更换名称。")
+            conn.execute(
+                "UPDATE rooms SET swarm_enabled = 1, swarm_done = 0, updated_at_ms = ? WHERE id = ?",
+                (now_ms(), room_id),
+            )
+            self._remember_work_sessions(conn, room_id)
+            yield conn
+
     def upsert_swarm_member(
         self,
         room_id: str,
@@ -3659,28 +4377,29 @@ class HubStore:
         parked_since_seq: int = 0,
         parked_mentions_only: bool = True,
         wake_narrator: bool = False,
+        _conn: sqlite3.Connection | None = None,
     ) -> dict[str, Any]:
         clean_name = (name or "").strip().lower()
         if clean_name != "coordinator" and not SWARM_NAME_RE.match(clean_name):
             raise ValueError(f"Invalid swarm member name: {name!r} (use lowercase a-z, 0-9, -, _, max 24 chars)")
         if role not in VALID_SWARM_ROLES:
             raise ValueError(f"Invalid swarm role: {role!r}")
-        if vendor not in VALID_TARGETS:
+        if role == "verifier":
+            perm_mode = "readonly_plan"
+        if vendor not in VALID_TARGETS and vendor != "api":
             raise ValueError(f"Invalid swarm vendor: {vendor!r}")
         if workspace_mode not in VALID_SWARM_WORKSPACES:
             raise ValueError(f"Invalid workspaceMode: {workspace_mode!r}")
         if state not in VALID_SWARM_STATES:
             raise ValueError(f"Invalid swarm state: {state!r}")
 
-        self.ensure_default_swarm_state(room_id)
         chan_list = ["main"]
         for ch in (channels or []):
             c = str(ch).strip().lstrip("#").lower()
             if c and c not in chan_list:
                 chan_list.append(c)
         ts = now_ms()
-        with closing(self._connect()) as conn, conn:
-            conn.execute("BEGIN IMMEDIATE")
+        with self._swarm_write(room_id, _conn) as conn:
             for c in chan_list:
                 conn.execute(
                     """
@@ -3742,6 +4461,8 @@ class HubStore:
                     ts,
                 ),
             )
+            if role == "worker" and _conn is None:
+                self._remember_work_sessions(conn, room_id)
             if wake_narrator:
                 self._insert_swarm_command(conn, room_id, "wake_narrator", clean_name, {})
             row = conn.execute(
@@ -3754,7 +4475,7 @@ class HubStore:
         clean_name = (name or "").strip().lower()
         if not clean_name:
             return None
-        with closing(self._connect()) as conn:
+        with self._reading() as conn:
             row = conn.execute(
                 "SELECT * FROM swarm_members WHERE room_id = ? AND name = ?",
                 (room_id, clean_name),
@@ -3766,7 +4487,7 @@ class HubStore:
     ) -> list[dict[str, Any]]:
         if ensure:
             self.ensure_default_swarm_state(room_id)
-        with closing(self._connect()) as conn:
+        with self._reading() as conn:
             if include_killed:
                 rows = conn.execute(
                     "SELECT * FROM swarm_members WHERE room_id = ? ORDER BY CASE WHEN name = 'coordinator' THEN 0 ELSE 1 END, created_at_ms ASC, name ASC",
@@ -3790,8 +4511,8 @@ class HubStore:
                         mem["retryAfterMs"] = 0
             if expired_names:
                 try:
-                    with conn:
-                        conn.executemany(
+                    with closing(self._connect()) as writer, writer:
+                        writer.executemany(
                             "UPDATE swarm_members SET last_error = '', quota_error = '', retry_after_ms = 0, updated_at_ms = ? WHERE room_id = ? AND name = ? AND state IN ('waiting', 'stopped')",
                             [(cur_ms, room_id, nm) for nm in expired_names],
                         )
@@ -3859,25 +4580,128 @@ class HubStore:
         updates.append("updated_at_ms = ?")
         values.append(ts)
         with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
             conn.execute(
                 f"UPDATE swarm_members SET {', '.join(updates)} WHERE room_id = ? AND name = ?",
                 (*values, room_id, clean_name),
             )
+            if fields.get("sessionRef") or fields.get("session_ref"):
+                conn.execute("""INSERT OR IGNORE INTO swarm_work_sessions
+                                SELECT room_id,session_ref FROM swarm_members
+                                WHERE room_id=? AND name=? AND role IN ('coordinator','worker') AND session_ref<>''""",
+                             (room_id, clean_name))
+            if fields.get("state") == "killed":
+                conn.execute("DELETE FROM swarm_pending_wakes WHERE room_id = ? AND member_name = ?", (room_id, clean_name))
+            elif fields.get("parkedSinceSeq") is not None:
+                conn.execute(
+                    "DELETE FROM swarm_pending_wakes WHERE room_id = ? AND member_name = ? AND seq <= ?",
+                    (room_id, clean_name, int(fields["parkedSinceSeq"])),
+                )
             row = conn.execute(
                 "SELECT * FROM swarm_members WHERE room_id = ? AND name = ?",
                 (room_id, clean_name),
             ).fetchone()
             return self._row_to_swarm_member(row) if row else None
 
-    def start_swarm_member_turn(self, room_id: str, name: str, started_ms: int, read_seq: int) -> bool:
+    @staticmethod
+    def _discard_swarm_wakes(conn: sqlite3.Connection, room_id: str) -> None:
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='swarm_private_messages'").fetchone():
+            conn.execute("DELETE FROM swarm_private_messages WHERE room_id=?", (room_id,))
+        # Cancel the backlog before a later user message can reopen the room.
+        conn.execute("DELETE FROM swarm_plans WHERE room_id=?", (room_id,))
+        conn.execute("DELETE FROM swarm_approvals WHERE room_id=?", (room_id,))
+        conn.execute("""UPDATE swarm_commands SET status='failed', error='蜂群已停止或频道已回退',updated_at_ms=?
+                        WHERE room_id=? AND status='pending' AND action IN
+                        ('launch','wake_monitor','wake_narrator','board_post','kickoff','add','retry','review')""",
+                     (now_ms(), room_id))
+        conn.execute("DELETE FROM swarm_pending_wakes WHERE room_id = ?", (room_id,))
+        conn.execute(
+            """UPDATE swarm_members SET parked_since_seq = (
+                   SELECT COALESCE(MAX(seq), 0) FROM swarm_board_posts WHERE room_id = ?)
+               WHERE room_id = ? AND role IN ('worker', 'verifier') AND state != 'killed'""",
+            (room_id, room_id),
+        )
+
+    def _queue_swarm_wakes(
+        self, conn: sqlite3.Connection, room_id: str, seq: int, author: str, channel: str, mentions: list[str],
+    ) -> None:
+        # Persist recipients atomically with the post. A filtered board read can
+        # advance lastReadSeq before the scheduler sees an earlier, unrelated post.
+        tokens = {str(m).lower() for m in mentions}
+        rows = conn.execute(
+            """SELECT m.* FROM swarm_members m JOIN rooms r ON r.id = m.room_id
+               WHERE m.room_id = ? AND m.role IN ('worker','verifier') AND m.state != 'killed'
+                 AND m.parked_since_seq < ? AND r.swarm_enabled AND NOT r.swarm_done""",
+            (room_id, seq),
+        )
+        conn.executemany(
+            "INSERT OR IGNORE INTO swarm_pending_wakes(room_id, member_name, seq) VALUES (?, ?, ?)",
+            [(room_id, row["name"], seq) for row in rows
+             if swarm_post_targets(self._row_to_swarm_member(row), author, channel, tokens)],
+        )
+
+    def pending_swarm_workers(self, room_id: str) -> set[str]:
+        with self._reading() as conn:
+            return {row[0] for row in conn.execute(
+                "SELECT DISTINCT member_name FROM swarm_pending_wakes WHERE room_id = ?", (room_id,),
+            )}
+
+    def pending_swarm_posts(self, room_id: str, name: str, limit: int) -> list[dict[str, Any]]:
         with closing(self._connect()) as conn:
+            rows = conn.execute(
+                """SELECT p.* FROM swarm_pending_wakes w
+                   JOIN swarm_board_posts p ON p.room_id = w.room_id AND p.seq = w.seq
+                   WHERE w.room_id = ? AND w.member_name = ? AND NOT EXISTS (
+                       SELECT 1 FROM swarm_commands c WHERE c.room_id = w.room_id AND c.member_name = w.member_name
+                         AND c.action = 'launch' AND c.status IN ('pending','running'))
+                   ORDER BY w.seq LIMIT ?""",
+                (room_id, name, limit),
+            )
+            return [self._row_to_swarm_post(row) for row in rows]
+
+    def acknowledge_swarm_posts(self, room_id: str, name: str, posts: list[dict[str, Any]]) -> None:
+        if not posts:
+            return
+        seqs = [int(p["seq"]) for p in posts]
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.executemany(
+                "DELETE FROM swarm_pending_wakes WHERE room_id = ? AND member_name = ? AND seq = ?",
+                [(room_id, name, seq) for seq in seqs],
+            )
+            conn.execute(
+                """UPDATE swarm_members SET last_read_seq = MAX(last_read_seq, ?), updated_at_ms = ?
+                   WHERE room_id = ? AND name = ?""",
+                (max(seqs), now_ms(), room_id, name),
+            )
+
+    def start_swarm_member_turn(
+        self, room_id: str, name: str, started_ms: int, read_seq: int, *, wake_seqs: tuple[int, ...] = (),
+    ) -> bool:
+        with closing(self._connect()) as conn, conn:
+            if wake_seqs:
+                conn.execute("BEGIN IMMEDIATE")
+                # A concurrent explicit board read, stop or other host may have
+                # consumed this batch while we were building the prompt.
+                queued = conn.execute(
+                    "SELECT seq FROM swarm_pending_wakes WHERE room_id = ? AND member_name = ? ORDER BY seq LIMIT ?",
+                    (room_id, name, len(wake_seqs)),
+                )
+                if tuple(row[0] for row in queued) != wake_seqs:
+                    return False
             return conn.execute(
                 """
                 UPDATE swarm_members SET state = 'working', active_started_ms = ?, last_read_seq = MAX(last_read_seq, ?),
                     last_error = '', quota_error = '', updated_at_ms = ?
                 WHERE room_id = ? AND name = ? AND state IN ('waiting', 'stopped') AND retry_after_ms <= ?
+                AND NOT EXISTS(SELECT 1 FROM swarm_reviews v WHERE v.room_id=swarm_members.room_id
+                    AND v.worker=swarm_members.name AND v.status='superseded')
+                AND NOT EXISTS(SELECT 1 FROM swarm_plans p WHERE p.room_id=swarm_members.room_id
+                    AND p.planner='handoff:'||swarm_members.name AND p.status IN ('queued','awaiting_approval','approved'))
+                AND EXISTS(SELECT 1 FROM rooms WHERE id=swarm_members.room_id
+                    AND swarm_enabled=1 AND swarm_done=0 AND maintenance_until_ms<=?)
                 """,
-                (started_ms, read_seq, started_ms, room_id, name, started_ms),
+                (started_ms, read_seq, started_ms, room_id, name, started_ms, now_ms()),
             ).rowcount == 1
 
     def clear_swarm_member_warning(self, room_id: str, name: str) -> dict[str, Any] | None:
@@ -3970,12 +4794,13 @@ class HubStore:
 
     def claim_swarm_command(self, pid: int, room_id: str | None = None) -> dict[str, Any] | None:
         ts = now_ms()
-        with closing(self._connect()) as conn, conn:
+        with self._reading() as conn:
             # Test with a read first so idle ticks don't take a SQLite write lock.
             if not conn.execute(
                 "SELECT 1 FROM swarm_commands WHERE status IN ('pending', 'running') LIMIT 1",
             ).fetchone():
                 return None
+        with closing(self._connect()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
             if conn.execute(
                 "SELECT 1 FROM runtime_state WHERE id = 1 AND ui_bridge_pid != ? AND ui_bridge_alive_until_ms > ?",
@@ -3993,7 +4818,7 @@ class HubStore:
             row = conn.execute(
                 """
                 SELECT c.* FROM swarm_commands c JOIN rooms r ON r.id = c.room_id
-                WHERE c.status = 'pending' AND (? IS NULL OR c.room_id = ?)
+                WHERE c.status = 'pending' AND r.maintenance_until_ms <= CAST(strftime('%s','now') AS INTEGER)*1000 AND (? IS NULL OR c.room_id = ?)
                   AND NOT EXISTS (
                     SELECT 1 FROM swarm_commands active WHERE active.room_id = c.room_id AND active.status = 'running'
                   )
@@ -4007,9 +4832,20 @@ class HubStore:
                 "UPDATE swarm_commands SET status = 'running', claimed_by = ?, updated_at_ms = ? WHERE id = ?",
                 (pid, ts, row["id"]),
             )
+            payload = json.loads(row["payload_json"])
+            if row["action"] == "board_post" and not payload.get("workersQueued"):
+                # The previous release queued only the board command, so preserve
+                # outstanding deliveries when upgrading with a live backlog.
+                post = conn.execute(
+                    "SELECT * FROM swarm_board_posts WHERE room_id = ? AND seq = ?",
+                    (row["room_id"], payload.get("seq")),
+                ).fetchone()
+                if post:
+                    self._queue_swarm_wakes(conn, row["room_id"], post["seq"], post["author"],
+                                            post["channel"], self._row_to_swarm_post(post)["mentions"])
             return {
                 "id": int(row["id"]), "roomId": row["room_id"], "action": row["action"],
-                "name": row["member_name"], "payload": json.loads(row["payload_json"]),
+                "name": row["member_name"], "payload": payload,
             }
 
     def finish_swarm_command(
@@ -4018,7 +4854,8 @@ class HubStore:
         res_str = ""
         if result is not None:
             try:
-                res_str = json.dumps(result, ensure_ascii=False)[:32000]
+                # Large teams exceed 32k. Slicing the serialized string destroys the receipt.
+                res_str = json.dumps(result, ensure_ascii=False, separators=(",", ":"))
             except Exception:
                 res_str = ""
         with closing(self._connect()) as conn:
@@ -4141,14 +4978,14 @@ class HubStore:
                 "createdAtMs": int(row["created_at_ms"] or 0),
             }
 
-    def list_swarm_channels(self, room_id: str) -> list[dict[str, Any]]:
-        self.ensure_default_swarm_state(room_id)
-        members = self.list_swarm_members(room_id, include_killed=False)
+    def list_swarm_channels(self, room_id: str, *, members: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+        if members is None:
+            members = self.list_swarm_members(room_id, include_killed=False)
         sub_counts: dict[str, int] = {}
         for m in members:
             for ch in m["channels"]:
                 sub_counts[ch] = sub_counts.get(ch, 0) + 1
-        with closing(self._connect()) as conn:
+        with self._reading() as conn:
             rows = conn.execute(
                 "SELECT * FROM swarm_channels WHERE room_id = ? ORDER BY CASE WHEN channel = 'main' THEN 0 ELSE 1 END, created_at_ms ASC",
                 (room_id,),
@@ -4166,8 +5003,37 @@ class HubStore:
                 for r in rows
             ]
 
+    @staticmethod
+    def _require_reviews_complete(conn: sqlite3.Connection, rid: str) -> None:
+        open_review = conn.execute(
+            """SELECT r.worker FROM swarm_reviews r JOIN swarm_members m
+               ON m.room_id=r.room_id AND m.name=r.worker
+               WHERE r.room_id=? AND r.status NOT IN ('approved','merged','superseded')
+               AND m.state!='killed' LIMIT 1""", (rid,),
+        ).fetchone()
+        if open_review:
+            raise PermissionError(f"{open_review[0]} 尚未通过独立验收。派单者不能代为结项。")
+
+    def coordinator_done(self, rid: str, done: bool) -> None:
+        with self._swarm_write(rid) as conn:
+            if done:
+                self._require_reviews_complete(conn, rid)
+                self._discard_swarm_wakes(conn, rid)
+            conn.execute("UPDATE rooms SET swarm_done=?,updated_at_ms=? WHERE id=?", (int(done), now_ms(), rid))
+
+    def completed_swarm_members(self, room_id: str) -> set[str]:
+        """Count all current seats' reports, independently of the paged board and screenshot window."""
+        with self._reading() as conn:
+            rows = conn.execute("""
+                SELECT DISTINCT m.name FROM swarm_members m
+                JOIN swarm_board_posts p ON p.room_id=m.room_id AND p.author=m.name
+                WHERE m.room_id=? AND m.role IN ('worker','verifier') AND m.state NOT IN ('killed','working')
+                  AND p.is_done=1 AND p.ts_ms>=m.created_at_ms
+            """, (room_id,))
+            return {r[0] for r in rows}
+
     def get_swarm_board_head(self, room_id: str) -> int:
-        with closing(self._connect()) as conn:
+        with self._reading() as conn:
             row = conn.execute(
                 "SELECT COALESCE(MAX(seq), 0) AS head FROM swarm_board_posts WHERE room_id = ?",
                 (room_id,),
@@ -4188,16 +5054,33 @@ class HubStore:
         author_vendor: str = "",
         startup_member: str = "",
         fork_from_session: str = "",
+        coordination_note: bool = False,
+        receipt_only: bool = False,
+        _conn: sqlite3.Connection | None = None,
     ) -> dict[str, Any]:
-        self.ensure_default_swarm_state(room_id)
         clean_author = (author or "coordinator").strip().lower()
         clean_ch = (channel or "main").strip().lstrip("#").lower() or "main"
         body = (text or "").strip()
         if not body:
             raise ValueError("Board post text cannot be empty")
         ts = now_ms()
-        with closing(self._connect()) as conn, conn:
-            conn.execute("BEGIN IMMEDIATE")
+        with self._swarm_write(room_id, _conn) as conn:
+            quiet = False
+            if not startup_member and re.search(r"\[(?:pass|rework)\]", body, re.I):
+                # Signed review replies remain visible. In confirmation mode they cannot
+                # wake the dispatcher or an author merely mentioned in the evidence.
+                quiet = bool(conn.execute(
+                    """SELECT 1 FROM swarm_members m JOIN rooms r ON r.id=m.room_id
+                       WHERE m.room_id=? AND m.name=? AND m.role='verifier'
+                       AND r.ag_orchestrate_mode='confirm_before_dispatch'""", (room_id, clean_author)
+                ).fetchone())
+            if coordination_note and clean_author == "coordinator":
+                if is_done or startup_member:
+                    raise PermissionError("进度留言不能结项或启动成员，请使用对应的管理或派单操作。")
+                policy = conn.execute("SELECT ag_orchestrate_mode FROM rooms WHERE id=?", (room_id,)).fetchone()
+                quiet = not policy or policy[0] == "confirm_before_dispatch"
+                if quiet and mentions:
+                    raise PermissionError("本频道派单前须确认，请通过 hub_swarm 申请派单。进度留言请去掉点名。")
             ch_row = conn.execute(
                 "SELECT archived FROM swarm_channels WHERE room_id = ? AND channel = ?",
                 (room_id, clean_ch),
@@ -4235,11 +5118,15 @@ class HubStore:
             conn.execute(
                 """
                 UPDATE swarm_members
-                SET last_post_seq = ?, last_post_ms = ?, last_read_seq = MAX(last_read_seq, ?), updated_at_ms = ?
+                SET last_post_seq = ?, last_post_ms = ?,
+                    last_read_seq = CASE WHEN role IN ('worker', 'verifier') THEN last_read_seq
+                                         ELSE MAX(last_read_seq, ?) END, updated_at_ms = ?
                 WHERE room_id = ? AND name = ?
                 """,
                 (next_seq, ts, next_seq, ts, room_id, clean_author),
             )
+            if not startup_member and clean_author == "coordinator" and mentions:
+                self._remember_work_sessions(conn, room_id)
             if startup_member:
                 conn.execute(
                     """
@@ -4248,14 +5135,23 @@ class HubStore:
                     """,
                     (next_seq, next_seq, ts, room_id, startup_member),
                 )
+                owner = self._row_to_room(conn.execute("SELECT * FROM rooms WHERE id=?", (room_id,)).fetchone())
                 self._insert_swarm_command(
-                    conn, room_id, "launch", startup_member, {"forkFromSession": fork_from_session},
+                    conn, room_id, "launch", startup_member, {"forkFromSession": fork_from_session,
+                    "_commanderGeneration": owner["commanderGeneration"], "_commanderVendor": room_roles(owner)[0]},
                 )
-            command_id = self._insert_swarm_command(conn, room_id, "board_post", "", {"seq": next_seq})
+            # A host receipt is visible in the feed but cannot launch a second worker turn.
+            quiet = quiet or receipt_only
+            command_id = "" if quiet else self._insert_swarm_command(
+                conn, room_id, "board_post", "", {"seq": next_seq, "workersQueued": True})
             if clean_author == "coordinator" and is_done and not mentions:
+                self._require_reviews_complete(conn, room_id)
                 conn.execute("UPDATE rooms SET swarm_done = 1 WHERE id = ?", (room_id,))
+                self._discard_swarm_wakes(conn, room_id)
             elif clean_author in ("coordinator", "user") and mentions:
                 conn.execute("UPDATE rooms SET swarm_done = 0 WHERE id = ?", (room_id,))
+            if not quiet:
+                self._queue_swarm_wakes(conn, room_id, next_seq, clean_author, clean_ch, mentions or [])
             if mirror_to_messages:
                 m_sender = author_vendor or (
                     "panel" if clean_author == "user" else "antigravity" if clean_author == "coordinator" else "antigravity"
@@ -4305,7 +5201,7 @@ class HubStore:
         capped = max(1, min(int(limit or 100), 300))
         since_i = max(0, int(since or 0))
         ch = (channel or "").strip().lstrip("#").lower()
-        with closing(self._connect()) as conn:
+        with self._reading() as conn:
             head_row = conn.execute(
                 "SELECT COALESCE(MAX(seq), 0) AS head FROM swarm_board_posts WHERE room_id = ?",
                 (room_id,),

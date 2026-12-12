@@ -9,6 +9,7 @@ is present, streaming steps/progress/usage back into SQLite and auto-waking
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -25,7 +26,7 @@ from claude_cli_guard import (
     refresh_claude_oauth_quota_async,
     resolve_claude_cli_binary,
 )
-from hub_store import DEFAULT_CWD, DEFAULT_ROOM_ID, HubStore, estimate_text_tokens, extract_mentions, now_ms, room_roles
+from hub_store import DEFAULT_CWD, DEFAULT_ROOM_ID, HubStore, estimate_text_tokens, extract_mentions, now_ms, plan_handoff_status, room_roles
 from ide_bridge import IdeConversationBridge
 
 
@@ -257,6 +258,109 @@ def _format_tool_step(name: str, inp: dict[str, Any]) -> tuple[str, str]:
     return (f"工具: {n}", json.dumps(inp, ensure_ascii=False)[:600])
 
 
+def _token_count(value: Any) -> int:
+    try:
+        return max(0, int(value or 0))
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
+class ClaudeTurnUsage:
+    """One CLI invocation. Terminal usage replaces live estimates, even when explicitly zero."""
+
+    def __init__(self) -> None:
+        self.info: dict[str, Any] = {}
+        self._ids: dict[str, None] = {}
+        self._steps: dict[str, tuple[int, int, int]] = {}
+        self._estimates: dict[str, int] = {}
+        self._seen: set[tuple[str, int]] = set()
+        self._final: dict[str, Any] = {}
+
+    def observe(self, ev: dict[str, Any]) -> None:
+        if ev.get("type") == "result":
+            usage = ev.get("usage")
+            if isinstance(usage, dict):
+                self._final.update({k: v for k, v in usage.items() if v is not None})
+            for source, key in (("duration_ms", "durationMs"), ("duration_api_ms", "durationApiMs")):
+                if _token_count(ev.get(source)):
+                    self.info[key] = _token_count(ev[source])
+            models = ev.get("modelUsage")
+            if isinstance(models, dict) and models:
+                self.info.setdefault("model", next(iter(models)))
+            return
+        msg = ev.get("message")
+        if ev.get("type") != "assistant" or not isinstance(msg, dict) or msg.get("model") == "<synthetic>":
+            return
+        if msg.get("model"):
+            self.info["model"] = str(msg["model"])
+        mid = str(msg.get("id") or "").strip()
+        if mid:
+            self._ids[mid] = None
+        else:
+            mid = str(ev.get("uuid") or f"step_{len(self._steps)}")
+        usage = msg.get("usage") if isinstance(msg.get("usage"), dict) else {}
+        cache = _token_count(usage.get("cache_read_input_tokens"))
+        gross = _token_count(usage.get("input_tokens")) + _token_count(usage.get("cache_creation_input_tokens")) + cache
+        prev = self._steps.get(mid, (0, 0, 0))
+        self._steps[mid] = (max(prev[0], gross), max(prev[1], cache),
+                            max(prev[2], _token_count(usage.get("output_tokens"))))
+        # One message can arrive in multiple content frames. Replayed frames add no estimate.
+        content = msg.get("content") or []
+        fingerprint = (mid, hash(json.dumps(content, sort_keys=True, ensure_ascii=False)))
+        if fingerprint in self._seen:
+            return
+        self._seen.add(fingerprint)
+        for block in content:
+            if not isinstance(block, dict):
+                continue
+            kind = block.get("type")
+            if kind in ("text", "thinking"):
+                text = str(block.get(kind) or "")
+            elif kind == "tool_use" and isinstance(block.get("input"), dict):
+                text = json.dumps(block["input"], ensure_ascii=False)
+            else:
+                continue
+            self._estimates[mid] = self._estimates.get(mid, 0) + estimate_text_tokens(text)
+
+    def snapshot(self, finalized: dict[str, int] | None = None) -> dict[str, Any]:
+        usage = self._final
+        if "input_tokens" in usage:
+            cached = _token_count(usage.get("cache_read_input_tokens"))
+            gross = _token_count(usage["input_tokens"]) + _token_count(usage.get("cache_creation_input_tokens")) + cached
+        else:
+            gross = sum(u[0] for u in self._steps.values())
+            cached = sum(u[1] for u in self._steps.values())
+        if "output_tokens" in usage:
+            out = _token_count(usage["output_tokens"])
+        else:
+            known = finalized or {}
+            out = sum(known.get(mid, max(step[2], self._estimates.get(mid, 0))) for mid, step in self._steps.items())
+        return {
+            **self.info, "sourceIds": list(self._ids),
+            "inputTokens": gross, "cachedInputTokens": cached, "outputTokens": out,
+            "totalTokens": gross + out, "estimated": "input_tokens" not in usage or "output_tokens" not in usage,
+        }
+
+
+def record_claude_usage(
+    hub: HubStore, room_id: str, task_id: str, session_id: str, model: str,
+    usage: dict[str, Any], elapsed_ms: int,
+) -> None:
+    inp, out = _token_count(usage.get("inputTokens")), _token_count(usage.get("outputTokens"))
+    if not (inp or out):
+        return
+    try:
+        hub.record_token_ledger(
+            room_id=room_id, task_id=task_id, provider="claude", model=str(usage.get("model") or model or "Claude CLI"),
+            input_tokens=inp, cached_input_tokens=_token_count(usage.get("cachedInputTokens")), output_tokens=out,
+            duration_ms=_token_count(usage.get("durationMs")) or max(1, elapsed_ms),
+            api_duration_ms=_token_count(usage.get("durationApiMs")) or None, session_id=session_id,
+            source_ids=usage.get("sourceIds"), estimated=bool(usage.get("estimated")),
+        )
+    except Exception as exc:
+        _log(f"Could not record usage for {task_id}: {exc}")
+
+
 class _CliRun:
     def __init__(self, task_id: str, claim_token: str, run_gen: int) -> None:
         self.task_id = task_id
@@ -268,7 +372,7 @@ class _CliRun:
         self.live_items: list[dict[str, Any]] = []
         self.live_index: dict[str, int] = {}
         self.live_usage: dict[str, Any] = {
-            "provider": "claude", "turnId": task_id, "totalTokens": 0,
+            "provider": "claude", "turnId": task_id, "totalTokens": 0, "estimated": True,
             "tokPerSec": 0.0, "startedAtMs": self.started_at_ms, "running": True,
         }
 
@@ -674,7 +778,7 @@ class ClaudeCliBridgeManager:
                         "必须调用已挂载的 MCP 工具 `hub_swarm`、`hub_post_message`、`hub_read_board` 与 `director_get_team_state`。\n"
                         + (f"当前蜂群蓝图：{bp_summary}\n\n" if bp_summary else "\n")
                     )
-                if is_claude_commander_ag and kind == "plan":
+                if plan_handoff_status(room, "claude") in ("dispatched_to_ag", "awaiting_approval_ag") and kind == "plan":
                     role_hdr += (
                         "【角色锁定：当前频道为「Claude 指挥 → Antigravity 实施」模式。"
                         "你是只读指挥/规划端，严禁直接修改代码或运行长耗时渲染施工；"
@@ -692,6 +796,10 @@ class ClaudeCliBridgeManager:
             ok, final_text, err_text, new_sid, usage_info = self._exec_once(
                 st, run, binary, effective_prompt, session_id, effective_perm_mode, model_arg, effort_arg, cwd, isolation,
             )
+            record_claude_usage(
+                self._hub, room_id, task_id, new_sid or session_id, str(room.get("claudeModel") or ""),
+                usage_info, now_ms() - run.started_at_ms,
+            )
             if not ok and session_id and any(
                 k in (err_text or "").lower() for k in ("no conversation found", "session", "not found", "resume")
             ):
@@ -701,31 +809,16 @@ class ClaudeCliBridgeManager:
                     _log(f"Stale Claude CLI session {session_id[:8]} in {room_id}; retrying fresh session.")
                     self._hub.update_room(room_id, claudeCliSessionId="")
                 fresh_prompt = _compose_prompt(fresh=True)
+                retry_started_ms = now_ms()
                 ok, final_text, err_text, new_sid, usage_info = self._exec_once(
                     st, run, binary, fresh_prompt, "", effective_perm_mode, model_arg, effort_arg, cwd, isolation,
                 )
                 session_id = ""
-
-            # Always record consumed tokens & refresh OAuth quota even when interrupted or rate-limited
-            dur_ms = int(usage_info.get("durationMs") or max(500, now_ms() - run.started_at_ms))
-            api_dur_ms = int(usage_info.get("durationApiMs") or 0)
-            inp_tok = int(usage_info.get("inputTokens") or 0)
-            cached_tok = int(usage_info.get("cachedInputTokens") or 0)
-            out_tok = int(usage_info.get("outputTokens") or 0)
-            used_model = str(usage_info.get("model") or room.get("claudeModel") or "Claude CLI")
-            if inp_tok > 0 or out_tok > 0:
-                self._hub.record_token_ledger(
-                    room_id=room_id,
-                    task_id=task_id,
-                    provider="claude",
-                    model=used_model,
-                    input_tokens=inp_tok,
-                    cached_input_tokens=cached_tok,
-                    output_tokens=out_tok,
-                    duration_ms=dur_ms,
-                    session_id=new_sid or session_id,
-                    api_duration_ms=api_dur_ms if api_dur_ms > 0 else None,
+                record_claude_usage(
+                    self._hub, room_id, task_id, new_sid, str(room.get("claudeModel") or ""),
+                    usage_info, now_ms() - retry_started_ms,
                 )
+
             refresh_claude_oauth_quota_async(self._hub, min_interval_sec=45.0)
 
             with st.lock:
@@ -735,12 +828,14 @@ class ClaudeCliBridgeManager:
                     self._hub.update_room(room_id, claudeCliSessionId=new_sid)
                 if ok:
                     reply_text = (final_text or "").strip() or "Claude Code CLI 已完成本轮执行。"
-                    want_ag_relay = is_claude_commander_ag and kind == "plan"
+                    room = self._hub.get_room(room_id) or room
+                    route = plan_handoff_status(room, "claude") if kind == "plan" else "none"
+                    want_ag_relay = route in ("dispatched_to_ag", "awaiting_approval_ag")
                     task_obj = self._hub.complete_claude_task(
                         task_id,
                         plan_markdown=reply_text,
                         handoff_prompt=reply_text if want_ag_relay else "",
-                        request_codex_handoff=want_ag_relay,
+                        request_codex_handoff=route != "none",
                         claim_token=run.claim_token,
                     )
                     if not task_obj["completionApplied"]:
@@ -760,7 +855,13 @@ class ClaudeCliBridgeManager:
                         task_id=task_id,
                     )
                     msg_seq = int(msg.get("seq") or 0)
-                    if task_obj.get("handoffStatus") == "awaiting_approval_ag":
+                    if task_obj.get("handoffStatus") == "awaiting_approval":
+                        self._hub.add_message(
+                            room_id, "claude", "Claude", "approval_gate",
+                            "计划已就绪 · 等待确认交给 Codex 实施", "确认后将把上述方案交给 Codex 执行。",
+                            meta=task_id, task_id=task_id,
+                        )
+                    elif task_obj.get("handoffStatus") == "awaiting_approval_ag":
                         self._hub.add_message(
                             room_id,
                             "claude",
@@ -782,7 +883,7 @@ class ClaudeCliBridgeManager:
                         ag_cmd = (
                             f"【Claude (CLI) 指挥派单 → 请 Antigravity 按方案落地实施】（任务 `{task_id}`，消息 `#{msg_seq}`）：\n\n"
                             f"{clip_reply}\n\n"
-                            "请在当前工作区完成实施与验证；完成后在回复中写 `@claude` 汇报结果供 Claude 复核。"
+                            "请在当前工作区完成实施与验证；完成后在回复中写 `@claude` 汇报进度，交由独立验收员复核。"
                         )
                         ev = self._hub.enqueue_wake_event(
                             room_id,
@@ -818,6 +919,10 @@ class ClaudeCliBridgeManager:
                             )
                             if ev:
                                 woken.add(wake_cmd)
+                    if task_obj.get("handoffStatus") in ("awaiting_approval", "queued_for_codex"):
+                        woken.add("codex")
+                    if task_obj.get("handoffStatus") in ("awaiting_approval_ag", "dispatched_to_ag"):
+                        woken.add("antigravity")
                     for tgt in extract_mentions(reply_text, exclude_sender="claude"):
                         if tgt in woken:
                             continue
@@ -884,14 +989,15 @@ class ClaudeCliBridgeManager:
             cmd += ["--permission-mode", "plan"]
 
         room_obj = self._hub.get_room(room_id) or {}
-        if room_roles(room_obj)[0] == "claude" or bool(room_obj.get("swarmEnabled")):
+        if room_roles(room_obj)[0] == "claude":
             swarm_mcp = Path(__file__).resolve().with_name("hub_swarm_mcp.py")
             if swarm_mcp.is_file():
                 try:
                     cfg_dir = self._hub.db_path.parent / "mcp_configs"
                     cfg_dir.mkdir(parents=True, exist_ok=True)
-                    safe_rid = "".join(c if c.isalnum() or c in "-_" else "_" for c in room_id)[:40] or "default"
-                    cfg_file = cfg_dir / f"claude_coord_{safe_rid}.json"
+                    gen = int(room_obj["commanderGeneration"])
+                    safe_rid = hashlib.sha256(room_id.encode("utf-8")).hexdigest()[:24]
+                    cfg_file = cfg_dir / f"claude_coord_{safe_rid}_{gen}.json"
                     cfg_payload = {
                         "mcpServers": {
                             "hub_swarm": {
@@ -903,6 +1009,8 @@ class ClaudeCliBridgeManager:
                                     "--member",
                                     "coordinator",
                                     "--coordinator",
+                                    "--commander-vendor", "claude",
+                                    "--commander-generation", str(gen),
                                     "--db",
                                     str(self._hub.db_path),
                                 ],
@@ -952,10 +1060,8 @@ class ClaudeCliBridgeManager:
         captured_sid = session_id
         assistant_texts: list[str] = []
         result_text = ""
-        usage_info: dict[str, Any] = {}
+        usage = ClaudeTurnUsage()
         tool_id_map: dict[str, str] = {}
-        step_usage_by_msg: dict[str, tuple[int, int, int]] = {}
-        msg_est_out: dict[str, int] = {}
         msg_last_mono: dict[str, float] = {}
         jsonl_tracker = _ClaudeSessionOutputTracker()
         step_seq = 0
@@ -977,6 +1083,7 @@ class ClaudeCliBridgeManager:
                 if not isinstance(ev, dict):
                     continue
                 ev_type = str(ev.get("type") or "")
+                usage.observe(ev)
                 sid = str(ev.get("session_id") or "").strip()
                 if sid:
                     captured_sid = sid
@@ -984,9 +1091,6 @@ class ClaudeCliBridgeManager:
                 if ev_type == "assistant":
                     now_m = time.monotonic()
                     msg_obj = ev.get("message") if isinstance(ev.get("message"), dict) else {}
-                    m_name = str(msg_obj.get("model") or "").strip()
-                    if m_name:
-                        usage_info["model"] = m_name
                     mid = str(msg_obj.get("id") or f"step_{step_seq}")
                     content = msg_obj.get("content") if isinstance(msg_obj.get("content"), list) else []
 
@@ -1001,72 +1105,25 @@ class ClaudeCliBridgeManager:
                             active_llm_sec += min(dt_mid, 60.0)
                         msg_last_mono[mid] = now_m
 
-                    # Accumulate content-block token estimate as floor against stream-json's placeholder output_tokens (1~9)
-                    block_est = 0
-                    has_tool_use = False
-                    for block in content:
-                        if not isinstance(block, dict):
-                            continue
-                        btype = str(block.get("type") or "")
-                        if btype == "thinking":
-                            block_est += estimate_text_tokens(str(block.get("thinking") or ""))
-                        elif btype == "text":
-                            block_est += estimate_text_tokens(str(block.get("text") or ""))
-                        elif btype == "tool_use":
-                            has_tool_use = True
-                            t_in = block.get("input")
-                            if isinstance(t_in, dict):
-                                try:
-                                    block_est += estimate_text_tokens(json.dumps(t_in, ensure_ascii=False))
-                                except Exception:
-                                    pass
-                    if block_est > 0:
-                        msg_est_out[mid] = msg_est_out.get(mid, 0) + block_est
-                    if has_tool_use:
-                        # Local tool execution begins now; pause LLM clock until `user` tool_result arrives
+                    if any(isinstance(b, dict) and b.get("type") == "tool_use" for b in content):
                         llm_wait_start = None
-
-                    m_usage = msg_obj.get("usage") if isinstance(msg_obj.get("usage"), dict) else None
-                    if m_usage or block_est > 0:
-                        jsonl_outs = jsonl_tracker.get_outputs(captured_sid) if captured_sid else {}
-                        if m_usage:
-                            m_in = int(m_usage.get("input_tokens") or 0)
-                            m_cr = int(m_usage.get("cache_read_input_tokens") or 0)
-                            m_cw = int(m_usage.get("cache_creation_input_tokens") or 0)
-                            m_out = int(m_usage.get("output_tokens") or 0)
-                            prev_u = step_usage_by_msg.get(mid, (0, 0, 0))
-                            eff_out = max(prev_u[2], m_out, jsonl_outs.get(mid, 0), msg_est_out.get(mid, 0))
-                            step_usage_by_msg[mid] = (max(prev_u[0], m_in + m_cr + m_cw), max(prev_u[1], m_cr), eff_out)
-                        elif mid in step_usage_by_msg:
-                            prev_u = step_usage_by_msg[mid]
-                            eff_out = max(prev_u[2], jsonl_outs.get(mid, 0), msg_est_out.get(mid, 0))
-                            step_usage_by_msg[mid] = (prev_u[0], prev_u[1], eff_out)
-                        # Backfill any earlier message IDs whose finalized output_tokens have landed in JSONL
-                        if jsonl_outs:
-                            for k_mid, prev_u in list(step_usage_by_msg.items()):
-                                j_out = jsonl_outs.get(k_mid, 0)
-                                if j_out > prev_u[2]:
-                                    step_usage_by_msg[k_mid] = (prev_u[0], prev_u[1], j_out)
-                        sum_in = sum(v[0] for v in step_usage_by_msg.values())
-                        sum_cr = sum(v[1] for v in step_usage_by_msg.values())
-                        sum_out = sum(v[2] for v in step_usage_by_msg.values())
-                        eff_sec = active_llm_sec if active_llm_sec >= 0.4 else max(0.3, now_m - t0)
-                        live_rate = round(sum_out / eff_sec, 1) if sum_out > 0 else 0.0
-                        with st.lock:
-                            if run.live_usage is None:
-                                run.live_usage = {"provider": "claude", "turnId": task_id, "startedAtMs": run.started_at_ms, "running": True}
-                            run.live_usage.update({
-                                "model": usage_info.get("model") or model_arg or "",
-                                "effort": effort_arg or "",
-                                "inputTokens": sum_in,
-                                "cachedInputTokens": sum_cr,
-                                "uncachedInputTokens": max(0, sum_in - sum_cr),
-                                "outputTokens": sum_out,
-                                "totalTokens": sum_in + sum_out,
-                                "cacheHitPct": round(sum_cr / sum_in * 100.0, 1) if sum_in > 0 else 0.0,
-                                "tokPerSec": live_rate,
-                                "running": True,
-                            })
+                    live = usage.snapshot(jsonl_tracker.get_outputs(captured_sid) if captured_sid else {})
+                    sum_in, sum_cr = live["inputTokens"], live["cachedInputTokens"]
+                    eff_sec = active_llm_sec if active_llm_sec >= 0.4 else max(0.3, now_m - t0)
+                    with st.lock:
+                        run.live_usage.update({
+                            "model": live.get("model") or model_arg or "",
+                            "effort": effort_arg or "",
+                            "inputTokens": sum_in,
+                            "cachedInputTokens": sum_cr,
+                            "uncachedInputTokens": max(0, sum_in - sum_cr),
+                            "outputTokens": live["outputTokens"],
+                            "totalTokens": live["totalTokens"],
+                            "cacheHitPct": round(sum_cr / sum_in * 100.0, 1) if sum_in > 0 else 0.0,
+                            "tokPerSec": round(live["outputTokens"] / eff_sec, 1),
+                            "estimated": True,
+                            "running": True,
+                        })
                     for block in content:
                         if not isinstance(block, dict):
                             continue
@@ -1174,50 +1231,20 @@ class ClaudeCliBridgeManager:
                 elif ev_type == "result":
                     if isinstance(ev.get("result"), str) and ev["result"].strip():
                         result_text = ev["result"].strip()
-                    if isinstance(ev.get("duration_ms"), (int, float)):
-                        usage_info["durationMs"] = int(ev["duration_ms"])
-                    if isinstance(ev.get("duration_api_ms"), (int, float)) and int(ev["duration_api_ms"]) > 0:
-                        usage_info["durationApiMs"] = int(ev["duration_api_ms"])
-                    u = ev.get("usage") if isinstance(ev.get("usage"), dict) else {}
-                    if u:
-                        inp = int(u.get("input_tokens") or 0)
-                        c_rd = int(u.get("cache_read_input_tokens") or 0)
-                        c_wr = int(u.get("cache_creation_input_tokens") or 0)
-                        out = int(u.get("output_tokens") or 0)
-                        gross_in = inp + c_rd + c_wr
-                        usage_info["inputTokens"] = gross_in
-                        usage_info["cachedInputTokens"] = c_rd
-                        usage_info["outputTokens"] = out
-                        api_s = (usage_info.get("durationApiMs") or int(active_llm_sec * 1000) or usage_info.get("durationMs") or 1000) / 1000.0
-                        final_rate = round(out / max(0.25, api_s), 1) if out > 0 else 0.0
-                        with st.lock:
-                            if run.live_usage is not None:
-                                run.live_usage["totalTokens"] = gross_in + out
-                                run.live_usage["outputTokens"] = out
-                                run.live_usage["tokPerSec"] = final_rate
-                    mu = ev.get("modelUsage") if isinstance(ev.get("modelUsage"), dict) else {}
-                    if mu and not usage_info.get("model"):
-                        usage_info["model"] = next(iter(mu.keys()), "")
-
         rc = proc.wait()
         t_err.join(timeout=2.0)
-        if not usage_info.get("durationMs"):
-            usage_info["durationMs"] = int((time.monotonic() - t0) * 1000)
-        if not usage_info.get("durationApiMs") and active_llm_sec > 0.2:
-            usage_info["durationApiMs"] = int(active_llm_sec * 1000)
-        if not usage_info.get("inputTokens") and step_usage_by_msg:
-            usage_info["inputTokens"] = sum(v[0] for v in step_usage_by_msg.values())
-            usage_info["cachedInputTokens"] = sum(v[1] for v in step_usage_by_msg.values())
-        if step_usage_by_msg:
-            jsonl_outs = jsonl_tracker.get_outputs(captured_sid) if captured_sid else {}
-            if jsonl_outs:
-                for k_mid, prev_u in list(step_usage_by_msg.items()):
-                    j_out = jsonl_outs.get(k_mid, 0)
-                    if j_out > prev_u[2]:
-                        step_usage_by_msg[k_mid] = (prev_u[0], prev_u[1], j_out)
-            step_sum_out = sum(v[2] for v in step_usage_by_msg.values())
-            if step_sum_out > int(usage_info.get("outputTokens") or 0):
-                usage_info["outputTokens"] = step_sum_out
+        usage_info = usage.snapshot(jsonl_tracker.get_outputs(captured_sid) if captured_sid else {})
+        usage_info.setdefault("durationMs", int((time.monotonic() - t0) * 1000))
+        if active_llm_sec > 0.2:
+            usage_info.setdefault("durationApiMs", int(active_llm_sec * 1000))
+        api_s = (usage_info.get("durationApiMs") or usage_info.get("durationMs") or 1000) / 1000.0
+        gross, cached = usage_info["inputTokens"], usage_info["cachedInputTokens"]
+        with st.lock:
+            run.live_usage.update({
+                **usage_info, "uncachedInputTokens": max(0, gross - cached),
+                "cacheHitPct": round(cached / gross * 100.0, 1) if gross else 0.0,
+                "tokPerSec": round(usage_info["outputTokens"] / max(0.25, api_s), 1),
+            })
 
         final_reply = result_text or "\n\n".join(assistant_texts).strip()
         if rc == 0 and final_reply:

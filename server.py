@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import base64
+from contextlib import nullcontext
+import hashlib
 from collections import OrderedDict, deque
 from concurrent.futures import ThreadPoolExecutor
 import io
@@ -36,15 +38,17 @@ from claude_wakeup import (  # noqa: E402
     set_claude_model_state,
     wake_claude_desktop,
 )
+from hub_http_server import _UI_INTENT, _require_panel  # noqa: E402
 from hub_store import (  # noqa: E402
-    DEFAULT_CWD, DEFAULT_ROOM_ID, HubStore, default_task_kind, dispatch_role_error,
-    estimate_text_tokens, extract_mentions, ide_wake_marker, room_roles,
+    DEFAULT_CWD, DEFAULT_ROOM_ID, SWARM_MAX_WORKERS, SWARM_COORDINATION_RULE, VALID_CODEX_SERVICE_TIERS, HubStore, default_task_kind, dispatch_role_error,
+    estimate_text_tokens, extract_mentions, ide_wake_marker, plan_handoff_status, room_roles,
 )
 from ide_bridge import IdeConversationBridge  # noqa: E402
-from codex_cli_bridge import CodexCliBridge  # noqa: E402
+from codex_cli_bridge import CodexCliBridge, codex_config_defaults, codex_coordinator_prompt, swarm_tool_policy  # noqa: E402
 from dot_bridge import DotBridgeManager  # noqa: E402
 from gemini_web_bridge import GeminiWebBridgeManager  # noqa: E402
 from git_checkpoint_service import (  # noqa: E402
+    checkpoint_binding_error,
     cleanup_tab_worktree,
     commit_git_changes,
     create_git_checkpoint,
@@ -56,11 +60,9 @@ from git_checkpoint_service import (  # noqa: E402
 )
 from remote_hub_mcp import RemoteMcpManager  # noqa: E402
 from swarm_engine import SwarmEngine  # noqa: E402
-from token_telemetry import TokenTelemetryCollector  # noqa: E402
 
 
 CODEX_HOME = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex"))
-DISALLOWED_SERVICE_TIERS = {"fast", "priority"}
 DEFAULT_PROTOCOL_VERSION = "2024-11-05"
 DEFAULT_MONITOR_TURN_LIMIT = 6
 DEFAULT_THREAD_HISTORY_LIMIT = 8
@@ -91,9 +93,6 @@ def log_err(msg: str) -> None:
     sys.stderr.flush()
 
 
-VALID_CODEX_SERVICE_TIERS = ("", "default", "flex", "fast", "priority")
-
-
 def validate_codex_config() -> None:
     """Validate ~/.codex/config.toml syntax if present (speed tiers are user-configurable in Settings)."""
     config_path = CODEX_HOME / "config.toml"
@@ -108,23 +107,7 @@ def validate_codex_config() -> None:
 
 def read_codex_config_defaults() -> dict[str, str]:
     """Read default model, reasoning effort, approval policy, and sandbox mode from ~/.codex/config.toml safely."""
-    config_path = CODEX_HOME / "config.toml"
-    empty = {"model": "", "effort": "", "serviceTier": "", "approvalPolicy": "", "sandbox": ""}
-    if not config_path.is_file():
-        return empty
-    try:
-        with config_path.open("rb") as fh:
-            data = tomllib.load(fh)
-        return {
-            "model": str(data.get("model") or "").strip(),
-            "effort": str(data.get("model_reasoning_effort") or "").strip(),
-            "serviceTier": str(data.get("service_tier") or "").strip(),
-            "approvalPolicy": str(data.get("approval_policy") or "").strip(),
-            "sandbox": str(data.get("sandbox_mode") or "").strip(),
-        }
-    except Exception as exc:
-        log_err(f"Failed to read config defaults: {exc}")
-        return empty
+    return codex_config_defaults(CODEX_HOME)
 
 
 def _to_sandbox_policy_obj(sandbox: str | None) -> dict[str, Any] | None:
@@ -136,6 +119,14 @@ def _to_sandbox_policy_obj(sandbox: str | None) -> dict[str, Any] | None:
     if s in ("read-only", "readonly"):
         return {"type": "readOnly"}
     return None
+
+
+def _can_resume_swarm_commander(room: dict[str, Any]) -> bool:
+    return (
+        bool(room.get("swarmEnabled")) and not room.get("swarmDone")
+        and room.get("agOrchestrateMode") == "auto_orchestrate"
+        and default_task_kind(room, "codex", coordinator_turn=True) == "orchestrate"
+    )
 
 
 def _apply_codex_task_kind(params: dict[str, Any], kind: str) -> None:
@@ -477,8 +468,8 @@ class AppServerBridge:
         self._ide_convs_cache: tuple[float, list[dict[str, Any]]] = (0.0, [])
         self._room_status_cache: tuple[float, dict[str, dict[str, Any]]] = (0.0, {})
         self._swarm_status_cache: dict[str, tuple[float, dict[str, Any]]] = {}
-        self._telemetry_cache: dict[tuple[str, str, str], tuple[float, dict[str, Any]]] = {}
-        self._telemetry_refreshing: set[tuple[str, str, str]] = set()
+        self._telemetry_cache: dict[tuple[str, ...], tuple[int, dict[str, Any]]] = {}
+        self._telemetry_refreshing: set[tuple[str, ...]] = set()
         self._token_map_sent_ts: dict[str, float] = {}
         self._live_stream_stats: dict[str, dict[str, Any]] = {}
         self.hub = HubStore()
@@ -491,7 +482,7 @@ class AppServerBridge:
         self.remote_mcp = RemoteMcpManager(self.hub)
         self.swarm = SwarmEngine(self.hub, self.codex_cli, is_ui_host_fn=lambda: self._is_ui_host)
         self.ide = IdeConversationBridge()
-        self.telemetry = TokenTelemetryCollector(CODEX_HOME)
+        self.telemetry = self.codex_cli.telemetry
         self._codex_turn_to_task: dict[str, str] = {}
         self._codex_turn_rooms: dict[str, str] = {}
         self._pending_turn_starts: dict[str, dict[str, Any]] = {}
@@ -516,7 +507,7 @@ class AppServerBridge:
             self.swarm.start_background_loop()
         except Exception:
             pass
-        if not self._gateway_boot_started:
+        if not self._gateway_boot_started and not os.environ.get("COLLAB_DESKTOP_HOME"):
             with self._lock:
                 if not self._gateway_boot_started:
                     self._gateway_boot_started = True
@@ -576,6 +567,8 @@ class AppServerBridge:
 
     def list_codex_threads(self, limit: int, sort_key: str = "updated_at", cursor: str = "") -> Any:
         """Keep native pagination intact when temporary empty threads occupy the first page."""
+        if os.environ.get("COLLAB_DESKTOP_HOME") and not any(r.get("codexEngine")=="app_server" for r in self.hub.list_rooms()):
+            return {"data":[], "nextCursor": None}
         limit = max(1, min(100, limit))
         native_cursor = cursor or None
         inserted: list[str] = []
@@ -727,13 +720,17 @@ class AppServerBridge:
         if not isinstance(rtu, dict):
             rtu = None
 
+        estimated = False
         if rtu and int(rtu.get("total_tokens") or 0) > 0:
             total_tokens = int(rtu["total_tokens"])
         elif int(stat.get("rpc_turn_total") or 0) > 0:
             total_tokens = int(stat["rpc_turn_total"])
         elif int(stat.get("rpc_last_total") or 0) > 0:
+            # The last call alone is only a lower bound for a multi-call turn.
+            estimated = True
             total_tokens = int(stat["rpc_last_total"])
         elif est_out >= 10:
+            estimated = True
             total_tokens = est_out
         else:
             total_tokens = 0
@@ -746,7 +743,7 @@ class AppServerBridge:
         burst_cjk = int(stat.get("burst_cjk_chars") or 0)
         burst_other = int(stat.get("burst_other_chars") or 0)
         burst_toks = int(round(burst_cjk * 0.72 + burst_other / 3.6))
-        tail_rate = float(tail.get("recentTokPerSec") or 0.0)
+        tail_rate = float(tail.get("recentTokPerSec") or 0.0) if rtu else 0.0
 
         rate = 0.0
         if burst_toks >= 18 and burst_start > 0 and (now_mono - last_ts) <= 3.0:
@@ -757,8 +754,6 @@ class AppServerBridge:
                     rate = cand
         if rate <= 0:
             rate = tail_rate
-        if rate <= 0:
-            rate = self.telemetry.get_last_rate(thread_id)
 
         wall_ms = int(stat.get("started_wall_ms") or 0)
         db_start_ms = int(ext_info["startedAtMs"]) if ext_info else self.telemetry.get_turn_start_ms(thread_id, active_turn)
@@ -780,6 +775,7 @@ class AppServerBridge:
             "model": live_model,
             "effort": live_effort,
             "totalTokens": total_tokens,
+            "estimated": estimated,
             "inputTokens": inp,
             "uncachedInputTokens": max(0, inp - cached),
             "cachedInputTokens": cached,
@@ -799,15 +795,32 @@ class AppServerBridge:
                 base["sandbox"] = str(room["codexSandbox"])
         return base
 
+    @staticmethod
+    def _telemetry_key(
+        thread_id: str | None, room_id: str, tz_mode: str, room: dict[str, Any],
+    ) -> tuple[str, ...]:
+        # The same room/thread can be displayed alone or with the full team.
+        return (thread_id or "", room_id, tz_mode or "utc8", *(
+            str(room.get(k) or "") for k in (
+                "viewMode", "codexThreadId", "codexCliSessionId", "claudeCliSessionId",
+                "agEngine", "agIdeConversationId", "defaultTarget",
+            )
+        ))
+
     def _compute_telemetry_summary(
         self,
         thread_id: str | None,
         room_id: str,
         tz_mode: str,
+        room: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        cache_key = (thread_id or "", room_id, tz_mode or "utc8")
+        room = room or self.hub.get_room(room_id)
+        if not room:
+            return {}
+        cache_key = self._telemetry_key(thread_id, room_id, tz_mode, room)
+        # Windows monotonic() can return the same tick for two independent requests.
+        started = time.perf_counter_ns()
         try:
-            room = self.hub.get_or_create_room(room_id)
             ag_live_raw = self.agy.get_live_state(room_id).get("liveTurnUsage")
             ag_live = ag_live_raw if isinstance(ag_live_raw, dict) else None
             codex_live = self.get_live_turn_override(thread_id)
@@ -821,7 +834,15 @@ class AppServerBridge:
                 room=room,
             )
             with self._lock:
-                self._telemetry_cache[cache_key] = (time.monotonic(), res)
+                # A slower poll may finish after a newer manual refresh.
+                previous = self._telemetry_cache.get(cache_key)
+                if previous and previous[0] > started:
+                    res = previous[1]
+                else:
+                    self._telemetry_cache[cache_key] = (started, res)
+                    if len(self._telemetry_cache) > 128:
+                        oldest = min(self._telemetry_cache, key=lambda k: self._telemetry_cache[k][0])
+                        self._telemetry_cache.pop(oldest, None)
                 self._telemetry_refreshing.discard(cache_key)
             return res
         except Exception as exc:
@@ -837,21 +858,26 @@ class AppServerBridge:
         tz_mode: str = "utc8",
         *,
         force: bool = False,
+        room: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        cache_key = (thread_id or "", room_id, tz_mode or "utc8")
-        now_m = time.monotonic()
+        room = room or self.hub.get_room(room_id)
+        if not room:
+            return {}
+        cache_key = self._telemetry_key(thread_id, room_id, tz_mode, room)
+        now_ns = time.perf_counter_ns()
         if not force:
             with self._lock:
                 hit = self._telemetry_cache.get(cache_key)
                 refreshing = cache_key in self._telemetry_refreshing
             if hit is not None:
-                if (now_m - hit[0]) >= 15.0 and not refreshing:
+                ttl = 2.5 if hit[1].get("liveTurn") or hit[1].get("agLiveTurn") else 15.0
+                if now_ns - hit[0] >= ttl * 1_000_000_000 and not refreshing:
                     with self._lock:
                         if cache_key not in self._telemetry_refreshing:
                             self._telemetry_refreshing.add(cache_key)
                             threading.Thread(
                                 target=self._compute_telemetry_summary,
-                                args=(thread_id, room_id, tz_mode or "utc8"),
+                                args=(thread_id, room_id, tz_mode or "utc8", room),
                                 name="hub-telemetry-refresh",
                                 daemon=True,
                             ).start()
@@ -863,12 +889,12 @@ class AppServerBridge:
                         self._telemetry_refreshing.add(cache_key)
                         threading.Thread(
                             target=self._compute_telemetry_summary,
-                            args=(thread_id, room_id, tz_mode or "utc8"),
+                            args=(thread_id, room_id, tz_mode or "utc8", room),
                             name="hub-telemetry-warm",
                             daemon=True,
                         ).start()
             return {}
-        return self._compute_telemetry_summary(thread_id, room_id, tz_mode or "utc8")
+        return self._compute_telemetry_summary(thread_id, room_id, tz_mode or "utc8", room)
 
     def get_codex_health(self) -> dict[str, Any]:
         with self._lock:
@@ -933,6 +959,7 @@ class AppServerBridge:
         pending_ide_wakes = self.hub.list_pending_ide_wakes()
         pending_ide_rooms = {w["roomId"] for w in pending_ide_wakes}
         remote_app_rooms = {str(a.get("roomId") or "") for a in self.remote_mcp.list_pending_approvals()}
+        remote_app_rooms.update(self.hub.swarm_approval_rooms())
         with self._event_cond:
             active_turns = {tid: turn for tid, (_, turn) in self._active_turns.items()}
             live_stats = {k: int((v or {}).get("started_wall_ms") or 0) for k, v in self._live_stream_stats.items()}
@@ -946,6 +973,8 @@ class AppServerBridge:
             ctid = str(rm.get("codexThreadId") or "")
             m = meta_map.get(rid) or {}
             ag_h = self.get_effective_ag_health(rid)
+            if not ag_h.get("running") and rm.get("agEngine") != "agy_cli":
+                ag_h = self.agy.get_live_state(rid)
             running_agents: list[str] = []
             start_candidates: list[int] = []
             if ag_h.get("running"):
@@ -953,7 +982,7 @@ class AppServerBridge:
                 ag_start = int(ag_h.get("activeStartedAtMs") or 0)
                 if ag_start > 0:
                     start_candidates.append(ag_start)
-            cl_cli_live = self.claude_cli.get_live_state(rid) if str(rm.get("claudeEngine") or "desktop") == "cli" else None
+            cl_cli_live = self.claude_cli.get_live_state(rid)
             if m.get("hasActiveClaude") or (cl_cli_live and cl_cli_live.get("running")):
                 running_agents.append("claude")
                 cl_start = int(
@@ -978,6 +1007,11 @@ class AppServerBridge:
                         running_agents.append("codex")
                         if int(ext.get("startedAtMs") or 0) > 0:
                             start_candidates.append(int(ext["startedAtMs"]))
+            cli_start = self.codex_cli.active_started_at_ms(rid)
+            if cli_start is not None:
+                if "codex" not in running_agents:
+                    running_agents.append("codex")
+                start_candidates.append(cli_start)
             dot_live = self.dot.get_live_state(rid)
             if dot_live and dot_live.get("running"):
                 running_agents.append("dot")
@@ -997,6 +1031,7 @@ class AppServerBridge:
             )
             out[rid] = {
                 "latestSeq": int(m.get("latestSeq") or 0),
+                "swarmSignals": m.get("swarmSignals", []),
                 "running": len(running_agents) > 0,
                 "pending": bool(m.get("hasPendingTask")),
                 "pendingApproval": pending_app,
@@ -1008,6 +1043,8 @@ class AppServerBridge:
         return out
 
     def list_available_models(self, force_refresh: bool = False) -> list[dict[str, Any]]:
+        if os.environ.get("COLLAB_DESKTOP_HOME") and not force_refresh and not any(r.get("codexEngine")=="app_server" for r in self.hub.list_rooms()):
+            return []
         now = time.monotonic()
         with self._lock:
             cached_ts = float(getattr(self, "_cached_models_ts", 0.0) or 0.0)
@@ -1118,6 +1155,7 @@ class AppServerBridge:
             return
         cwd = room_info.get("cwd") or DEFAULT_CWD
         is_director_codex = task.get("target") == "codex"
+        dispatch_id = task["id"] if is_director_codex else ""
         kind = str(task.get("kind") or "implement") if is_director_codex else "implement"
         try:
             if task["relayRound"] != room_info["relayRound"]:
@@ -1127,10 +1165,17 @@ class AppServerBridge:
             error = dispatch_role_error(room_info, "codex", kind)
             if error:
                 raise ValueError(error)
-            _, tid = self.ensure_room_codex_thread(room_id, cwd=cwd)
-            if not tid:
-                raise RuntimeError("Failed to obtain a Codex threadId for handoff")
-
+            if (not is_director_codex or (kind == "implement" and task["sender"] == "claude")) and (
+                plan_handoff_status(room_info, "claude") not in ("queued_for_codex", "awaiting_approval")
+            ):
+                raise ValueError("频道已切换分工，原 Claude 方案不再交给 Codex。")
+            if is_director_codex and kind == "orchestrate" and task["sender"].startswith("wake:"):
+                # Resume the same commander after the planning meeting. A short meeting
+                # can finish before the CLI that called kickoff has released its slot.
+                if not _can_resume_swarm_commander(room_info):
+                    self.hub.fail_task(task["id"], "频道总指挥或分工已变更。", status="cancelled")
+                    return
+            images = _collect_valid_local_images(task.get("contextFiles"))
             if is_director_codex:
                 combined_prompt = str(task.get("prompt") or "").strip()
                 if task.get("handoffPrompt"):
@@ -1148,23 +1193,41 @@ class AppServerBridge:
                     parts.append(f"\n## 交接执行说明\n{task['handoffPrompt']}")
                 combined_prompt = "\n".join(parts)
                 client_msg_id = f"antigravity:handoff_{task['id']}"
-                self.hub.add_message(
-                    room_id,
-                    "antigravity",
-                    "协同调度",
-                    "user",
-                    "已交棒给 Codex 实施",
-                    f"已将任务 `{task['id']}` 的 Claude 计划自动派发给 Codex（会话 `{tid[:8]}`）。",
-                    meta=task["id"],
-                    task_id=task["id"],
+                # Preserve the completed Claude plan. Track the implementation independently.
+                child = self.hub.create_task(
+                    room_id, "codex", kind, "claude", combined_prompt, context_files=task.get("contextFiles"),
+                    handoff_status="dispatched_to_codex", relay_round=task["relayRound"],
                 )
+                dispatch_id = child["id"]
 
+            combined_prompt = _codex_context(combined_prompt, task.get("contextFiles") or [], images)
+            if room_info.get("codexEngine") == "cli":
+                result = self.codex_cli.send_prompt(
+                    room_id=room_id, prompt=combined_prompt, task_id=dispatch_id, kind=kind,
+                    cwd=cwd, images=images,
+                )
+                if result.get("busy"):
+                    self.hub.requeue_codex_dispatch(dispatch_id)
+                    return
+                if not result.get("ok"):
+                    raise RuntimeError(result.get("error") or "Codex CLI 派发失败")
+                if not is_director_codex:
+                    self.hub.add_message(
+                        room_id, "antigravity", "协同调度", "user", "已交棒给 Codex 实施",
+                        f"已将任务 {task['id']} 的 Claude 计划交给 Codex CLI。", meta=task["id"], task_id=dispatch_id,
+                    )
+                return
+            _, tid = self.ensure_room_codex_thread(room_id, cwd=cwd)
+            if not tid:
+                raise RuntimeError("Failed to obtain a Codex threadId for handoff")
             self.note_thread_activity(tid)
             turn_params: dict[str, Any] = {
                 "threadId": tid,
                 "clientUserMessageId": client_msg_id,
-                "input": [{"type": "text", "text": combined_prompt, "text_elements": []}],
+                "input": _codex_inputs(combined_prompt, images),
             }
+            if room_info.get("codexServiceTier"):
+                turn_params["serviceTier"] = room_info["codexServiceTier"]
             if room_info.get("codexModel"):
                 turn_params["model"] = room_info["codexModel"]
             if room_info.get("codexEffort"):
@@ -1176,13 +1239,19 @@ class AppServerBridge:
                 turn_params["sandboxPolicy"] = sb_obj
             _apply_codex_task_kind(turn_params, kind)
             self.start_codex_turn(
-                turn_params, room_id, "antigravity", task["id"] if is_director_codex else "",
+                turn_params, room_id, "antigravity" if is_director_codex else "claude", dispatch_id,
                 relay_round=int(task["relayRound"]),
             )
+            if not is_director_codex:
+                self.hub.add_message(
+                    room_id, "antigravity", "协同调度", "user", "已交棒给 Codex 实施",
+                    f"已将任务 {task['id']} 的 Claude 计划交给 Codex（会话 {tid[:8]}）。",
+                    meta=task["id"], task_id=dispatch_id,
+                )
         except Exception as exc:
             log_err(f"Codex handoff dispatch failed for {task.get('id')}: {exc}")
-            if is_director_codex and task.get("id"):
-                self.hub.fail_task(str(task["id"]), str(exc))
+            if dispatch_id:
+                self.hub.fail_task(dispatch_id, str(exc))
             self.hub.add_message(
                 room_id,
                 "codex",
@@ -1194,7 +1263,8 @@ class AppServerBridge:
                 task_id=task.get("id"),
             )
 
-    def _agent_display_name(self, agent: str) -> str:
+    @staticmethod
+    def _agent_display_name(agent: str) -> str:
         low = (agent or "").strip().lower()
         if low in ("ag", "antigravity", "antigravity_director"):
             return "Antigravity"
@@ -1254,7 +1324,7 @@ class AppServerBridge:
 
             enqueued: set[str] = set()
             cur_commander, _ = room_roles(room)
-            if (room_roles(room) == ("codex", "antigravity")
+            if (plan_handoff_status(room, "codex") != "none"
                     and (linked_task is None or linked_task.get("kind") == "plan")
                     and not turn_err):
                 self.hub.prepare_codex_ag_handoff(
@@ -1295,7 +1365,7 @@ class AppServerBridge:
                 if ev:
                     enqueued.add(tgt)
 
-            # 3) Optional room toggle: auto-wake room commander to review every Codex completion
+            # 3) Optional room toggle: notify room commander of every Codex completion
             cur_commander, _ = room_roles(room)
             if room.get("autoMentionAgOnCodexDone") and cur_commander != "codex" and cur_commander not in enqueued:
                 self.hub.enqueue_wake_event(
@@ -1303,7 +1373,7 @@ class AppServerBridge:
                     "codex",
                     cur_commander,
                     reason="auto_review",
-                    summary_text=f"Codex 已完成一轮执行（`{turn_id[:8]}`，已开启自动验收提醒）：\n\n{summary_body}",
+                    summary_text=f"Codex 已完成一轮执行（`{turn_id[:8]}`，已开启自动汇报）：\n\n{summary_body}",
                     task_id=linked_task_id or turn_id,
                     relay_round=relay_round,
                     dedup_key=f"codex_done:{turn_id}:{cur_commander}",
@@ -1331,9 +1401,17 @@ class AppServerBridge:
         agy_cli_wake = (tgt == "antigravity") and (room.get("agEngine") == "agy_cli")
         commander, executor = room_roles(room)
         implementation = reason in ("claude_command_ag", "codex_command_ag")
-        if implementation and (tgt != "antigravity" or (commander, executor) != (ev["sourceAgent"], "antigravity")):
+        if implementation and (tgt != "antigravity" or plan_handoff_status(room, ev["sourceAgent"])
+                               not in ("dispatched_to_ag", "awaiting_approval_ag")):
             return
-        if tgt == "antigravity":
+        if swarm_wake and (tgt != commander or room.get("swarmDone") or not room.get("swarmEnabled")):
+            return
+        if swarm_wake and tgt == "codex" and _can_resume_swarm_commander(room):
+            kind = "orchestrate"
+        elif tgt == commander and not implementation:
+            # A callback is a status update. A plan would start another handoff in relay rooms.
+            kind = "coordinate"
+        elif tgt == "antigravity":
             kind = "implement" if implementation else "review"
         elif executor == "antigravity" or reason in ("task_completed", "auto_review", "progress_attention"):
             kind = "review"
@@ -1341,10 +1419,16 @@ class AppServerBridge:
             kind = default_task_kind(room, tgt)
         if dispatch_role_error(room, tgt, kind):
             return
-        if (ev["sourceAgent"] == "antigravity" and commander == "antigravity" and tgt != "antigravity"
+        wake_context: list[str] = []
+        if tgt == "codex" and ev.get("taskId"):
+            origin = self.hub.get_task(str(ev["taskId"]))
+            if origin and origin["roomId"] == room_id and origin["relayRound"] == relay_round:
+                wake_context = origin["contextFiles"]
+        if (ev["sourceAgent"] == commander and tgt != commander and not implementation
                 and room.get("agOrchestrateMode") == "confirm_before_dispatch" and not item.get("hopLimitReached")):
             _create_dispatch_gate(
-                self, room, tgt, kind, str(ev.get("summaryText") or ""), [], relay_round=relay_round,
+                self, room, tgt, kind, str(ev.get("summaryText") or ""), wake_context,
+                relay_round=relay_round, wake_source=commander,
             )
             return
         action_verb = (
@@ -1354,7 +1438,7 @@ class AppServerBridge:
             if reason == "progress_attention"
             else "完成任务"
             if reason == "task_completed"
-            else "完成（自动验收）"
+            else "完成（自动汇报）"
             if reason == "auto_review"
             else "回复中提及"
         )
@@ -1384,10 +1468,12 @@ class AppServerBridge:
                 src_lbl, "relay_notice", title, "", meta=hop_tag, task_id=ev["id"],
             )
 
-        if not agy_cli_wake:
+        if not agy_cli_wake and tgt not in ("dot", "gemini"):
             record_notice()
 
         summary = str(ev.get("summaryText") or "").strip()
+        if tgt == commander and not implementation:
+            summary += "\n\n" + SWARM_COORDINATION_RULE
         dispatched_task_id = ""
         try:
             if tgt == "antigravity":
@@ -1407,7 +1493,7 @@ class AppServerBridge:
                         f"[Swarm 指挥派单唤醒 · 指挥端: {src_lbl} · {hop_tag}]\n"
                         f"{summary}\n\n"
                         f"当前频道处于「{src_lbl} 指挥 → Antigravity 实施」模式：请直接按上述方案动手执行并完成自检验证，"
-                        f"不要再把同一任务回派给 {src_lbl}；全部完成后简明汇报结果，并在需要 {src_lbl} 复核时于回复中写 `@{cmd_src}`。"
+                        f"不要再把同一任务回派给 {src_lbl}；全部完成后简明汇报结果，需要协调时于回复中写 `@{cmd_src}`。"
                     )
                 elif reason == "progress_attention":
                     wake_prompt = (
@@ -1420,8 +1506,8 @@ class AppServerBridge:
                     wake_prompt = (
                         f"[Swarm 自动唤醒通知 · 来源: {src_lbl} · {hop_tag}]\n"
                         f"{summary}\n\n"
-                        "请验收上述进展：若仍需追派返工，请调用 `director_dispatch_task(..., wait=false)` 后立刻结束本轮休眠；"
-                        "若已全部达标可向用户结项，请简明中文总结且回复中**不要**写 `@codex` 或 `@claude`。"
+                        "请跟进上述进展。需要协调时，可调用 `director_dispatch_task(..., wait=false)` 后立刻结束本轮休眠；"
+                        "请用简明中文转述已确认的结果，尚未独立验收的请标明。回复中**不要**写 `@codex` 或 `@claude`。"
                     )
                 if str(room.get("agEngine") or "ide_chat") != "agy_cli":
                     # IDE local conversation mode: hand off to MCP App UI host (`app.sendMessage`)
@@ -1463,7 +1549,7 @@ class AppServerBridge:
                 cl_eng = str(room.get("claudeEngine") or "desktop")
                 wake_prompt_cl = (
                     f"[Swarm 留言板 @coordinator 唤醒 · 来源：{src_lbl} · {hop_tag}]\n{summary}\n\n"
-                    "请查看对应留言板帖子，按总指挥职责跟进进展、验收或继续调度。"
+                    "请查看对应留言板帖子，仅跟进进展、转述验收员结论或继续调度。"
                     if swarm_wake
                     else f"[{src_lbl} @Claude 唤醒 · {hop_tag}]\n\n{summary}"
                 )
@@ -1488,7 +1574,7 @@ class AppServerBridge:
             elif tgt == "codex":
                 wake_prompt_cx = (
                     f"[Swarm 留言板 @coordinator 唤醒 · 来源：{src_lbl} · {hop_tag}]\n{summary}\n\n"
-                    "请查看对应留言板帖子，按总指挥职责跟进进展、验收或继续调度。"
+                    "请查看对应留言板帖子，仅跟进进展、转述验收员结论或继续调度。"
                     if swarm_wake
                     else f"[{src_lbl} @Codex 唤醒 · {hop_tag}]\n\n{summary}"
                 )
@@ -1498,46 +1584,18 @@ class AppServerBridge:
                     kind=kind,
                     sender=f"wake:{ev['sourceAgent']}",
                     prompt=wake_prompt_cx,
+                    context_files=wake_context,
                     status="pending",
                     handoff_status="queued_for_codex",
                     relay_round=relay_round,
                 )
-            elif tgt == "dot":
-                wake_prompt_dot = f"[{src_lbl} @Dot 唤醒 · {hop_tag}]\n\n{summary}"
+            elif tgt in ("dot", "gemini"):
                 task = self.hub.create_task(
-                    room_id=room_id,
-                    target="dot",
-                    kind="custom",
-                    sender=f"wake:{ev['sourceAgent']}",
-                    prompt=wake_prompt_dot,
-                    status="running",
-                    relay_round=relay_round,
+                    room_id, tgt, "custom", f"wake:{ev['sourceAgent']}",
+                    f"[{src_lbl} @{tgt_lbl} 唤醒 · {hop_tag}]\n\n{summary}", status="running", relay_round=relay_round,
                 )
-                dispatched_task_id = task["id"]
-                self.dot.send_prompt(
-                    room_id=room_id,
-                    prompt=wake_prompt_dot,
-                    task_id=task["id"],
-                    sender=f"wake:{ev['sourceAgent']}",
-                )
-            elif tgt == "gemini":
-                wake_prompt_gem = f"[{src_lbl} @Gemini 唤醒 · {hop_tag}]\n\n{summary}"
-                task = self.hub.create_task(
-                    room_id=room_id,
-                    target="gemini",
-                    kind="custom",
-                    sender=f"wake:{ev['sourceAgent']}",
-                    prompt=wake_prompt_gem,
-                    status="running",
-                    relay_round=relay_round,
-                )
-                dispatched_task_id = task["id"]
-                self.gemini_web.send_prompt(
-                    room_id=room_id,
-                    prompt=wake_prompt_gem,
-                    task_id=task["id"],
-                    sender=f"wake:{ev['sourceAgent']}",
-                )
+                if _send_cloud_task(self, task)["ok"]:
+                    record_notice()
         except Exception as exc:
             if dispatched_task_id:
                 self.hub.fail_task(dispatched_task_id, str(exc))
@@ -1633,6 +1691,18 @@ class AppServerBridge:
             task = self.hub.get_task(task_id)
             if task and relay_round is None:
                 relay_round = int(task["relayRound"])
+            if task and task.get("kind") in ("coordinate", "orchestrate") and task.get("target") == "codex":
+                room = self.hub.get_room(room_id)
+                if room and room_roles(room)[0] == "codex":
+                    first = params["input"][0]
+                    first["text"] = codex_coordinator_prompt(self.hub, room_id, first["text"])
+                    if "sandboxPolicy" not in params or "approvalPolicy" not in params:
+                        defaults = read_codex_config_defaults()
+                        sandbox = _to_sandbox_policy_obj(defaults["sandbox"])
+                        if sandbox:
+                            params.setdefault("sandboxPolicy", sandbox)
+                        if defaults["approvalPolicy"]:
+                            params.setdefault("approvalPolicy", defaults["approvalPolicy"])
             self.hub.mark_task_in_progress(task_id)
         binding = (room_id, sender, task_id, relay_round)
         try:
@@ -1712,8 +1782,8 @@ class AppServerBridge:
                 if swarm_mcp_script.is_file():
                     mcp_args = [
                         str(swarm_mcp_script),
-                        "--room",
-                        DEFAULT_ROOM_ID,
+                        "--codex-thread-context",
+                        "--dispatch-tools",
                         "--member",
                         "coordinator",
                         "--coordinator",
@@ -1733,6 +1803,7 @@ class AppServerBridge:
                             "mcp_servers.hub_swarm.startup_timeout_sec=30",
                         ]
                     )
+                    cmd.extend(swarm_tool_policy(coordinator=True))
                 cmd.extend(["app-server", "--stdio"])
                 popen_kwargs: dict[str, Any] = {
                     "stdin": subprocess.PIPE, "stdout": subprocess.PIPE, "stderr": subprocess.PIPE,
@@ -1974,7 +2045,7 @@ class AppServerBridge:
                 task_id = self._codex_turn_to_task.get(owner_turn)
                 task = self.hub.get_task(task_id) if task_id else None
                 if (room and room.get("codexThreadId") == thread_id and room.get("codexApprovalPolicy") == "never"
-                        and (not task or task.get("kind") not in ("plan", "review"))):
+                        and (not task or task.get("kind") not in ("plan", "review", "coordinate"))):
                     auto_approve_req_id = msg["id"]
             except Exception:
                 pass
@@ -2287,6 +2358,19 @@ class AppServerBridge:
                     raise ValueError("Codex approval belongs to a different connection generation")
                 if (room_id and pending.get("roomId") != room_id) or (thread_id and pending.get("threadId") != thread_id):
                     raise ValueError("Codex approval request does not belong to this room and thread")
+                params = pending.get("params") or {}
+                if pending["method"] == "mcpServer/elicitation/request" and params.get("serverName") == "hub_swarm":
+                    # Codex expects an MCP elicitation result, not a shell/file decision.
+                    action = result.get("decision")
+                    if action not in ("accept", "decline", "cancel"):
+                        raise ValueError("蜂群工具审批仅支持允许本次、拒绝或取消。")
+                    if action == "accept" and (
+                        params.get("mode") != "form"
+                        or (params.get("_meta") or {}).get("codex_approval_kind") != "mcp_tool_call"
+                        or (params.get("requestedSchema") or {}).get("required")
+                    ):
+                        raise ValueError("该请求需要额外输入，无法按普通蜂群工具审批处理。")
+                    result = {"action": action, "content": {} if action == "accept" else None}
                 raw_id = pending["requestId"]
             self._write_json({"id": raw_id, "result": result}, gen)
             with self._event_cond:
@@ -2612,23 +2696,24 @@ def _collect_active_work(bridge: AppServerBridge) -> list[str]:
             items.append(label)
 
     try:
-        statuses = bridge.get_rooms_live_status()
+        statuses = bridge.get_rooms_live_status(force=True)
         rooms_by_id = {str(r["id"]): str(r.get("name") or r["id"]) for r in bridge.hub.list_rooms()}
+        for rid in bridge.hub.terminal_rooms():
+            _add(f"{rooms_by_id.get(rid, rid)} / 本地终端")
         for rid, st in statuses.items():
             if not isinstance(st, dict):
                 continue
             rname = rooms_by_id.get(rid, rid)
-            if st.get("codexRunning"):
-                _add(f"{rname} / Codex")
-            if st.get("claudeRunning"):
-                _add(f"{rname} / Claude")
-            if st.get("agRunning"):
-                _add(f"{rname} / Antigravity")
+            for agent in st.get("runningAgents") or []:
+                _add(f"{rname} / {AppServerBridge._agent_display_name(agent)}")
+            if st.get("running") and not st.get("runningAgents"):
+                _add(f"{rname} / 正在运行")
             for m in bridge.hub.list_swarm_members(rid, include_killed=False, ensure=False):
                 if m.get("state") == "working":
                     _add(f"{rname} / {m['name']}")
     except Exception as exc:
         log_err(f"_collect_active_work failed: {exc}")
+        _add("无法确认运行状态，请稍后重试")
     return items
 
 
@@ -2636,10 +2721,14 @@ def _schedule_plugin_server_restart(bridge: AppServerBridge) -> str:
     """Trigger a clean MCP server restart ~300ms after returning the RPC response."""
     addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip()
     csrf = os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "").strip()
-    has_ls = bool(addr and csrf)
+    has_ls = bool(addr and csrf) and not os.environ.get("COLLAB_DESKTOP_HOME")
 
     def _do_restart() -> None:
         time.sleep(0.32)
+        if os.environ.get("COLLAB_DESKTOP_HOME"):
+            subprocess.Popen([sys.executable, "-B", str(_HERE / "desktop_entry.py"), "--relaunch", *sys.argv[1:]],
+                             creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0),close_fds=True)
+            os._exit(0)
         if has_ls:
             try:
                 from urllib import request as _ureq
@@ -2675,7 +2764,8 @@ def load_monitor_html() -> str:
     html_path = Path(os.environ.get("CODEX_APP_HTML", DEFAULT_MONITOR_HTML))
     if not html_path.is_file():
         raise FileNotFoundError(f"MCP App HTML bundle not found: {html_path}")
-    return html_path.read_text(encoding="utf-8")
+    return html_path.read_text(encoding="utf-8").replace(
+        "<head>", f'<head><script>window.__HUB_UI_INTENT__="{_UI_INTENT}";</script>', 1)
 
 
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}
@@ -2929,6 +3019,20 @@ def save_uploaded_image(
         "name": dest.name,
         "sizeBytes": len(raw_bytes),
     }
+
+
+def _codex_context(text: str, files: list[str], images: list[str]) -> str:
+    paths = list(dict.fromkeys(p for p in files if isinstance(p, str) and p.strip() and p not in images and p not in text))
+    if not paths:
+        return text
+    return text + "\n\n[用户附带的本地参考文件]\n" + "\n".join("- " + p for p in paths)
+
+
+def _codex_inputs(text: str, images: list[str]) -> list[dict[str, Any]]:
+    return [
+        {"type": "text", "text": text, "text_elements": []},
+        *({"type": "localImage", "path": path} for path in images),
+    ]
 
 
 def _collect_valid_local_images(raw_images: Any, max_count: int = 8) -> list[str]:
@@ -3285,6 +3389,7 @@ TOOLS: list[dict[str, Any]] = [
                 "roomId": {"type": "string"},
                 "wait_ms": {"type": "integer", "minimum": 0, "maximum": 120000, "default": 0},
                 "wait_for_turn_end": {"type": "boolean", "default": False},
+                "telemetryRoomId": {"type": "string", "description": "Display context for standalone thread monitoring."},
                 "aggregate_deltas": {"type": "boolean", "default": True},
                 "max_events": {"type": "integer", "minimum": 1, "maximum": 500, "default": 200},
             },
@@ -3292,7 +3397,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "codex_respond_approval",
-        "description": "Respond to a pending server approval request (command execution, file change, or requestUserInput).",
+        "description": "Respond to a pending server approval request (command execution, file change, hub_swarm tool, or requestUserInput).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -3303,7 +3408,7 @@ TOOLS: list[dict[str, Any]] = [
                 "decision": {
                     "type": "string",
                     "enum": ["accept", "acceptForSession", "decline", "cancel"],
-                    "description": "Used for commandExecution / fileChange approval requests.",
+                    "description": "For hub_swarm tools use accept, decline or cancel. acceptForSession is for command/file approvals only.",
                 },
                 "answers": {
                     "type": "object",
@@ -3319,6 +3424,7 @@ TOOLS: list[dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
+                "roomId": {"type": "string", "description": "Include usage for the displayed rollout in this monitor room."},
                 "threadId": {"type": "string", "description": "Optional thread UUID suffix; defaults to latest modified rollout file."},
                 "from_line": {"type": "integer", "minimum": 0, "description": "0-based line offset; omit to tail latest entries."},
                 "fileId": {"type": "string", "description": "File identity returned with the previous line cursor."},
@@ -3350,7 +3456,7 @@ TOOLS: list[dict[str, Any]] = [
                     "items": {"type": "string"},
                     "description": "Optional local image file paths attached from the chat composer.",
                 },
-                "kind": {"type": "string", "enum": ["orchestrate", "plan", "review", "implement", "custom"], "default": "plan"},
+                "kind": {"type": "string", "enum": ["orchestrate", "plan", "review", "implement", "custom"]},
                 "pipelineMode": {"type": "string", "enum": ["free", "plan_then_exec", "auto_relay", "plan_then_ag", "auto_relay_ag"]},
                 "model": {"type": "string", "description": "Optional model override."},
                 "effort": {"type": "string", "enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"]},
@@ -3384,10 +3490,11 @@ TOOLS: list[dict[str, Any]] = [
                 "target": {"type": "string", "enum": ["claude", "codex", "dot", "gemini"], "description": "Subordinate AI to command. If omitted, follows the room's agExecutor setting (codex or claude)."},
                 "prompt": {"type": "string", "description": "Concrete instructions, acceptance criteria, or planning brief."},
                 "kind": {"type": "string", "enum": ["plan", "review", "implement", "custom"], "default": "implement"},
+                "images": {"type": "array", "items": {"type": "string"}},
                 "contextFiles": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "Optional file paths for Claude to read.",
+                    "description": "Optional context files and local images.",
                 },
                 "wait": {
                     "type": "boolean",
@@ -3401,11 +3508,12 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "collab_approve_dispatch",
-        "description": "Approve an Antigravity Commander confirm_before_dispatch task card and immediately dispatch it to Claude or Codex.",
+        "description": "Approve a confirm_before_dispatch task and dispatch it to its recorded target.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "taskId": {"type": "string"},
+                "roomId": {"type": "string"},
                 "extraNote": {"type": "string", "default": ""},
             },
             "required": ["taskId"],
@@ -3413,11 +3521,12 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "collab_approve_handoff",
-        "description": "Approve a completed Claude plan task and dispatch it to Codex for implementation.",
+        "description": "Approve an eligible plan and dispatch it according to current channel roles.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "taskId": {"type": "string"},
+                "roomId": {"type": "string"},
                 "extraNote": {"type": "string", "default": ""},
             },
             "required": ["taskId"],
@@ -3485,6 +3594,7 @@ TOOLS: list[dict[str, Any]] = [
                         "rename_room",
                         "clear_room_messages",
                         "delete_room",
+                        "git_review", "git_publish", "git_forge", "selective_restore",
                         "git_status",
                         "git_file_diff",
                         "git_commit",
@@ -3533,7 +3643,10 @@ TOOLS: list[dict[str, Any]] = [
                 "codexCliSessionId": {"type": "string"},
                 "swarmTitle": {"type": "string"},
                 "swarmEnabled": {"type": "boolean"},
-                "swarmMaxWorkers": {"type": "integer", "minimum": 1, "maximum": 32},
+                "swarmMaxWorkers": {
+                    "type": "integer", "minimum": 1, "maximum": SWARM_MAX_WORKERS,
+                    "description": "Room seat limit. Workers (including planners) and verifiers retain a seat until retired.",
+                },
                 "swarmAutoMonitor": {"type": "boolean"},
                 "swarmAutoNarrator": {"type": "boolean"},
                 "swarmBlueprint": {"type": "object"},
@@ -3559,10 +3672,12 @@ TOOLS: list[dict[str, Any]] = [
                 "agEffort": {"type": "string", "enum": ["", "low", "medium", "high", "xhigh", "max"]},
                 "agConversationId": {"type": "string"},
                 "agOrchestrateMode": {"type": "string", "enum": ["auto_orchestrate", "confirm_before_dispatch"]},
+                "dispatchPolicy": {"type": "string", "enum": ["auto", "critical", "step"]},
+                "commitPolicy": {"type": "string", "enum": ["manual", "auto", "auto_review"]},
                 "agPermMode": {"type": "string", "enum": ["readonly_commander", "full_access"]},
                 "codexModel": {"type": "string"},
-                "codexEffort": {"type": "string", "enum": ["", "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]},
-                "codexServiceTier": {"type": "string", "enum": ["", "default", "flex", "fast", "priority"]},
+                "codexEffort": {"type": "string", "enum": ["", "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"]},
+                "codexServiceTier": {"type": "string", "enum": list(VALID_CODEX_SERVICE_TIERS)},
                 "codexApprovalPolicy": {"type": "string", "enum": ["", "never", "on-request", "untrusted", "on-failure"]},
                 "codexSandbox": {"type": "string", "enum": ["", "danger-full-access", "workspace-write", "read-only"]},
                 "claudeModel": {"type": "string"},
@@ -3586,7 +3701,19 @@ TOOLS: list[dict[str, Any]] = [
                 "codexCursor": {"type": "integer", "minimum": 0, "default": 0},
                 "swarmAfterSeq": {"type": "integer", "minimum": 0, "default": 0},
                 "uiCompact": {"type": "boolean", "default": False},
+                "swarmRevision": {"type": "string"},
+                "liveRevision": {"type": "string"},
+                "taskTokenRevision": {"type": "string"},
                 "markActive": {"type": "boolean", "default": False, "description": "Remember this as the active room."},
+                "history": {
+                    "type": "object",
+                    "description": "Read a page of older records for the specified room, newest first. Does not mark it active.",
+                    "properties": {
+                        "query": {"type": "string", "maxLength": 160},
+                        "includeLogs": {"type": "boolean"},
+                        "beforeSeq": {"type": "integer", "minimum": 0},
+                    },
+                },
             },
         },
     },
@@ -3618,26 +3745,42 @@ TOOLS: list[dict[str, Any]] = [
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["status", "models", "add", "model", "kill", "title", "channel", "merge", "interrupt", "clear_warning", "blueprint", "kickoff"],
+                    "enum": ["status", "local_commits", "models", "add", "model", "kill", "title", "channel", "merge", "merge_preview", "request_merge", "interrupt", "clear_warning", "blueprint", "kickoff", "review", "retry", "native_swarm", "approve", "reject", "private", "private_history", "reassign", "commit_preview", "commit_worker"],
                 },
                 "roomId": {"type": "string", "default": DEFAULT_ROOM_ID},
                 "name": {"type": "string", "description": "Lowercase worker/group name (e.g. 'codex-map', 'claude-review', 'verifier')."},
-                "vendor": {"type": "string", "enum": ["antigravity", "claude", "codex"]},
+                "council": {"type":"boolean"},
+                "vendor": {"type": "string", "enum": ["antigravity", "claude", "codex", "api"]},
                 "role": {"type": "string", "enum": ["worker", "verifier", "narrator", "monitor"], "default": "worker"},
                 "brief": {"type": "string", "description": "Public startup brief posted on the #seq board for this worker."},
+                "reviewer": {"type": "string"},
+                "targets": {"type":"array","maxItems": SWARM_MAX_WORKERS,"items":{"type":"object",
+                            "required":["name","headSha","reviewer"],"properties":{
+                            "name":{"type":"string"},"headSha":{"type":"string"},"reviewer":{"type":"string"}}}},
+                "expectedMembers": {"type":"array","items":{"type":"string"}, "description":"merge_preview 和 request_merge 使用相同的有序执行员名单。"},
+                "approvalId": {"type": "string"},
+                "previewId": {"type": "string"},
+                "commitMessage": {"type": "string"},
+                "acceptanceCriteria": {"type": "string"},
                 "goal": {"type": "string", "description": "Goal description for action='kickoff'."},
                 "forceDirect": {"type": "boolean", "default": False, "description": "Skip pre-meeting and directly spawn implementers + verifier on action='kickoff'."},
                 "preset": {"type": "string", "description": "Preset id for action='blueprint' (trio_classic | codex_parallel | claude_review_heavy | ag_native_swarm)."},
                 "blueprint": {"type": "object", "description": "Custom blueprint payload for action='blueprint'."},
                 "saveAsGlobal": {"type": "boolean", "default": False},
                 "resetToGlobal": {"type": "boolean", "default": False},
-                "model": {"type": "string", "description": "Model ID; omitted inherits from room Swarm blueprint (Antigravity defaults to gemini-4-neon-high). Codex Fast/Priority strictly forbidden."},
+                "model": {"type": "string", "description": "Model ID; omitted inherits from room Swarm blueprint (Antigravity defaults to gemini-4-neon-high). Codex service tier follows user settings."},
                 "effort": {"type": "string"},
                 "permMode": {"type": "string", "enum": ["readonly_plan", "full_access"]},
                 "workspace": {"type": "string", "enum": ["inherit", "share", "branch"]},
                 "channels": {"type": "array", "items": {"type": "string"}},
-                "tasks": {"type": "array", "items": {"type": "string"}, "description": "Per-worker slice targets to spawn <name>-1..<name>-k in one call."},
-                "n": {"type": "integer", "minimum": 1, "maximum": 16, "default": 1},
+                "tasks": {
+                    "type": "array", "items": {"type": "string"}, "maxItems": SWARM_MAX_WORKERS,
+                    "description": "Per-worker targets. When non-empty this list determines the batch size instead of n.",
+                },
+                "n": {
+                    "type": "integer", "minimum": 1, "maximum": SWARM_MAX_WORKERS,
+                    "description": "Count for add (default 1) or kickoff (default from blueprint), subject to free seats.",
+                },
                 "fork": {"type": "string", "description": "Optional existing same-vendor member name to fork context from."},
                 "title": {"type": "string"},
                 "reason": {"type": "string"},
@@ -3652,7 +3795,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "hub_post_message",
-        "description": "Post a message to the room's shared Swarm #seq board. Use @name / @group / @all / @#channel to wake target workers; use `[done]` for completion posts and `Screenshot: <path> | <caption>` for UI progress reels.",
+        "description": "Post a message to the room's shared Swarm #seq board. Use @name / @group / @all / @#channel to wake target workers; the dispatcher cannot sign a review or post as a worker. Only close after independent verification. Use `Screenshot: <path> | <caption>` for UI progress reels.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -3698,7 +3841,7 @@ TOOLS: list[dict[str, Any]] = [
 def _check_service_tier(args: dict[str, Any]) -> None:
     for key in ("serviceTier", "serviceTierForTurn", "codexServiceTier"):
         val = args.get(key)
-        if isinstance(val, str) and val.strip().lower() not in VALID_CODEX_SERVICE_TIERS:
+        if val is not None and (not isinstance(val, str) or val.strip().lower() not in VALID_CODEX_SERVICE_TIERS):
             raise ValueError(f"Unsupported {key}={val!r}; allowed: default, flex, fast, priority.")
 
 
@@ -3830,6 +3973,36 @@ def _detect_active_ide_conv_id(
         return ""
 
 
+def _ui_revision(value: Any) -> str:
+    raw = json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8", errors="surrogatepass")
+    return hashlib.blake2s(raw, digest_size=16).hexdigest()
+
+
+def _compact_poll(out: dict[str, Any], request: dict[str, Any]) -> None:
+    """Only omit data this particular view has acknowledged, never data sent to another client."""
+    sw = out["swarm"]
+    overview = sw.get("overview") or {}
+    stable = {k: v for k, v in sw.items() if k not in ("posts", "liveItems")}
+    # The synthesized overview timestamps the read, even when no state has changed.
+    if overview.get("source") == "fallback":
+        view = dict(overview.get("view") or {})
+        view.pop("updated_at", None)
+        stable["overview"] = {**overview, "view": view}
+    sw["revision"] = _ui_revision(stable)
+    sw["liveRevision"] = _ui_revision(sw["liveItems"])
+    incremental = int(request.get("afterSeq") or 0) > 0
+    if incremental and not sw["posts"] and request.get("swarmRevision") == sw["revision"]:
+        del out["swarm"]
+        if request.get("liveRevision") != sw["liveRevision"]:
+            out["swarmStream"] = {k: sw[k] for k in ("roomId", "revision", "liveRevision", "liveItems")}
+    if "taskTokenMap" in out:
+        revision = _ui_revision(out["taskTokenMap"])
+        if incremental and request.get("taskTokenRevision") == revision:
+            del out["taskTokenMap"]
+        else:
+            out["taskTokenRevision"] = revision
+
+
 def _build_collab_room_state(
     bridge: AppServerBridge,
     room_id: str = DEFAULT_ROOM_ID,
@@ -3842,23 +4015,7 @@ def _build_collab_room_state(
     room = bridge.hub.get_or_create_room(room_id)
     standing_by = bridge.hub.is_claude_standing_by(room_id)
     messages = bridge.hub.read_messages(room_id, after_seq=after_seq, limit=msg_limit)
-    tasks_raw = bridge.hub.list_recent_tasks(room_id, limit=15)
-    if ui_compact:
-        tasks = [
-            {
-                "id": t.get("id"),
-                "roomId": t.get("roomId"),
-                "target": t.get("target"),
-                "kind": t.get("kind"),
-                "status": t.get("status"),
-                "handoffStatus": t.get("handoffStatus"),
-                "createdAtMs": t.get("createdAtMs"),
-                "updatedAtMs": t.get("updatedAtMs"),
-            }
-            for t in tasks_raw
-        ]
-    else:
-        tasks = tasks_raw
+    tasks = bridge.hub.list_recent_tasks(room_id, limit=15, compact=ui_compact)
     codex_tid = str(room.get("codexThreadId") or "").strip()
     if codex_tid:
         codex_events = bridge.read_events(
@@ -3885,7 +4042,7 @@ def _build_collab_room_state(
     codex_turn_models = bridge.telemetry.get_turns_model_map(codex_tid, codex_turn_ids) if (codex_tid and codex_turn_ids) else {}
     now_m = time.monotonic()
     ic_ts, ic_val = bridge._ide_convs_cache
-    if ic_val and (now_m - ic_ts) < 4.0 and after_seq > 0:
+    if ic_ts > 0 and (now_m - ic_ts) < 4.0 and after_seq > 0:
         ide_convs = ic_val
     else:
         ide_convs = bridge.ide.list_conversations(limit=25)
@@ -3902,10 +4059,11 @@ def _build_collab_room_state(
         else {**bridge.get_codex_health(), "engine": "app_server"}
     )
     sw_hit = bridge._swarm_status_cache.get(room_id)
-    if sw_hit and swarm_after_seq > 0 and (now_m - sw_hit[0]) < 2.5 and not messages:
+    if (sw_hit and (swarm_after_seq > 0 or (ui_compact and after_seq > 0)) and (now_m - sw_hit[0]) < 2.5 and not messages
+            and sw_hit[1].get("maxWorkers") == room.get("swarmMaxWorkers")):
         swarm_status = sw_hit[1]
     else:
-        swarm_status = bridge.swarm.get_status(room_id)
+        swarm_status = bridge.swarm.get_status(room_id, poll=True)
         bridge._swarm_status_cache[room_id] = (now_m, swarm_status)
     if room.get("swarmEnabled"):
         if swarm_after_seq > 0:
@@ -3944,12 +4102,13 @@ def _build_collab_room_state(
         },
         "remoteApprovals": bridge.remote_mcp.list_pending_approvals(),
         "threadPermissions": bridge.get_thread_permissions(codex_tid, room),
-        "telemetry": bridge.get_telemetry_summary(codex_tid, room_id, tz_mode=tz_mode),
+        "telemetry": bridge.get_telemetry_summary(codex_tid, room_id, tz_mode=tz_mode, room=room),
         "messages": messages,
         "tasks": tasks,
         "codexEvents": codex_events,
         "codexCliEvents": {
-            "running": bridge.codex_cli.is_running(room_id, "codex"),
+            "running": bool(codex_health_obj.get("running")),
+            "activeStartedAtMs": codex_health_obj.get("activeStartedAtMs"),
             "liveItems": bridge.codex_cli.get_live_items(room_id, "codex"),
         } if codex_engine == "cli" else {"running": False, "liveItems": []},
         "agEvents": bridge.agy.get_live_state(room_id) if ag_engine == "agy_cli" else {"running": False, "liveItems": []},
@@ -3958,10 +4117,16 @@ def _build_collab_room_state(
         "geminiEvents": bridge.gemini_web.get_live_state(room_id),
         "swarm": {
             **swarm_status,
+            "pendingApprovals": bridge.hub.pending_swarm_approvals(room_id),
             "posts": swarm_posts["posts"],
             "liveItems": bridge.swarm.get_member_live_items(room_id) if room.get("swarmEnabled") else [],
         },
     }
+    if any(m.get("reviewStatus") == "merged" for m in swarm_status.get("members", [])):
+        logged = any(str(m.get("meta") or "").startswith("swarm_merge:") for m in messages)
+        prior = bridge.swarm.prior_merge(room, swarm_status["members"], load=after_seq == 0 and not logged)
+        if prior and not logged:
+            out["swarm"]["priorMerge"] = prior
     if task_token_map is not None:
         out["taskTokenMap"] = task_token_map
     return out
@@ -4076,7 +4241,7 @@ def _team_roles(room: dict[str, Any]) -> dict[str, str]:
         directive = f"请拆单并用 director_dispatch_task(target='{executor}', wait=false) 异步派发。"
     else:
         ag_role, default_target = "observer", executor
-        directive = "当前频道由 Claude 规划、Codex 实施。"
+        directive = f"当前频道由 {commander.capitalize()} 指挥、{executor.capitalize()} 实施。"
     return {
         "commander": commander, "executor": executor, "antigravityRole": ag_role,
         "roleDirective": directive, "defaultExecutor": default_target,
@@ -4094,15 +4259,16 @@ def _role_block(room: dict[str, Any], target: str, kind: str) -> dict[str, Any] 
 
 def _create_dispatch_gate(
     bridge: AppServerBridge, room: dict[str, Any], target: str, kind: str, prompt: str,
-    context_files: list[str], *, relay_round: int | None = None,
+    context_files: list[str], *, relay_round: int | None = None, wake_source: str = "",
 ) -> dict[str, Any]:
+    author = wake_source or "antigravity"
     task = bridge.hub.create_task(
-        room_id=room["id"], target=target, kind=kind, sender="antigravity_director",
+        room_id=room["id"], target=target, kind=kind, sender="antigravity_director" if author == "antigravity" else author,
         prompt=prompt, context_files=context_files, status="awaiting_approval",
         handoff_status="awaiting_dispatch_approval", relay_round=relay_round,
     )
     bridge.hub.add_message(
-        room["id"], "antigravity", "Antigravity", "approval_gate",
+        room["id"], author, author.capitalize(), "approval_gate",
         f"拆单待确认 · 派发给 {target.capitalize()}", prompt, meta=f"dispatch:{target}:{task['id']}", task_id=task["id"],
     )
     return {
@@ -4177,6 +4343,8 @@ def _build_fast_boot_payload(
 
     # Prewarm slow subsystems asynchronously while the iframe paints the opening splash screen.
     def _prewarm() -> None:
+        if os.environ.get("COLLAB_DESKTOP_HOME"):
+            return
         try:
             list_agy_models(blocking=False)
         except Exception:
@@ -4254,7 +4422,9 @@ def _build_snapshot(
         if selected
         else []
     )
-    collab = _build_collab_room_state(bridge, active_room_id, after_seq=0, codex_cursor=cursor, msg_limit=50)
+    with bridge.hub.poll_reads():
+        collab = _build_collab_room_state(bridge, active_room_id, after_seq=0, codex_cursor=cursor, msg_limit=50)
+    _compact_poll(collab, {})
     events = (
         bridge.read_events(cursor=cursor, thread_id=thread_id, max_events=200)
         if thread_id and thread_id != room.get("codexThreadId")
@@ -4285,9 +4455,33 @@ def _build_snapshot(
         "health": collab.get("health") or {},
         "telemetry": telemetry,
         "models": bridge.list_available_models(),
-        "agModels": list_agy_models(),
+        "agModels": [] if os.environ.get("COLLAB_DESKTOP_HOME") else list_agy_models(),
         "configDefaults": read_codex_config_defaults(),
     }
+
+
+def _send_cloud_task(bridge: AppServerBridge, task: dict[str, Any]) -> dict[str, Any]:
+    """Start a single already-created Dot/Gemini task for any dispatch entry point."""
+    target, rid, tid = task["target"], task["roomId"], task["id"]
+    kwargs = dict(room_id=rid, prompt=task["prompt"], task_id=tid, sender=task["sender"])
+    try:
+        if target == "gemini":
+            result = bridge.gemini_web.send_prompt(
+                **kwargs, attachments=_collect_valid_local_images(task.get("contextFiles")),
+            )
+        elif target == "dot":
+            result = bridge.dot.send_prompt(**kwargs)
+        else:
+            raise ValueError("未知云端目标")
+        if result.get("ok"):
+            return result
+        error = str(result.get("error") or f"{target.capitalize()} 发送失败")
+    except Exception as exc:
+        error = str(exc) or f"{target.capitalize()} 启动失败"
+    bridge.hub.fail_task(tid, error)
+    bridge.hub.add_message(rid, target, target.capitalize(), "error", f"{target.capitalize()} 发送失败",
+                           error, meta=tid, task_id=tid)
+    return {"ok": False, "error": error}
 
 
 def _dispatch_director_task(bridge: AppServerBridge, room_id: str, args: dict[str, Any]) -> dict[str, Any]:
@@ -4299,95 +4493,34 @@ def _dispatch_director_task(bridge: AppServerBridge, room_id: str, args: dict[st
     prompt = str(args["prompt"]).strip()
     if not prompt:
         raise ValueError("prompt cannot be empty")
-    if target == "gemini":
-        task = bridge.hub.create_task(
-            room_id=room_id,
-            target="gemini",
-            kind=str(args.get("kind") or "custom").strip().lower(),
-            sender="antigravity_director",
-            prompt=prompt,
-            status="running",
-        )
-        bridge.hub.add_message(
-            room_id,
-            "antigravity",
-            "Antigravity",
-            "user",
-            "总指挥派单 → Gemini (网页直连)",
-            f"@Gemini {prompt}",
-            meta=task["id"],
-            task_id=task["id"],
-        )
-        gem_res = bridge.gemini_web.send_prompt(room_id=room_id, prompt=prompt, task_id=task["id"], sender="antigravity_director")
-        wait = bool(args.get("wait", False))
-        timeout_sec = max(10, min(int(args.get("timeoutSec", 300)), 1800))
-        if not wait or not gem_res.get("ok"):
-            return {
-                "ok": bool(gem_res.get("ok")),
-                "status": "dispatched_to_gemini" if gem_res.get("ok") else "failed",
-                "target": "gemini",
-                "taskId": task["id"],
-                "gemini": gem_res,
-                "error": gem_res.get("error"),
-            }
-        done = bridge.hub.wait_for_task(task["id"], timeout_sec=float(timeout_sec), stop_event=bridge._handoff_stop)
-        return {
-            "ok": bool(done and done.get("status") == "completed"),
-            "status": done.get("status") if done else "timeout",
-            "target": "gemini",
-            "taskId": task["id"],
-            "resultText": done.get("resultText", "") if done else "",
-            "gemini": gem_res,
-        }
-    if target == "dot":
-        task = bridge.hub.create_task(
-            room_id=room_id,
-            target="dot",
-            kind=str(args.get("kind") or "custom").strip().lower(),
-            sender="antigravity_director",
-            prompt=prompt,
-            status="running",
-        )
-        bridge.hub.add_message(
-            room_id,
-            "antigravity",
-            "Antigravity",
-            "user",
-            "总指挥派单 → Dot (云端常驻)",
-            f"@Dot {prompt}",
-            meta=task["id"],
-            task_id=task["id"],
-        )
-        dot_res = bridge.dot.send_prompt(room_id=room_id, prompt=prompt, task_id=task["id"], sender="antigravity_director")
-        wait = bool(args.get("wait", False))
-        timeout_sec = max(10, min(int(args.get("timeoutSec", 300)), 1800))
-        if not wait or not dot_res.get("ok"):
-            return {
-                "ok": bool(dot_res.get("ok")),
-                "status": "dispatched_to_dot" if dot_res.get("ok") else "failed",
-                "target": "dot",
-                "taskId": task["id"],
-                "dot": dot_res,
-                "error": dot_res.get("error"),
-            }
-        done = bridge.hub.wait_for_task(task["id"], timeout_sec=float(timeout_sec), stop_event=bridge._handoff_stop)
-        return {
-            "ok": bool(done and done.get("status") == "completed"),
-            "status": done.get("status") if done else "timeout",
-            "target": "dot",
-            "taskId": task["id"],
-            "resultText": done.get("resultText", "") if done else "",
-            "dot": dot_res,
-        }
     kind = str(args.get("kind") or default_task_kind(room, target)).strip().lower()
     blocked = _role_block(room, target, kind)
     if blocked:
         return blocked
     context_files = [str(p) for p in args["contextFiles"]] if isinstance(args.get("contextFiles"), list) else []
+    for image in _collect_valid_local_images(args.get("images")):
+        if image not in context_files:
+            context_files.append(image)
     wait = bool(args.get("wait", False))
-    timeout_sec = max(10, min(int(args.get("timeoutSec", 600)), 1800))
+    timeout_sec = max(10, min(int(args.get("timeoutSec", 300 if target in ("dot", "gemini") else 600)), 1800))
     if room.get("agOrchestrateMode") == "confirm_before_dispatch":
         return _create_dispatch_gate(bridge, room, target, kind, prompt, context_files)
+    if target in ("dot", "gemini"):
+        task = bridge.hub.create_task(
+            room_id, target, kind, "antigravity_director", prompt, context_files=context_files, status="running",
+        )
+        bridge.hub.add_message(
+            room_id, "antigravity", "Antigravity", "user", f"总指挥派单 → {target.capitalize()}",
+            f"@{target.capitalize()} {prompt}", meta=task["id"], task_id=task["id"],
+        )
+        sent = _send_cloud_task(bridge, task)
+        info = {"target": target, "taskId": task["id"], target: sent}
+        if not wait or not sent["ok"]:
+            return {**info, "ok": sent["ok"], "status": f"dispatched_to_{target}" if sent["ok"] else "failed",
+                    "error": sent.get("error")}
+        done = bridge.hub.wait_for_task(task["id"], timeout_sec=float(timeout_sec), stop_event=bridge._handoff_stop)
+        return {**info, "ok": bool(done and done.get("status") == "completed"),
+                "status": done.get("status") if done else "timeout", "resultText": (done or {}).get("resultText", "")}
     cl_engine = room.get("claudeEngine") or "desktop"
     target_label = f"Claude ({'CLI' if cl_engine == 'cli' else 'App'}·{'执行' if kind == 'implement' else '规划 / 复核'})"
     # auto_orchestrate mode: dispatch immediately
@@ -4435,7 +4568,7 @@ def _dispatch_director_task(bridge: AppServerBridge, room_id: str, args: dict[st
                     "engine": "cli",
                     "taskId": task["id"],
                     "claudeCli": cli_res,
-                    "note": "任务已异步派发给隔离后台 Claude Code CLI。请用 1~2 句话告知用户后立刻结束本轮休眠，Claude 执行完成后宿主会自动 @Antigravity 唤醒你验收。",
+                    "note": "任务已异步派发给隔离后台 Claude Code CLI。请用 1~2 句话告知用户后立刻结束本轮休眠，Claude 执行完成后宿主会自动 @Antigravity 唤醒你跟进进度，验收交给独立验收员。",
                 }
             done = bridge.hub.wait_for_task(task["id"], timeout_sec=float(timeout_sec), stop_event=bridge._handoff_stop)
             return {
@@ -4503,7 +4636,7 @@ def _dispatch_director_task(bridge: AppServerBridge, room_id: str, args: dict[st
             "status": "queued_for_codex_async",
             "target": "codex",
             "taskId": task["id"],
-            "note": "任务已异步派发给 Codex。请用 1~2 句话告知用户后立刻结束本轮休眠（零额度空耗，严禁轮询），Codex 完成后宿主会自动 @Antigravity 唤醒你验收。",
+            "note": "任务已异步派发给 Codex。请用 1~2 句话告知用户后立刻结束本轮休眠（零额度空耗，严禁轮询），Codex 完成后宿主会自动 @Antigravity 唤醒你跟进进度，验收交给独立验收员。",
         }
     done = bridge.hub.wait_for_task(task["id"], timeout_sec=float(timeout_sec), stop_event=bridge._handoff_stop)
     return {
@@ -4514,7 +4647,163 @@ def _dispatch_director_task(bridge: AppServerBridge, room_id: str, args: dict[st
         "resultText": done.get("resultText", "") if done else "",
     }
 
+def _before_user_turn(bridge: AppServerBridge, room: dict[str, Any], target: str, prompt: str) -> None:
+    """Freeze files before giving the next executor a chance to write them."""
+    rid = room["id"]
+    cwd = str(room.get("cwd") or "").strip()
+    if not cwd:
+        return
+    label = f"{target}: {prompt[:60]}"
+    seq = bridge.hub.get_room_max_seq(rid)
+    try:
+        cp = create_git_checkpoint(cwd, rid, label=label)
+        if cp.get("ok"):
+            bridge.hub.add_checkpoint(
+                cp_id=cp["id"], room_id=rid, msg_seq=seq, label=label, sender=target,
+                cwd=cp.get("repoRoot") or cwd, workspace_cwd=cp["workspaceCwd"],
+                git_ref=cp["gitRef"], commit_sha=cp["commitSha"], head_sha=cp.get("headSha") or "",
+                branch=cp.get("branch") or "", summary=cp.get("summary") or "",
+                created_at_ms=cp.get("createdAtMs"),
+            )
+            return
+        if cp.get("isGitRepo") is False:
+            return
+        warning = cp.get("error") or "快照不可用"
+    except Exception as exc:
+        warning = str(exc)
+    bridge.hub.add_message(rid, "system", "时光机", "relay_notice", "未创建快照",
+                           f"本轮无法通过时光机还原文件。{warning[:360]}", meta="checkpoint_failed")
+
+
+def _native_swarm(room: dict[str, Any], args: dict[str, Any], standalone: bool) -> dict[str, Any]:
+    goal = str(args.get("goal") or args.get("brief") or "").strip()
+    if not goal:
+        raise ValueError("请填写原生蜂群目标。")
+    slices = [str(x).strip() for x in (args.get("tasks") or []) if str(x).strip()]
+    count = len(slices) or int(args.get("n") or 1)
+    if not 1 <= count <= SWARM_MAX_WORKERS:
+        raise ValueError("建议人数超出范围。")
+    parts = [goal, "派单者、规划员和执行员均不参加本任务验收，请另设独立验收员。"]
+    if args.get("n") or slices:
+        parts.append(f"建议 {count} 名执行员，请拆分互不冲突的职责并安排独立验收。")
+    parts.extend(f"{i}. {task}" for i, task in enumerate(slices, 1))
+    if args.get("acceptanceCriteria"):
+        parts.append("验收标准：" + str(args["acceptanceCriteria"]))
+    prompt = "/swarm " + " ".join(" ".join(p.split()) for p in parts)
+    # Native /swarm is explicitly selected. Embedded panels have an IDE host but no local PTY.
+    if not standalone:
+        return {"ok": True, "phase": "prepared", "deliverViaIdeHost": True, "idePrompt": prompt,
+                "ideConversationId": room.get("agIdeConversationId") or ""}
+    if not shutil.which("agy"):
+        raise ValueError("未找到 Antigravity CLI，请先安装 agy 或使用 IDE 模式。")
+    # Only prepare a readable PowerShell command. Never send the model's text to the shell.
+    if any(ord(c) < 32 or ord(c) == 127 for c in prompt):
+        raise ValueError("目标含有终端控制字符。")
+    prompt = re.sub("[‘’‚‛]", "'", prompt).replace("'", "''")
+    return {"ok": True, "phase": "prepared", "terminalCommand": "agy --prompt-interactive '" + prompt + "'"}
+
+
+def _review_command(bridge: AppServerBridge, rid: str, action: str, args: dict[str, Any]) -> dict[str, Any]:
+    from git_review import review_git, publish_git
+    room = bridge.hub.get_room(rid)
+    if not room or not room.get("cwd"):
+        raise ValueError("请先绑定频道工作区。")
+    cwd = room["cwd"]
+    if action == "selective_restore":
+        _require_panel(args)
+        from selective_restore import selective_restore
+        return selective_restore(bridge.hub, rid, args)
+    if action == "git_forge":
+        _require_panel(args)
+        from forge import forge_command
+        return forge_command(cwd, room_id=rid, args=args)
+    if action == "git_publish":
+        _require_panel(args)
+        return publish_git(cwd, operation=str(args.get("operation") or ""),
+                           remote=str(args.get("remote") or "origin"), base=str(args.get("base") or ""),
+                           title=str(args.get("title") or ""), body=str(args.get("body") or ""),
+                           confirm_head=str(args.get("confirmHead") or ""), room_id=rid,
+                           pr_number=args.get("prNumber",0))
+    source = str(args.get("source") or "workspace")
+    ref, end_ref = str(args.get("ref") or ""), ""
+    if source == "checkpoint":
+        def checked(key: str):
+            cp = bridge.hub.get_checkpoint(str(args.get(key) or ""), rid)
+            if not cp or checkpoint_binding_error(room, cp) or not cp.get("commitSha"):
+                raise ValueError("所选快照与频道、仓库或分支不匹配。")
+            return cp
+        start = checked("checkpointId")
+        ref = start["commitSha"]
+        if args.get("endCheckpointId"):
+            end = checked("endCheckpointId")
+            if end["createdAtMs"] < start["createdAtMs"]:
+                raise ValueError("结束快照早于起始快照。")
+            end_ref = end["commitSha"]
+    return review_git(cwd, source=source, ref=ref, end_ref=end_ref, path=str(args.get("path") or ""))
+
+
+def _merge_notice(hub: HubStore, rid: str, plan: dict[str, Any], result: dict[str, Any], approval: str = "") -> None:
+    """A local system receipt is visible to both clients and never wakes a member."""
+    phase = result.get("phase") or ("merged" if result.get("ok") else "stopped")
+    completed = result.get("completed") or []
+    branch = str(result.get("targetBranch") or plan.get("targetBranch") or "")
+    head = str(result.get("targetHead") or (completed[-1]["targetHead"] if completed else ""))
+    names = [s["name"] for s in plan["entries"]]
+    if phase == "merged":
+        title = f"本地合入完成 · {len(names)} 席 · {result['mergedCommits']} 笔提交"
+        detail = " · ".join(x for x in (branch, head[:8]) if x)
+    elif phase == "rejected":
+        title = f"已拒绝合入 · {len(names)} 席"
+        detail = f"{branch} · 本次申请未执行"
+    else:
+        title = f"合入已停止 · 确认完成 {len(completed)}/{len(names)} 席"
+        detail = str(result.get("error") or "请核对工作区状态。")[:500]
+    text = detail + "\n" + " → ".join(names) + (f" · 申请 {approval[:8]}" if approval else "")
+    try:
+        hub.add_message(rid, "desktop", "协同台", "relay_notice", title, text, meta="swarm_merge:" + phase)
+    except Exception as exc:
+        # A logging fault must never turn a successful Git operation into a retry.
+        log_err(f"Failed to record merge result for {rid}: {exc}")
+        result["noticeWarning"] = "未能保存合入回执，请先核对频道历史。"
+
+
 def dispatch_tool(
+    bridge: AppServerBridge, name: str, args: dict[str, Any], *, request_meta: dict[str, Any] | None = None,
+) -> Any:
+    action = str(args.get("action") or "").strip().lower()
+    if name == "collab_set_pipeline" and (action in ("checkpoint_rollback", "delete_room") or (action=="selective_restore" and args.get("operation")=="apply")):
+        rid = str(args.get("roomId") or DEFAULT_ROOM_ID)
+        try:
+            with bridge.hub.room_maintenance(rid):
+                live = getattr(bridge, "get_rooms_live_status", None)
+                if live and live(force=True).get(rid, {}).get("running"):
+                    raise ValueError("有执行端正在工作，请等其结束或停止后重试。")
+                if hasattr(bridge, "swarm") and bridge.swarm.active_members(rid):
+                    raise ValueError("仍有运行中的蜂群成员，请停止后再试。")
+                if action == "delete_room":
+                    room = bridge.hub.get_room(rid) or {}
+                    if rid == DEFAULT_ROOM_ID:
+                        raise ValueError("默认频道不可删除。")
+                    if room.get("worktreeBranch") or any(m["workspaceBranch"] and m["workspacePath"]
+                            for m in bridge.hub.list_swarm_members(rid, ensure=False, include_killed=False)):
+                        raise ValueError("频道仍绑定独立工作树，请先检查改动并清理工作树。")
+                result = _dispatch_tool(bridge, name, args, request_meta=request_meta)
+                getattr(bridge, "_swarm_status_cache", {}).pop(rid, None)
+                return result
+        except (RuntimeError, ValueError) as exc:
+            return {"ok": False, "error": str(exc)}
+    result = _dispatch_tool(bridge, name, args, request_meta=request_meta)
+    if (name == "collab_set_pipeline" and action in ("save_swarm_blueprint", "reset_swarm_blueprint", "apply_swarm_preset")
+            or name == "hub_swarm" and action == "blueprint"):
+        cache = getattr(bridge, "_swarm_status_cache", {})
+        if args.get("saveAsGlobal"):
+            cache.clear()
+        else:
+            cache.pop(str(args.get("roomId") or DEFAULT_ROOM_ID), None)
+    return result
+
+
+def _dispatch_tool(
     bridge: AppServerBridge,
     name: str,
     args: dict[str, Any],
@@ -4635,22 +4924,30 @@ def dispatch_tool(
             raise ValueError("prompt cannot be empty")
         if not prompt and valid_images:
             prompt = "请查看附带的图片。"
-        kind = str(args.get("kind") or (default_task_kind(room, "codex") if owner else "implement")).strip().lower()
+        kind = str(args.get("kind") or (
+            default_task_kind(room, "codex", coordinator_turn=sender == "panel") if owner else "implement"
+        )).strip().lower()
+        if owner and room.get("codexEngine") == "cli":
+            return dispatch_tool(bridge, "collab_assign_task", {
+                **args, "roomId": owner, "target": "codex", "prompt": prompt, "kind": kind,
+            })
         if owner:
             blocked = _role_block(room, "codex", kind)
             if blocked:
                 return blocked
             if sender != "panel" and room["agOrchestrateMode"] == "confirm_before_dispatch":
-                return _create_dispatch_gate(bridge, room, "codex", kind, prompt, [])
+                return _create_dispatch_gate(bridge, room, "codex", kind, prompt, valid_images)
+        if owner and sender == "panel":
+            if args.get("cwd") and _norm_cwd(args["cwd"]) != _norm_cwd(room.get("cwd")):
+                return {"ok": False, "error": "发送目录与当前频道不符，请重新选择工作区。"}
+            _before_user_turn(bridge, room, "codex", prompt)
         relay_round = bridge.hub.begin_relay_round(owner) if owner and sender == "panel" else room.get("relayRound")
         task_id = ""
-        if owner and kind in ("plan", "review"):
+        if owner and kind in ("plan", "review", "orchestrate"):
             task_id = bridge.hub.create_task(
-                owner, "codex", kind, sender, prompt, relay_round=relay_round,
+                owner, "codex", kind, sender, prompt, context_files=valid_images, relay_round=relay_round,
             )["id"]
-        input_items: list[dict[str, Any]] = [{"type": "text", "text": args.get("text") or prompt, "text_elements": []}]
-        for img_path in valid_images:
-            input_items.append({"type": "localImage", "path": img_path})
+        input_items = _codex_inputs(args.get("text") or prompt, valid_images)
         params: dict[str, Any] = {
             "threadId": thread_id,
             "clientUserMessageId": f"{sender}:{uuid.uuid4().hex[:12]}",
@@ -4664,6 +4961,8 @@ def dispatch_tool(
             params["model"] = eff_model
         if eff_effort:
             params["effort"] = eff_effort
+        if args.get("serviceTier") or room.get("codexServiceTier"):
+            params["serviceTier"] = str(args.get("serviceTier") or room.get("codexServiceTier")).strip().lower()
         if room.get("codexApprovalPolicy"):
             params["approvalPolicy"] = room["codexApprovalPolicy"]
         sb_obj = _to_sandbox_policy_obj(room.get("codexSandbox"))
@@ -4731,10 +5030,13 @@ def dispatch_tool(
         )
         tid_for_tele = tid or bridge.get_last_active_thread_id()
         if tid_for_tele:
-            room = _room_for_codex_thread(bridge.hub, tid_for_tele, requested_room)
+            display_room = str(args.get("telemetryRoomId") or "").strip()
+            room = bridge.hub.get_room(display_room) if display_room and not requested_room else None
+            if not room or room.get("viewMode") != "bridge":
+                room = _room_for_codex_thread(bridge.hub, tid_for_tele, requested_room)
             room = room or bridge.hub.get_or_create_room(DEFAULT_ROOM_ID)
             ev_res["telemetry"] = bridge.get_telemetry_summary(
-                tid_for_tele, room["id"], tz_mode=str(room.get("timeZoneMode") or "utc8"),
+                tid_for_tele, room["id"], tz_mode=str(room.get("timeZoneMode") or "utc8"), room=room,
             )
         return ev_res
 
@@ -4752,12 +5054,22 @@ def dispatch_tool(
         )
 
     if name == "codex_tail_rollout":
-        return tail_rollout(
+        data = tail_rollout(
             thread_id=args.get("threadId"),
             from_line=args.get("from_line"),
             file_id=str(args.get("fileId") or ""),
             limit=int(args.get("limit", 30)),
         )
+        rid = str(args.get("roomId") or "").strip()
+        if rid:
+            room = bridge.hub.get_room(rid)
+            if room and room.get("viewMode") == "rollout":
+                tid = str((data.get("sessionMeta") or {}).get("id") or args.get("threadId") or "").strip()
+                if tid:
+                    data["telemetry"] = bridge.get_telemetry_summary(
+                        tid, rid, tz_mode=str(room.get("timeZoneMode") or "utc8"), room=room,
+                    )
+        return data
 
     if name == "collab_assign_task":
         room_id = str(args.get("roomId") or DEFAULT_ROOM_ID)
@@ -4774,47 +5086,27 @@ def dispatch_tool(
         if target not in ("antigravity", "claude", "codex", "dot", "gemini"):
             raise ValueError(f"Invalid target: {target}")
         room = bridge.hub.get_or_create_room(room_id)
-        kind = str(args.get("kind") or default_task_kind(room, target)).strip().lower()
+        kind = str(args.get("kind") or default_task_kind(
+            room, target, coordinator_turn=sender == "panel",
+        )).strip().lower()
         blocked = _role_block(room, target, kind)
         if blocked:
             return blocked
         context_files = [str(p) for p in args["contextFiles"]] if isinstance(args.get("contextFiles"), list) else []
+        if target == "codex":
+            valid_images = _collect_valid_local_images(valid_images + context_files)
         for img_p in valid_images:
             if img_p not in context_files:
                 context_files.append(img_p)
         img_md_block = _format_images_markdown(valid_images) if valid_images else ""
-        if sender != "panel" and target not in ("antigravity", "dot", "gemini") and room["agOrchestrateMode"] == "confirm_before_dispatch":
+        if sender != "panel" and target != "antigravity" and room["agOrchestrateMode"] == "confirm_before_dispatch":
             return _create_dispatch_gate(bridge, room, target, kind, prompt, context_files)
         relay_round = bridge.hub.begin_relay_round(room_id) if sender == "panel" else int(room["relayRound"])
         if cwd:
             room = bridge.hub.update_room(room_id, cwd=cwd)
 
-        # Auto-capture non-blocking hidden Git checkpoint before each user turn (0ms send overhead)
-        if sender == "panel" and str(room.get("cwd") or "").strip():
-            _cp_cwd = str(room.get("cwd") or "").strip()
-            _cp_seq = bridge.hub.get_room_max_seq(room_id)
-            _cp_label = f"{target}: {prompt[:60]}"
-            def _bg_checkpoint(_rid=room_id, _c=_cp_cwd, _sq=_cp_seq, _lbl=_cp_label, _tgt=target) -> None:
-                try:
-                    cp = create_git_checkpoint(_c, _rid, label=_lbl)
-                    if cp.get("ok"):
-                        bridge.hub.add_checkpoint(
-                            cp_id=cp["id"],
-                            room_id=_rid,
-                            msg_seq=_sq,
-                            label=_lbl,
-                            sender=_tgt,
-                            cwd=cp.get("repoRoot") or _c,
-                            git_ref=cp.get("gitRef") or "",
-                            commit_sha=cp.get("commitSha") or "",
-                            head_sha=cp.get("headSha") or "",
-                            branch=cp.get("branch") or "",
-                            summary=cp.get("summary") or "",
-                            created_at_ms=cp.get("createdAtMs"),
-                        )
-                except Exception:
-                    pass
-            threading.Thread(target=_bg_checkpoint, name=f"hub-cp-{room_id[:8]}", daemon=True).start()
+        if sender == "panel":
+            _before_user_turn(bridge, room, target, prompt)
 
         if target == "antigravity":
             ag_prompt = prompt
@@ -4854,12 +5146,16 @@ def dispatch_tool(
                 task_id=task["id"],
             )
             cl_health = bridge.get_claude_health(room_id)
-            ag_res = bridge.agy.send_prompt(
-                room_id=room_id,
-                prompt=ag_full_prompt,
-                task_id=task["id"],
-                claude_online=bool(cl_health.get("online")),
-            )
+            try:
+                ag_res = bridge.agy.send_prompt(
+                    room_id=room_id, prompt=ag_full_prompt, task_id=task["id"],
+                    claude_online=bool(cl_health.get("online")),
+                )
+            except Exception as exc:
+                ag_res = {"ok": False, "error": str(exc)}
+            if not ag_res.get("ok"):
+                error = str(ag_res.get("error") or "Antigravity 启动失败")
+                return {"ok": False, "target": target, "error": error, "task": bridge.hub.fail_task(task["id"], error)}
             wait_ms = int(args.get("wait_ms", 0))
             if wait_ms > 0:
                 done = bridge.hub.wait_for_task(task["id"], timeout_sec=wait_ms / 1000.0, stop_event=bridge._handoff_stop)
@@ -4878,117 +5174,25 @@ def dispatch_tool(
                 "ag": ag_res,
             }
 
-        if target == "dot":
+        if target in ("dot", "gemini"):
             task = bridge.hub.create_task(
-                room_id=room_id,
-                target="dot",
-                kind=kind,
-                sender=sender,
-                prompt=prompt,
-                context_files=context_files,
-                relay_round=relay_round,
+                room_id, target, kind, sender, prompt, context_files=context_files, relay_round=relay_round,
                 status="running",
             )
-            dot_display_base = prompt if prompt.lower().startswith("@dot") else f"@Dot {prompt}"
-            dot_display = f"{dot_display_base}\n{img_md_block}" if img_md_block else dot_display_base
+            display = prompt if prompt.lower().startswith(f"@{target}") else f"@{target.capitalize()} {prompt}"
             bridge.hub.add_message(
-                room_id,
-                sender,
-                sender_name,
-                "user",
-                sender_name,
-                dot_display,
-                meta=task["id"],
-                task_id=task["id"],
+                room_id, sender, sender_name, "user", sender_name,
+                f"{display}\n{img_md_block}" if img_md_block else display, meta=task["id"], task_id=task["id"],
             )
-            dot_res = bridge.dot.send_prompt(
-                room_id=room_id,
-                prompt=prompt,
-                task_id=task["id"],
-                sender=sender,
-            )
-            if not dot_res.get("ok"):
-                return {
-                    "ok": False,
-                    "target": "dot",
-                    "room": bridge.hub.get_or_create_room(room_id),
-                    "task": task,
-                    "dot": dot_res,
-                    "error": dot_res.get("error") or "Dot 发送失败",
-                }
+            sent = _send_cloud_task(bridge, task)
             wait_ms = int(args.get("wait_ms", 0))
-            if wait_ms > 0:
+            done = None
+            if sent["ok"] and wait_ms > 0:
                 done = bridge.hub.wait_for_task(task["id"], timeout_sec=wait_ms / 1000.0, stop_event=bridge._handoff_stop)
-                return {
-                    "ok": bool(done and done.get("status") == "completed"),
-                    "target": "dot",
-                    "room": bridge.hub.get_or_create_room(room_id),
-                    "task": done or task,
-                    "dot": dot_res,
-                }
             return {
-                "ok": True,
-                "target": "dot",
-                "room": bridge.hub.get_or_create_room(room_id),
-                "task": task,
-                "dot": dot_res,
-            }
-
-        if target == "gemini":
-            task = bridge.hub.create_task(
-                room_id=room_id,
-                target="gemini",
-                kind=kind,
-                sender=sender,
-                prompt=prompt,
-                context_files=context_files,
-                relay_round=relay_round,
-                status="running",
-            )
-            gem_display_base = prompt if prompt.lower().startswith("@gemini") else f"@Gemini {prompt}"
-            gem_display = f"{gem_display_base}\n{img_md_block}" if img_md_block else gem_display_base
-            bridge.hub.add_message(
-                room_id,
-                sender,
-                sender_name,
-                "user",
-                sender_name,
-                gem_display,
-                meta=task["id"],
-                task_id=task["id"],
-            )
-            gem_res = bridge.gemini_web.send_prompt(
-                room_id=room_id,
-                prompt=prompt,
-                task_id=task["id"],
-                sender=sender,
-                attachments=valid_images,
-            )
-            if not gem_res.get("ok"):
-                return {
-                    "ok": False,
-                    "target": "gemini",
-                    "room": bridge.hub.get_or_create_room(room_id),
-                    "task": task,
-                    "gemini": gem_res,
-                    "error": gem_res.get("error") or "Gemini 网页端发送失败",
-                }
-            wait_ms = int(args.get("wait_ms", 0))
-            if wait_ms > 0:
-                done = bridge.hub.wait_for_task(task["id"], timeout_sec=wait_ms / 1000.0, stop_event=bridge._handoff_stop)
-                return {
-                    "ok": bool(done and done.get("status") == "completed"),
-                    "target": "gemini",
-                    "room": bridge.hub.get_or_create_room(room_id),
-                    "task": done or task,
-                    "gemini": gem_res,
-                }
-            return {
-                "ok": True,
-                "target": "gemini",
-                "room": bridge.hub.get_or_create_room(room_id),
-                "task": task,
-                "gemini": gem_res,
+                "ok": sent["ok"] and (wait_ms <= 0 or bool(done and done.get("status") == "completed")),
+                "target": target, "room": bridge.hub.get_or_create_room(room_id),
+                "task": done or bridge.hub.get_task(task["id"]) or task, target: sent, "error": sent.get("error"),
             }
 
         prefix = "@Claude " if target == "claude" else "@Codex "
@@ -5056,6 +5260,7 @@ def dispatch_tool(
             }
 
         if target == "codex":
+            prompt = _codex_context(prompt, context_files, valid_images)
             cx_engine = str(room.get("codexEngine") or "app_server")
             if cx_engine == "cli":
                 task = bridge.hub.create_task(
@@ -5090,8 +5295,11 @@ def dispatch_tool(
                     approval=room.get("codexApprovalPolicy"),
                     images=valid_images,
                 )
+                if not cli_res.get("ok"):
+                    task = bridge.hub.fail_task(task["id"], str(cli_res.get("error") or "Codex CLI 派发失败")) or task
                 return {
                     "ok": bool(cli_res.get("ok")),
+                    "error": cli_res.get("error"),
                     "target": "codex",
                     "engine": "cli",
                     "room": bridge.hub.get_or_create_room(room_id),
@@ -5121,9 +5329,7 @@ def dispatch_tool(
                 task_id=task["id"],
             )
             cursor = bridge.current_seq()
-            codex_inputs: list[dict[str, Any]] = [{"type": "text", "text": prompt, "text_elements": []}]
-            for img_p in valid_images:
-                codex_inputs.append({"type": "localImage", "path": img_p})
+            codex_inputs = _codex_inputs(prompt, valid_images)
             turn_params: dict[str, Any] = {
                 "threadId": tid,
                 "clientUserMessageId": f"{sender}:hub_{task['id']}",
@@ -5224,28 +5430,59 @@ def dispatch_tool(
         if resolution.get("ok") is False:
             return resolution
         result = _dispatch_director_task(bridge, resolution["resolvedRoomId"], args)
-        return {**result, **resolution}
+        return {**resolution, **result}
 
     if name == "collab_approve_dispatch":
         task_id = str(args["taskId"])
         extra_note = str(args.get("extraNote") or "")
-        updated = bridge.hub.approve_director_dispatch(task_id, extra_note=extra_note)
+        updated = bridge.hub.approve_director_dispatch(
+            task_id, extra_note=extra_note, room_id=str(args.get("roomId") or ""),
+        )
         if updated.get("error"):
             return {"ok": False, "error": updated["error"], "task": updated}
         wake_res: dict[str, Any] = {"woke": False, "reason": "codex_queued"}
         if not updated.get("approvalApplied"):
-            return {"ok": True, "task": updated}
-        if updated.get("target") == "claude":
+            if updated.get("status") in ("failed", "cancelled") or updated.get("handoffStatus") not in (
+                "completed", "queued_for_codex", "queued_for_antigravity", "dispatched_to_" + updated["target"],
+            ):
+                return {"ok": False, "error": updated.get("resultText") or "该审批已失效。", "task": updated}
+            return {"ok": True, "task": updated, "alreadyProcessed": True}
+        target = updated["target"]
+        if target in ("dot", "gemini"):
+            sent = _send_cloud_task(bridge, updated)
+            return {"ok": sent["ok"], "target": target, "task": bridge.hub.get_task(task_id),
+                    "wakeup": {"woke": sent["ok"], target: sent}, "error": sent.get("error")}
+        if target == "antigravity":
+            rid = updated["roomId"]
+            if updated.get("status") == "awaiting_ide_host":
+                return {"ok": True, "target": target, "task": updated, "wakeup": {"reason": "queued_for_ide"}}
+            try:
+                ag_res = bridge.agy.send_prompt(
+                    room_id=rid, prompt=updated["prompt"], task_id=task_id,
+                    claude_online=bool(bridge.get_claude_health(rid).get("online")),
+                )
+                if not ag_res.get("ok"):
+                    raise RuntimeError(ag_res.get("error") or "Antigravity 启动失败")
+            except Exception as exc:
+                return {"ok": False, "error": str(exc), "task": bridge.hub.fail_task(task_id, str(exc))}
+            return {"ok": True, "target": target, "task": updated, "wakeup": ag_res}
+        if target == "claude":
             rid = str(updated.get("roomId") or DEFAULT_ROOM_ID)
             room = bridge.hub.get_or_create_room(rid)
             if str(room.get("claudeEngine") or "desktop") == "cli":
-                cli_res = bridge.claude_cli.send_prompt(
-                    room_id=rid,
-                    prompt=str(updated.get("prompt") or ""),
-                    task_id=str(updated["id"]),
-                    kind=str(updated.get("kind") or "implement"),
-                )
-                wake_res = {"woke": bool(cli_res.get("ok")), "reason": "claude_cli_started", "claudeCli": cli_res}
+                try:
+                    cli_res = bridge.claude_cli.send_prompt(
+                        room_id=rid,
+                        prompt=str(updated.get("prompt") or ""),
+                        task_id=str(updated["id"]),
+                        kind=str(updated.get("kind") or "implement"),
+                    )
+                except Exception as exc:
+                    cli_res = {"ok": False, "error": str(exc)}
+                if not cli_res.get("ok"):
+                    error = str(cli_res.get("error") or "Claude CLI 启动失败")
+                    return {"ok": False, "error": error, "task": bridge.hub.fail_task(task_id, error)}
+                wake_res = {"woke": True, "reason": "claude_cli_started", "claudeCli": cli_res}
             else:
                 standby = bridge.hub.is_claude_standing_by(rid)
                 if not standby and room.get("wakeMode") != "manual":
@@ -5260,13 +5497,35 @@ def dispatch_tool(
         return {"ok": True, "task": updated, "wakeup": wake_res}
 
     if name == "collab_approve_handoff":
-        updated = bridge.hub.approve_codex_handoff(str(args["taskId"]), extra_note=str(args.get("extraNote") or ""))
+        updated = bridge.hub.approve_codex_handoff(
+            str(args["taskId"]), extra_note=str(args.get("extraNote") or ""), room_id=str(args.get("roomId") or ""),
+        )
         return {"ok": bool(updated["approvalApplied"]), "task": updated}
 
     if name == "collab_set_pipeline":
         room_id = str(args.get("roomId") or DEFAULT_ROOM_ID)
         action = str(args.get("action") or "update").strip().lower()
 
+        if "commitPolicy" in args:
+            _require_panel(args)
+            if action != "update" or not args.get("roomId") or set(args) - {"action", "roomId", "uiIntent", "commitPolicy"}:
+                raise ValueError("请单独为当前频道设置本地提交方式。")
+            from turn_control import set_commit_policy
+            result = set_commit_policy(bridge.hub, room_id, args["commitPolicy"])
+            bridge._swarm_status_cache.pop(room_id, None)
+            return result
+
+        if "dispatchPolicy" in args:
+            _require_panel(args)
+            if action != "update" or not args.get("roomId") or set(args) - {"action", "roomId", "uiIntent", "dispatchPolicy"}:
+                raise ValueError("请单独为当前频道设置派单审批方式。")
+            from turn_control import set_policy
+            result = set_policy(bridge.hub, room_id, args["dispatchPolicy"])
+            bridge._swarm_status_cache.pop(room_id, None)
+            return {**result, "room": bridge.hub.get_room(room_id)}
+
+        if action in ("terminal", "workspace_editor"):
+            raise PermissionError("此操作仅限本机独立窗口。")
         if action == "focus_claude":
             res_action = focus_claude_desktop()
             bridge._claude_probe_cache = (0.0, {})
@@ -5659,7 +5918,7 @@ def dispatch_tool(
                 meta=task["id"],
                 task_id=task["id"],
             )
-            ping_res = bridge.dot.send_prompt(room_id=room_id, prompt=ping_text, task_id=task["id"], sender="panel")
+            ping_res = _send_cloud_task(bridge, task)
             return {"ok": bool(ping_res.get("ok")), "dot": bridge.dot.get_health(room_id, force=True), "result": ping_res, "error": ping_res.get("error")}
 
         if action == "dot_renew_subscription":
@@ -5736,6 +5995,9 @@ def dispatch_tool(
             res_ap = bridge.remote_mcp.resolve_approval(aid, allow=allow)
             return {**res_ap, "remoteMcp": res_ap.get("status"), "remoteApprovals": bridge.remote_mcp.list_pending_approvals()}
 
+        if action in ("git_review", "git_publish", "git_forge", "selective_restore"):
+            return _review_command(bridge, room_id, action, args)
+
         if action == "git_status":
             room = bridge.hub.get_or_create_room(room_id)
             rcwd = str(room.get("cwd") or DEFAULT_CWD)
@@ -5753,7 +6015,7 @@ def dispatch_tool(
         if action == "git_file_diff":
             room = bridge.hub.get_or_create_room(room_id)
             rcwd = str(room.get("cwd") or DEFAULT_CWD)
-            rel_p = str(args.get("path") or args.get("filePath") or "").strip()
+            rel_p = str(args.get("path") or args.get("filePath") or "")
             return get_git_file_diff(rcwd, rel_p)
 
         if action == "git_commit":
@@ -5761,6 +6023,8 @@ def dispatch_tool(
             rcwd = str(room.get("cwd") or DEFAULT_CWD)
             commit_msg = str(args.get("commitMessage") or args.get("message") or "").strip()
             sel_files = args.get("files") if isinstance(args.get("files"), list) else None
+            if "files" in args and not sel_files:
+                return {"ok": False, "error": "未选中要提交的文件。"}
             c_res = commit_git_changes(rcwd, commit_msg, files=sel_files)
             if c_res.get("ok"):
                 cp = create_git_checkpoint(rcwd, room_id, label=f"提交后快照: {commit_msg[:48]}")
@@ -5772,6 +6036,7 @@ def dispatch_tool(
                         label=f"提交后: {commit_msg[:48]}",
                         sender="git",
                         cwd=cp.get("repoRoot") or rcwd,
+                        workspace_cwd=cp["workspaceCwd"],
                         git_ref=cp.get("gitRef") or "",
                         commit_sha=cp.get("commitSha") or "",
                         head_sha=cp.get("headSha") or "",
@@ -5799,6 +6064,7 @@ def dispatch_tool(
                 label=lbl,
                 sender="user",
                 cwd=cp.get("repoRoot") or rcwd,
+                workspace_cwd=cp["workspaceCwd"],
                 git_ref=cp.get("gitRef") or "",
                 commit_sha=cp.get("commitSha") or "",
                 head_sha=cp.get("headSha") or "",
@@ -5809,36 +6075,53 @@ def dispatch_tool(
             return {"ok": True, "checkpoint": saved, "checkpoints": bridge.hub.list_checkpoints(room_id, limit=25)}
 
         if action == "checkpoint_rollback":
-            room = bridge.hub.get_or_create_room(room_id)
-            rcwd = str(room.get("cwd") or DEFAULT_CWD)
+            room = bridge.hub.get_room(room_id)
+            if not room:
+                return {"ok": False, "error": "回退目标频道不存在。"}
+            rcwd = str(room.get("cwd") or "")
             cp_id = str(args.get("checkpointId") or "").strip()
-            restore_files = bool(args.get("restoreFiles", False))
+            restore_files = args.get("restoreFiles", False)
+            if not isinstance(restore_files, bool):
+                return {"ok": False, "error": "restoreFiles 必须为布尔值。"}
             to_seq_arg = args.get("toSeq")
-            cp_rec = bridge.hub.get_checkpoint(cp_id) if cp_id else None
-            if cp_id and not cp_rec:
-                return {"ok": False, "error": f"未找到快照 {cp_id}"}
+            cp_rec = bridge.hub.get_checkpoint(cp_id, room_id) if cp_id else None
+            if cp_id and (not cp_rec or cp_rec.get("roomId") != room_id):
+                return {"ok": False, "error": "当前频道中未找到该快照。"}
             if restore_files and not cp_rec:
                 return {"ok": False, "error": "还原工作区文件需要指定有效的 Git Checkpoint 快照。"}
+            if to_seq_arg is not None and not re.fullmatch(r"[0-9]{1,19}", str(to_seq_arg)):
+                return {"ok": False, "error": "无效的回退消息序号。"}
+            initial_seq = bridge.hub.get_room_max_seq(room_id)
+            if cp_rec:
+                target_seq = int(cp_rec["msgSeq"])
+                if target_seq < 0 or (to_seq_arg is not None and int(to_seq_arg) != target_seq):
+                    return {"ok": False, "error": "回退消息序号与快照不一致。"}
+                binding_error = checkpoint_binding_error(room, cp_rec)
+                if binding_error:
+                    return {"ok": False, "error": binding_error}
+            elif to_seq_arg is not None:
+                target_seq = int(to_seq_arg)
+            else:
+                return {"ok": False, "error": "请选择有效的快照或消息。"}
             restore_res: dict[str, Any] | None = None
             if restore_files and cp_rec:
-                target_cwd = str(cp_rec.get("cwd") or rcwd)
-                restore_res = restore_git_checkpoint(
-                    target_cwd,
-                    room_id,
-                    str(cp_rec.get("gitRef") or ""),
-                    commit_sha=str(cp_rec.get("commitSha") or ""),
-                )
-                if not restore_res.get("ok"):
-                    return restore_res
-                bak = restore_res.get("backupCheckpoint")
-                if isinstance(bak, dict) and bak.get("ok"):
+                if not cp_rec.get("commitSha") or not cp_rec.get("gitRef", "").endswith("/" + cp_id):
+                    return {"ok": False, "error": "快照引用与编号不符。"}
+                # Persist the safety checkpoint before the first workspace write.
+                def save_backup(bak: dict[str, Any]) -> None:
+                    current = bridge.hub.get_room(room_id)
+                    if not current or checkpoint_binding_error(current, cp_rec):
+                        raise ValueError("频道工作区已变更。")
+                    if bridge.hub.get_room_max_seq(room_id) != initial_seq:
+                        raise ValueError("频道消息已变更，请刷新后重试。")
                     bridge.hub.add_checkpoint(
                         cp_id=bak["id"],
                         room_id=room_id,
-                        msg_seq=bridge.hub.get_room_max_seq(room_id),
-                        label=f"回滚前自动备份",
+                        msg_seq=initial_seq,
+                        label="回滚前自动备份",
                         sender="system",
-                        cwd=bak.get("repoRoot") or target_cwd,
+                        cwd=bak["repoRoot"],
+                        workspace_cwd=bak["workspaceCwd"],
                         git_ref=bak.get("gitRef") or "",
                         commit_sha=bak.get("commitSha") or "",
                         head_sha=bak.get("headSha") or "",
@@ -5846,21 +6129,27 @@ def dispatch_tool(
                         summary=bak.get("summary") or "",
                         created_at_ms=bak.get("createdAtMs"),
                     )
-            target_seq = int(to_seq_arg) if to_seq_arg is not None else (int(cp_rec["msgSeq"]) if cp_rec else -1)
-            deleted_msgs = 0
-            if target_seq >= 0:
-                deleted_msgs = bridge.hub.rewind_room_messages(room_id, target_seq)
+                restore_res = restore_git_checkpoint(
+                    rcwd, room_id, str(cp_rec.get("gitRef") or ""),
+                    commit_sha=str(cp_rec.get("commitSha") or ""), on_backup=save_backup,
+                )
+                if not restore_res.get("ok"):
+                    return restore_res
+                bak = restore_res.get("backupCheckpoint")
+                if not isinstance(bak, dict) or not bak.get("ok") or not bak.get("id"):
+                    return {"ok": False, "error": "未能确认回滚前备份，未回退对话。"}
             mode_desc = "对话 + 工作区文件均已还原（已自动保存回滚前安全备份）" if restore_files else "已仅回退对话记录（保留当前工作区文件）"
             lbl_txt = (cp_rec.get("label") if cp_rec else f"消息 #{target_seq}") or "指定节点"
-            bridge.hub.add_message(
-                room_id,
-                "system",
-                "时光机",
-                "relay_notice",
-                f"↩ 已回退至「{lbl_txt}」· {mode_desc}",
-                "",
-                meta="checkpoint_rollback",
-            )
+            try:
+                deleted_msgs = bridge.hub.rewind_room_messages(
+                    room_id, target_seq, expected_cwd=rcwd, require_message=not cp_rec,
+                    expected_max_seq=initial_seq, notice=f"↩ 已回退至「{lbl_txt}」· {mode_desc}",
+                )
+            except Exception as exc:
+                return {
+                    "ok": False, "restoredFiles": restore_files, "restoreResult": restore_res,
+                    "error": ("文件已还原，已保留回滚前备份。" if restore_files else "") + f"对话回退失败：{exc}",
+                }
             return {
                 "ok": True,
                 "restoredFiles": restore_files,
@@ -5884,7 +6173,7 @@ def dispatch_tool(
             if not wt_res.get("ok"):
                 return wt_res
             disp_name = rname or f"🌿 {Path(wt_res['workspacePath']).name}"
-            new_room = bridge.hub.get_or_create_room(new_rid, name=disp_name, cwd=wt_res["workspacePath"])
+            bridge.hub.get_or_create_room(new_rid, cwd=wt_res["workspacePath"])
             new_room = bridge.hub.update_room(
                 new_rid,
                 name=disp_name,
@@ -5919,7 +6208,7 @@ def dispatch_tool(
                     branch = str(st.get("branch") or "")
             if not base_repo or not branch:
                 return {"ok": False, "error": "当前频道未绑定独立 Worktree 分支"}
-            m_res = merge_tab_worktree(base_repo, branch, mode=str(args.get("mergeMode") or "merge"))
+            m_res = merge_tab_worktree(base_repo, branch, worktree_path=str(room.get("cwd") or ""), mode=str(args.get("mergeMode") or "merge"))
             if m_res.get("ok"):
                 bridge.hub.add_message(
                     room_id,
@@ -5944,7 +6233,7 @@ def dispatch_tool(
                     branch = str(st.get("branch") or "")
             if not base_repo or not branch:
                 return {"ok": False, "error": "当前频道不是独立 Worktree"}
-            rm_res = cleanup_tab_worktree(base_repo, wt_cwd, branch, force=bool(args.get("force", False)))
+            rm_res = cleanup_tab_worktree(base_repo, wt_cwd, branch, force=args.get("force") is True)
             if rm_res.get("ok"):
                 bridge.hub.update_room(room_id, cwd=base_repo, worktreeBaseRepo="", worktreeBranch="")
             return {**rm_res, "room": bridge.hub.get_or_create_room(room_id), "rooms": bridge.hub.list_rooms()}
@@ -5986,7 +6275,8 @@ def dispatch_tool(
             }
 
         if action == "reload_ui_bundle":
-            html = load_monitor_html()
+            # Hot reload runs in the same window and keeps the existing panel capability.
+            html = load_monitor_html().replace(f'<script>window.__HUB_UI_INTENT__="{_UI_INTENT}";</script>', "", 1)
             chunk_size = max(65536, min(900000, int(args.get("chunkSize") or 524288)))
             chunk_index = max(0, int(args.get("chunkIndex") or 0))
             total_chunks = max(1, (len(html) + chunk_size - 1) // chunk_size)
@@ -6013,7 +6303,7 @@ def dispatch_tool(
                     "activeItems": active_items[:12],
                     "serverVersion": BOOT_PLUGIN_VERSION,
                     "diskVersion": _read_disk_plugin_version(),
-                    "error": f"当前有 {len(active_items)} 个运行中的任务/蜂群成员，重启后台服务会中断它们。",
+                    "error": f"当前有 {len(active_items)} 个运行任务、蜂群成员或终端，重启后台服务会中断它们。",
                 }
             method = _schedule_plugin_server_restart(bridge)
             return {
@@ -6025,6 +6315,13 @@ def dispatch_tool(
             }
 
         if action == "refresh_quota":
+            room_cur = bridge.hub.get_or_create_room(room_id)
+            bound = str(room_cur.get("codexThreadId") or "").strip()
+            requested = str(args.get("threadId") or "").strip()
+            # Unbound channels must never pick up the last active thread of another room.
+            if requested and requested != bound and room_cur.get("viewMode", "collab") == "collab":
+                raise ValueError("当前频道已切换或未绑定该 Codex 线程，请刷新频道。")
+            tid_cur = requested if room_cur.get("viewMode") == "rollout" else requested or bound
             try:
                 bridge.telemetry.invalidate_codex_cache()
             except Exception as exc:
@@ -6041,12 +6338,15 @@ def dispatch_tool(
                     bridge.hub.set_claude_quota(cq_fresh)
             except Exception as exc:
                 log_err(f"refresh_quota (claude) failed: {exc}")
-            room_cur = bridge.hub.get_or_create_room(room_id)
-            tid_cur = str(args.get("threadId") or room_cur.get("codexThreadId") or bridge.get_last_active_thread_id() or "").strip()
-            return {
-                "ok": True,
-                "telemetry": bridge.get_telemetry_summary(tid_cur, room_id, tz_mode=str(room_cur.get("timeZoneMode") or "utc8")),
-            }
+            current = bridge.hub.get_room(room_id)
+            if current is None or str(current.get("codexThreadId") or "").strip() != bound:
+                raise ValueError("频道的线程绑定已变更，请重新刷新。")
+            summary = bridge.get_telemetry_summary(
+                tid_cur, room_id, tz_mode=str(current.get("timeZoneMode") or "utc8"), force=True,
+            )
+            if not summary.get("session"):
+                return {"ok": False, "error": "未能获取最新用量，请稍后重试。"}
+            return {"ok": True, "telemetry": summary}
 
         if action == "set_tab_open":
             tab_open = bool(args.get("tabOpen", True))
@@ -6229,6 +6529,10 @@ def dispatch_tool(
             cwd=args.get("cwd"),
             codexThreadId=args.get("codexThreadId"),
         )
+        if any(args.get(k) is not None for k in (
+            "swarmMaxWorkers", "swarmAutoNarrator", "swarmAutoMonitor", "swarmEnabled", "commander", "agOrchestrateMode",
+        )):
+            bridge._swarm_status_cache.pop(room_id, None)
         res_out: dict[str, Any] = {
             "ok": True,
             "room": updated,
@@ -6258,18 +6562,31 @@ def dispatch_tool(
         return res_out
 
     if name == "collab_read_room":
+        if "history" in args:
+            page = args["history"]
+            if not isinstance(page, dict) or not isinstance(args.get("roomId"), str):
+                raise ValueError("请选择历史记录所属的频道")
+            return bridge.hub.read_history_page(
+                args["roomId"], before_seq=page.get("beforeSeq", 0),
+                query=page.get("query", ""), include_logs=page.get("includeLogs", False),
+            )
         rid = str(args.get("roomId") or DEFAULT_ROOM_ID)
         if args.get("markActive"):
             bridge.hub.set_last_active_room_id(rid)
-        return _build_collab_room_state(
-            bridge,
-            room_id=rid,
-            after_seq=int(args.get("afterSeq", 0)),
-            codex_cursor=int(args.get("codexCursor", 0)),
-            msg_limit=100,
-            swarm_after_seq=int(args.get("swarmAfterSeq", 0)),
-            ui_compact=bool(args.get("uiCompact", False)),
-        )
+        compact = bool(args.get("uiCompact"))
+        with bridge.hub.poll_reads() if compact else nullcontext():
+            result = _build_collab_room_state(
+                bridge,
+                room_id=rid,
+                after_seq=int(args.get("afterSeq", 0)),
+                codex_cursor=int(args.get("codexCursor", 0)),
+                msg_limit=100,
+                swarm_after_seq=int(args.get("swarmAfterSeq", 0)),
+                ui_compact=compact,
+            )
+        if compact:
+            _compact_poll(result, args)
+        return result
 
     if name == "collab_read_multi_rooms":
         bridge.mark_ui_host()
@@ -6329,10 +6646,87 @@ def dispatch_tool(
     if name == "hub_swarm":
         rid = str(args.get("roomId") or DEFAULT_ROOM_ID)
         act = str(args.get("action") or "status").strip().lower()
+        if act in ("merge_preview", "request_merge") or (act == "merge" and
+                (args.get("mergeMode") or "diff") != "diff" and not args.get("uiIntent")):
+            from hub_swarm_mcp import merge_request
+            if not args.get("roomId"):
+                raise ValueError("请明确指定合入频道。")
+            return merge_request(bridge.hub, rid, args, preview=act == "merge_preview")
+        if act == "local_commits":
+            from hub_swarm_mcp import local_commits
+            if not args.get("roomId"):
+                raise ValueError("请明确指定要核对的频道。")
+            return local_commits(bridge.hub, rid, str(args.get("name") or ""))
         if act != "status":
             bridge._swarm_status_cache.pop(rid, None)
         if act == "status":
-            return bridge.swarm.get_status(rid)
+            return {**bridge.swarm.get_status(rid), "pendingApprovals": bridge.hub.pending_swarm_approvals(rid)}
+        if "_planId" in args:
+            raise ValueError("内部计划编号仅由后台分配。")
+        if act in ("commit_preview", "commit_worker"):
+            _require_panel(args)
+            preview = str(args.get("previewId") or "") if act == "commit_worker" else ""
+            if not args.get("roomId") or (act == "commit_worker" and not preview):
+                raise ValueError("请先在当前频道预览成员的变更清单。")
+            try:
+                return bridge.swarm.commit_worker(room_id=rid, name=str(args.get("name") or ""),
+                                                  preview_id=preview, message=str(args.get("commitMessage") or ""))
+            finally:
+                bridge._swarm_status_cache.pop(rid, None)
+        if act in ("private", "private_history", "reassign"):
+            _require_panel(args)
+            member = str(args.get("name") or "")
+            if act == "private":
+                return bridge.swarm.private_message(room_id=rid, name=member, text=str(args.get("text") or ""))
+            if act == "private_history":
+                return bridge.swarm.private_history(room_id=rid, name=member)
+            return bridge.swarm.reassign_member(room_id=rid, name=member, brief=str(args.get("brief") or ""))
+        if act in ("approve", "reject", "native_swarm"):
+            _require_panel(args)
+        if act in ("approve", "reject"):
+            approved = act == "approve"
+            approval_id = str(args.get("approvalId") or "")
+            args = bridge.hub.take_swarm_approval(rid, approval_id, approve=approved)
+            if not approved:
+                if args["action"] == "merge":
+                    _merge_notice(bridge.hub, rid, args["mergePlan"], {"phase": "rejected"}, approval_id)
+                return {"ok": True, "phase": "rejected"}
+            act = args["action"]
+            if act == "merge":
+                plan = args["mergePlan"]
+                try:
+                    result = bridge.swarm.merge_approved_batch(room_id=rid, plan=plan)
+                except Exception as exc:
+                    _merge_notice(bridge.hub, rid, plan, {"ok": False, "error": str(exc)}, approval_id)
+                    raise
+                else:
+                    _merge_notice(bridge.hub, rid, plan, result, approval_id)
+                    return result
+                finally:
+                    bridge._swarm_status_cache.pop(rid, None)
+            if act=="turn":
+                if args.get("_invalid"):
+                    raise ValueError("待处理消息或成员状态有变，已撤销本次批准，请核对新申请。")
+                launched = bridge.swarm._launch_member_turn(rid,args["name"],_approved_turn=True,**args["_turn"])
+                return {"ok":bool(launched),"error":"" if launched else "启动条件已改变。"}
+        elif act in ("kickoff", "add", "retry", "native_swarm"):
+            awaiting = bridge.hub.request_swarm_approval(rid, act, args)
+            if awaiting:
+                return awaiting
+        if act == "native_swarm":
+            return _native_swarm(bridge.hub.get_or_create_room(rid), args, bool((request_meta or {}).get("standalone")))
+        if act == "review":
+            if "targets" in args:
+                if not args.get("roomId"):
+                    raise ValueError("批量交验必须明确指定频道。")
+                try:
+                    return bridge.swarm.review_submissions(room_id=rid, targets=args["targets"])
+                finally:
+                    bridge._swarm_status_cache.pop(rid, None)
+            return bridge.swarm.request_review(room_id=rid, name=str(args.get("name") or ""),
+                                               reviewer=str(args.get("reviewer") or ""))
+        if act == "retry":
+            return bridge.swarm.retry_member(room_id=rid, name=str(args.get("name") or ""))
         if act == "models":
             return bridge.swarm.list_models(rid, telemetry=bridge.telemetry)
         if act == "title":
@@ -6350,7 +6744,7 @@ def dispatch_tool(
                 workspace=str(args.get("workspace") or ""),
                 channels=args.get("channels") if isinstance(args.get("channels"), list) else None,
                 tasks=args.get("tasks") if isinstance(args.get("tasks"), list) else None,
-                n=int(args.get("n") or 1),
+                n=int(args.get("n", 1)),
                 fork_from=str(args.get("fork") or ""),
             )
         if act == "blueprint":
@@ -6379,7 +6773,11 @@ def dispatch_tool(
                 goal=str(args.get("goal") or args.get("brief") or ""),
                 title=str(args.get("title") or ""),
                 tasks=args.get("tasks") if isinstance(args.get("tasks"), list) else None,
+                n=int(args["n"]) if args.get("n") is not None else None,
                 force_direct=bool(args.get("forceDirect", False)),
+                acceptance_criteria=str(args.get("acceptanceCriteria") or ""),
+                plan_id=str(args.get("_planId") or ""),
+                council=bool(args.get("council", False)),
             )
         if act == "model":
             return bridge.swarm.switch_member_model(
@@ -6394,6 +6792,7 @@ def dispatch_tool(
             return bridge.swarm.kill_member(
                 room_id=rid,
                 name=str(args.get("name") or ""),
+                expected_members=args.get("expectedMembers"),
                 force=bool(args.get("force", False)),
             )
         if act == "channel":
@@ -6405,6 +6804,8 @@ def dispatch_tool(
                 name=str(args.get("name") or ""),
             )
         if act == "merge":
+            if (args.get("mergeMode") or "diff") != "diff":
+                _require_panel(args)
             return bridge.swarm.merge_member_worktree(
                 room_id=rid,
                 name=str(args.get("name") or ""),
@@ -6417,11 +6818,20 @@ def dispatch_tool(
             return bridge.swarm.clear_member_warning(rid, str(args.get("name") or ""))
         raise ValueError(f"Unknown hub_swarm action: {act!r}")
 
+    if name in ("hub_post_message", "hub_read_board", "hub_swarm_wait"):
+        # Workers use their own per-turn bound MCP. The shared endpoint cannot sign as a worker.
+        identity = str(args.get("asMember") or "coordinator").strip().lower()
+        if identity != "coordinator" and not (name == "hub_read_board" and identity == "@ui-reader") and not (
+            name == "hub_post_message" and identity == "user"
+        ):
+            raise PermissionError("公共接口不能代其他蜂群成员操作留言板。")
     if name == "hub_post_message":
+        from hub_swarm_mcp import guard_dispatcher_post
+        guard_dispatcher_post(str(args.get("text") or ""))
         return bridge.swarm.post_message(
             room_id=str(args.get("roomId") or DEFAULT_ROOM_ID),
             text=str(args.get("text") or ""),
-            author=str(args.get("asMember") or "coordinator"),
+            author=identity,
             channel=str(args.get("channel") or ""),
         )
 
@@ -6432,12 +6842,12 @@ def dispatch_tool(
             channel=str(args.get("channel") or ""),
             limit=int(args.get("limit") or 100),
             status=bool(args.get("status", False)),
-            as_member=str(args.get("asMember") or "coordinator"),
+            as_member=identity,
         )
 
     if name == "hub_swarm_wait":
         rid = str(args.get("roomId") or DEFAULT_ROOM_ID)
-        member = str(args.get("asMember") or "coordinator").strip().lower()
+        member = identity
         since_i = max(0, int(args.get("since") or 0))
         m_only = bool(args.get("mentions_only", True))
         bridge.hub.update_swarm_member(

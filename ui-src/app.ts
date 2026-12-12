@@ -7,6 +7,10 @@ import { version as pluginVersion } from "../plugin.json";
 import { PERSONA_ASSETS, TRIO_BG_IMAGE, TRIO_BG_LANDSCAPE_IMAGE, type PersonaKey } from "./personas";
 import { SwarmUiController, type SwarmBlueprint, type SwarmBlueprintBundle, type SwarmMember, type SwarmTab } from "./swarm-ui";
 import { GitDiffPanelController } from "./git-panel";
+import { setupModels, profileOptions } from "./model-center";
+import { setupRoomHistory } from "./room-history";
+import { setupTerminal } from "./terminal";
+import { countOptions, DEFAULT_SWARM_SEATS, MAX_SWARM_SEATS, seatLimit } from "./swarm-capacity";
 import { earliestStart, elapsed as swarmElapsed, hasMemberWarning, swarmWorking } from "./swarm-view-data";
 
 type Mode = "collab" | "bridge" | "claude" | "rollout";
@@ -56,8 +60,15 @@ interface AgQuotaBucket {
 }
 
 interface TelemetrySummary {
+  roomId?: string;
+  threadId?: string;
+  asOfMs?: number;
+  currentTokPerSecLive?: boolean;
+  incomplete?: boolean;
+  warnings?: string[];
   session: {
     totalTokens: number;
+    unclassifiedTokens?: number;
     inputTokens: number;
     uncachedInputTokens: number;
     cachedInputTokens: number;
@@ -170,6 +181,7 @@ interface TelemetrySummary {
 
 interface FeedItem {
   key: string;
+  seq?: number;
   kind: "user" | "assistant" | "reasoning" | "tool" | "approval_gate" | "relay_notice" | "error";
   sender: SenderKind;
   senderName: string;
@@ -220,7 +232,12 @@ interface ThreadSummary {
 
 interface RoomSummary {
   id: string;
+  rewindAtMs?: number;
+  swarmMaxWorkers?: number;
   name: string;
+  commander?: "antigravity" | "claude" | "codex" | "";
+  defaultTarget?: string;
+  pipelineMode?: string;
   cwd?: string;
   codexThreadId?: string;
   tabOpen?: boolean;
@@ -638,12 +655,17 @@ const els = {
   expClaudeInput: document.getElementById("expClaudeInput") as HTMLInputElement,
   expCodexInput: document.getElementById("expCodexInput") as HTMLInputElement,
   refreshQuotaBtn: document.getElementById("refreshQuotaBtn") as HTMLButtonElement,
+  refreshUsageBtn: document.getElementById("refreshUsageBtn") as HTMLButtonElement,
   popQuotaCards: document.getElementById("popQuotaCards") as HTMLElement,
   popTotalExact: document.getElementById("popTotalExact") as HTMLElement,
+  popUsageStatus: document.getElementById("popUsageStatus") as HTMLElement,
+  popUsageScope: document.getElementById("popUsageScope") as HTMLElement,
   popCacheHit: document.getElementById("popCacheHit") as HTMLElement,
   popUncachedIn: document.getElementById("popUncachedIn") as HTMLElement,
   popCachedIn: document.getElementById("popCachedIn") as HTMLElement,
   popOutput: document.getElementById("popOutput") as HTMLElement,
+  popUnclassifiedRow: document.getElementById("popUnclassifiedRow") as HTMLElement,
+  popUnclassified: document.getElementById("popUnclassified") as HTMLElement,
   popTodayBig: document.getElementById("popTodayBig") as HTMLElement,
   popMonthBig: document.getElementById("popMonthBig") as HTMLElement,
   modelScopeSessionBtn: document.getElementById("modelScopeSessionBtn") as HTMLButtonElement,
@@ -816,6 +838,9 @@ const els = {
   agOrchestrateField: document.getElementById("agOrchestrateField") as HTMLElement,
   agOrchAutoBtn: document.getElementById("agOrchAutoBtn") as HTMLButtonElement,
   agOrchConfirmBtn: document.getElementById("agOrchConfirmBtn") as HTMLButtonElement,
+  agOrchStepBtn: document.getElementById("agOrchStepBtn") as HTMLButtonElement,
+  dispatchPolicyHint: document.getElementById("dispatchPolicyHint") as HTMLElement,
+  workerCommitField: document.getElementById("workerCommitField") as HTMLElement,
   agCliPermWrap: document.getElementById("agCliPermWrap") as HTMLElement,
   agPermReadonlyBtn: document.getElementById("agPermReadonlyBtn") as HTMLButtonElement,
   agPermFullBtn: document.getElementById("agPermFullBtn") as HTMLButtonElement,
@@ -827,6 +852,8 @@ const els = {
   maxRelayHopsSelect: document.getElementById("maxRelayHopsSelect") as HTMLSelectElement,
   relayHopStatus: document.getElementById("relayHopStatus") as HTMLElement,
   swarmMaxWorkersSelect: document.getElementById("swarmMaxWorkersSelect") as HTMLSelectElement,
+  swarmSeatHint: document.getElementById("swarmSeatHint") as HTMLElement,
+  bpCapacityHint: document.getElementById("bpCapacityHint") as HTMLElement,
   swarmAutoNarratorBtn: document.getElementById("swarmAutoNarratorBtn") as HTMLButtonElement,
   swarmAutoMonitorBtn: document.getElementById("swarmAutoMonitorBtn") as HTMLButtonElement,
   bpScopeBadge: document.getElementById("bpScopeBadge") as HTMLElement,
@@ -929,7 +956,7 @@ let codexEngine: "app_server" | "cli" = "app_server";
 let codexCliSessionId = "";
 let codexCliRunning = false;
 let codexCliStartedAtMs = 0;
-let swarmMaxWorkers = 8;
+let swarmMaxWorkers = DEFAULT_SWARM_SEATS;
 let swarmAutoMonitor = true;
 let swarmAutoNarrator = true;
 let swarmBlueprintBundle: SwarmBlueprintBundle | null = null;
@@ -1001,20 +1028,22 @@ let explicitRoomArg = "";
 let explicitIdeConvArg = "";
 let hydratedFromToolResult = false;
 let userSwitchedRoom = false;
-let confirmClearUntil = 0;
-let confirmDeleteUntil = 0;
+const roomConfirmations = new Map<HTMLButtonElement, { room: string; generation: number; until: number }>();
+const rewoundRooms = new Map<string, number>();
 let cwdSavedTimer: number | undefined;
 
 let taskTokenMap: Record<string, TurnUsage> = {};
+const tokenRevisions = new WeakMap<Record<string, TurnUsage>, string>();
 let turnUsageByTurnId = new Map<string, TurnUsage>();
 let codexTurnModels: Record<string, { model?: string; effort?: string }> = {};
 let telemetryData: TelemetrySummary | null = null;
+let quotaRefreshGeneration = 0;
 let modelScope: "session" | "month" = "session";
 
 let agModels: ModelInfo[] = [...FALLBACK_AG_MODELS];
 let agSessions: AgSessionSummary[] = [];
 let codexModels: ModelInfo[] = [...FALLBACK_MODELS];
-let configDefaults: { model: string; effort: string } = { model: "", effort: "" };
+let configDefaults: { model: string; effort: string; serviceTier?: string } = { model: "", effort: "" };
 
 let rooms: RoomSummary[] = [];
 let roomStatuses: Record<string, RoomLiveStatus> = {};
@@ -1069,6 +1098,7 @@ let threadListGeneration = 0;
 let externalThreadGeneration = 0;
 let roomSettingsGeneration = 0;
 const roomSettingsWrites = new Map<string, Promise<Record<string, unknown>>>();
+let confirmedSettings: Record<string, unknown> | null = null;
 let multiCodexCursor = 0;
 let renamingTabRoomId = "";
 let renderedTabBarKey = "";
@@ -1211,8 +1241,8 @@ let claudeLiveRunning = false;
 let claudeLiveTaskId = "";
 let claudeLiveStartedAtMs = 0;
 let claudeLiveTurnUsage: TurnUsage | null = null;
-let claudeTurnBaseTaskId = "";
-let claudeTurnBaseTokens = 0;
+let agLiveTaskId = "";
+let agLiveTurnUsage: TurnUsage | null = null;
 let approvedTaskIds = new Set<string>();
 let dispatchedTaskIds = new Set<string>();
 
@@ -1237,6 +1267,12 @@ interface PendingImageAttachment {
   height?: number;
 }
 let pendingImages: PendingImageAttachment[] = [];
+interface ComposerDraft {
+  text: string;
+  images: PendingImageAttachment[];
+}
+const roomDrafts = new Map<string, ComposerDraft>();
+const sendingRooms = new Set<string>();
 const optimisticUsersByRoom = new Map<string, FeedItem[]>();
 interface CachedImageInfo {
   dataUrl: string;
@@ -1251,6 +1287,8 @@ let fileViewerCurrentPath = "";
 let lastRenderDigest = "";
 let lastRenderedCount = 0;
 let pollingBusy = false;
+let activeRoomRead = 0;
+let missedPush = false;
 let pollTimer: number | undefined;
 let footerHintTimer: number | undefined;
 let autoScroll = true;
@@ -1278,6 +1316,7 @@ function parseToolPayload(result: unknown): Record<string, unknown> | null {
 }
 
 interface StandaloneBootstrap {
+  independent?: boolean;
   mode: string;
   version: string;
   token: string;
@@ -1310,10 +1349,12 @@ function connectStandaloneWebSocket(): void {
       try {
         const msg = JSON.parse(String(ev.data || "{}")) as { type?: string };
         if (msg.type === "hub_dirty") {
-          if (standaloneWsDirtyTimer !== null) window.clearTimeout(standaloneWsDirtyTimer);
+          // Coalesce push bursts without continually postponing the next refresh.
+          if (document.hidden || standaloneWsDirtyTimer !== null) return;
           standaloneWsDirtyTimer = window.setTimeout(() => {
             standaloneWsDirtyTimer = null;
-            void pollCollabOnce(false);
+            if (document.hidden) return;
+            void pollOnce(true);
             if (swarmUi?.getTab() === "git") void gitPanelUi?.refresh(true);
           }, 120);
         } else if (msg.type === "ping") {
@@ -1337,6 +1378,12 @@ function connectStandaloneWebSocket(): void {
 }
 
 async function callTool(name: string, args: Record<string, unknown>): Promise<Record<string, unknown>> {
+  if ((name === "collab_set_pipeline" && ("dispatchPolicy" in args || "commitPolicy" in args)) ||
+      (name === "hub_swarm" && (["approve", "reject", "native_swarm", "private", "private_history", "reassign", "commit_preview", "commit_worker"].includes(String(args.action)) ||
+        (args.action === "merge" && ["merge", "cherry-pick"].includes(String(args.mergeMode))))) ||
+      ["git_publish", "git_forge", "selective_restore", "workspace_editor", "terminal", "model_center","desktop_policy"].includes(String(args.action))) {
+    args = { ...args, uiIntent: (window as Window & { __HUB_UI_INTENT__?: string }).__HUB_UI_INTENT__ };
+  }
   if (STANDALONE_CFG) {
     const resp = await fetch(STANDALONE_CFG.rpcUrl || "/api/rpc", {
       method: "POST",
@@ -1389,6 +1436,15 @@ function showTransientHint(text: string, ttlMs = 3000): void {
   }
 }
 
+function syncLabel(el: HTMLElement, text: string): void {
+  if (el.textContent !== text) el.textContent = text;
+}
+
+function syncTooltip(el: HTMLElement, title: string): void {
+  // The tooltip observer transfers the native title to data-tip.
+  if ((el.getAttribute("title") ?? el.dataset.tip ?? "") !== title) el.title = title;
+}
+
 function setBadge(
   el: HTMLElement,
   textEl: HTMLElement,
@@ -1397,10 +1453,11 @@ function setBadge(
   title: string,
   extraClass = ""
 ): void {
-  el.className = `status-pill ${tone}${extraClass ? ` ${extraClass}` : ""}`;
-  el.setAttribute("aria-label", text);
-  textEl.textContent = text;
-  el.title = title;
+  const classes = `status-pill ${tone}${extraClass ? ` ${extraClass}` : ""}`;
+  if (el.className !== classes) el.className = classes;
+  if (el.getAttribute("aria-label") !== text) el.setAttribute("aria-label", text);
+  syncLabel(textEl, text);
+  syncTooltip(el, title);
 }
 
 function getEffectiveTarget(): "antigravity" | "claude" | "codex" | "dot" | "gemini" {
@@ -1417,29 +1474,37 @@ function getEffectiveTarget(): "antigravity" | "claude" | "codex" | "dot" | "gem
   return collabTarget;
 }
 
-function getEffectiveCommander(): "antigravity" | "claude" | "codex" {
-  if (roomCommander === "antigravity" || roomCommander === "claude" || roomCommander === "codex") {
-    if (mode === "claude" && roomCommander === "codex") return "antigravity";
-    if (mode === "bridge" && roomCommander === "claude") return "antigravity";
-    return roomCommander;
+// Mirror hub_store.room_roles for the active room and secondary split panes.
+function getEffectiveCommander(room?: RoomSummary): "antigravity" | "claude" | "codex" {
+  const commander = room ? room.commander : roomCommander;
+  if (commander === "antigravity" || commander === "claude" || commander === "codex") return commander;
+  const target = room ? room.defaultTarget : collabTarget;
+  const pipeline = room ? room.pipelineMode : collabPipelineMode;
+  if ((target === "claude" || target === "codex") && (pipeline === "plan_then_ag" || pipeline === "auto_relay_ag")) {
+    return target;
   }
-  const effTarget = getEffectiveTarget();
-  if (
-    effTarget === "claude" &&
-    (collabPipelineMode === "plan_then_ag" ||
-      collabPipelineMode === "auto_relay_ag" ||
-      collabPipelineMode === "plan_then_exec" ||
-      collabPipelineMode === "auto_relay")
-  ) {
-    return "claude";
-  }
-  if (
-    effTarget === "codex" &&
-    (collabPipelineMode === "plan_then_ag" || collabPipelineMode === "auto_relay_ag")
-  ) {
-    return "codex";
-  }
+  if (target === "claude" && (pipeline === "plan_then_exec" || pipeline === "auto_relay")) return target;
   return "antigravity";
+}
+
+// Only describe a handoff when the server can create the corresponding card.
+function handoffHint(source: "claude" | "codex"): string {
+  if (getEffectiveCommander() !== source) return "";
+  let executor: string = agExecutor;
+  if (!roomCommander) {
+    executor = collabPipelineMode.endsWith("_ag") ? "antigravity" : "codex";
+  } else if (executor === "auto" || executor === source) {
+    executor = mode === "collab" ? (source === "claude" ? "codex" : "claude") : "antigravity";
+  }
+  if (executor === "antigravity") {
+    if (collabPipelineMode === "plan_then_ag") return " → 确认交 AG";
+    if (collabPipelineMode === "auto_relay_ag") return " → 自动交 AG";
+  }
+  if (source === "claude" && executor === "codex") {
+    if (collabPipelineMode === "plan_then_exec") return " → 确认交 Codex";
+    if (collabPipelineMode === "auto_relay") return " → 自动交 Codex";
+  }
+  return "";
 }
 
 function getCommanderDisplayName(cmd: "antigravity" | "claude" | "codex" = getEffectiveCommander()): string {
@@ -1867,9 +1932,28 @@ function syncRemoteMcpControls(): void {
   }
 }
 
+let badgeRenderKey = "";
 function updateTopBadges(): void {
   const effTarget = getEffectiveTarget();
   const activeCmd = getEffectiveCommander();
+  // A single response can touch health, approvals, swarm and routing. Repaint
+  // the combined state only when a displayed value has actually changed.
+  const settingsOpen = !els.settingsModal.classList.contains("hidden");
+  const signal = swarmRoomSignals.get(collabRoomId);
+  const badgeKey = JSON.stringify([
+    mode, collabRoomId, effTarget, activeCmd, dockAgents.size, settingsOpen,
+    agEngine, agExecutor, agPermMode, agIdeConversationId, agHealth, effectiveAgTooltip(),
+    claudeEngine, claudePermMode, claudeCliSessionId, claudeHealth, claudeModel, claudeEffort,
+    activeClaudeTaskKind, hasPendingClaudeTask, hasActiveClaudeTask,
+    codexHealth.ready, codexBridgeError, effectiveCodexTooltip(), activeTurnId, codexCliRunning, pendingApprovals.length,
+    dotLiveRunning, geminiLiveRunning, geminiHealth,
+    { ...dotHealth, expiresInSec:formatDotRemaining(dotHealth.expiresInSec) },
+    settingsOpen ? remoteMcpHealth : [remoteMcpHealth.emergencyStop, remoteMcpHealth.localOnline, remoteMcpHealth.publicOnline],
+    signal?.working.map(m => [m.vendor,m.name,m.role,m.activeStartedMs]),
+    signal?.warnings.map(m => [m.vendor,m.name,m.quotaError,m.lastError]),
+  ]);
+  if (badgeKey === badgeRenderKey) return;
+  badgeRenderKey = badgeKey;
   const isAgCommander = mode !== "rollout" && activeCmd === "antigravity";
   const isClaudeCommander = mode !== "rollout" && activeCmd === "claude";
   const isCodexCommander = mode !== "rollout" && activeCmd === "codex";
@@ -2021,7 +2105,7 @@ function updateTopBadges(): void {
       codexTone = "warn";
       codexShort = `${cxCrown}Codex 待确认 (${pendingApprovals.length})`;
       codexTitle = "Codex 有待审批操作";
-    } else if (activeTurnId) {
+    } else if (activeTurnId || codexCliRunning) {
       codexTone = "running";
       codexShort = `${cxCrown}Codex ${codexRunVerb}`;
       codexTitle = `Codex 正在${codexRunVerb}\n${effectiveCodexTooltip()}`;
@@ -2047,7 +2131,7 @@ function updateTopBadges(): void {
   }
   syncDotBridgeControls();
   syncGeminiWebControls();
-  syncRemoteMcpControls();
+  if (settingsOpen) syncRemoteMcpControls();
   updateSwarmTopBadges();
   els.liveBar.classList.toggle("active", Boolean(activeTurnId || isClaudeRunning || agHealth.running || dotHealth.running || dotLiveRunning || geminiHealth.running || geminiLiveRunning));
 }
@@ -2133,7 +2217,7 @@ function pruneExpiredSwarmWarnings(): void {
   }
   if (changed) {
     updateTopBadges();
-    swarmUi.refreshWarnings();
+    swarmUi?.refreshWarnings();
   }
 }
 
@@ -2364,13 +2448,16 @@ function trapDialogTab(ev: KeyboardEvent): void {
 }
 
 function openSettings(opener: HTMLElement): void {
+  badgeRenderKey = "";
   syncSettingsControls();
+  syncRemoteMcpControls();
   openFocusedDialog(els.settingsModal, opener, els.closeSettingsBtn);
   void refreshPluginServiceInfo();
   void refreshStandaloneAndAccounts();
 }
 
 function closeSettings(): void {
+  cancelRoomConfirmations();
   closeFocusedDialog(els.settingsModal);
   els.newThreadDrawer.classList.remove("open");
   els.newRoomDrawer.classList.remove("open");
@@ -2401,27 +2488,34 @@ function effectiveAgTooltip(): string {
   const found = agModels.find((m) => m.id === id);
   const name = found ? found.displayName : id;
   const perm = agPermMode === "full_access" ? "全权限" : "只读指挥";
-  const orch = agOrchestrateMode === "confirm_before_dispatch" ? "确认后派发" : "全自动总包";
+  const orch = dispatchPolicyNames[currentDispatchPolicy()];
   return `AG (CLI) · ${name}${agEffort ? ` (${agEffort})` : ""}\n模式：${orch} · ${perm}`;
+}
+
+// Room polls often refresh the same models and blueprint several times. Only
+// rebuild an option list if its contents actually changed, including custom ids.
+function syncSelectChoices(
+  select: HTMLSelectElement,
+  choices: ReadonlyArray<{ id: string; label: string }>,
+  value: string,
+  customLabel = value
+): void {
+  const items = value && !choices.some(item => item.id === value)
+    ? [...choices, { id: value, label: customLabel }]
+    : choices;
+  const options = select.options;
+  if (options.length !== items.length || items.some(({ id, label }, i) =>
+    options[i].value !== id || options[i].textContent !== label)) {
+    select.replaceChildren(...items.map(({ id, label }) => new Option(label, id)));
+  }
+  if (select.value !== value || (value === "" && select.selectedIndex < 0 && items.length)) select.value = value;
 }
 
 function populateAgModelSelect(): void {
   const list = agModels.length ? agModels : FALLBACK_AG_MODELS;
-  els.agModelSelect.innerHTML = "";
-  for (const m of list) {
-    const opt = document.createElement("option");
-    opt.value = m.id;
-    opt.textContent = m.displayName === m.id ? m.id : `${m.displayName} (${m.id})`;
-    els.agModelSelect.appendChild(opt);
-  }
-  const activeId = agModel || DEFAULT_AG_MODEL;
-  if (!list.some((m) => m.id === activeId)) {
-    const customOpt = document.createElement("option");
-    customOpt.value = activeId;
-    customOpt.textContent = activeId;
-    els.agModelSelect.appendChild(customOpt);
-  }
-  els.agModelSelect.value = activeId;
+  syncSelectChoices(els.agModelSelect, list.map(m => ({
+    id: m.id, label: m.displayName === m.id ? m.id : `${m.displayName} (${m.id})`,
+  })), agModel || DEFAULT_AG_MODEL);
   els.agEffortSelect.value = agEffort;
   refreshBlueprintModelSelects();
 }
@@ -2515,20 +2609,8 @@ function syncClaudeSelectOptions(): void {
         ["Opus 5.5", "Claude Opus 5.5"],
         ["Haiku 4.5", "Claude Haiku 4.5"],
       ];
-  els.claudeModelSelect.innerHTML = "";
-  for (const [val, label] of modelOptions) {
-    const opt = document.createElement("option");
-    opt.value = val;
-    opt.textContent = label;
-    els.claudeModelSelect.appendChild(opt);
-  }
-  if (claudeModel && !modelOptions.some(([v]) => v === claudeModel)) {
-    const opt = document.createElement("option");
-    opt.value = claudeModel;
-    opt.textContent = claudeModel.toLowerCase().startsWith("claude") ? claudeModel : `Claude ${claudeModel}`;
-    els.claudeModelSelect.appendChild(opt);
-  }
-  els.claudeModelSelect.value = claudeModel;
+  syncSelectChoices(els.claudeModelSelect, modelOptions.map(([id, label]) => ({ id, label })),
+    claudeModel, claudeModel.toLowerCase().startsWith("claude") ? claudeModel : `Claude ${claudeModel}`);
 
   const effortOptions: Array<[string, string]> = isCli
     ? [
@@ -2549,20 +2631,7 @@ function syncClaudeSelectOptions(): void {
         ["Medium", "Medium · 均衡"],
         ["High", "High · 深度"],
       ];
-  els.claudeEffortSelect.innerHTML = "";
-  for (const [val, label] of effortOptions) {
-    const opt = document.createElement("option");
-    opt.value = val;
-    opt.textContent = label;
-    els.claudeEffortSelect.appendChild(opt);
-  }
-  if (claudeEffort && !effortOptions.some(([v]) => v === claudeEffort)) {
-    const opt = document.createElement("option");
-    opt.value = claudeEffort;
-    opt.textContent = claudeEffort;
-    els.claudeEffortSelect.appendChild(opt);
-  }
-  els.claudeEffortSelect.value = claudeEffort;
+  syncSelectChoices(els.claudeEffortSelect, effortOptions.map(([id, label]) => ({ id, label })), claudeEffort);
 }
 
 function populateRoomSelect(): void {
@@ -2586,42 +2655,18 @@ function populateEffortSelect(): void {
     : ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"];
 
   const defaultHint = selectedModelObj?.defaultEffort || configDefaults.effort || "";
-  els.codexEffortSelect.innerHTML = "";
-  const defOpt = document.createElement("option");
-  defOpt.value = "";
-  defOpt.textContent = defaultHint ? `跟随默认 (${defaultHint})` : "跟随默认配置";
-  els.codexEffortSelect.appendChild(defOpt);
-
-  for (const eff of efforts) {
-    const opt = document.createElement("option");
-    opt.value = eff;
-    opt.textContent = EFFORT_LABELS[eff] || eff;
-    els.codexEffortSelect.appendChild(opt);
-  }
-  els.codexEffortSelect.value = efforts.includes(codexEffort) ? codexEffort : "";
+  syncSelectChoices(els.codexEffortSelect, [
+    { id: "", label: defaultHint ? `跟随默认 (${defaultHint})` : "跟随默认配置" },
+    ...efforts.map(id => ({ id, label: EFFORT_LABELS[id] || id })),
+  ], efforts.includes(codexEffort) ? codexEffort : "");
 }
 
 function populateModelSelect(): void {
   const list = codexModels.length ? codexModels : FALLBACK_MODELS;
-  els.codexModelSelect.innerHTML = "";
-  const defOpt = document.createElement("option");
-  defOpt.value = "";
-  defOpt.textContent = configDefaults.model ? `跟随默认配置 (${configDefaults.model})` : "跟随默认配置";
-  els.codexModelSelect.appendChild(defOpt);
-
-  for (const m of list) {
-    const opt = document.createElement("option");
-    opt.value = m.id;
-    opt.textContent = m.displayName === m.id ? m.id : `${m.displayName} (${m.id})`;
-    els.codexModelSelect.appendChild(opt);
-  }
-  if (codexModel && !list.some((m) => m.id === codexModel)) {
-    const customOpt = document.createElement("option");
-    customOpt.value = codexModel;
-    customOpt.textContent = codexModel;
-    els.codexModelSelect.appendChild(customOpt);
-  }
-  els.codexModelSelect.value = codexModel;
+  syncSelectChoices(els.codexModelSelect, [
+    { id: "", label: configDefaults.model ? `跟随默认配置 (${configDefaults.model})` : "跟随默认配置" },
+    ...list.map(m => ({ id: m.id, label: m.displayName === m.id ? m.id : `${m.displayName} (${m.id})` })),
+  ], codexModel);
   populateEffortSelect();
   refreshBlueprintModelSelects();
 }
@@ -2685,7 +2730,7 @@ function syncSettingsControls(): void {
   const showAgCliOpts = isAgTarget && isAgCli;
   const showClaudeControls = isClaudeSolo || (isCollab && (collabTarget === "claude" || collabTarget === "antigravity"));
   const showPipelineField =
-    (isCollab && collabTarget === "claude") ||
+    (isCollab && (collabTarget === "claude" || collabTarget === "codex")) ||
     (isClaudeSolo && effTarget === "claude") ||
     (isBridgeSolo && effTarget === "codex");
   const showCodexControls = !isClaudeSolo;
@@ -2743,9 +2788,9 @@ function syncSettingsControls(): void {
     ? "Codex CLI 执行中..."
     : codexCliSessionId
       ? `Codex CLI 会话 · ${codexCliSessionId.slice(0, 12)}`
-      : "Codex CLI 就绪（--disable fast_mode）";
+      : "Codex CLI 就绪";
   els.codexEngineHint.textContent = isCodexCli
-    ? "Codex CLI 模式：每频道独立运行原生 codex exec --json 子进程，强制 --disable fast_mode --disable ultrafast_mode，适合多频道蜂群并发。"
+    ? "每个频道独立运行 codex exec --json。速度档位可在「模型与外观」中选择或跟随配置，Fast 和 Priority 消耗较高。"
     : "常驻 App-Server 模式：连接 codex app-server，支持多轮实时插话 (turn/steer) 与历史会话切换。";
   const activeCmd = getEffectiveCommander();
   const cmdDisplay = getCommanderDisplayName(activeCmd);
@@ -2803,15 +2848,13 @@ function syncSettingsControls(): void {
     } else {
       opt.hidden = false;
       opt.disabled = false;
+      const sourceLabel = collabTarget === "codex" ? "Codex" : "Claude";
       if (opt.value === "plan_then_exec") opt.textContent = "Claude 出计划 → 确认后交 Codex 实施";
       else if (opt.value === "auto_relay") opt.textContent = "Claude 出计划 → 自动交 Codex 实施";
-      else if (opt.value === "plan_then_ag") opt.textContent = "Claude 指挥 → 确认后交 Antigravity 实施";
-      else if (opt.value === "auto_relay_ag") opt.textContent = "Claude 指挥 → 自动交 Antigravity 实施";
+      else if (opt.value === "plan_then_ag") opt.textContent = `${sourceLabel} 指挥 → 确认后交 Antigravity 实施`;
+      else if (opt.value === "auto_relay_ag") opt.textContent = `${sourceLabel} 指挥 → 自动交 Antigravity 实施`;
       else if (opt.value === "free") opt.textContent = "自由单发（不自动转交下一步）";
     }
-  }
-  if ((isClaudeSolo || isBridgeSolo) && (collabPipelineMode === "plan_then_exec" || collabPipelineMode === "auto_relay")) {
-    collabPipelineMode = "auto_relay_ag";
   }
   els.agExecutorLabel.textContent = `${cmdDisplay} 默认下游执行端`;
   els.agExecAgBtn.classList.toggle("hidden", activeCmd === "antigravity");
@@ -2820,16 +2863,16 @@ function syncSettingsControls(): void {
   if (agExecutor === "claude") {
     const engLabel = isClaudeCli ? "Claude Code CLI (隔离后台)" : "Claude Desktop (App)";
     const permLabel = claudePermMode === "full_access" ? "全权限执行" : "仅只读规划（如需改代码请在上方切换为全权限）";
-    els.agExecHint.textContent = `当前下游：${engLabel} · ${permLabel}；执行完成后自动唤醒 @${cmdShort} 验收。`;
+    els.agExecHint.textContent = `当前下游：${engLabel} · ${permLabel}。完成后向 @${cmdShort} 汇报进度。`;
   } else if (agExecutor === "antigravity") {
-    els.agExecHint.textContent = `当前下游：Antigravity（${isAgCli ? "agy CLI" : "IDE 对话"}）实施；执行完成后自动唤醒 @${cmdShort} 验收。`;
+    els.agExecHint.textContent = `当前下游：Antigravity（${isAgCli ? "agy CLI" : "IDE 对话"}）实施。完成后向 @${cmdShort} 汇报进度。`;
   } else if (agExecutor === "auto") {
-    els.agExecHint.textContent = `三端自由编排：${cmdDisplay} 可按任务性质自动分派给其余两端，完成后均自动回 @${cmdShort} 验收。`;
+    els.agExecHint.textContent = `三端自由编排：${cmdDisplay} 可按任务性质自动分派给其余两端，完成后向 @${cmdShort} 汇报进度。`;
   } else {
-    els.agExecHint.textContent = `决定 ${cmdDisplay} 派发任务时的默认下游执行端；执行完成后会自动唤醒 @${cmdShort} 验收。`;
+    els.agExecHint.textContent = `决定 ${cmdDisplay} 派发任务时的默认下游执行端。完成后向 @${cmdShort} 汇报进度。`;
   }
-  els.autoMentionAgLabel.textContent = `执行端完成后自动 @${cmdShort} 验收`;
-  els.autoMentionAgDesc.textContent = `直发或桌面端执行完也自动唤醒总指挥（当前：${cmdDisplay}）`;
+  els.autoMentionAgLabel.textContent = `执行端完成后自动向 @${cmdShort} 汇报`;
+  els.autoMentionAgDesc.textContent = `${cmdDisplay} 只跟进和转述结果。派单者不参加验收。`;
 
   // Context-aware visibility & smart folding by default target & engine
   els.collabChannelField.classList.toggle("hidden", isRollout);
@@ -2839,7 +2882,6 @@ function syncSettingsControls(): void {
   els.codexSessionField.classList.toggle("hidden", !showCodexControls);
   els.defaultTargetField.classList.toggle("hidden", isRollout);
   els.agExecutorField.classList.toggle("hidden", !isCollab);
-  els.agOrchestrateField.classList.toggle("hidden", !isAgTarget);
   els.agCliPermWrap.classList.toggle("hidden", !showAgCliOpts);
   els.pipelineField.classList.toggle("hidden", !showPipelineField);
   els.swarmRelayField.classList.toggle("hidden", isRollout);
@@ -2873,8 +2915,8 @@ function syncSettingsControls(): void {
   els.agExecCodexBtn.classList.toggle("active", agExecutor === "codex");
   els.agExecClaudeBtn.classList.toggle("active", agExecutor === "claude");
   els.agExecAutoBtn.classList.toggle("active", agExecutor === "auto");
-  els.agOrchAutoBtn.classList.toggle("active", agOrchestrateMode === "auto_orchestrate");
-  els.agOrchConfirmBtn.classList.toggle("active", agOrchestrateMode === "confirm_before_dispatch");
+  syncDispatchPolicy();
+  syncCommitPolicy();
   els.agPermReadonlyBtn.classList.toggle("active", agPermMode === "readonly_commander");
   els.agPermFullBtn.classList.toggle("active", agPermMode === "full_access");
   els.tzUtc8Btn.classList.toggle("active", timeZoneMode === "utc8");
@@ -2885,7 +2927,7 @@ function syncSettingsControls(): void {
   els.autoFollowBtn.textContent = autoFollow ? "开启" : "关闭";
 
   const isDefaultRoom = collabRoomId === "default";
-  els.deleteRoomBtn.disabled = isDefaultRoom;
+  els.deleteRoomBtn.disabled = isDefaultRoom || els.deleteRoomBtn.dataset.busy === "true";
   els.deleteRoomBtn.title = isDefaultRoom
     ? "默认频道不可删除，可使用「清空消息」"
     : "删除当前自定义频道并切回默认频道";
@@ -2907,14 +2949,7 @@ function syncSettingsControls(): void {
   els.relayHopStatus.textContent =
     maxRelayHops === 0 ? `当前已接力 ${relayHopCount} 次 · 无上限` : `当前 ${relayHopCount} / ${maxRelayHops} 次`;
 
-  const mwStr = String(swarmMaxWorkers);
-  if (!Array.from(els.swarmMaxWorkersSelect.options).some((o) => o.value === mwStr)) {
-    const opt = document.createElement("option");
-    opt.value = mwStr;
-    opt.textContent = `${swarmMaxWorkers} 人`;
-    els.swarmMaxWorkersSelect.appendChild(opt);
-  }
-  els.swarmMaxWorkersSelect.value = mwStr;
+  syncSwarmCapacity();
   els.swarmAutoNarratorBtn.classList.toggle("active", swarmAutoNarrator);
   els.swarmAutoNarratorBtn.textContent = swarmAutoNarrator ? "开启" : "关闭";
   els.swarmAutoMonitorBtn.classList.toggle("active", swarmAutoMonitor);
@@ -2930,21 +2965,41 @@ function syncSettingsControls(): void {
   updateProgressStrip();
 }
 
+function syncSwarmCapacity(): void {
+  countOptions(els.swarmMaxWorkersSelect, n => `${n} 席${n === DEFAULT_SWARM_SEATS ? "（默认）" : ""}`);
+  els.swarmMaxWorkersSelect.value = String(swarmMaxWorkers);
+  countOptions(els.bpImplCount, n => `${n} 人并发`);
+  const bp = swarmBlueprintBundle?.effective;
+  const seats = swarmUi?.syncCapacity(bp);
+  els.swarmSeatHint.textContent = seats
+    ? `已占 ${seats.used} / ${seats.limit} 席 · 可新增 ${seats.available} 人` : "正在读取可用席位…";
+  if (!seats || !bp) {
+    els.bpCapacityHint.textContent = "";
+    return;
+  }
+  const shortfall = seats.required - seats.limit;
+  const info = [seats.planner && "新增规划 1 席", seats.wanted &&
+    `验收 ${seats.reviewers} 人（新增 ${seats.verifier} 席${seats.reviewers < seats.wanted ? `，建议共 ${seats.wanted} 人` : ""}）`].filter(Boolean).join(" · ");
+  const warning = shortfall > 0 ? ` 当前蓝图还差 ${shortfall} 席，请${seats.required <= MAX_SWARM_SEATS ? "调高上限、" : ""}减少人数或让已完成成员退场。` : "";
+  els.bpCapacityHint.textContent = `${info ? info + "。": ""}最多新增 ${seats.implementers} 名实施成员。${warning}`;
+  els.bpCapacityHint.classList.toggle("sw-seat-warning", shortfall > 0);
+}
+
 function getActiveRoomName(): string {
   const cur = rooms.find((r) => r.id === collabRoomId);
   return (cur?.name || collabRoomId || "默认协同频道").trim();
 }
 
-const AG_MENTION_PREFIX_RE = /^@(?:ag|antigravity)(?![a-zA-Z_])/i;
-const CLAUDE_MENTION_PREFIX_RE = /^@claude(?![a-zA-Z_])/i;
-const CODEX_MENTION_PREFIX_RE = /^@codex(?![a-zA-Z_])/i;
-const DOT_MENTION_PREFIX_RE = /^@dot(?![a-zA-Z_])/i;
-const GEMINI_MENTION_PREFIX_RE = /^@gemini(?![a-zA-Z_])/i;
-const AG_MENTION_STRIP_RE = /^@(?:ag|antigravity)(?![a-zA-Z_])[:：\s]*/i;
-const CLAUDE_MENTION_STRIP_RE = /^@claude(?![a-zA-Z_])[:：\s]*/i;
-const CODEX_MENTION_STRIP_RE = /^@codex(?![a-zA-Z_])[:：\s]*/i;
-const DOT_MENTION_STRIP_RE = /^@dot(?![a-zA-Z_])[:：\s]*/i;
-const GEMINI_MENTION_STRIP_RE = /^@gemini(?![a-zA-Z_])[:：\s]*/i;
+const AG_MENTION_PREFIX_RE = /^@(?:ag|antigravity)(?![a-zA-Z0-9_-])/i;
+const CLAUDE_MENTION_PREFIX_RE = /^@claude(?![a-zA-Z0-9_-])/i;
+const CODEX_MENTION_PREFIX_RE = /^@codex(?![a-zA-Z0-9_-])/i;
+const DOT_MENTION_PREFIX_RE = /^@dot(?![a-zA-Z0-9_-])/i;
+const GEMINI_MENTION_PREFIX_RE = /^@gemini(?![a-zA-Z0-9_-])/i;
+const AG_MENTION_STRIP_RE = /^@(?:ag|antigravity)(?![a-zA-Z0-9_-])[:：\s]*/i;
+const CLAUDE_MENTION_STRIP_RE = /^@claude(?![a-zA-Z0-9_-])[:：\s]*/i;
+const CODEX_MENTION_STRIP_RE = /^@codex(?![a-zA-Z0-9_-])[:：\s]*/i;
+const DOT_MENTION_STRIP_RE = /^@dot(?![a-zA-Z0-9_-])[:：\s]*/i;
+const GEMINI_MENTION_STRIP_RE = /^@gemini(?![a-zA-Z0-9_-])[:：\s]*/i;
 
 function matchDirectSwarmMention(rawText: string): string {
   const m = rawText.trimStart().match(/^@([a-z0-9][a-z0-9_-]{0,23}|all|#[a-z0-9_-]+)(?![a-zA-Z0-9_-])/i);
@@ -2958,9 +3013,19 @@ function matchDirectSwarmMention(rawText: string): string {
   return "";
 }
 
-function updateRouteChip(): void {
-  els.routeSummaryBtn.classList.remove("override-ag", "override-claude", "override-codex", "override-dot", "override-gemini");
-  const raw = els.promptInput.value.trimStart().toLowerCase();
+let composerComposing = false;
+let composerMention = "";
+
+// Only the leading address can affect the route. Leave long pasted bodies untouched.
+function composerAddress(): string {
+  return els.promptInput.value.match(/^\s*(@#?[a-z0-9_-]+)/i)?.[1].toLowerCase() || "";
+}
+
+function updateRouteChip(raw = composerComposing ? composerMention : composerAddress()): void {
+  composerMention = raw;
+  let label: string;
+  let placeholder: string;
+  let override = "";
   const agLbl = effectiveAgModelLabel();
   const claudeLbl = effectiveClaudeModelLabel();
   const inSplit = getEffectiveSplitCount() >= 2;
@@ -2981,49 +3046,43 @@ function updateRouteChip(): void {
     const modeShort = agOrchestrateMode === "confirm_before_dispatch" ? "确认派发" : "全自动";
     const swarmTarget = matchDirectSwarmMention(raw);
     if (swarmTarget) {
-      els.routeSummaryBtn.textContent = `${roomPrefix}蜂群 → @${swarmTarget}`;
-      els.routeSummaryBtn.classList.add("override-ag");
+      label = `${roomPrefix}蜂群 → @${swarmTarget}`;
+      override = "override-ag";
     } else if (AG_MENTION_PREFIX_RE.test(raw)) {
-      els.routeSummaryBtn.textContent = `${roomPrefix}本次 → @${agModeTag}`;
-      els.routeSummaryBtn.classList.add("override-ag");
+      label = `${roomPrefix}本次 → @${agModeTag}`;
+      override = "override-ag";
     } else if (CLAUDE_MENTION_PREFIX_RE.test(raw)) {
-      els.routeSummaryBtn.textContent = `${roomPrefix}本次 → @${claudeShortTag} · ${claudeLbl}`;
-      els.routeSummaryBtn.classList.add("override-claude");
+      label = `${roomPrefix}本次 → @${claudeShortTag} · ${claudeLbl}`;
+      override = "override-claude";
     } else if (CODEX_MENTION_PREFIX_RE.test(raw)) {
-      els.routeSummaryBtn.textContent = `${roomPrefix}本次 → @${codexEngine === "cli" ? "Codex (CLI)" : "Codex"} · ${effectiveCodexModelLabel()}`;
-      els.routeSummaryBtn.classList.add("override-codex");
+      label = `${roomPrefix}本次 → @${codexEngine === "cli" ? "Codex (CLI)" : "Codex"} · ${effectiveCodexModelLabel()}`;
+      override = "override-codex";
     } else if (DOT_MENTION_PREFIX_RE.test(raw)) {
-      els.routeSummaryBtn.textContent = `${roomPrefix}本次 → @Dot · 云端常驻`;
-      els.routeSummaryBtn.classList.add("override-dot");
+      label = `${roomPrefix}本次 → @Dot · 云端常驻`;
+      override = "override-dot";
     } else if (GEMINI_MENTION_PREFIX_RE.test(raw)) {
-      els.routeSummaryBtn.textContent = `${roomPrefix}本次 → @Gemini · 网页直连`;
-      els.routeSummaryBtn.classList.add("override-gemini");
+      label = `${roomPrefix}本次 → @Gemini · 网页直连`;
+      override = "override-gemini";
     } else if (collabTarget === "dot") {
-      els.routeSummaryBtn.textContent = `${roomPrefix}Dot · 云端常驻 (${dotHealth.channel || "default"})`;
-      els.routeSummaryBtn.classList.add("override-dot");
+      label = `${roomPrefix}Dot · 云端常驻 (${dotHealth.channel || "default"})`;
+      override = "override-dot";
     } else if (collabTarget === "gemini") {
-      els.routeSummaryBtn.textContent = `${roomPrefix}Gemini · 网页直连 (CDP:${geminiHealth.cdpPort || 9225})`;
-      els.routeSummaryBtn.classList.add("override-gemini");
+      label = `${roomPrefix}Gemini · 网页直连 (CDP:${geminiHealth.cdpPort || 9225})`;
+      override = "override-gemini";
+    } else if (collabTarget === "antigravity" && getEffectiveCommander() !== "antigravity") {
+      label = `${roomPrefix}${agModeTag} · ${getAgentRoleShort("antigravity")}`;
     } else if (collabTarget === "antigravity") {
       if (agEngine === "ide_chat") {
-        els.routeSummaryBtn.textContent = `${roomPrefix}AG (IDE) → ${execTag} · ${modeShort}`;
+        label = `${roomPrefix}AG (IDE) → ${execTag} · ${modeShort}`;
       } else {
-        els.routeSummaryBtn.textContent = `${roomPrefix}AG · ${agLbl} → ${execTag} · ${modeShort}`;
+        label = `${roomPrefix}AG · ${agLbl} → ${execTag} · ${modeShort}`;
       }
     } else if (collabTarget === "codex") {
-      els.routeSummaryBtn.textContent = `${roomPrefix}Codex · ${effectiveCodexModelLabel()}`;
-    } else if (collabPipelineMode === "plan_then_exec") {
-      els.routeSummaryBtn.textContent = `${roomPrefix}${claudeShortTag} · ${claudeLbl} → 确认交 Codex`;
-    } else if (collabPipelineMode === "auto_relay") {
-      els.routeSummaryBtn.textContent = `${roomPrefix}${claudeShortTag} · ${claudeLbl} → 自动交 Codex`;
-    } else if (collabPipelineMode === "plan_then_ag") {
-      els.routeSummaryBtn.textContent = `${roomPrefix}${claudeShortTag} · ${claudeLbl} → 确认交 AG`;
-    } else if (collabPipelineMode === "auto_relay_ag") {
-      els.routeSummaryBtn.textContent = `${roomPrefix}${claudeShortTag} · ${claudeLbl} → 自动交 AG`;
+      label = `${roomPrefix}Codex · ${effectiveCodexModelLabel()}${handoffHint("codex")}`;
     } else {
-      els.routeSummaryBtn.textContent = `${roomPrefix}默认 → ${claudeShortTag} · ${claudeLbl}`;
+      label = `${roomPrefix}${claudeShortTag} · ${claudeLbl}${handoffHint("claude")}`;
     }
-    els.promptInput.placeholder = inSplit
+    placeholder = inSplit
       ? `发送给【${getActiveRoomName()}】（Ctrl+Enter 发送，点击任意分屏栏即可切换焦点）...`
       : "输入消息（Ctrl+Enter 发送，@ag/@claude/@codex/@dot/@gemini 点名）...";
   } else if (mode === "claude") {
@@ -3036,27 +3095,25 @@ function updateRouteChip(): void {
     const modeShort = agOrchestrateMode === "confirm_before_dispatch" ? "确认派发" : "全自动";
     const swarmTargetCl = matchDirectSwarmMention(raw);
     if (swarmTargetCl) {
-      els.routeSummaryBtn.textContent = `${roomPrefix}蜂群 → @${swarmTargetCl}`;
-      els.routeSummaryBtn.classList.add("override-claude");
+      label = `${roomPrefix}蜂群 → @${swarmTargetCl}`;
+      override = "override-claude";
     } else if (AG_MENTION_PREFIX_RE.test(raw)) {
-      els.routeSummaryBtn.textContent = `${roomPrefix}本次 → @${agModeTag}`;
-      els.routeSummaryBtn.classList.add("override-ag");
+      label = `${roomPrefix}本次 → @${agModeTag}`;
+      override = "override-ag";
     } else if (CLAUDE_MENTION_PREFIX_RE.test(raw)) {
-      els.routeSummaryBtn.textContent = `${roomPrefix}本次 → @${claudeTag} · ${claudeLbl}${effTag}`;
-      els.routeSummaryBtn.classList.add("override-claude");
+      label = `${roomPrefix}本次 → @${claudeTag} · ${claudeLbl}${effTag}`;
+      override = "override-claude";
     } else if (effTarget === "antigravity") {
       const agHead = agEngine === "ide_chat" ? "AG (IDE)" : `AG · ${agLbl}`;
-      els.routeSummaryBtn.textContent = `${roomPrefix}${agHead} → ${claudeTag}·${permTag} · ${modeShort}`;
-    } else if (collabPipelineMode === "auto_relay_ag") {
-      els.routeSummaryBtn.textContent = `${roomPrefix}${claudeTag} · ${claudeLbl}${effTag} → 自动交 AG`;
-    } else if (collabPipelineMode === "plan_then_ag") {
-      els.routeSummaryBtn.textContent = `${roomPrefix}${claudeTag} · ${claudeLbl}${effTag} → 确认交 AG`;
+      label = `${roomPrefix}${agHead} → ${claudeTag}·${permTag} · ${modeShort}`;
+    } else if (handoffHint("claude")) {
+      label = `${roomPrefix}${claudeTag} · ${claudeLbl}${effTag}${handoffHint("claude")}`;
     } else {
-      els.routeSummaryBtn.textContent = `${roomPrefix}${claudeTag} · ${claudeLbl}${effTag} · ${permTag}`;
+      label = `${roomPrefix}${claudeTag} · ${claudeLbl}${effTag} · ${permTag}`;
     }
     const targetName = effTarget === "antigravity" ? "Antigravity" : "Claude";
     const altMention = effTarget === "antigravity" ? "@claude" : "@ag";
-    els.promptInput.placeholder = inSplit
+    placeholder = inSplit
       ? `发送给【${getActiveRoomName()}】的 ${targetName}（${altMention} 可临时点名，Ctrl+Enter 发送）...`
       : `输入发给 ${targetName} 的消息（${altMention} 可临时点名，Ctrl+Enter 发送）...`;
   } else if (mode === "bridge") {
@@ -3080,32 +3137,30 @@ function updateRouteChip(): void {
     const codexLbl = codexEngine === "cli" ? "Codex (CLI)" : "Codex";
     const swarmTargetCx = matchDirectSwarmMention(raw);
     if (swarmTargetCx) {
-      els.routeSummaryBtn.textContent = `${roomPrefix}蜂群 → @${swarmTargetCx}`;
-      els.routeSummaryBtn.classList.add("override-codex");
+      label = `${roomPrefix}蜂群 → @${swarmTargetCx}`;
+      override = "override-codex";
     } else if (AG_MENTION_PREFIX_RE.test(raw)) {
-      els.routeSummaryBtn.textContent = `${roomPrefix}本次 → @${agModeTag}`;
-      els.routeSummaryBtn.classList.add("override-ag");
+      label = `${roomPrefix}本次 → @${agModeTag}`;
+      override = "override-ag";
     } else if (CODEX_MENTION_PREFIX_RE.test(raw)) {
-      els.routeSummaryBtn.textContent = `${roomPrefix}本次 → @${codexLbl} · ${effectiveCodexModelLabel()}${effTag}`;
-      els.routeSummaryBtn.classList.add("override-codex");
+      label = `${roomPrefix}本次 → @${codexLbl} · ${effectiveCodexModelLabel()}${effTag}`;
+      override = "override-codex";
     } else if (effTarget === "antigravity") {
       const agHead = agEngine === "ide_chat" ? "AG (IDE)" : `AG · ${agLbl}`;
-      els.routeSummaryBtn.textContent = `${roomPrefix}${agHead} → ${codexLbl} · ${effectiveCodexModelLabel()}${effTag} · ${modeShort}`;
-    } else if (collabPipelineMode === "auto_relay_ag") {
-      els.routeSummaryBtn.textContent = `${roomPrefix}${codexLbl} · ${effectiveCodexModelLabel()}${effTag} → 自动交 AG`;
-    } else if (collabPipelineMode === "plan_then_ag") {
-      els.routeSummaryBtn.textContent = `${roomPrefix}${codexLbl} · ${effectiveCodexModelLabel()}${effTag} → 确认交 AG`;
+      label = `${roomPrefix}${agHead} → ${codexLbl} · ${effectiveCodexModelLabel()}${effTag} · ${modeShort}`;
+    } else if (handoffHint("codex")) {
+      label = `${roomPrefix}${codexLbl} · ${effectiveCodexModelLabel()}${effTag}${handoffHint("codex")}`;
     } else {
-      els.routeSummaryBtn.textContent = `${roomPrefix}${codexLbl} · ${effectiveCodexModelLabel()}${effTag} · ${apprShort}/${sbShort}`;
+      label = `${roomPrefix}${codexLbl} · ${effectiveCodexModelLabel()}${effTag} · ${apprShort}/${sbShort}`;
     }
     const targetName = effTarget === "antigravity" ? "Antigravity" : "Codex";
     const altMention = effTarget === "antigravity" ? "@codex" : "@ag";
-    els.promptInput.placeholder = inSplit
+    placeholder = inSplit
       ? `发送给【${getActiveRoomName()}】的 ${targetName}（${altMention} 可临时点名，Ctrl+Enter 发送）...`
       : `输入发给 ${targetName} 的消息（${altMention} 可临时点名，Ctrl+Enter 发送）...`;
   } else {
-    els.routeSummaryBtn.textContent = `桌面日志 · ${effectiveCodexModelLabel()}`;
-    els.promptInput.placeholder = "输入消息以接入 Codex 会话（Ctrl+Enter 发送）...";
+    label = `桌面日志 · ${effectiveCodexModelLabel()}`;
+    placeholder = "输入消息以接入 Codex 会话（Ctrl+Enter 发送）...";
   }
 
   const routeTipLines: string[] = [`频道：${getActiveRoomName()}`];
@@ -3127,7 +3182,13 @@ function updateRouteChip(): void {
     routeTipLines.push(`目录：${shortenTipText(roomCwd, 30)}`);
   }
   routeTipLines.push("点击快捷切换默认发送对象");
-  els.routeSummaryBtn.title = routeTipLines.join("\n");
+  const chip = els.routeSummaryBtn;
+  syncLabel(chip, label);
+  for (const name of ["override-ag", "override-claude", "override-codex", "override-dot", "override-gemini"]) {
+    chip.classList.toggle(name, override === name);
+  }
+  if (els.promptInput.placeholder !== placeholder) els.promptInput.placeholder = placeholder;
+  syncTooltip(chip, routeTipLines.join("\n"));
 }
 
 function isPersonaSender(s: SenderKind): s is PersonaKey {
@@ -3235,21 +3296,23 @@ function initDockAgents(): void {
 function setDockAgentStatus(key: PersonaKey, tone: BadgeTone, role: string, commander: boolean, title: string): void {
   const agent = dockAgents.get(key);
   if (!agent) return;
-  agent.role.textContent = role;
-  agent.portrait.className = `shell-dock-agent ${tone}${commander ? " is-commander" : ""}`;
-  agent.mini.className = `shell-dock-mini-btn ${tone}`;
-  agent.portrait.title = `${title}\n点击查看角色立绘`;
-  agent.mini.title = title;
+  syncLabel(agent.role, role);
+  const portraitClass = `shell-dock-agent ${tone}${commander ? " is-commander" : ""}`;
+  const miniClass = `shell-dock-mini-btn ${tone}`;
+  if (agent.portrait.className !== portraitClass) agent.portrait.className = portraitClass;
+  if (agent.mini.className !== miniClass) agent.mini.className = miniClass;
+  syncTooltip(agent.portrait, `${title}\n点击查看角色立绘`);
+  syncTooltip(agent.mini, title);
   const hideCmd =
     mode === "rollout" ||
     (mode === "claude" && key === "codex") ||
     (mode === "bridge" && key === "claude");
   agent.cmdBtn.classList.toggle("hidden", hideCmd);
   agent.cmdBtn.classList.toggle("is-active", commander);
-  agent.cmdBtn.textContent = commander ? "👑 总指挥" : "设为总指挥";
-  agent.cmdBtn.title = commander
+  syncLabel(agent.cmdBtn, commander ? "👑 总指挥" : "设为总指挥");
+  syncTooltip(agent.cmdBtn, commander
     ? `${PERSONA_ASSETS[key].name} 是当前频道与蜂群总指挥`
-    : `点击切换 ${PERSONA_ASSETS[key].name} 为当前频道与蜂群总指挥`;
+    : `点击切换 ${PERSONA_ASSETS[key].name} 为当前频道与蜂群总指挥`);
 }
 
 function getPersonaRoleText(key: PersonaKey): string {
@@ -3305,8 +3368,9 @@ function syncTrioBackground(): void {
 }
 
 function syncPersonaChrome(hasFeedMessages = true): void {
-  document.body.dataset.personaStyle = personaStyle;
-  document.body.dataset.commander = getEffectiveTarget();
+  const target = getEffectiveTarget();
+  if (document.body.dataset.personaStyle !== personaStyle) document.body.dataset.personaStyle = personaStyle;
+  if (document.body.dataset.commander !== target) document.body.dataset.commander = target;
   if (!els.agTopAvatar.getAttribute("src")) {
     els.agTopAvatar.src = PERSONA_ASSETS.antigravity.avatar;
     els.claudeTopAvatar.src = PERSONA_ASSETS.claude.avatar;
@@ -3324,7 +3388,7 @@ function syncPersonaChrome(hasFeedMessages = true): void {
   els.personaStyleMinimalBtn.classList.toggle("active", personaStyle === "minimal");
   els.personaWatermarkRow.classList.toggle("hidden", personaStyle !== "anime");
   els.personaWatermarkToggleBtn.classList.toggle("active", personaWatermark);
-  els.personaWatermarkToggleBtn.textContent = personaWatermark ? "开启" : "关闭";
+  syncLabel(els.personaWatermarkToggleBtn, personaWatermark ? "开启" : "关闭");
 
   if (!personaGalleryBuilt) {
     personaGalleryBuilt = true;
@@ -3481,7 +3545,6 @@ function applyUiPrefs(raw: unknown): void {
       expiryChanged = true;
     }
   }
-  syncPersonaChrome(activeFeedItems().length > 0);
   if (changed) {
     renderFeed(true);
   }
@@ -3625,20 +3688,39 @@ function renderEmptyPersonaWelcome(container: HTMLElement): void {
   container.appendChild(wrap);
 }
 
-function updateModeChrome(): void {
+let settingsContext = "";
+function updateModeChrome(feedFollows = false): void {
   if (els.quickViewSelect.value !== mode) {
     els.quickViewSelect.value = mode;
   }
   const supportsSwarm = mode !== "rollout";
   els.tabStrip.classList.toggle("hidden", !supportsSwarm);
   swarmUi?.setVisible(supportsSwarm);
-  syncSettingsControls();
+  const settingsOpen = !els.settingsModal.classList.contains("hidden");
+  // The modal always hydrates on open. While editing, keep stable options (and
+  // keyboard focus) intact until their backing settings actually change.
+  const context = JSON.stringify([mode, collabRoomId, settingsOpen && [
+    rooms, agSessions, ideConversations, agModels, codexModels, threadPermissions, selectedThreadId,
+    agHealth.canCreateIdeConversation, agHealth.model, codexHealth, claudeHealth, configDefaults,
+    autoFollow, collabTarget, collabPipelineMode, getEffectiveCommander(), agExecutor, agEngine,
+    agPermMode, claudePermMode, claudeEngine, codexEngine, agModel, agEffort, claudeModel, claudeEffort,
+    codexModel, codexEffort, codexServiceTier, roomCwd, wakeMode, maxRelayHops, relayHopCount,
+    swarmMaxWorkers, swarmAutoNarrator, swarmAutoMonitor, swarmBlueprintBundle, currentDispatchPolicy(), timeZoneMode,
+  ]]);
+  if (settingsContext !== context || (settingsOpen && !feedFollows)) {
+    settingsContext = context;
+    syncSettingsControls();
+  } else {
+    updateTopBadges();
+  }
   renderTabBar();
-  syncSplitLayout();
   updateRouteChip();
-  updateProgressStrip();
   renderTelemetry();
-  syncPersonaChrome(activeFeedItems().length > 0);
+  if (!feedFollows) {
+    syncSplitLayout();
+    updateProgressStrip();
+    syncPersonaChrome(activeFeedItems().length > 0);
+  }
 }
 
 function formatElapsedDuration(totalSecs: number): string {
@@ -3652,6 +3734,14 @@ function formatElapsedDuration(totalSecs: number): string {
   return `${m}m ${pad(rem)}s`;
 }
 
+function updateComposerSendLabel(): void {
+  const interruptTurn = mode === "bridge" && codexEngine !== "cli" && activeTurnId &&
+    (CODEX_MENTION_PREFIX_RE.test(composerMention) ||
+      (getEffectiveTarget() === "codex" && !AG_MENTION_PREFIX_RE.test(composerMention)));
+  const label = interruptTurn ? "插话" : "发送";
+  syncLabel(els.sendBtnLabel, label);
+}
+
 function updateProgressStrip(): void {
   const isClaudeRunning = Boolean(hasActiveClaudeTask || claudeHealth.running);
   const isCodexRunning = Boolean(activeTurnId || codexCliRunning);
@@ -3661,12 +3751,7 @@ function updateProgressStrip(): void {
     (mode === "claude" && (canInterruptAg || isClaudeRunning || hasPendingClaudeTask)) ||
     (mode === "bridge" && (canInterruptAg || isCodexRunning));
   els.interruptBtn.classList.toggle("hidden", !canInterrupt);
-  const rawInput = els.promptInput.value.trimStart();
-  const isAgOverride = AG_MENTION_PREFIX_RE.test(rawInput);
-  const isCodexOverride = CODEX_MENTION_PREFIX_RE.test(rawInput);
-  const sendingToCodexInBridge =
-    mode === "bridge" && codexEngine !== "cli" && (isCodexOverride || (getEffectiveTarget() === "codex" && !isAgOverride));
-  els.sendBtnLabel.textContent = sendingToCodexInBridge && activeTurnId ? "插话" : "发送";
+  updateComposerSendLabel();
 
   const codexStart = activeTurnId ? turnStartedAtMs : codexCliRunning ? codexCliStartedAtMs : null;
   const claudeStart = claudeHealth.activeStartedAtMs || claudeTaskStartedAtMs;
@@ -3679,15 +3764,15 @@ function updateProgressStrip(): void {
     ["codex", els.timerLabel, isCodexRunning ? codexStart : null],
   ] as const) {
     if (!label.dataset.liveStartMs) {
-      label.textContent = start ? formatElapsedDuration(Math.max(0, (now - start) / 1000)) : "";
+      syncLabel(label, start ? formatElapsedDuration(Math.max(0, (now - start) / 1000)) : "");
     }
     const agent = dockAgents.get(key);
-    if (agent) agent.timer.textContent = label.textContent;
+    if (agent) syncLabel(agent.timer, label.textContent || "");
   }
-  els.dotTimerLabel.textContent = dotRunningNow && dotStart ? formatElapsedDuration(Math.max(0, (now - dotStart) / 1000)) : "";
+  syncLabel(els.dotTimerLabel, dotRunningNow && dotStart ? formatElapsedDuration(Math.max(0, (now - dotStart) / 1000)) : "");
   const gemRunningNow = Boolean(geminiHealth.running || geminiLiveRunning);
   const gemStart = geminiHealth.activeStartedAtMs || geminiLiveStartedAtMs || null;
-  els.geminiTimerLabel.textContent = gemRunningNow && gemStart ? formatElapsedDuration(Math.max(0, (now - gemStart) / 1000)) : "";
+  syncLabel(els.geminiTimerLabel, gemRunningNow && gemStart ? formatElapsedDuration(Math.max(0, (now - gemStart) / 1000)) : "");
 }
 
 function resetRollout(): void {
@@ -3701,6 +3786,7 @@ function setViewMode(next: Mode): void {
   if (mode === next) return;
   mode = next;
   viewGeneration++;
+  resetTelemetry();
   resetRollout();
 }
 
@@ -3708,6 +3794,7 @@ function setSelectedThread(next: string): void {
   if (selectedThreadId === next) return;
   selectedThreadId = next;
   viewGeneration++;
+  resetTelemetry();
   activeTurnId = null;
   turnStartedAtMs = null;
   currentThreadMeta = {};
@@ -3722,6 +3809,7 @@ function setBoundCodexThread(next: string): void {
   collabCodexThreadId = next;
   collabCodexCursor = 0;
   viewGeneration++;
+  resetTelemetry();
 }
 
 function setSplitRoomIds(next: string[]): void {
@@ -3954,11 +4042,60 @@ function setPaneThread(cache: RoomPaneCache, threadId: string): void {
 
 function setCurrentRoom(roomId: string): void {
   if (roomId === collabRoomId) return;
+  cancelRoomConfirmations();
+  const previousDraft = currentDraft();
+  if (previousDraft.text || previousDraft.images.length) roomDrafts.set(collabRoomId, previousDraft);
   collabRoomId = roomId;
+  confirmedSettings = null;
   roomSelectionGeneration++;
   viewGeneration++;
+  taskTokenMap = {};
+  turnUsageByTurnId = new Map();
+  claudeLiveRunning = false;
+  claudeLiveTaskId = agLiveTaskId = "";
+  claudeLiveStartedAtMs = 0;
+  claudeLiveTurnUsage = agLiveTurnUsage = null;
+  resetTelemetry();
+  renderRoomDraft(roomDrafts.get(roomId));
+  roomDrafts.delete(roomId);
+  els.sendBtn.disabled = sendingRooms.has(roomId);
+  codexCliRunning = false;
+  codexCliStartedAtMs = 0;
+  const nextRoom = rooms.find((r) => r.id === roomId);
+  roomCwd = nextRoom?.cwd || "";
+  codexServiceTier = nextRoom?.codexServiceTier || "";
+  swarmMaxWorkers = seatLimit(nextRoom?.swarmMaxWorkers);
+  swarmBlueprintBundle = null;
+  swarmUi?.resetRoomControls();
+  resetGitPanel();
   resetRollout();
   pendingApprovals = [];
+}
+
+function resetGitPanel(): void {
+  gitPanelUi?.resetWorkspace();
+  if (swarmUi?.getTab() === "git") void gitPanelUi?.refresh(true);
+}
+
+function cancelRoomConfirmations(): void {
+  if (!els.deleteRoomBtn || !els.clearRoomMsgsBtn) return;
+  for (const btn of roomConfirmations.keys()) {
+    btn.textContent = btn === els.deleteRoomBtn ? "删除频道" : "清空消息";
+  }
+  roomConfirmations.clear();
+}
+
+function confirmRoomAction(btn: HTMLButtonElement, label: string): boolean {
+  const before = roomConfirmations.get(btn);
+  cancelRoomConfirmations();
+  if (before && before.until > Date.now() && isCurrentRoom(before.room, before.generation)) return true;
+  const entry = { room: collabRoomId, generation: roomSelectionGeneration, until: Date.now() + 3500 };
+  roomConfirmations.set(btn, entry);
+  btn.textContent = label;
+  window.setTimeout(() => {
+    if (roomConfirmations.get(btn) === entry) cancelRoomConfirmations();
+  }, 3500);
+  return false;
 }
 
 function isCurrentRoom(roomId: string, generation: number): boolean {
@@ -3982,6 +4119,14 @@ async function saveRoomSettings(
   try {
     const res = await write;
     const rm = res.room && typeof res.room === "object" ? res.room as Record<string, unknown> : null;
+    if (res.ok !== true || !rm || rm.id !== originRoomId) {
+      throw new Error(String(res.error || "后端未确认当前频道设置"));
+    }
+    const mismatch = Object.keys(patch).filter((key) => rm[key] !== patch[key]);
+    if (mismatch.length) throw new Error(`后端未保存 ${mismatch.join("、")}，请检查插件版本或刷新设置`);
+    // Writes are serialized per room. Even if a newer change is queued, a
+    // confirmed write is the rollback point should that newer change fail.
+    if (isCurrentRoom(originRoomId, originGeneration)) confirmedSettings = { ...rm };
     if (request !== roomSettingsGeneration || context !== viewGeneration || !isCurrentRoom(originRoomId, originGeneration)) {
       return false;
     }
@@ -3991,20 +4136,16 @@ async function saveRoomSettings(
     if (Array.isArray(res.agSessions)) agSessions = res.agSessions as AgSessionSummary[];
     if (Array.isArray(res.ideConversations)) ideConversations = res.ideConversations as IdeConversationSummary[];
     if (res.health) applyHealthBundle(res.health);
-    let staleBackend = false;
-    if (rm?.id === originRoomId) {
-      staleBackend = ["agExecutor", "claudeEngine", "claudePermMode"].some((key) => key in patch && !(key in rm));
-      applyRoomFields(rm, false);
-    }
+    applyRoomFields(rm, false);
     updateModeChrome();
-    if (staleBackend) {
-      showTransientHint("⚠️ 后端 MCP 进程仍为旧版，新设置未落盘！请在 IDE 插件管理中重启/刷新 codex-app-bridge", 6500);
-    } else if (!quiet) {
-      showTransientHint("设置已保存", 2000);
-    }
-    return res.ok !== false && !staleBackend;
+    if (!quiet) showTransientHint("设置已保存", 2000);
+    return true;
   } catch (err) {
     if (request === roomSettingsGeneration && context === viewGeneration && isCurrentRoom(originRoomId, originGeneration)) {
+      if (confirmedSettings?.id === originRoomId) {
+        applyRoomFields(confirmedSettings, "viewMode" in patch);
+      }
+      updateModeChrome();
       showTransientHint(`保存失败: ${String(err)}`, 4000);
     }
     return false;
@@ -4015,6 +4156,7 @@ async function saveRoomSettings(
 
 function applyRoomFields(room: Record<string, unknown>, allowViewSwitch: boolean): void {
   if (typeof room.id === "string") setCurrentRoom(room.id);
+  if (room.id === collabRoomId) confirmedSettings = { ...room };
   if (typeof room.codexThreadId === "string" && room.codexThreadId !== collabCodexThreadId) {
     setBoundCodexThread(room.codexThreadId);
     if (!explicitThreadArg && mode !== "rollout") {
@@ -4058,7 +4200,7 @@ function applyRoomFields(room: Record<string, unknown>, allowViewSwitch: boolean
     codexCliSessionId = room.codexCliSessionId;
   }
   if (typeof room.swarmMaxWorkers === "number" && Number.isFinite(room.swarmMaxWorkers)) {
-    swarmMaxWorkers = Math.max(1, Math.min(32, Math.floor(room.swarmMaxWorkers)));
+    swarmMaxWorkers = seatLimit(room.swarmMaxWorkers);
   }
   if (typeof room.swarmAutoMonitor === "boolean") {
     swarmAutoMonitor = room.swarmAutoMonitor;
@@ -4097,7 +4239,9 @@ function applyRoomFields(room: Record<string, unknown>, allowViewSwitch: boolean
   if (typeof room.codexServiceTier === "string") codexServiceTier = room.codexServiceTier;
   syncCodexServiceTierUi();
   if (room.timeZoneMode === "utc8" || room.timeZoneMode === "local") {
+    const changed = timeZoneMode !== room.timeZoneMode;
     timeZoneMode = room.timeZoneMode;
+    if (changed) resetTelemetry();
   }
   if (typeof room.codexApprovalPolicy === "string" && room.codexApprovalPolicy) {
     threadPermissions.approvalPolicy = room.codexApprovalPolicy;
@@ -4105,7 +4249,10 @@ function applyRoomFields(room: Record<string, unknown>, allowViewSwitch: boolean
   if (typeof room.codexSandbox === "string" && room.codexSandbox) {
     threadPermissions.sandbox = room.codexSandbox;
   }
-  if (typeof room.cwd === "string" && room.cwd) roomCwd = room.cwd;
+  if (typeof room.cwd === "string" && room.cwd !== roomCwd) {
+    roomCwd = room.cwd;
+    resetGitPanel();
+  }
   if (
     allowViewSwitch &&
     !explicitThreadArg &&
@@ -4139,12 +4286,14 @@ function parseTurnUsage(raw: unknown): TurnUsage | undefined {
   const u = raw as Record<string, unknown>;
   const total = Number(u.totalTokens || 0);
   const rate = Number(u.tokPerSec || 0);
+  if (!Number.isFinite(total) || !Number.isFinite(rate) || total < 0 || rate < 0) return undefined;
   const startedAtMs = typeof u.startedAtMs === "number" && u.startedAtMs > 0 ? u.startedAtMs : undefined;
   const durationMs = typeof u.durationMs === "number" && u.durationMs > 0 ? u.durationMs : undefined;
   const model = typeof u.model === "string" && u.model ? u.model : undefined;
   const effort = typeof u.effort === "string" && u.effort ? u.effort : undefined;
   if (total <= 0 && rate <= 0 && !durationMs && !startedAtMs && !model) return undefined;
   return {
+    provider: typeof u.provider === "string" ? u.provider : undefined,
     totalTokens: total,
     inputTokens: typeof u.inputTokens === "number" ? u.inputTokens : undefined,
     uncachedInputTokens: typeof u.uncachedInputTokens === "number" ? u.uncachedInputTokens : undefined,
@@ -4179,7 +4328,7 @@ function formatTurnUsageTooltip(u: TurnUsage): string {
     parts.push(`输出: ${prefix}${formatExactInt(u.outputTokens)}`);
   }
   if (u.tokPerSec > 0) {
-    parts.push(`输出速度: ${u.tokPerSec.toFixed(1)} tok/s`);
+    parts.push(`输出速度: ${prefix}${u.tokPerSec.toFixed(1)} tok/s`);
   }
   if (u.running && u.startedAtMs && u.startedAtMs > 0) {
     parts.push(`已运行: ${formatElapsedDuration(Math.max(0, (Date.now() - u.startedAtMs) / 1000))}`);
@@ -4190,20 +4339,56 @@ function formatTurnUsageTooltip(u: TurnUsage): string {
     parts.push(`模型: ${u.model}${u.effort ? ` (${u.effort})` : ""}`);
   }
   if (u.estimated) {
-    parts.push("注: Claude Desktop 未暴露底层 API 用量，此为字符估算值");
+    parts.push("用量为估算值，以最终回执为准");
   }
   return parts.join(" · ");
 }
 
-function applyTelemetryData(raw: unknown): void {
-  if (!raw || typeof raw !== "object") return;
-  const t = raw as Record<string, unknown>;
-  if (!t.session || typeof t.session !== "object") return;
-  telemetryData = t as unknown as TelemetrySummary;
+function telemetryThreadId(): string {
+  if (mode === "rollout") return selectedThreadId || String(rolloutMeta.id || "");
+  return mode === "bridge" ? selectedThreadId : collabCodexThreadId;
+}
+
+function setUsageRefreshing(pending: boolean): void {
+  for (const button of [els.refreshQuotaBtn, els.refreshUsageBtn]) {
+    button.disabled = pending;
+    button.textContent = pending ? "刷新中…" : "↻ 刷新";
+  }
+}
+
+function resetTelemetry(): void {
+  quotaRefreshGeneration++;
+  setUsageRefreshing(false);
+  selectedContextProvider = selectedSpeedProvider = "";
+  if (!telemetryData) return;
+  telemetryData = null;
   renderTelemetry();
 }
 
+function applyTelemetryData(raw: unknown): boolean {
+  if (!raw || typeof raw !== "object") return false;
+  const t = raw as TelemetrySummary;
+  if (!Number.isFinite(t.session?.totalTokens)) return false;
+  if (t.roomId !== undefined && t.roomId !== collabRoomId) return false;
+  if (t.threadId !== undefined && t.threadId !== telemetryThreadId()) return false;
+  if (t.asOfMs && telemetryData?.asOfMs && t.asOfMs < telemetryData.asOfMs) return false;
+  telemetryData = {
+    ...t, liveTurn: parseTurnUsage(t.liveTurn), agLiveTurn: parseTurnUsage(t.agLiveTurn),
+  };
+  renderTelemetry();
+  return true;
+}
+
+let lastTelemetryRender = "";
 function renderTelemetry(): void {
+  // Tooltips and reset labels use minute precision. Data, scope, and model changes
+  // still invalidate immediately, including a corrected summary with the same timestamp.
+  const renderKey = JSON.stringify([telemetryData, mode, collabRoomId, collabTarget, agEngine, agHealth.model,
+    agModel, agExecutor, claudeEngine, modelScope, timeZoneMode, planExpiry, Math.floor(Date.now() / 60000),
+    els.speedPopover.classList.contains("hidden"), els.contextPopover.classList.contains("hidden"),
+    Boolean(quotaHoverCardsList), dockAgents.size]);
+  if (lastTelemetryRender === renderKey) return;
+  lastTelemetryRender = renderKey;
   const s = telemetryData?.session ?? {
     totalTokens: 0,
     inputTokens: 0,
@@ -4216,21 +4401,24 @@ function renderTelemetry(): void {
     contextUsedPct: 0,
   };
   const speed = telemetryData?.currentTokPerSec ?? 0;
-  const isLiveSpeed = Boolean(telemetryData?.agLiveTurn?.running || telemetryData?.liveTurn?.running);
+  const isLiveSpeed = telemetryData?.currentTokPerSecLive === true;
+  const warnings = Array.isArray(telemetryData?.warnings) ? telemetryData.warnings.filter(Boolean) : [];
+  const incomplete = Boolean(telemetryData?.incomplete || warnings.length);
   const ctxPct = Math.max(0, Math.min(100, Math.round(s.contextUsedPct ?? 0)));
 
   // Image 2: Bottom composer telemetry bar (hide 0.0 tok/s cleanly when no speed available)
   if (speed > 0) {
     els.teleSpeedWrap.classList.remove("hidden");
     els.teleSpeedWrap.classList.toggle("is-live", isLiveSpeed);
-    els.teleSpeedVal.textContent = speed.toFixed(1);
+    const liveSource = telemetryData?.agLiveTurn?.tokPerSec ? telemetryData.agLiveTurn : telemetryData?.liveTurn;
+    els.teleSpeedVal.textContent = `${isLiveSpeed && liveSource?.estimated ? "~" : ""}${speed.toFixed(1)}`;
     els.teleSpeedWrap.title = isLiveSpeed
       ? "实时流式生成速度 · 点击展开会话统计"
       : "最近一轮生成速率 · 点击展开会话统计";
   } else if (telemetryData?.sessionStats?.byProvider && Object.keys(telemetryData.sessionStats.byProvider).length > 0) {
     els.teleSpeedWrap.classList.remove("hidden");
     els.teleSpeedWrap.classList.remove("is-live");
-    els.teleSpeedVal.textContent = "0.0";
+    els.teleSpeedVal.textContent = "—";
     els.teleSpeedWrap.title = "点击展开会话速率与耗时统计";
   } else {
     els.teleSpeedWrap.classList.add("hidden");
@@ -4239,8 +4427,12 @@ function renderTelemetry(): void {
   if (!els.speedPopover.classList.contains("hidden")) {
     renderSpeedPopover();
   }
-  els.teleTotalVal.textContent = `${formatCompactTokens(s.totalTokens)} tok`;
-  els.teleCacheVal.textContent = `${(s.cacheHitPct ?? 0).toFixed(1)}%`;
+  els.teleTotalVal.textContent = telemetryData ? `${formatCompactTokens(s.totalTokens)} tok${incomplete ? " *" : ""}` : "— tok";
+  els.teleTotalVal.classList.toggle("is-incomplete", incomplete);
+  const usageScope = mode === "collab" ? "当前频道" : "当前会话";
+  els.teleToggleBtn.title = !telemetryData ? `正在读取${usageScope}用量` :
+    `${incomplete ? "统计不完整 · " : ""}${usageScope} ${formatExactInt(s.totalTokens)} tok，含缓存输入及输出 · 点击查看明细`;
+  els.teleCacheVal.textContent = telemetryData ? `${(s.cacheHitPct ?? 0).toFixed(1)}%` : "—";
   const ctxProvRaw = String(s.contextProvider || telemetryData?.contextBreakdown?.activeProvider || "");
   const ctxProvLbl =
     ctxProvRaw === "claude"
@@ -4250,7 +4442,7 @@ function renderTelemetry(): void {
         : ctxProvRaw === "codex"
           ? "Codex"
           : "";
-  els.teleCtxVal.textContent = `${ctxPct}%`;
+  els.teleCtxVal.textContent = telemetryData && s.contextWindow > 0 && s.contextTokens > 0 ? `${ctxPct}%` : "—";
   els.teleCtxRing.style.setProperty("--pct", `${ctxPct}%`);
   els.teleCtxWrap.title =
     s.contextWindow > 0 && s.contextTokens > 0
@@ -4833,13 +5025,30 @@ function renderTelemetry(): void {
     hideQuotaHoverCard();
   }
 
-  els.popTotalExact.textContent = `${formatExactInt(s.totalTokens)} tok`;
-  els.popCacheHit.textContent = `${(s.cacheHitPct ?? 0).toFixed(1)}%`;
-  els.popUncachedIn.textContent = `${formatExactInt(s.uncachedInputTokens)} tok`;
-  els.popCachedIn.textContent = `${formatExactInt(s.cachedInputTokens)} tok`;
-  els.popOutput.textContent = `${formatExactInt(s.outputTokens)} tok`;
-  els.popTodayBig.textContent = formatCompactTokens(telemetryData?.todayTokens ?? 0);
-  els.popMonthBig.textContent = formatCompactTokens(telemetryData?.monthTokens ?? 0);
+  els.popUsageStatus.classList.toggle("hidden", Boolean(telemetryData) && !incomplete);
+  els.popUsageStatus.classList.toggle("is-incomplete", incomplete);
+  els.popUsageStatus.textContent = !telemetryData ? "正在读取用量…" :
+    incomplete ? `* 统计不完整。${warnings.join(" ")}` : "";
+  const zone = timeZoneMode === "utc8" ? "UTC+8" : "本机时区";
+  const scope = mode === "collab" ? "当前频道" : "当前会话";
+  const scopeTitle = document.getElementById("usageViewTitle");
+  if (scopeTitle) scopeTitle.textContent = scope + "用量";
+  els.modelScopeSessionBtn.textContent = scope;
+  const scopeDetail = mode === "collab" ? "频道合计含历史任务和蜂群成员。" : "";
+  els.popUsageScope.textContent = `${scopeDetail}全局按${zone}统计。总量含缓存输入、未缓存输入和输出。tok/s 仅计输出。Dot 和 Gemini 网页端暂无精确用量。`;
+  const exact = (n?: number) => telemetryData && typeof n === "number" && Number.isFinite(n) ? `${formatExactInt(n)} tok` : "—";
+  els.popTotalExact.textContent = exact(s.totalTokens);
+  els.popCacheHit.textContent = els.teleCacheVal.textContent;
+  els.popUncachedIn.textContent = exact(s.uncachedInputTokens);
+  els.popCachedIn.textContent = exact(s.cachedInputTokens);
+  els.popOutput.textContent = exact(s.outputTokens);
+  const unclassified = telemetryData?.session.unclassifiedTokens || 0;
+  els.popUnclassifiedRow.classList.toggle("hidden", unclassified <= 0);
+  els.popUnclassified.textContent = exact(unclassified);
+  for (const [el, value] of [[els.popTodayBig, telemetryData?.todayTokens], [els.popMonthBig, telemetryData?.monthTokens]] as const) {
+    el.textContent = typeof value === "number" && Number.isFinite(value) ? formatCompactTokens(value) : "—";
+    el.title = exact(value);
+  }
 
   els.modelScopeSessionBtn.classList.toggle("active", modelScope === "session");
   els.modelScopeMonthBtn.classList.toggle("active", modelScope === "month");
@@ -4853,7 +5062,9 @@ function renderTelemetry(): void {
   if (!list.length) {
     const empty = document.createElement("div");
     empty.className = "tele-model-empty";
-    if (modelScope === "session" && mode === "collab" && claudeEngine === "desktop" && (collabTarget === "claude" || agExecutor === "claude")) {
+    if (!telemetryData) {
+      empty.textContent = "等待当前会话统计";
+    } else if (modelScope === "session" && mode === "collab" && claudeEngine === "desktop" && (collabTarget === "claude" || agExecutor === "claude")) {
       empty.textContent = "Claude Desktop 不开放精确 Token 接口（切为 Claude Code CLI 可统计真实用量）";
     } else {
       empty.textContent = modelScope === "session" ? "当前会话暂无精确模型消耗记录" : "本月暂无精确模型消耗记录";
@@ -4874,8 +5085,8 @@ function renderTelemetry(): void {
 
     const nameEl = document.createElement("span");
     nameEl.className = "model-stat-name";
-    const provFull = isAg ? "Antigravity" : isClaude ? "Claude CLI" : "Codex";
-    const provTag = isAg ? "AG" : isClaude ? "CL" : "CX";
+    const provFull = isAg ? "Antigravity" : isClaude ? "Claude CLI" : m.provider === "codex" ? "Codex" : m.provider || "未知";
+    const provTag = isAg ? "AG" : isClaude ? "CL" : m.provider === "codex" ? "CX" : provFull;
     nameEl.title = `${m.displayName} (${m.model}) · 来源：${provFull}`;
     const dot = document.createElement("span");
     dot.className = `model-dot ${providerCls}`;
@@ -4889,7 +5100,12 @@ function renderTelemetry(): void {
     const totEl = document.createElement("span");
     totEl.className = "model-stat-total";
     totEl.textContent = `${formatCompactTokens(m.totalTokens)} tok`;
-    totEl.title = `${formatExactInt(m.totalTokens)} tok`;
+    totEl.title = [
+      `共 ${formatExactInt(m.totalTokens)} tok`,
+      `缓存输入 ${formatExactInt(m.cachedInputTokens)}`,
+      `未缓存输入 ${formatExactInt(m.uncachedInputTokens)}`,
+      `输出 ${formatExactInt(m.outputTokens)}`,
+    ].join("\n");
 
     top.appendChild(nameEl);
     top.appendChild(totEl);
@@ -4920,22 +5136,28 @@ function renderTelemetry(): void {
 
 async function refreshAllQuotas(quiet = false): Promise<void> {
   if (els.refreshQuotaBtn.disabled) return;
-  els.refreshQuotaBtn.disabled = true;
-  const prev = els.refreshQuotaBtn.textContent;
-  els.refreshQuotaBtn.textContent = "刷新中...";
+  const request = ++quotaRefreshGeneration;
+  const generation = viewGeneration;
+  const roomId = collabRoomId;
+  const threadId = telemetryThreadId();
+  const current = () => request === quotaRefreshGeneration && generation === viewGeneration &&
+    roomId === collabRoomId && threadId === telemetryThreadId();
+  setUsageRefreshing(true);
   try {
     const res = await callTool("collab_set_pipeline", {
       action: "refresh_quota",
-      roomId: collabRoomId,
-      threadId: mode !== "collab" ? selectedThreadId : collabCodexThreadId,
+      roomId, threadId,
     });
-    if (res.telemetry) applyTelemetryData(res.telemetry);
-    if (!quiet) showTransientHint("✓ 已刷新三端额度", 2000);
+    if (!current()) return;
+    if (res.ok !== true || !applyTelemetryData(res.telemetry)) {
+      throw new Error(String(res.error || "未收到当前会话的最新统计"));
+    }
+    renderFeed();
+    if (!quiet) showTransientHint(telemetryData?.incomplete ? "用量已更新，部分记录缺失" : "已重新读取用量和额度", 2600);
   } catch (err) {
-    if (!quiet) showTransientHint(`额度刷新失败: ${String(err)}`, 3500);
+    if (current() && !quiet) showTransientHint(`用量和额度刷新失败: ${String(err)}`, 3500);
   } finally {
-    els.refreshQuotaBtn.disabled = false;
-    els.refreshQuotaBtn.textContent = prev || "↻ 刷新";
+    if (current()) setUsageRefreshing(false);
   }
 }
 
@@ -5234,7 +5456,7 @@ function toggleQuotaPopover(force?: boolean): void {
   } else {
     renderTelemetry();
     els.quotaPopover.scrollTop = 0;
-    if (!telemetryData?.agQuota) {
+    if (!STANDALONE_CFG?.independent && !telemetryData?.agQuota) {
       void refreshAllQuotas(true);
     }
   }
@@ -5576,7 +5798,18 @@ function formatRadarBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)}MB`;
 }
 
-function buildDotProgressCard(item: FeedItem): HTMLElement {
+async function requestCommanderReview(roomId: string, prompt: string): Promise<void> {
+  const room = rooms.find(r => r.id === roomId);
+  if (!room && roomId !== collabRoomId) throw new Error("未找到原频道，无法转交");
+  const target = getEffectiveCommander(roomId === collabRoomId ? undefined : room);
+  const res = await callTool("collab_assign_task", { roomId, target, kind: "review", prompt, sender: "panel" });
+  if (res.ok === false || res.blocked || res.status === "failed") throw new Error(String(res.error || "任务未派发"));
+  if (res.deliverViaIdeHost) {
+    await sendPromptToIdeHost(String(res.idePrompt || prompt), roomId, String(res.ideConversationId || room?.agIdeConversationId || ""));
+  }
+}
+
+function buildDotProgressCard(item: FeedItem, roomId: string): HTMLElement {
   const card = document.createElement("div");
   const isRunning = Boolean(item.running);
   const rawChunks = (item.text || "")
@@ -5627,21 +5860,11 @@ function buildDotProgressCard(item: FeedItem): HTMLElement {
           .join("\n\n")
           .slice(0, 3600);
         const handoffPrompt = `Dot 在任务执行中回报了以下最新进展（原任务仍在后台运行），请总指挥审阅并在需要时直接拍板回复 Dot：\n\n${latestSlice}`;
-        const cmdTarget = getEffectiveCommander();
         try {
-          const res = await callTool("collab_assign_task", {
-            roomId: collabRoomId,
-            target: cmdTarget,
-            kind: "review",
-            prompt: handoffPrompt,
-            sender: "panel",
-          });
-          if (res && res.deliverViaIdeHost && typeof res.idePrompt === "string") {
-            await sendPromptToIdeHost(String(res.idePrompt), collabRoomId, String(res.ideConversationId || ""));
-          }
+          await requestCommanderReview(roomId, handoffPrompt);
           showTransientHint("已将 Dot 最新进展转交指挥端审阅", 2400);
           handoffProgBtn.textContent = "✓ 已转交";
-          await pollCollabOnce(false);
+          void pollCollabOnce(false);
         } catch (err) {
           showTransientHint(`转交失败：${String(err)}`, 3200);
           handoffProgBtn.disabled = false;
@@ -5667,7 +5890,7 @@ function buildDotProgressCard(item: FeedItem): HTMLElement {
       try {
         const res = await callTool("collab_set_pipeline", {
           action: "dot_check_progress",
-          roomId: collabRoomId,
+          roomId,
         });
         if (res.ok === false) {
           showTransientHint(`查进展失败：${String(res.error || "")}`, 3000);
@@ -5838,7 +6061,7 @@ function openFileInEditor(target: string): void {
     return;
   }
   if (STANDALONE_CFG) {
-    void openLocalFileViewer(clean);
+    void openFileViewerModal("", clean);
     return;
   }
   const uri = toFileUri(clean);
@@ -6794,6 +7017,7 @@ function applyRoomStatuses(raw: unknown): void {
     if (!val || typeof val !== "object") continue;
     const v = val as Record<string, unknown>;
     const latestSeq = Number(v.latestSeq || 0);
+    if (rid !== collabRoomId && Array.isArray(v.swarmSignals)) cacheSwarmRoomSignal(rid, v.swarmSignals);
     next[rid] = {
       latestSeq,
       running: Boolean(v.running),
@@ -6956,6 +7180,20 @@ async function verifyOwnerIdeConvAfterDelivery(
   }
 }
 
+async function sendPromptToIdeHost(prompt: string, roomId: string, boundCid: string): Promise<void> {
+  if (!hostCanSendMessage) throw new Error("当前宿主未开放直发消息能力，请在左侧 IDE 输入或切至「内置 agy CLI」");
+  const ownerCid = getVerifiedOwnerIdeConvId();
+  if (roomId !== collabRoomId || (ownerCid && boundCid && ownerCid !== boundCid)) {
+    throw new Error("防串台拦截，请先切到原频道及其绑定的 IDE 对话");
+  }
+  const sentAtMs = Date.now();
+  const result = await app.sendMessage({ role: "user", content: [{ type: "text", text: prompt }] });
+  if (result.isError) throw new Error("IDE 宿主拒绝了消息");
+  if (!verifiedOwnerIdeConvId && collabRoomId === roomId) {
+    void verifyOwnerIdeConvAfterDelivery(prompt, sentAtMs, boundCid);
+  }
+}
+
 function isSafeToAutoDeliverIdeWake(w: PendingIdeWake): boolean {
   const targetCid = (w.targetIdeConversationId || "").trim();
   return hostCanSendMessage && Boolean(targetCid) && getVerifiedOwnerIdeConvId() === targetCid;
@@ -7029,6 +7267,32 @@ function processPendingIdeWakes(): void {
   }
 }
 
+// External IDE / CLI transcripts are independent of the local hub's message cursor.
+function noteRewind(roomId: string, room: Record<string, unknown>): boolean {
+  const cutoff = Number(room.rewindAtMs);
+  if (!Number.isFinite(cutoff) || cutoff <= (rewoundRooms.get(roomId) || 0)) return false;
+  rewoundRooms.set(roomId, cutoff);
+  return true;
+}
+
+// Clients before merge receipts only persisted the worker status. Render the verified Git
+// result as a local notice, without advancing the SQLite message cursor or rewriting chat.
+function displayPriorMerge(bundle: Record<string, unknown>, roomId: string, items: FeedItem[], index: Map<string,number>) {
+  const prior = bundle.priorMerge as Record<string, unknown> | undefined;
+  if (!prior || bundle.roomId !== roomId || prior.roomId !== roomId || prior.phase !== "merged") return;
+  const head = String(prior.targetHead || ""), branch = String(prior.targetBranch || "");
+  const count = Number(prior.mergedCommits), tsMs = Number(prior.tsMs);
+  const names = Array.isArray(prior.names) ? prior.names.map(String) : [];
+  if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(head) || !branch || !names.length ||
+      !Number.isSafeInteger(tsMs) || tsMs <= 0 || !Number.isSafeInteger(count) || count < 1) return;
+  const key = "local-merge:" + roomId + ":" + head;
+  if (index.has(key) || items.some(item => item.meta === "swarm_merge:merged" &&
+      item.text.startsWith(branch + " · " + head.slice(0,8)))) return;
+  upsertItemInStore(items,index,{key,kind:"relay_notice",sender:"desktop",senderName:"协同台",
+    title:"本地合入完成 · " + names.length + " 席 · " + count + " 笔提交",meta:"swarm_merge:merged",tsMs},
+    branch + " · " + head.slice(0,8) + "\n" + names.join(" → "),true);
+}
+
 function applyCollabRoomState(
   data: Record<string, unknown>,
   reset = false,
@@ -7058,6 +7322,20 @@ function applyCollabRoomState(
   const prevMode = mode;
   const room = (data.room && typeof data.room === "object" ? data.room : {}) as Record<string, unknown>;
   applyRoomFields(room, allowViewSwitch || !settingsHydrated);
+  const rewound = noteRewind(collabRoomId, room);
+  if (rewound) {
+    reset = true;
+    if (!collabCodexThreadId && mode !== "rollout") {
+      explicitThreadArg = false;
+      setSelectedThread("");
+    }
+    pendingApprovals = [];
+    collabLiveCodexItems = [];
+    collabLiveCodexIndex.clear();
+    bridgeItems = collabCodexThreadId ? bridgeItems.filter(it => it.tsMs > Number(room.rewindAtMs)) : [];
+    bridgeItemIndex = new Map(bridgeItems.map((it, index) => [it.key, index]));
+    lastRenderedCount = 0;
+  }
   settingsHydrated = true;
   if (mode !== prevMode) {
     updateModeChrome();
@@ -7089,6 +7367,7 @@ function applyCollabRoomState(
       const parsed = parseTurnUsage(v);
       if (parsed) nextMap[k] = parsed;
     }
+    if (typeof data.taskTokenRevision === "string") tokenRevisions.set(nextMap, data.taskTokenRevision);
     taskTokenMap = nextMap;
   }
 
@@ -7108,7 +7387,7 @@ function applyCollabRoomState(
   for (const t of tasks) {
     const tid = String(t.id || "");
     const hs = String(t.handoffStatus || "");
-    if (tid && (hs === "queued_for_codex" || hs === "dispatched_to_codex" || hs === "dispatched_to_claude" || hs === "dispatched_to_ag" || hs === "completed")) {
+    if (tid && wasDispatched(hs)) {
       dispatchedTaskIds.add(tid);
     }
     if (t.target === "claude" && t.status === "in_progress") {
@@ -7155,6 +7434,7 @@ function applyCollabRoomState(
       collabItemIndex,
       {
         key: `hub:${seq}`,
+        seq,
         kind,
         sender,
         senderName,
@@ -7180,7 +7460,7 @@ function applyCollabRoomState(
     (typeof evBundle.activeTurnStartedAtMs === "number" && evBundle.activeTurnStartedAtMs > 0
       ? evBundle.activeTurnStartedAtMs
       : 0) ||
-    (telemetryData?.liveTurn?.startedAtMs && telemetryData.liveTurn.startedAtMs > 0
+    (activeCodexTurn && telemetryData?.liveTurn?.turnId === activeCodexTurn && telemetryData.liveTurn.startedAtMs
       ? telemetryData.liveTurn.startedAtMs
       : 0);
   if (activeCodexTurn) {
@@ -7244,6 +7524,8 @@ function applyCollabRoomState(
   const agEv = (data.agEvents && typeof data.agEvents === "object"
     ? data.agEvents
     : null) as Record<string, unknown> | null;
+  agLiveTaskId = agEv?.running && typeof agEv.activeTaskId === "string" ? agEv.activeTaskId : "";
+  agLiveTurnUsage = agLiveTaskId ? parseTurnUsage(agEv?.liveTurnUsage) || null : null;
   if (agEv && agEv.running && Array.isArray(agEv.liveItems)) {
     const parsedLive: FeedItem[] = [];
     for (const raw of agEv.liveItems as Array<Record<string, unknown>>) {
@@ -7273,12 +7555,7 @@ function applyCollabRoomState(
     : null) as Record<string, unknown> | null;
   if (claudeEv && claudeEv.running && Array.isArray(claudeEv.liveItems)) {
     claudeLiveRunning = true;
-    const nextClTid = typeof claudeEv.activeTaskId === "string" ? claudeEv.activeTaskId : "";
-    if (nextClTid && nextClTid !== claudeLiveTaskId) {
-      claudeTurnBaseTaskId = nextClTid;
-      claudeTurnBaseTokens = telemetryData?.session?.totalTokens || 0;
-    }
-    claudeLiveTaskId = nextClTid;
+    claudeLiveTaskId = typeof claudeEv.activeTaskId === "string" ? claudeEv.activeTaskId : "";
     claudeLiveStartedAtMs =
       typeof claudeEv.activeStartedAtMs === "number" && claudeEv.activeStartedAtMs > 0
         ? claudeEv.activeStartedAtMs
@@ -7319,7 +7596,7 @@ function applyCollabRoomState(
     codexCliStartedAtMs =
       typeof codexCliEv.activeStartedAtMs === "number" && codexCliEv.activeStartedAtMs > 0
         ? codexCliEv.activeStartedAtMs
-        : codexCliStartedAtMs || Date.now();
+        : codexCliStartedAtMs || 0;
     if (Array.isArray(codexCliEv.liveItems) && codexCliEv.liveItems.length > 0) {
       for (const raw of codexCliEv.liveItems as Array<Record<string, unknown>>) {
         const kRaw = String(raw.kind || "assistant");
@@ -7335,6 +7612,7 @@ function applyCollabRoomState(
             senderName: "Codex (CLI)",
             title: String(raw.title || "Codex (CLI)"),
             meta: String(raw.meta || "streaming"),
+            ...readFeedItemIds(raw),
             tsMs: normalizeTsMs(raw.tsMs),
             running: raw.running !== false,
           },
@@ -7433,11 +7711,13 @@ function applyCollabRoomState(
     ? (data.remoteApprovals as RemoteApprovalItem[])
     : [];
 
+  if (data.swarmStream && !rewound) swarmUi?.applyStream(data.swarmStream);
   if (data.swarm && typeof data.swarm === "object") {
-    swarmUi?.applyState(data.swarm);
+    swarmUi?.applyState(data.swarm, rewound);
     const swObj = data.swarm as Record<string, unknown>;
+    displayPriorMerge(swObj,collabRoomId,collabItems,collabItemIndex);
     if (swObj.roomId === collabRoomId) cacheSwarmRoomSignal(collabRoomId, swObj.members);
-    if (swObj.blueprint && typeof swObj.blueprint === "object") {
+    if (swObj.roomId === collabRoomId && swObj.blueprint && typeof swObj.blueprint === "object") {
       applySwarmBlueprintBundle(swObj.blueprint as SwarmBlueprintBundle);
     }
   }
@@ -7449,7 +7729,7 @@ function applyCollabRoomState(
     : [];
   processPendingIdeWakes();
   renderApprovals();
-  updateModeChrome();
+  updateModeChrome(true);
   if (sawCollabTurnCompleted && (collabCodexThreadId || selectedThreadId)) {
     void loadThreadHistory(collabCodexThreadId || selectedThreadId);
   }
@@ -7464,8 +7744,8 @@ function renderApprovals(): void {
       !isSafeToAutoDeliverIdeWake(w)
   );
   if (!pendingApprovals.length && !manualIdeWakes.length && !pendingRemoteApprovals.length) {
-    els.approvalsArea.classList.add("empty");
-    els.approvalsArea.innerHTML = "";
+    els.approvalsArea.classList.toggle("empty", true);
+    if (els.approvalsArea.firstChild) els.approvalsArea.replaceChildren();
     updateTopBadges();
     return;
   }
@@ -7622,10 +7902,11 @@ function renderApprovals(): void {
   for (const req of pendingApprovals) {
     const card = document.createElement("div");
     card.className = "approval-card";
+    const swarmApproval = req.method === "mcpServer/elicitation/request" && req.params?.serverName === "hub_swarm";
 
     const title = document.createElement("div");
     title.className = "approval-title";
-    title.textContent = `需要确认: ${req.method}`;
+    title.textContent = swarmApproval ? "确认本次蜂群工具调用" : `需要确认: ${req.method}`;
     title.title = title.textContent;
     card.appendChild(title);
 
@@ -7661,7 +7942,11 @@ function renderApprovals(): void {
       return btn;
     };
 
-    if (req.method === "item/tool/requestUserInput") {
+    if (swarmApproval) {
+      actions.appendChild(makeActionBtn("允许本次", "success", "accept"));
+      actions.appendChild(makeActionBtn("拒绝", "danger", "decline"));
+      actions.appendChild(makeActionBtn("取消", "", "cancel"));
+    } else if (req.method === "item/tool/requestUserInput") {
       const note = document.createElement("span");
       note.style.fontSize = "11.5px";
       note.textContent = "该请求需要回答问题，请在对话中告知 AI 处理。";
@@ -7867,19 +8152,21 @@ function buildMergedCollabItems(
   const completedClaudeTaskIds = new Set<string>();
   const completedDotTaskIds = new Set<string>();
   const completedGeminiTaskIds = new Set<string>();
+  const cutoff = rewoundRooms.get(roomId) || 0;
+  const beforeRewind = (item: FeedItem) => cutoff > 0 && !(item.tsMs > cutoff);
   let ord = 0;
   for (const bi of bridgeList) {
-    if (bi.fromHub) continue;
+    if (bi.fromHub || beforeRewind(bi)) continue;
     seenKeys.add(bi.key);
     merged.push({ item: bi, order: ord++, ts: bi.tsMs });
   }
   for (const ii of ideList) {
-    if (seenKeys.has(ii.key)) continue;
+    if (seenKeys.has(ii.key) || beforeRewind(ii)) continue;
     seenKeys.add(ii.key);
     merged.push({ item: ii, order: ord++, ts: ii.tsMs });
   }
   for (const ci of collabList) {
-    if (ci.sender === "codex" && ci.taskId && bridgeIdx.has(ci.taskId)) {
+    if (ci.sender === "codex" && ci.taskId && bridgeIdx.has(ci.taskId) && seenKeys.has(ci.taskId)) {
       continue;
     }
     if (ci.taskId) {
@@ -7910,16 +8197,19 @@ function buildMergedCollabItems(
     merged.push({ item: ci, order: ord++, ts: ci.tsMs });
   }
   for (const li of liveCodexList) {
+    if (beforeRewind(li)) continue;
     const bare = li.key.replace(/^clive:/, "");
     const alt = bare.startsWith("rsn:") ? `reason:${bare.slice(4)}` : bare;
     if (seenKeys.has(bare) || seenKeys.has(alt)) continue;
     merged.push({ item: li, order: ord++, ts: li.tsMs });
   }
   for (const ai of liveAgList) {
+    if (beforeRewind(ai)) continue;
     if (ai.taskId && completedAgTaskIds.has(ai.taskId)) continue;
     merged.push({ item: ai, order: ord++, ts: ai.tsMs });
   }
   for (const cli of liveClaudeList) {
+    if (beforeRewind(cli)) continue;
     if (cli.taskId && completedClaudeTaskIds.has(cli.taskId)) continue;
     merged.push({ item: cli, order: ord++, ts: cli.tsMs });
   }
@@ -7940,12 +8230,14 @@ function buildMergedCollabItems(
     }
   }
   for (const di of liveDotList) {
+    if (beforeRewind(di)) continue;
     if (di.taskId && completedDotTaskIds.has(di.taskId)) continue;
     for (const seg of segmentDotProgressItem(di, convBreaks, maxConvTs)) {
       merged.push({ item: seg.item, order: ord++, ts: seg.sortTs });
     }
   }
   for (const gi of liveGeminiList) {
+    if (beforeRewind(gi)) continue;
     if (gi.taskId && completedGeminiTaskIds.has(gi.taskId)) continue;
     merged.push({ item: gi, order: ord++, ts: gi.tsMs });
   }
@@ -7957,7 +8249,7 @@ function buildMergedCollabItems(
       .filter((it) => it.kind === "user");
     const keepOpts: FeedItem[] = [];
     for (const opt of optList) {
-      if (now - opt.tsMs > 120_000) continue;
+      if (beforeRewind(opt) || now - opt.tsMs > 120_000) continue;
       const optNorm = normalizeUserMsgForMatch(opt.optimisticRaw || opt.text);
       const matched = realUsers.some((ru) => {
         if (opt.taskId && ru.taskId && opt.taskId === ru.taskId) return true;
@@ -8074,23 +8366,32 @@ function feedItemDigest(item: FeedItem): string {
     content = { text: item.text, hash: hash >>> 0 };
     feedTextHashes.set(item, content);
   }
-  const usage = item.turnUsage;
   return JSON.stringify([
     item.key, item.text.length, content.hash, item.meta, item.running, item.kind, item.sender, item.senderName,
-    item.taskId, item.turnId, usage?.turnId, usage?.totalTokens, usage?.durationMs, usage?.running, usage?.model, usage?.effort,
+    item.taskId, item.turnId, item.turnUsage,
   ]);
 }
 
+function feedUsageDigest(items: FeedItem[], tasks: Record<string, TurnUsage>, turns: Map<string, TurnUsage>): string {
+  // Track only visible receipts. A later correction can change a value without changing the map size.
+  const seen = new Set<TurnUsage>();
+  for (const item of items) {
+    const turn = item.sender === "codex" && getFeedItemTurnId(item);
+    const usage = turn ? turns.get(turn) : tasks[getFeedItemTaskId(item)];
+    if (usage) seen.add(usage);
+  }
+  return JSON.stringify([...seen]);
+}
+
 function computeDigest(items: FeedItem[]): string {
-  const lt = telemetryData?.liveTurn;
-  const alt = telemetryData?.agLiveTurn;
   const clActive = claudeHealth.running || claudeLiveRunning;
-  const clTokSig = clActive
-    ? `${claudeLiveTaskId}:${claudeLiveTurnUsage?.totalTokens || 0}:${telemetryData?.session?.totalTokens || 0}:${telemetryData?.currentTokPerSec || 0}`
-    : "";
-  const liveSig = `${lt ? `${lt.turnId || ""}:${lt.totalTokens}:${lt.tokPerSec}:${lt.model || ""}:${lt.effort || ""}` : ""}/${alt ? `${alt.turnId || ""}:${alt.totalTokens}:${alt.tokPerSec}` : ""}/${clTokSig}/${activeTurnId ? 1 : 0}/${codexCliRunning ? 1 : 0}/${agHealth.running ? 1 : 0}/${clActive ? 1 : 0}/${dotHealth.running || dotLiveRunning ? 1 : 0}`;
+  const liveSig = JSON.stringify([
+    activeTurnId, telemetryData?.liveTurn, codexCliRunning,
+    agHealth.running, agLiveTaskId, agLiveTurnUsage || telemetryData?.agLiveTurn,
+    clActive, claudeLiveTaskId, claudeLiveStartedAtMs, claudeLiveTurnUsage, dotHealth.running || dotLiveRunning,
+  ]);
   const modelSig = `${agEngine}:${agExecutor}:${claudeEngine}:${claudePermMode}:${codexEngine}:${agIdeConversationId}:${Object.keys(codexTurnModels).length}:${configDefaults.model}:${configDefaults.effort}:${personaStyle}:${personaWatermark ? 1 : 0}`;
-  return `${mode}:${collabRoomId}:${timeZoneMode}:${items.length}:${dispatchedTaskIds.size}:${approvedTaskIds.size}:${Object.keys(taskTokenMap).length}:${liveSig}:${modelSig}:${items
+  return `${mode}:${collabRoomId}:${timeZoneMode}:${items.length}:${dispatchedTaskIds.size}:${approvedTaskIds.size}:${feedUsageDigest(items, taskTokenMap, turnUsageByTurnId)}:${liveSig}:${modelSig}:${items
     .map(feedItemDigest)
     .join("|")}`;
 }
@@ -8098,16 +8399,12 @@ function computeDigest(items: FeedItem[]): string {
 function updateScrollButtonUI(): void {
   const onBoard = els.appShell.dataset.swarmWide !== "true" &&
     (shellLayout === "landscape" || mode === "rollout" || !swarmUi || swarmUi.getTab() === "chat");
-  if (autoScroll || !onBoard || getEffectiveSplitCount() >= 2) {
-    if (autoScroll) hasUnreadBelow = false;
-    els.scrollBottomBtn.classList.add("hidden");
-    els.scrollBottomBtn.classList.remove("has-unread");
-    els.scrollBottomBtn.textContent = "↓ 回到底部";
-  } else {
-    els.scrollBottomBtn.classList.remove("hidden");
-    els.scrollBottomBtn.classList.toggle("has-unread", hasUnreadBelow);
-    els.scrollBottomBtn.textContent = hasUnreadBelow ? "↓ 有新消息" : "↓ 回到底部";
-  }
+  if (autoScroll) hasUnreadBelow = false;
+  const hidden = autoScroll || !onBoard || getEffectiveSplitCount() >= 2;
+  const unread = !hidden && hasUnreadBelow;
+  els.scrollBottomBtn.classList.toggle("hidden", hidden);
+  els.scrollBottomBtn.classList.toggle("has-unread", unread);
+  syncLabel(els.scrollBottomBtn, unread ? "↓ 有新消息" : "↓ 回到底部");
 }
 
 interface StepFileInfo {
@@ -8608,22 +8905,31 @@ function buildStepGroupEl(steps: FeedItem[]): HTMLElement {
   return box;
 }
 
-function buildApprovalGateCard(item: FeedItem): HTMLElement {
+function wasDispatched(status: string): boolean {
+  return status === "completed" || /^(?:queued_for_|dispatched_to_)(?:ag|antigravity|codex|claude|claude_cli|dot|gemini)$/.test(status);
+}
+
+function dispatchTargetName(target: string): string {
+  switch (target) {
+    case "antigravity": return "Antigravity";
+    case "claude": return "Claude";
+    case "codex": return "Codex";
+    case "dot": return "Dot";
+    case "gemini": return "Gemini";
+    default: return target || "未知目标";
+  }
+}
+
+function buildApprovalGateCard(item: FeedItem, roomId: string): HTMLElement {
   const isRelayPause = item.meta.startsWith("relay_pause:");
   const isDirectorDispatch = item.meta.startsWith("dispatch:");
   const isAgHandoff = item.meta.startsWith("ag_handoff:");
   const metaParts = item.meta.split(":");
   const relayWakeId = isRelayPause ? metaParts[1] || item.taskId || "" : "";
   const relayTarget = isRelayPause ? metaParts[2] || "antigravity" : "";
-  const relayTargetName =
-    relayTarget === "claude" ? "Claude" : relayTarget === "codex" ? "Codex" : "Antigravity";
-  const dispatchTarget = isDirectorDispatch ? metaParts[1] || "codex" : isAgHandoff ? "antigravity" : "codex";
-  const targetName =
-    dispatchTarget === "claude"
-      ? "Claude"
-      : dispatchTarget === "antigravity"
-        ? "Antigravity 实施"
-        : "Codex 实施";
+  const relayTargetName = dispatchTargetName(relayTarget);
+  const dispatchTarget = isDirectorDispatch ? metaParts[1] : isAgHandoff ? "antigravity" : "codex";
+  const targetName = dispatchTargetName(dispatchTarget);
 
   const card = document.createElement("div");
   card.className = isRelayPause
@@ -8635,14 +8941,10 @@ function buildApprovalGateCard(item: FeedItem): HTMLElement {
   const title = document.createElement("div");
   title.className = "wx-gate-title";
   title.textContent =
-    item.title ||
+    (isDirectorDispatch ? `拆单待确认 · 派发给 ${targetName}` : item.title) ||
     (isRelayPause
       ? `已达自动接力上限 · 暂停唤醒 @${relayTargetName}`
-      : isDirectorDispatch
-        ? `拆单待确认 · 派发给 ${targetName}`
-        : isAgHandoff
-          ? "计划已就绪 · 等待确认交给 Antigravity 实施"
-          : "计划已就绪 · 等待确认交给 Codex 实施");
+      : `计划已就绪 · 等待确认交给 ${targetName} 实施`);
   card.appendChild(title);
 
   const gateMd = renderMarkdown(item.text || "", `gate:${item.key}`);
@@ -8676,11 +8978,12 @@ function buildApprovalGateCard(item: FeedItem): HTMLElement {
       btn.disabled = true;
       btn.textContent = `正在唤醒 @${relayTargetName}...`;
       try {
-        await callTool("collab_set_pipeline", {
+        const resumed = await callTool("collab_set_pipeline", {
           action: "resume_relay",
-          roomId: collabRoomId,
+          roomId,
           wakeId: relayWakeId,
         });
+        if (resumed.ok === false) throw new Error(String(resumed.error || "任务未唤醒"));
         resumedWakeIds.add(relayWakeId);
         btn.className = "icon-btn success";
         btn.textContent = `✓ 已恢复唤醒 @${relayTargetName}`;
@@ -8696,8 +8999,8 @@ function buildApprovalGateCard(item: FeedItem): HTMLElement {
     btn.disabled = true;
     btn.textContent = `正在派发给 ${targetName}...`;
     try {
-      const result = await callTool(isDirectorDispatch ? "collab_approve_dispatch" : "collab_approve_handoff", { taskId });
-      if (result.ok === false) throw new Error(String(result.error || "当前任务已经处理或无法继续交接"));
+      const result = await callTool(isDirectorDispatch ? "collab_approve_dispatch" : "collab_approve_handoff", { taskId, roomId });
+      if (result.ok !== true || result.status === "failed") throw new Error(String(result.error || "当前任务已经处理或无法继续交接"));
       approvedTaskIds.add(taskId);
       btn.className = "icon-btn success";
       btn.textContent = `✓ 已派发给 ${targetName}`;
@@ -8771,139 +9074,57 @@ function resolveGroupUsage(
   lastIdxByTask: Map<string, number>,
   ctx?: FeedRenderContext
 ): { usage: TurnUsage; isLive: boolean } | null {
-  const isActive = !ctx || ctx.isActiveRoom;
-  const activeTaskTokens = ctx ? ctx.taskTokens : taskTokenMap;
-  const activeTurnUsages = ctx ? ctx.turnUsages : turnUsageByTurnId;
+  const { sender, taskId, turnId } = grp;
+  if (sender !== "codex" && sender !== "claude" && sender !== "antigravity") return null;
+  if (grp.items[0]?.kind === "relay_notice") return null;
+  const codexTurn = sender === "codex" ? turnId : "";
+  const last = codexTurn ? lastIdxByCodexTurn.get(codexTurn)
+    : taskId ? lastIdxByTask.get(`${sender}:${taskId}`) : undefined;
+  if (last !== undefined && last !== grpIdx) return null;
 
-  if (grp.sender === "codex") {
-    const turnId = grp.turnId;
-    if (turnId && lastIdxByCodexTurn.get(turnId) !== grpIdx) {
-      return null;
-    }
-    if (isActive) {
-      const lt = telemetryData?.liveTurn;
-      const isCodexLive = Boolean(
-        lt &&
-          lt.provider !== "antigravity" &&
-          (lt.totalTokens > 0 || lt.tokPerSec > 0 || (lt.startedAtMs && lt.startedAtMs > 0))
-      );
-      const hasRunning = grp.items.some((i) => i.running);
-      const matchesLiveTurn = Boolean(isCodexLive && lt?.turnId && turnId === lt.turnId);
-      if (isCodexLive && lt && (hasRunning || matchesLiveTurn)) {
-        return { usage: lt, isLive: true };
-      }
-    }
-    for (let i = grp.items.length - 1; i >= 0; i--) {
-      const u = grp.items[i].turnUsage;
-      if (u && (u.totalTokens > 0 || u.tokPerSec > 0 || (u.durationMs && u.durationMs > 0) || (u.running && u.startedAtMs))) {
-        return { usage: u, isLive: Boolean(u.running && u.startedAtMs) };
-      }
-    }
-    if (turnId) {
-      const mapped = activeTurnUsages.get(turnId);
-      if (mapped && (mapped.totalTokens > 0 || mapped.tokPerSec > 0 || (mapped.durationMs && mapped.durationMs > 0) || (mapped.running && mapped.startedAtMs))) {
-        return { usage: mapped, isLive: Boolean(mapped.running && mapped.startedAtMs) };
-      }
-    }
-    return null;
+  // App Server usage is keyed by turn. CLI replies and AG/Claude ledgers use task IDs.
+  const execution = codexTurn || taskId;
+  const matches = (u: TurnUsage | null | undefined): u is TurnUsage =>
+    !!u && (!u.provider || u.provider === sender) && (!u.turnId || !execution || u.turnId === execution);
+  const candidates: TurnUsage[] = [];
+  const mapped = codexTurn ? (ctx?.turnUsages ?? turnUsageByTurnId).get(codexTurn) ?? (ctx?.taskTokens ?? taskTokenMap)[codexTurn] :
+    taskId ? (ctx?.taskTokens ?? taskTokenMap)[taskId] : undefined;
+  if (matches(mapped)) candidates.push(mapped);
+  for (let i = grp.items.length - 1; i >= 0; i--) {
+    const u = grp.items[i].turnUsage;
+    if (matches(u)) candidates.push(u);
   }
-  if (grp.sender === "antigravity") {
-    const taskId = grp.taskId;
-    if (taskId && lastIdxByTask.get(`antigravity:${taskId}`) !== grpIdx) {
-      return null;
-    }
-    if (isActive) {
-      const agLt = telemetryData?.agLiveTurn;
-      const hasRunning = grp.items.some((i) => i.running);
-      const matchesAgLive = Boolean(agLt && agLt.turnId && taskId === agLt.turnId);
-      if (
-        (hasRunning || matchesAgLive) &&
-        agLt &&
-        (agLt.totalTokens > 0 || agLt.tokPerSec > 0 || (agLt.startedAtMs && agLt.startedAtMs > 0))
-      ) {
-        return { usage: agLt, isLive: true };
-      }
-    }
-    for (let i = grp.items.length - 1; i >= 0; i--) {
-      const it = grp.items[i];
-      if (it.turnUsage && (it.turnUsage.totalTokens > 0 || it.turnUsage.tokPerSec > 0 || (it.turnUsage.durationMs && it.turnUsage.durationMs > 0))) {
-        return { usage: it.turnUsage, isLive: false };
-      }
-      const normTid = normalizeAgentTaskId(it.taskId) || normalizeAgentTaskId(it.meta);
-      if (normTid && activeTaskTokens[normTid]) {
-        return { usage: activeTaskTokens[normTid], isLive: false };
-      }
-    }
-    return null;
+  // A final receipt outranks stale live snapshots, even before the next summary refresh.
+  const completed = candidates.filter(u => !u.running && (u.totalTokens > 0 || u.tokPerSec > 0 || u.durationMs));
+  const final = completed.find(u => !u.estimated && u.totalTokens > 0)
+    || completed.find(u => u.totalTokens > 0 || u.tokPerSec > 0) || completed[0];
+  if (final) return { usage: final, isLive: false };
+
+  if (ctx && !ctx.isActiveRoom) return null;
+  const running = grp.items.some(item => item.running);
+  if (codexTurn && (activeTurnId ? codexTurn === activeTurnId : running)) {
+    const live = telemetryData?.liveTurn;
+    if (matches(live) && live.turnId === codexTurn && live.running) return { usage: live, isLive: true };
   }
-  if (grp.sender === "claude") {
-    const taskId = grp.taskId;
-    if (taskId && lastIdxByTask.get(`claude:${taskId}`) !== grpIdx) {
-      return null;
-    }
-    if (isActive) {
-      const hasRunning = grp.items.some((i) => i.running);
-      const isClRunning = claudeLiveRunning || claudeHealth.running;
-      const curClTid = claudeLiveTaskId || claudeHealth.activeTaskId || "";
-      const isLastKnownClaudeTask = Boolean(
-        isClRunning &&
-          ((taskId && curClTid && taskId === curClTid) ||
-            (!curClTid && lastIdxByTask.get(`claude:__last__`) === grpIdx) ||
-            (!taskId && lastIdxByTask.get(`claude:__last__`) === grpIdx))
-      );
-      const liveStart =
-        (claudeLiveTurnUsage?.startedAtMs && claudeLiveTurnUsage.startedAtMs > 0 ? claudeLiveTurnUsage.startedAtMs : 0) ||
-        claudeLiveStartedAtMs ||
-        claudeHealth.activeStartedAtMs ||
-        claudeTaskStartedAtMs ||
-        grp.firstTs ||
-        0;
-      if ((hasRunning || isLastKnownClaudeTask) && liveStart > 0) {
-        const sessTok = telemetryData?.session?.totalTokens || 0;
-        const rawDelta =
-          claudeTurnBaseTaskId && claudeTurnBaseTaskId === curClTid && claudeTurnBaseTokens > 0 && sessTok > claudeTurnBaseTokens
-            ? sessTok - claudeTurnBaseTokens
-            : 0;
-        const liveTok =
-          claudeLiveTurnUsage && claudeLiveTurnUsage.totalTokens > 0
-            ? claudeLiveTurnUsage.totalTokens
-            : rawDelta > 0
-              ? rawDelta
-              : sessTok;
-        const liveRate =
-          claudeLiveTurnUsage && claudeLiveTurnUsage.tokPerSec > 0
-            ? claudeLiveTurnUsage.tokPerSec
-            : telemetryData?.currentTokPerSec || 0;
-        return {
-          usage: {
-            provider: "claude",
-            model: claudeLiveTurnUsage?.model || effectiveClaudeModelLabel(),
-            effort: claudeLiveTurnUsage?.effort || claudeEffort || claudeHealth.activeEffort || undefined,
-            totalTokens: liveTok,
-            inputTokens: claudeLiveTurnUsage?.inputTokens || 0,
-            uncachedInputTokens: claudeLiveTurnUsage?.uncachedInputTokens || 0,
-            cachedInputTokens: claudeLiveTurnUsage?.cachedInputTokens || 0,
-            outputTokens: claudeLiveTurnUsage?.outputTokens || 0,
-            cacheHitPct: claudeLiveTurnUsage?.cacheHitPct || telemetryData?.session?.cacheHitPct || 0,
-            tokPerSec: liveRate,
-            running: true,
-            startedAtMs: liveStart,
-          },
-          isLive: true,
-        };
-      }
-    }
-    for (let i = grp.items.length - 1; i >= 0; i--) {
-      const it = grp.items[i];
-      if (it.turnUsage && (it.turnUsage.totalTokens > 0 || it.turnUsage.tokPerSec > 0 || (it.turnUsage.durationMs && it.turnUsage.durationMs > 0))) {
-        return { usage: it.turnUsage, isLive: false };
-      }
-      if (it.taskId && activeTaskTokens[it.taskId]) {
-        return { usage: activeTaskTokens[it.taskId], isLive: false };
-      }
-    }
+  if (sender === "antigravity" && taskId && taskId === agLiveTaskId) {
+    const live = agLiveTurnUsage || telemetryData?.agLiveTurn;
+    if (matches(live) && live.turnId === taskId && live.running) return { usage: live, isLive: true };
   }
-  return null;
+  if (sender === "claude" && taskId && claudeLiveRunning && taskId === claudeLiveTaskId) {
+    const live = matches(claudeLiveTurnUsage) ? claudeLiveTurnUsage : undefined;
+    const startedAtMs = live?.startedAtMs || claudeLiveStartedAtMs || grp.firstTs;
+    return {
+      usage: {
+        ...live, provider: "claude", turnId: taskId, running: true, startedAtMs,
+        model: live?.model || effectiveClaudeModelLabel(),
+        effort: live?.effort || claudeEffort || claudeHealth.activeEffort || undefined,
+        totalTokens: live?.totalTokens ?? 0, tokPerSec: live?.tokPerSec ?? 0,
+      },
+      isLive: true,
+    };
+  }
+  const liveItem = candidates.find(u => u.running && (running || (codexTurn && codexTurn === activeTurnId)));
+  return liveItem ? { usage: liveItem, isLive: true } : null;
 }
 
 function resolveGroupModelInfo(
@@ -8936,9 +9157,10 @@ function resolveGroupModelInfo(
         return { model: lt.model, effort: lt.effort };
       }
     }
-  } else if (grp.sender === "antigravity" || grp.sender === "claude") {
+  }
+  if (grp.sender === "antigravity" || grp.sender === "claude" || (grp.sender === "codex" && !grp.turnId)) {
     const taskId = grp.taskId;
-    if (taskId && activeTaskTokens[taskId]?.model) {
+    if (taskId && activeTaskTokens[taskId]?.model && (!activeTaskTokens[taskId].provider || activeTaskTokens[taskId].provider === grp.sender)) {
       const tk = activeTaskTokens[taskId];
       return { model: tk.model, effort: tk.effort };
     }
@@ -9047,14 +9269,13 @@ function renderFeedItemsToEl(
   const groups = groupFeedItems(items);
   const firstIdxByCodexTurn = new Map<string, number>();
   const lastIdxByCodexTurn = new Map<string, number>();
-  const firstIdxByTask = new Map<string, number>();
   const lastIdxByTask = new Map<string, number>();
   const turnSegmentsByKey = new Map<string, number[]>();
   const getGroupTurnKey = (g: SenderGroup): string => {
     if (g.items.length === 1 && g.items[0].kind === "relay_notice") return "";
     if (g.sender === "codex") {
       const tid = g.turnId;
-      return tid ? `codex:${tid}` : "";
+      return tid ? `codex:${tid}` : g.taskId ? `codex-cli:${g.taskId}` : "";
     }
     if (g.sender === "antigravity" || g.sender === "claude") {
       const tid = g.taskId;
@@ -9063,22 +9284,15 @@ function renderFeedItemsToEl(
     return "";
   };
   groups.forEach((g, idx) => {
-    if (g.sender === "codex") {
+    if (g.sender === "codex" && g.turnId) {
       const tid = g.turnId;
       if (tid) {
         if (!firstIdxByCodexTurn.has(tid)) firstIdxByCodexTurn.set(tid, idx);
         lastIdxByCodexTurn.set(tid, idx);
       }
-    } else if (g.sender === "antigravity" || g.sender === "claude") {
-      if (g.sender === "claude") {
-        lastIdxByTask.set("claude:__last__", idx);
-      }
-      const tid = g.taskId;
-      if (tid) {
-        const k = `${g.sender}:${tid}`;
-        if (!firstIdxByTask.has(k)) firstIdxByTask.set(k, idx);
-        lastIdxByTask.set(k, idx);
-      }
+    } else if (g.taskId && (g.sender === "antigravity" || g.sender === "claude" || g.sender === "codex") &&
+        g.items[0]?.kind !== "relay_notice") {
+      lastIdxByTask.set(`${g.sender}:${g.taskId}`, idx);
     }
     const tk = getGroupTurnKey(g);
     if (tk) {
@@ -9176,7 +9390,27 @@ function renderFeedItemsToEl(
         const lbl = document.createElement("span");
         lbl.textContent = `⚡ ${noticeItem.title || noticeItem.text || "已自动 @ 唤醒"}`;
         pill.appendChild(lbl);
-        if (noticeItem.meta) {
+        if (noticeItem.meta.startsWith("swarm_merge:")) {
+          const success = noticeItem.meta === "swarm_merge:merged";
+          pill.classList.add("sw-merge-receipt",success ? "is-success" : "is-stopped");
+          pill.setAttribute("role","status");
+          lbl.textContent = (success ? "✓ " : "· ") + noticeItem.title;
+          const detail = document.createElement("span");
+          detail.className = "sw-merge-receipt-detail";
+          detail.textContent = noticeItem.text;
+          pill.appendChild(detail);
+        } else if (noticeItem.meta === "checkpoint_failed") {
+          const reason = String(noticeItem.text || "");
+          const details = document.createElement("button");
+          details.className = "wx-relay-notice-meta";
+          details.textContent = /identity unknown|auto-detect email|user\.email/i.test(reason) ? "当时缺少 Git 提交身份" :
+            /index\.lock|permission denied/i.test(reason) ? "Git 索引写入受阻" : "查看原因";
+          details.title = reason;
+          details.type = "button";
+          details.style.cursor = "pointer";
+          details.onclick = () => window.alert(reason || "当时未能创建快照。");
+          pill.appendChild(details);
+        } else if (noticeItem.meta) {
           const metaTag = document.createElement("span");
           metaTag.className = "wx-relay-notice-meta";
           metaTag.textContent = noticeItem.meta;
@@ -9232,9 +9466,7 @@ function renderFeedItemsToEl(
     const segDurSec = (isCodexSplitTurn || isSplitTurn) && finalGrpIdx !== grpIdx
       ? Math.floor(Math.max(0, grp.lastTs - grp.firstTs) / 1000)
       : 0;
-    const usageSig = grpUsage
-      ? `${grpUsage.isLive ? 1 : 0}:${grpUsage.usage.totalTokens}:${grpUsage.usage.tokPerSec.toFixed(1)}:${grpUsage.usage.durationMs || 0}:${grpUsage.usage.startedAtMs || 0}:${grpUsage.usage.estimated ? 1 : 0}`
-      : "";
+    const usageSig = grpUsage ? JSON.stringify(grpUsage) : "";
     const rowSlotKey = `${roomSlotPrefix}grp:${grpAnchorKey}`;
     const itemsSig = grp.items
       .map((it) => {
@@ -9373,7 +9605,7 @@ function renderFeedItemsToEl(
         staticParts.push(`${prefix}${formatCompactTokens(usage.totalTokens)} tok`);
       }
       if (usage.tokPerSec > 0) {
-        staticParts.push(`${usage.tokPerSec.toFixed(1)} tok/s`);
+        staticParts.push(`${prefix}${usage.tokPerSec.toFixed(1)} tok/s`);
       }
       const liveStartMs = isLive ? (usage.startedAtMs && usage.startedAtMs > 0 ? usage.startedAtMs : grp.firstTs) : 0;
       const doneDurText = !isLive && usage.durationMs && usage.durationMs > 0 ? formatDurationMs(usage.durationMs) : "";
@@ -9435,12 +9667,12 @@ function renderFeedItemsToEl(
     for (const item of grp.items) {
       if (item.sender === "dot" && item.kind === "reasoning") {
         flushSteps();
-        col.appendChild(buildDotProgressCard(item));
+        col.appendChild(buildDotProgressCard(item, ctx.roomId || collabRoomId));
       } else if (item.kind === "tool" || item.kind === "reasoning") {
         stepBuffer.push(item);
       } else if (item.kind === "approval_gate") {
         flushSteps();
-        col.appendChild(buildApprovalGateCard(item));
+        col.appendChild(buildApprovalGateCard(item, ctx.roomId || collabRoomId));
       } else {
         flushSteps();
         const bubble = document.createElement("div");
@@ -9505,21 +9737,11 @@ function renderFeedItemsToEl(
             handoffBtn.textContent = "转交中…";
             const snippet = (item.text || "").trim().slice(0, 3600);
             const handoffPrompt = `请审阅并拍板 ${srcLabel} 刚刚在频道中的回复：\n\n${snippet}`;
-            const cmdTarget = getEffectiveCommander();
             try {
-              const res = await callTool("collab_assign_task", {
-                roomId: ctx.roomId || collabRoomId,
-                target: cmdTarget,
-                kind: "review",
-                prompt: handoffPrompt,
-                sender: "panel",
-              });
-              if (res && res.deliverViaIdeHost && typeof res.idePrompt === "string") {
-                await sendPromptToIdeHost(String(res.idePrompt), ctx.roomId || collabRoomId, String(res.ideConversationId || ""));
-              }
+              await requestCommanderReview(ctx.roomId || collabRoomId, handoffPrompt);
               showTransientHint(`已将 ${srcLabel} 回复交给指挥端审阅`, 2400);
               handoffBtn.textContent = "✓ 已转交";
-              await pollCollabOnce(false);
+              void pollCollabOnce(false);
             } catch (err) {
               showTransientHint(`转交失败：${String(err)}`, 3200);
               handoffBtn.disabled = false;
@@ -9540,24 +9762,31 @@ function renderFeedItemsToEl(
           rewindBtn.textContent = "↩ 回退";
           rewindBtn.title = "仅回退对话记录到这条消息（保留磁盘文件；如需还原文件请打开右侧「变更」时光机）";
           rewindBtn.onclick = async () => {
-            const ok = window.confirm(`仅回退对话记录到此消息（#${item.seq}）？\n（当前硬盘文件将完整保留；如需连同代码文件一起还原，请打开右侧「变更」→ 时光机快照。）`);
+            const roomId = ctx.roomId || collabRoomId;
+            const generation = roomSelectionGeneration;
+            if (roomId !== collabRoomId) {
+              showTransientHint("请先切换到此频道后再回退对话", 3000);
+              return;
+            }
+            const ok = window.confirm(`回退当前频道到消息 #${item.seq}，删除之后的协同记录？\n当前文件会保留。回退会取消待派任务并断开旧模型会话，外部 IDE 和 CLI 仍保留各自的原始记录。\n任务运行时会拦截回退。如需同时还原文件，请使用「变更」里的时光机快照。`);
             if (!ok) return;
             rewindBtn.disabled = true;
             try {
               const res = await callTool("collab_set_pipeline", {
                 action: "checkpoint_rollback",
-                roomId: ctx.roomId || collabRoomId,
+                roomId,
                 toSeq: item.seq,
                 restoreFiles: false,
               });
-              if (res.ok === false) {
+              if (!isCurrentRoom(roomId, generation)) return;
+              if (res.ok !== true) {
                 showTransientHint(`回退失败：${String(res.error || "")}`, 3000);
               } else {
                 showTransientHint("✓ 已回退对话至此节点（文件已保留）", 2400);
                 await pollCollabOnce(true);
               }
             } catch (err) {
-              showTransientHint(`回退失败：${String(err)}`, 3000);
+              if (isCurrentRoom(roomId, generation)) showTransientHint(`回退失败：${String(err)}`, 3000);
             } finally {
               rewindBtn.disabled = false;
             }
@@ -9589,6 +9818,14 @@ function renderFeedItemsToEl(
   }
 
   // Reconcile containerEl children in-place: zero DOM mutations for unchanged historical rows!
+  // Classify each new row once. Retain an exact tail for the initial scroll
+  // to bottom. Never change a mounted row's layout mode as new replies arrive.
+  let recent = 0;
+  for (let i = desiredNodes.length - 1; i >= 0; i--) {
+    const node = desiredNodes[i];
+    if (!node.classList.contains("wx-row")) continue;
+    if (++recent > 11 && !node.parentNode) node.classList.add("wx-history-row");
+  }
   feedDomSlotCache.set(containerEl, nextSlots);
   let child = containerEl.firstChild;
   while (child) {
@@ -9824,24 +10061,17 @@ function renderTabBar(): void {
     els.tabStrip.classList.add("hidden");
     return;
   }
-  els.tabStrip.classList.remove("hidden");
+  els.tabStrip.classList.toggle("hidden", false);
   const openRooms = getOpenRooms();
   const effSplit = getEffectiveSplitCount();
   const visibleSet = new Set(getVisibleRoomIds());
 
   // Update split toggle button state
   els.splitToggleBtn.classList.toggle("active", desiredSplitCount > 1);
-  if (effSplit >= 2) {
-    els.splitToggleLabel.textContent = `${effSplit} 栏`;
-  } else if (desiredSplitCount > 1) {
-    els.splitToggleLabel.textContent = `分屏 (窄)`;
-  } else {
-    els.splitToggleLabel.textContent = "分屏";
-  }
-  els.splitToggleBtn.title =
-    getEffectiveSplitCount(2) === 1
-      ? "中间列空间不足，拉宽窗口即可展开预设分屏"
-      : `切换多栏分屏视图（当前 ${effSplit} 栏，最多 ${getEffectiveSplitCount(3)} 栏）`;
+  syncLabel(els.splitToggleLabel, effSplit >= 2 ? `${effSplit} 栏` : desiredSplitCount > 1 ? "分屏 (窄)" : "分屏");
+  syncTooltip(els.splitToggleBtn, getEffectiveSplitCount(2) === 1
+    ? "中间列空间不足，拉宽窗口即可展开预设分屏"
+    : `切换多栏分屏视图（当前 ${effSplit} 栏，最多 ${getEffectiveSplitCount(3)} 栏）`);
   updateTabAddPopoverHeight();
 
   // Skip rebuilding DOM if inline rename input is active inside tabList
@@ -10028,15 +10258,17 @@ function renderTabBar(): void {
       els.tabList.querySelector<HTMLElement>('.tab-select[aria-selected="true"]') || els.tabAddBtn;
     restored.focus({ preventScroll: true });
   }
-  els.tabList.scrollLeft = prevScrollLeft;
-  els.tabList.scrollTop = prevScrollTop;
-  const activeTabEl = els.tabList.querySelector<HTMLElement>(".room-tab.active");
-  if (activeTabEl && activeTabEl.dataset.roomId !== lastScrolledTabRoomId) {
-    lastScrolledTabRoomId = activeTabEl.dataset.roomId || "";
-    activeTabEl.scrollIntoView({ behavior: "smooth", inline: "nearest", block: "nearest" });
-  }
-  updateTabScrollControls();
-  window.requestAnimationFrame(() => updateTabScrollControls());
+  window.requestAnimationFrame(() => {
+    if (key !== renderedTabBarKey) return;
+    if (prevScrollLeft) els.tabList.scrollLeft = prevScrollLeft;
+    if (prevScrollTop) els.tabList.scrollTop = prevScrollTop;
+    const activeTabEl = els.tabList.querySelector<HTMLElement>(".room-tab.active");
+    if (activeTabEl && activeTabEl.dataset.roomId !== lastScrolledTabRoomId) {
+      lastScrolledTabRoomId = activeTabEl.dataset.roomId || "";
+      activeTabEl.scrollIntoView({ inline: "nearest", block: "nearest" });
+    }
+    updateTabScrollControls();
+  });
 }
 
 let lastScrolledTabRoomId = "";
@@ -10147,15 +10379,18 @@ function renderTabAddPopover(): void {
   wtBtn.innerHTML = `<span class="tab-add-item-main"><span class="tab-add-item-title">🌿 新建独立 Worktree 频道</span><span class="tab-add-item-sub">自动创建隔离 Git 分支与工作目录，多标签并行改代码互不踩踏</span></span>`;
   wtBtn.onclick = async () => {
     toggleTabAddPopover(false);
-    const label = window.prompt("输入独立 Worktree 频道名（留空自动生成）：", "") ?? "";
+    const label = window.prompt("输入独立 Worktree 频道名（留空自动生成）：", "");
+    if (label === null) return;
+    const targetRoom = collabRoomId, generation = roomSelectionGeneration;
     showTransientHint("正在创建独立 Git Worktree 分支与工作区…", 5000);
     try {
       const res = await callTool("collab_set_pipeline", {
         action: "create_worktree_room",
-        roomId: collabRoomId,
+        roomId: targetRoom,
         roomName: label.trim(),
       });
-      if (res.ok === false) {
+      if (!isCurrentRoom(targetRoom, generation)) return;
+      if (res.ok !== true) {
         showTransientHint(`创建失败：${String(res.error || "")}`, 4000);
         return;
       }
@@ -10166,7 +10401,7 @@ function renderTabAddPopover(): void {
         showTransientHint(`✓ 已进入独立 Worktree 分支 ${(res.worktree as { branch?: string })?.branch || ""}`, 3200);
       }
     } catch (err) {
-      showTransientHint(`创建独立 Worktree 失败：${String(err)}`, 4000);
+      if (isCurrentRoom(targetRoom, generation)) showTransientHint(`创建独立 Worktree 失败：${String(err)}`, 4000);
     }
   };
   els.tabAddPopover.appendChild(wtBtn);
@@ -10563,7 +10798,7 @@ function computePaneDigest(roomId: string, items: FeedItem[]): string {
   }
   const c = getOrCreatePaneCache(roomId);
   const st = roomStatuses[roomId];
-  return `pane:${roomId}:${timeZoneMode}:${personaStyle}:${personaWatermark ? 1 : 0}:${items.length}:${Object.keys(c.taskTokenMap).length}:${Object.keys(c.codexTurnModels).length}:${st?.running ? 1 : 0}:${items
+  return `pane:${roomId}:${timeZoneMode}:${personaStyle}:${personaWatermark ? 1 : 0}:${items.length}:${feedUsageDigest(items, c.taskTokenMap, c.turnUsageByTurnId)}:${Object.keys(c.codexTurnModels).length}:${st?.running ? 1 : 0}:${items
     .map(feedItemDigest)
     .join("|")}`;
 }
@@ -10930,6 +11165,13 @@ async function pollSecondarySplitRooms(): Promise<void> {
       const cache = getOrCreatePaneCache(rid);
       if (p.room && typeof p.room === "object") {
         cache.roomMeta = p.room as Record<string, unknown>;
+        if (noteRewind(rid, cache.roomMeta)) {
+          cache.collabItems = [];
+          cache.collabItemIndex.clear();
+          cache.collabLastSeq = 0;
+          cache.ideItems = [];
+          if (afterSeqs[rid]) p.messages = []; // Fetch from zero on the next poll.
+        }
         const nextTid = typeof cache.roomMeta.codexThreadId === "string" ? cache.roomMeta.codexThreadId : "";
         if (cache.codexThreadId !== nextTid) {
           setPaneThread(cache, nextTid);
@@ -10968,7 +11210,7 @@ async function pollSecondarySplitRooms(): Promise<void> {
       for (const t of pTasks) {
         const tid = String(t.id || "");
         const hs = String(t.handoffStatus || "");
-        if (tid && (hs === "queued_for_codex" || hs === "dispatched_to_codex" || hs === "dispatched_to_claude" || hs === "dispatched_to_ag" || hs === "completed")) {
+        if (tid && wasDispatched(hs)) {
           dispatchedTaskIds.add(tid);
         }
       }
@@ -10988,6 +11230,7 @@ async function pollSecondarySplitRooms(): Promise<void> {
           cache.collabItemIndex,
           {
             key: `hub:${seq}`,
+            seq,
             kind,
             sender,
             senderName,
@@ -11156,8 +11399,8 @@ function renderFeed(force = false): void {
   lastRenderDigest = digest;
   lastRenderedCount = items.length;
 
-  const prevScrollBottom = els.feed.scrollHeight - els.feed.scrollTop - els.feed.clientHeight;
-  autoScroll = prevScrollBottom < 90;
+  // The passive scroll listener already tracks follow mode. Measuring here
+  // would force an extra layout of the previous room before reconciling it.
   if (!autoScroll && hasNewArrivals) {
     hasUnreadBelow = true;
   }
@@ -11334,19 +11577,35 @@ async function pollCollabOnce(
     roomId: reqRoomId,
     afterSeq: reset ? 0 : collabLastSeq,
     codexCursor: collabCodexCursor,
-    swarmAfterSeq: reset ? 0 : swarmUi.getSyncedBoardSeq(reqRoomId),
+    swarmAfterSeq: reset ? 0 : swarmUi?.getSyncedBoardSeq(reqRoomId) || 0,
     uiCompact: true,
   };
+  if (!reset && collabLastSeq) {
+    Object.assign(reqArgs, swarmUi?.revisions(reqRoomId));
+    const tokenRevision = tokenRevisions.get(taskTokenMap);
+    if (tokenRevision) reqArgs.taskTokenRevision = tokenRevision;
+  }
   if (markActive) reqArgs.markActive = true;
   let data: Record<string, unknown>;
+  activeRoomRead = request;
   try {
     data = await callTool("collab_read_room", reqArgs);
   } catch (err) {
     if (current()) throw err;
     return false;
+  } finally {
+    if (activeRoomRead === request) {
+      activeRoomRead = 0;
+      if (missedPush && !pollingBusy && !document.hidden) window.setTimeout(() => {
+        if (missedPush && !document.hidden) void pollOnce(true);
+      }, 0);
+    }
   }
   if (!current()) return false;
   codexBridgeError = false;
+  if (!reset && reqArgs.afterSeq && Number((data.room as RoomSummary | undefined)?.rewindAtMs) > (rewoundRooms.get(reqRoomId) || 0)) {
+    return pollCollabOnce(true, allowViewSwitch, markActive);
+  }
   applyCollabRoomState(data, reset, allowViewSwitch);
   renderFeed();
   const appliedContext = viewGeneration;
@@ -11364,6 +11623,7 @@ async function pollBridgeOnce(): Promise<void> {
   const effectiveAutoFollow = autoFollow && !pinnedToRoomThread;
   const args: Record<string, unknown> = {
     cursor: eventCursor,
+    telemetryRoomId: collabRoomId,
     wait_ms: 0,
     aggregate_deltas: true,
     max_events: 200,
@@ -11407,7 +11667,7 @@ async function pollBridgeOnce(): Promise<void> {
     (typeof data.activeTurnStartedAtMs === "number" && data.activeTurnStartedAtMs > 0
       ? data.activeTurnStartedAtMs
       : 0) ||
-    (telemetryData?.liveTurn?.startedAtMs && telemetryData.liveTurn.startedAtMs > 0
+    (threadActiveTurn && telemetryData?.liveTurn?.turnId === threadActiveTurn && telemetryData.liveTurn.startedAtMs
       ? telemetryData.liveTurn.startedAtMs
       : 0);
   if (threadActiveTurn) {
@@ -11429,7 +11689,7 @@ async function pollBridgeOnce(): Promise<void> {
     ? (data.pendingApprovalRequests as PendingApproval[]).filter((req) => !req.threadId || req.threadId === selectedThreadId)
     : [];
   renderApprovals();
-  if (events.length || pendingApprovals.length) {
+  if (events.length || pendingApprovals.length || data.telemetry) {
     renderFeed();
   } else {
     updateTopBadges();
@@ -11441,7 +11701,7 @@ async function pollRolloutOnce(): Promise<void> {
   const context = viewGeneration;
   const request = ++rolloutPollGeneration;
   const current = () => context === viewGeneration && request === rolloutPollGeneration;
-  const args: Record<string, unknown> = { limit: 50 };
+  const args: Record<string, unknown> = { limit: 50, roomId: collabRoomId };
   if (selectedThreadId) args.threadId = selectedThreadId;
   if (rolloutFileId && rolloutNextLine !== undefined) {
     args.fileId = rolloutFileId;
@@ -11456,6 +11716,7 @@ async function pollRolloutOnce(): Promise<void> {
   }
   if (!current()) return;
   codexBridgeError = false;
+  const previousThread = telemetryThreadId();
   const fileId = String(data.fileId || "");
   if (fileId !== rolloutFileId) {
     resetRollout();
@@ -11464,6 +11725,8 @@ async function pollRolloutOnce(): Promise<void> {
   if (data.sessionMeta && typeof data.sessionMeta === "object") {
     rolloutMeta = data.sessionMeta as Record<string, unknown>;
   }
+  if (previousThread !== telemetryThreadId()) resetTelemetry();
+  if (data.telemetry) applyTelemetryData(data.telemetry);
   if (fileId && typeof data.nextLine === "number") {
     rolloutNextLine = data.nextLine;
   }
@@ -11522,8 +11785,13 @@ async function syncExternalThreadUpdatesIfNeeded(): Promise<void> {
   }
 }
 
-async function pollOnce(): Promise<void> {
-  if (pollingBusy) return;
+async function pollOnce(fromPush = false): Promise<void> {
+  // Foreground room switches and explicit refreshes always take precedence.
+  if (pollingBusy || activeRoomRead) {
+    if (fromPush) missedPush = true;
+    return;
+  }
+  missedPush = false;
   pollingBusy = true;
   const context = viewGeneration;
   try {
@@ -11545,7 +11813,7 @@ async function pollOnce(): Promise<void> {
     } else {
       await pollRolloutOnce();
     }
-    if (context === viewGeneration) await syncExternalThreadUpdatesIfNeeded();
+    if (!fromPush && context === viewGeneration) await syncExternalThreadUpdatesIfNeeded();
   } catch (err) {
     if (context !== viewGeneration) return;
     codexBridgeError = true;
@@ -11553,6 +11821,7 @@ async function pollOnce(): Promise<void> {
     showTransientHint(`同步异常: ${String(err)}`, 4000);
   } finally {
     pollingBusy = false;
+    if (missedPush && !document.hidden) void pollOnce(true);
   }
 }
 
@@ -11571,7 +11840,7 @@ function schedulePolling(): void {
   const interval = hidden ? 3500 : isHot ? 600 : 1600;
   pollTimer = window.setTimeout(async () => {
     await pollOnce();
-    void pollInactiveSwarmRooms();
+    if (!document.hidden) void pollInactiveSwarmRooms();
     schedulePolling();
   }, interval);
 }
@@ -11584,11 +11853,25 @@ if (typeof document !== "undefined") {
   });
 }
 
+const nativeComposerSizing = typeof CSS !== "undefined" && CSS.supports("field-sizing", "content");
+let composerResizeFrame: number | null = null;
+
 function autoResizeComposer(): void {
-  els.promptInput.style.height = "auto";
-  els.promptInput.style.height = `${Math.min(130, Math.max(32, els.promptInput.scrollHeight))}px`;
-  updateRouteChip();
-  updateProgressStrip();
+  // WebView2 handles wrapping, deletion and width changes during layout. Older
+  // engines get one measurement per frame, outside the keyboard event.
+  if (!nativeComposerSizing && composerResizeFrame === null) {
+    composerResizeFrame = window.requestAnimationFrame(() => {
+      composerResizeFrame = null;
+      if (composerComposing) return;
+      const input = els.promptInput;
+      input.style.height = "auto";
+      input.style.height = `${Math.min(130, Math.max(32, input.scrollHeight))}px`;
+    });
+  }
+  const address = composerAddress();
+  if (address === composerMention) return;
+  updateRouteChip(address);
+  updateComposerSendLabel();
 }
 
 const MAX_COMPOSER_IMAGES = 6;
@@ -11719,7 +12002,39 @@ function renderComposerAttachments(): void {
   }
 }
 
+function currentDraft(): ComposerDraft {
+  return { text: els.promptInput.value, images: [...pendingImages] };
+}
+
+function renderRoomDraft(draft?: ComposerDraft): void {
+  els.promptInput.value = draft?.text || "";
+  pendingImages = draft?.images || [];
+  renderComposerAttachments();
+  autoResizeComposer();
+}
+
+function draftForRoom(roomId: string): ComposerDraft {
+  return roomId === collabRoomId ? currentDraft() : roomDrafts.get(roomId) || { text: "", images: [] };
+}
+
+function setRoomDraft(roomId: string, draft: ComposerDraft): void {
+  if (roomId === collabRoomId) renderRoomDraft(draft);
+  else roomDrafts.set(roomId, draft);
+}
+
+function beginSend(roomId: string): void {
+  sendingRooms.add(roomId);
+  els.sendBtn.disabled = true;
+  renderRoomDraft();
+}
+
+function finishSend(roomId: string): void {
+  sendingRooms.delete(roomId);
+  els.sendBtn.disabled = sendingRooms.has(collabRoomId);
+}
+
 async function addComposerImages(files: FileList | File[]): Promise<void> {
+  const roomId = collabRoomId;
   const list = Array.from(files).filter((f) => f && f.type.startsWith("image/"));
   if (!list.length) return;
   const remaining = MAX_COMPOSER_IMAGES - pendingImages.length;
@@ -11734,13 +12049,18 @@ async function addComposerImages(files: FileList | File[]): Promise<void> {
   for (const file of picked) {
     try {
       const prepared = await prepareComposerImage(file);
-      pendingImages.push(prepared);
+      const draft = draftForRoom(roomId);
+      if (draft.images.length >= MAX_COMPOSER_IMAGES) {
+        showTransientHint(`单条消息最多附带 ${MAX_COMPOSER_IMAGES} 张图片`, 2600);
+        break;
+      }
+      draft.images.push(prepared);
+      setRoomDraft(roomId, draft);
     } catch (err) {
       showTransientHint(`图片读取失败: ${String(err)}`, 3200);
     }
   }
-  renderComposerAttachments();
-  els.promptInput.focus();
+  if (roomId === collabRoomId) els.promptInput.focus();
 }
 
 async function uploadPendingImages(
@@ -11755,6 +12075,7 @@ async function uploadPendingImages(
         imageDataUrl: att.dataUrl,
         fileName: att.name,
       });
+      if (res.ok === false) throw new Error(String(res.error || "图片上传失败"));
       const savedPath = String(res.path || "").trim();
       if (!savedPath) {
         throw new Error("后端未返回图片路径（请重载一次多端协同台插件后再试）");
@@ -11776,9 +12097,15 @@ async function uploadPendingImages(
 }
 
 async function handleSend(): Promise<void> {
-  const rawText = els.promptInput.value.trim();
-  const attachments = [...pendingImages];
+  if (sendingRooms.has(collabRoomId)) return;
+  const draft = currentDraft();
+  const rawText = draft.text.trim();
+  const attachments = draft.images;
   if (!rawText && !attachments.length) return;
+  if (attachments.length > MAX_COMPOSER_IMAGES) {
+    showTransientHint(`请分批发送，单条最多附带 ${MAX_COMPOSER_IMAGES} 张图片`, 3200);
+    return;
+  }
 
   const isAgMention = AG_MENTION_PREFIX_RE.test(rawText);
   const isClaudeMention = CLAUDE_MENTION_PREFIX_RE.test(rawText);
@@ -11788,47 +12115,58 @@ async function handleSend(): Promise<void> {
   const sendContext = viewGeneration;
   const targetRoomId = collabRoomId;
   const effTarget = getEffectiveTarget();
+  const roomName = rooms.find((r) => r.id === targetRoomId)?.name || targetRoomId;
+  const restoreDraft = (error: unknown) => {
+    const next = draftForRoom(targetRoomId);
+    setRoomDraft(targetRoomId, {
+      text: [draft.text, next.text].filter(Boolean).join("\n"),
+      images: [...attachments, ...next.images],
+    });
+    showTransientHint(`发送失败，已恢复「${roomName}」草稿：${String(error)}`, 5200);
+  };
+
+  // The model, thread, IDE owner and board are scoped to this view. If it
+  // changes before dispatch, keep the original draft for an explicit retry.
+  const ensureOriginalView = (context: number) => {
+    if (context !== viewGeneration || collabRoomId !== targetRoomId) {
+      throw new Error("发送前已切换频道或会话，请返回原频道重试");
+    }
+  };
 
   // Direct Swarm board message when user addresses a named Swarm worker, group, @all, or @#channel
   // Works in collab (3-end), bridge (Codex solo), and claude (Claude solo) modes!
-  const isSwarmBoardDirect = mode !== "rollout" && Boolean(matchDirectSwarmMention(rawText));
+  const boardMention = mode !== "rollout" ? matchDirectSwarmMention(rawText) : "";
 
-  if (isSwarmBoardDirect) {
-    els.promptInput.value = "";
-    pendingImages = [];
-    renderComposerAttachments();
-    autoResizeComposer();
-    els.sendBtn.disabled = true;
+  if (boardMention) {
+    const selChan = swarmUi?.getSelectedChannel();
+    const postChan = boardMention.startsWith("#") ? boardMention.slice(1).toLowerCase() : selChan && selChan !== "*" ? selChan : "main";
+    beginSend(targetRoomId);
     try {
       let bodyText = rawText;
       if (attachments.length) {
         const uploaded = await uploadPendingImages(attachments, targetRoomId);
-        if (sendContext !== viewGeneration) return;
+        ensureOriginalView(sendContext);
         const imgMd = uploaded.map((u) => `Screenshot: ${u.posixPath} | ${u.name}`).join("\n");
         bodyText = bodyText ? `${bodyText}\n${imgMd}` : imgMd;
       }
-      const selChan = swarmUi?.getSelectedChannel();
-      const postChan = selChan && selChan !== "*" ? selChan : "main";
       const res = await callTool("hub_post_message", {
         roomId: targetRoomId,
         asMember: "user",
         channel: postChan,
         text: bodyText,
       });
-      if (res.ok === false) {
-        showTransientHint(String(res.error || "发送蜂群留言失败"), 4000);
-      } else {
-        const woken = Array.isArray(res.woken) ? (res.woken as string[]) : [];
-        showTransientHint(
-          woken.length ? `✓ 已发至 #${postChan}，唤醒 ${woken.join(", ")}` : `✓ 已发至 #${postChan}`,
-          2400
-        );
-      }
-      await pollCollabOnce(false);
+      if (res.ok !== true) throw new Error(String(res.error || "发送蜂群留言失败"));
+      if (sendContext !== viewGeneration) return;
+      const woken = Array.isArray(res.woken) ? (res.woken as string[]) : [];
+      showTransientHint(
+        woken.length ? `✓ 已发至 #${postChan}，唤醒 ${woken.join(", ")}` : `✓ 已发至 #${postChan}`,
+        2400
+      );
+      void pollCollabOnce(false);
     } catch (err) {
-      showTransientHint(`蜂群留言发送失败 · ${String(err)}`, 4000);
+      restoreDraft(err);
     } finally {
-      els.sendBtn.disabled = false;
+      finishSend(targetRoomId);
     }
     return;
   }
@@ -11842,17 +12180,6 @@ async function handleSend(): Promise<void> {
     effTarget === "gemini" ||
     (mode === "bridge" &&
       (codexEngine === "cli" || isAgMention || isClaudeMention || (effTarget === "antigravity" && !isCodexMention)));
-
-  const restoreDraftIfEmpty = () => {
-    if (!els.promptInput.value.trim() && rawText) {
-      els.promptInput.value = rawText;
-      autoResizeComposer();
-    }
-    if (!pendingImages.length && attachments.length) {
-      pendingImages = [...attachments];
-      renderComposerAttachments();
-    }
-  };
 
   if (routeViaCollabHub) {
     let target: "antigravity" | "claude" | "codex" | "dot" | "gemini" = effTarget;
@@ -11898,10 +12225,7 @@ async function handleSend(): Promise<void> {
     const sentTsMs = Date.now();
 
     // Instant 0ms optimistic render + clear composer right away
-    els.promptInput.value = "";
-    pendingImages = [];
-    renderComposerAttachments();
-    autoResizeComposer();
+    beginSend(targetRoomId);
     addOptimisticUserBubble(targetRoomId, {
       key: optKey,
       kind: "user",
@@ -11927,13 +12251,12 @@ async function handleSend(): Promise<void> {
     autoScroll = true;
     renderFeed(true);
 
-    els.sendBtn.disabled = true;
     try {
       let uploadedPaths: string[] = [];
       let uploadedMd = "";
       if (attachments.length) {
         const uploaded = await uploadPendingImages(attachments, targetRoomId);
-        if (sendContext !== viewGeneration) return;
+        ensureOriginalView(sendContext);
         uploadedPaths = uploaded.map((u) => u.path);
         uploadedMd = uploaded.map((u) => `![${u.name}](${u.posixPath})`).join("\n");
       }
@@ -11951,17 +12274,14 @@ async function handleSend(): Promise<void> {
       if (target === "codex") {
         if (codexModel) assignArgs.model = codexModel;
         if (codexEffort) assignArgs.effort = codexEffort;
-  if (codexServiceTier) assignArgs.serviceTier = codexServiceTier;
+        if (codexServiceTier) assignArgs.serviceTier = codexServiceTier;
       }
       const res = await callTool("collab_assign_task", assignArgs);
-      if (sendContext !== viewGeneration) return;
-      if (res.blocked === true || (res.ok === false && !res.claudeCli)) {
-        removeOptimisticUserBubble(targetRoomId, optKey);
-        restoreDraftIfEmpty();
-        renderFeed(true);
-        showTransientHint(String(res.error || "任务未派发"), 4500);
-        return;
+      const cliRes = res.claudeCli as Record<string, unknown> | undefined;
+      if (res.blocked === true || res.ok === false || cliRes?.ok === false || res.status === "failed") {
+        throw new Error(String(res.error || cliRes?.error || "任务未派发"));
       }
+      if (res.deliverViaIdeHost === true) ensureOriginalView(sendContext);
       const taskObj = res.task && typeof res.task === "object" ? (res.task as Record<string, unknown>) : undefined;
       const taskId = typeof taskObj?.id === "string" ? taskObj.id : "";
       updateOptimisticUserBubble(targetRoomId, optKey, {
@@ -11969,71 +12289,33 @@ async function handleSend(): Promise<void> {
         ...(taskId ? { taskId } : {}),
         ...(uploadedMd ? { text: `${optDisplayText}\n${uploadedMd}`, localImages: undefined } : {}),
       });
+      if (sendContext !== viewGeneration) return;
       renderFeed(true);
 
       const wake = res.wakeup as Record<string, unknown> | undefined;
       if (target === "antigravity" && res.deliverViaIdeHost === true) {
         const idePrompt = String(res.idePrompt || prompt);
         const boundCid = String(res.ideConversationId || agIdeConversationId || "").trim();
-        const ownerCid = getVerifiedOwnerIdeConvId();
-        if (hostCanSendMessage) {
-          if (ownerCid && boundCid && ownerCid !== boundCid) {
-            removeOptimisticUserBubble(targetRoomId, optKey);
-            restoreDraftIfEmpty();
-            renderFeed(true);
-            showTransientHint(
-              `🔒 防串台拦截：本侧栏归属「${getIdeConvTitle(ownerCid)}」，无法直发到「${getIdeConvTitle(boundCid)}」；请切到对应左侧对话或改用「内置 agy CLI」`,
-              5500
-            );
-          } else {
-            const sentAtMs = Date.now();
-            const result = await app.sendMessage({
-              role: "user",
-              content: [{ type: "text", text: idePrompt }],
-            });
-            if (sendContext !== viewGeneration) return;
-            if (result.isError) throw new Error("IDE 宿主拒绝了消息");
-            showTransientHint("✓ 已直接发送到左侧 Antigravity IDE 主对话", 2600);
-            if (!verifiedOwnerIdeConvId) {
-              void verifyOwnerIdeConvAfterDelivery(idePrompt, sentAtMs, boundCid);
-            }
-          }
-        } else {
-          removeOptimisticUserBubble(targetRoomId, optKey);
-          restoreDraftIfEmpty();
-          renderFeed(true);
-          showTransientHint("当前宿主未开放直发消息能力，请在左侧 IDE 输入或切至「内置 agy CLI」", 4500);
-        }
+        await sendPromptToIdeHost(idePrompt, targetRoomId, boundCid);
+        if (sendContext !== viewGeneration) return;
+        showTransientHint("✓ 已直接发送到左侧 Antigravity IDE 主对话", 2600);
       } else if (target === "claude" && res.engine === "cli") {
-        const cliRes = res.claudeCli as Record<string, unknown> | undefined;
-        if (cliRes && cliRes.ok === false) {
-          showTransientHint(String(cliRes.error || "Claude CLI 启动失败"), 5000);
-        } else {
-          showTransientHint("✓ 已在隔离后台启动 Claude Code CLI", 2600);
-        }
+        showTransientHint("✓ 已在隔离后台启动 Claude Code CLI", 2600);
       } else if (target === "claude" && wake && wake.woke === false && wake.hint) {
         showTransientHint(String(wake.hint), 4500);
       } else if (target === "antigravity") {
         showTransientHint("已发给 Antigravity", 2500);
       } else {
-        showTransientHint(target === "claude" ? "已派给 Claude" : "已派给 Codex", 2500);
+        showTransientHint(`已派给 ${dispatchTargetName(target)}`, 2500);
       }
       autoScroll = true;
       void pollCollabOnce(false);
     } catch (err) {
       removeOptimisticUserBubble(targetRoomId, optKey);
-      if (sendContext === viewGeneration) {
-        restoreDraftIfEmpty();
-        renderFeed(true);
-        const msg = String(err);
-        if (attachments.length && /save_image|Invalid|Unknown|未返回图片路径/i.test(msg)) {
-          showTransientHint("图片上传需要重载一次多端协同台插件生效（请开关插件重启）", 5500);
-        } else {
-          showTransientHint(`发送失败: ${msg}`, 4500);
-        }
-      }
+      restoreDraft(err);
+      if (targetRoomId === collabRoomId) renderFeed(true);
     } finally {
-      els.sendBtn.disabled = false;
+      finishSend(targetRoomId);
     }
     return;
   }
@@ -12054,10 +12336,10 @@ async function handleSend(): Promise<void> {
 
   const optBridgeKey = `user:${Date.now()}`;
   const optBridgeTs = Date.now();
-  els.promptInput.value = "";
-  pendingImages = [];
-  renderComposerAttachments();
-  autoResizeComposer();
+  beginSend(targetRoomId);
+  const sourceItems = bridgeItems;
+  const sourceIndex = bridgeItemIndex;
+  const sourcePending = pendingLocalUsers;
   pendingLocalUsers.push(codexText);
   upsertItemInStore(
     bridgeItems,
@@ -12088,14 +12370,13 @@ async function handleSend(): Promise<void> {
   autoScroll = true;
   renderFeed(true);
 
-  els.sendBtn.disabled = true;
   const codexContext = viewGeneration;
   try {
     let uploadedPaths: string[] = [];
     let uploadedMd = "";
     if (attachments.length) {
       const uploaded = await uploadPendingImages(attachments, targetRoomId);
-      if (codexContext !== viewGeneration) return;
+      ensureOriginalView(codexContext);
       uploadedPaths = uploaded.map((u) => u.path);
       uploadedMd = uploaded.map((u) => `![${u.name}](${u.posixPath})`).join("\n");
     }
@@ -12108,7 +12389,6 @@ async function handleSend(): Promise<void> {
       };
       if (uploadedPaths.length) steerArgs.images = uploadedPaths;
       const response = await callTool("codex_steer_turn", steerArgs);
-      if (codexContext !== viewGeneration) return;
       if (response.ok === false) throw new Error(String(response.error || "Codex 当前轮次未接收插话"));
     } else {
       turnStartedAtMs = Date.now();
@@ -12122,46 +12402,42 @@ async function handleSend(): Promise<void> {
       if (selectedThreadId === collabCodexThreadId) turnArgs.roomId = targetRoomId;
       if (codexModel && selectedThreadId === collabCodexThreadId) turnArgs.model = codexModel;
       if (codexEffort && selectedThreadId === collabCodexThreadId) turnArgs.effort = codexEffort;
-  if (codexServiceTier && selectedThreadId === collabCodexThreadId) turnArgs.serviceTier = codexServiceTier;
+      if (codexServiceTier && selectedThreadId === collabCodexThreadId) turnArgs.serviceTier = codexServiceTier;
       const res = await callTool("codex_send_turn", turnArgs);
-      if (codexContext !== viewGeneration) return;
       if (res.ok === false) throw new Error(String(res.error || "Codex 未接收任务"));
       const turnObj = (res.turn && typeof res.turn === "object" ? res.turn : {}) as Record<string, unknown>;
       const turn = (turnObj.turn && typeof turnObj.turn === "object" ? turnObj.turn : {}) as Record<string, unknown>;
-      if (typeof turn.id === "string") activeTurnId = turn.id;
+      if (codexContext === viewGeneration && typeof turn.id === "string") activeTurnId = turn.id;
     }
-    const bIdx = bridgeItemIndex.get(optBridgeKey);
-    if (bIdx !== undefined && bridgeItems[bIdx]) {
-      bridgeItems[bIdx].optimistic = false;
+    const bIdx = sourceIndex.get(optBridgeKey);
+    if (bIdx !== undefined && sourceItems[bIdx]?.key === optBridgeKey) {
+      sourceItems[bIdx].optimistic = false;
       if (uploadedMd) {
-        bridgeItems[bIdx].text = `${codexText}\n${uploadedMd}`;
-        bridgeItems[bIdx].localImages = undefined;
+        sourceItems[bIdx].text = `${codexText}\n${uploadedMd}`;
+        sourceItems[bIdx].localImages = undefined;
       }
     }
+    if (codexContext !== viewGeneration) return;
     autoScroll = true;
     updateTopBadges();
     renderFeed(true);
     void pollOnce();
   } catch (err) {
-    if (codexContext !== viewGeneration) return;
-    const bIdx = bridgeItemIndex.get(optBridgeKey);
-    if (bIdx !== undefined) {
-      bridgeItems.splice(bIdx, 1);
-      bridgeItemIndex.clear();
-      bridgeItems.forEach((it, idx) => bridgeItemIndex.set(it.key, idx));
+    const bIdx = sourceIndex.get(optBridgeKey);
+    if (bIdx !== undefined && sourceItems[bIdx]?.key === optBridgeKey) {
+      sourceItems.splice(bIdx, 1);
+      sourceIndex.clear();
+      sourceItems.forEach((it, idx) => sourceIndex.set(it.key, idx));
     }
-    const pIdx = pendingLocalUsers.indexOf(codexText);
-    if (pIdx !== -1) pendingLocalUsers.splice(pIdx, 1);
-    restoreDraftIfEmpty();
-    const msg = String(err);
-    if (attachments.length && /save_image|Invalid|Unknown|未返回图片路径/i.test(msg)) {
-      showTransientHint("图片上传需要重载一次多端协同台插件生效（请开关插件重启）", 5500);
-    } else {
-      upsertBridgeItem(`err:${Date.now()}`, "error", "codex", "Codex", "发送失败", "", msg, true, Date.now(), false);
+    const pIdx = sourcePending.indexOf(codexText);
+    if (pIdx !== -1) sourcePending.splice(pIdx, 1);
+    restoreDraft(err);
+    if (codexContext === viewGeneration) {
+      upsertBridgeItem(`err:${Date.now()}`, "error", "codex", "Codex", "发送失败", "", String(err), true, Date.now(), false);
+      renderFeed(true);
     }
-    renderFeed(true);
   } finally {
-    els.sendBtn.disabled = false;
+    finishSend(targetRoomId);
   }
 }
 
@@ -12291,6 +12567,9 @@ async function switchRoom(nextRoomId: string): Promise<void> {
   setCurrentRoom(nextRoomId);
   const generation = roomSelectionGeneration;
   const targetMeta = rooms.find((r) => r.id === nextRoomId);
+  if (Number(targetMeta?.rewindAtMs) > (rewoundRooms.get(nextRoomId) || 0)) paneCaches.delete(nextRoomId);
+  // Use the selected room's known routing settings while its fresh read is pending.
+  if (targetMeta) applyRoomFields({ ...targetMeta }, false);
   setBoundCodexThread(targetMeta?.codexThreadId || "");
   setSelectedThread(collabCodexThreadId);
   activeTurnId = null;
@@ -12306,9 +12585,9 @@ async function switchRoom(nextRoomId: string): Promise<void> {
     setViewMode(targetMeta.viewMode);
   }
   lastKnownThreadUpdatedAt = 0;
+  autoScroll = true;
   lastRenderedCount = 0;
   lastRenderDigest = "";
-  if (swarmUi?.getTab() === "git") void gitPanelUi?.refresh(true);
   markVisibleRoomsSeen();
   updateModeChrome();
   renderFeed(true);
@@ -12324,7 +12603,7 @@ async function switchRoom(nextRoomId: string): Promise<void> {
   }
   syncActiveRoomToCache();
   updateModeChrome();
-  renderFeed(true);
+  renderFeed();
 }
 
 function hydrateFromSnapshot(data: Record<string, unknown>): void {
@@ -12361,6 +12640,7 @@ function hydrateFromSnapshot(data: Record<string, unknown>): void {
     configDefaults = {
       model: typeof cd.model === "string" ? cd.model : "",
       effort: typeof cd.effort === "string" ? cd.effort : "",
+      serviceTier: typeof cd.serviceTier === "string" ? cd.serviceTier : "",
     };
   }
   if (Array.isArray(data.threads)) {
@@ -12487,14 +12767,15 @@ app.onhostcontextchanged = (ctx) => {
 // Feed scroll listener for floating "Scroll to Bottom" button
 let scrollBottomLockUntil = 0;
 els.feed.addEventListener("scroll", () => {
+  const wasFollowing = autoScroll;
   const distBottom = els.feed.scrollHeight - els.feed.scrollTop - els.feed.clientHeight;
   if (Date.now() < scrollBottomLockUntil) {
     autoScroll = true;
   } else {
     autoScroll = distBottom < 90;
   }
-  updateScrollButtonUI();
-});
+  if (autoScroll !== wasFollowing) updateScrollButtonUI();
+}, { passive: true });
 
 els.scrollBottomBtn.onclick = () => {
   autoScroll = true;
@@ -12644,7 +12925,7 @@ els.savePlanExpiryBtn.onclick = (ev) => {
   togglePlanExpiryEditor(false);
   showTransientHint("✓ 已保存套餐到期时间", 1800);
 };
-els.refreshQuotaBtn.onclick = (ev) => {
+els.refreshUsageBtn.onclick = els.refreshQuotaBtn.onclick = (ev) => {
   ev.stopPropagation();
   void refreshAllQuotas(false);
 };
@@ -12804,6 +13085,7 @@ els.fileViewerOpenOsBtn.onclick = () => {
   if (fileViewerCurrentPath) void openLocalPathInOs(fileViewerCurrentPath);
 };
 window.addEventListener("keydown", (ev) => {
+  if (ev.isComposing || ev.keyCode === 229 || (ev.target === els.promptInput && composerComposing)) return;
   if (ev.key === "Escape" && !ev.defaultPrevented) {
     if (!els.imgLightboxModal.classList.contains("hidden")) {
       closeImageLightbox();
@@ -12950,25 +13232,17 @@ els.renameRoomInput.addEventListener("keydown", (ev) => {
 });
 
 els.clearRoomMsgsBtn.onclick = async () => {
-  const now = Date.now();
-  if (now > confirmClearUntil) {
-    confirmClearUntil = now + 3500;
-    els.clearRoomMsgsBtn.textContent = "确认清空?";
-    window.setTimeout(() => {
-      if (Date.now() >= confirmClearUntil) {
-        els.clearRoomMsgsBtn.textContent = "清空消息";
-      }
-    }, 3600);
-    return;
-  }
-  confirmClearUntil = 0;
+  if (!confirmRoomAction(els.clearRoomMsgsBtn, "确认清空?")) return;
+  const roomId = collabRoomId, generation = roomSelectionGeneration;
   els.clearRoomMsgsBtn.disabled = true;
   els.clearRoomMsgsBtn.textContent = "清空中...";
   try {
     const res = await callTool("collab_set_pipeline", {
       action: "clear_room_messages",
-      roomId: collabRoomId,
+      roomId,
     });
+    if (!isCurrentRoom(roomId, generation)) return;
+    if (res.ok !== true) throw new Error(String(res.error || "清空未获确认"));
     collabItems = [];
     collabItemIndex.clear();
     collabLastSeq = 0;
@@ -12977,7 +13251,7 @@ els.clearRoomMsgsBtn.onclick = async () => {
     const cnt = Number(res.cleared || 0);
     showTransientHint(`已清空当前频道 ${cnt} 条协同消息`, 2600);
   } catch (err) {
-    showTransientHint(`清空失败: ${String(err)}`, 4000);
+    if (isCurrentRoom(roomId, generation)) showTransientHint(`清空失败: ${String(err)}`, 4000);
   } finally {
     els.clearRoomMsgsBtn.disabled = false;
     els.clearRoomMsgsBtn.textContent = "清空消息";
@@ -12985,30 +13259,23 @@ els.clearRoomMsgsBtn.onclick = async () => {
 };
 
 els.deleteRoomBtn.onclick = async () => {
-  if (collabRoomId === "default") return;
-  const now = Date.now();
-  if (now > confirmDeleteUntil) {
-    confirmDeleteUntil = now + 3500;
-    els.deleteRoomBtn.textContent = "确认删除?";
-    window.setTimeout(() => {
-      if (Date.now() >= confirmDeleteUntil) {
-        els.deleteRoomBtn.textContent = "删除频道";
-      }
-    }, 3600);
-    return;
-  }
-  confirmDeleteUntil = 0;
+  if (collabRoomId === "default" || !confirmRoomAction(els.deleteRoomBtn, "确认删除?")) return;
+  const deletedId = collabRoomId, generation = roomSelectionGeneration;
+  els.deleteRoomBtn.dataset.busy = "true";
   els.deleteRoomBtn.disabled = true;
   els.deleteRoomBtn.textContent = "删除中...";
   try {
-    const deletedId = collabRoomId;
     const res = await callTool("collab_set_pipeline", {
       action: "delete_room",
-      roomId: collabRoomId,
+      roomId: deletedId,
     });
+    if (res.ok !== true || res.deletedRoomId !== deletedId) throw new Error(String(res.error || "删除未获确认"));
+    rewoundRooms.delete(deletedId);
+    roomDrafts.delete(deletedId);
     paneCaches.delete(deletedId);
     setSplitRoomIds(splitRoomIds.filter((id) => id !== deletedId));
     renderedSplitKey = "";
+    if (!isCurrentRoom(deletedId, generation)) return;
     collabItems = [];
     collabItemIndex.clear();
     ideItems = [];
@@ -13018,14 +13285,18 @@ els.deleteRoomBtn.onclick = async () => {
     lastKnownThreadUpdatedAt = 0;
     lastRenderedCount = 0;
     applyCollabRoomState(res, true);
+    roomDrafts.delete(deletedId);
     setSelectedThread(collabCodexThreadId);
     populateThreadSelect();
+    const nextRoom = collabRoomId, nextGeneration = roomSelectionGeneration;
     await loadThreadHistory(collabCodexThreadId);
+    if (!isCurrentRoom(nextRoom, nextGeneration)) return;
     renderFeed(true);
-    showTransientHint("已删除频道并切回默认频道", 2600);
+    showTransientHint("已删除频道", 2600);
   } catch (err) {
-    showTransientHint(`删除失败: ${String(err)}`, 4000);
+    if (isCurrentRoom(deletedId, generation)) showTransientHint(`删除失败: ${String(err)}`, 4000);
   } finally {
+    delete els.deleteRoomBtn.dataset.busy;
     els.deleteRoomBtn.disabled = collabRoomId === "default";
     els.deleteRoomBtn.textContent = "删除频道";
   }
@@ -13048,6 +13319,7 @@ async function syncCodexPermissions(): Promise<void> {
       codexSandbox: sandbox,
     });
     if (!isCurrentRoom(originRoomId, originGeneration)) return;
+    if (res.ok !== true) throw new Error(String(res.error || res.warning || "未确认权限更新"));
     if (res.room && typeof res.room === "object") {
       applyRoomFields(res.room as Record<string, unknown>, false);
     }
@@ -13061,7 +13333,10 @@ async function syncCodexPermissions(): Promise<void> {
       showTransientHint(tid ? "当前会话权限已实时生效" : "已保存新会话权限偏好", 2400);
     }
   } catch (err) {
-    showTransientHint(`权限切换失败: ${String(err)}`, 4000);
+    if (isCurrentRoom(originRoomId, originGeneration)) {
+      syncPermissionSelects();
+      showTransientHint(`权限切换失败: ${String(err)}`, 4000);
+    }
   } finally {
     els.liveApprovalSelect.disabled = false;
     els.liveSandboxSelect.disabled = false;
@@ -13071,21 +13346,19 @@ async function syncCodexPermissions(): Promise<void> {
 els.liveApprovalSelect.onchange = () => void syncCodexPermissions();
 els.liveSandboxSelect.onchange = () => void syncCodexPermissions();
 
-els.tzUtc8Btn.onclick = () => {
+els.tzUtc8Btn.onclick = async () => {
   if (timeZoneMode === "utc8") return;
-  timeZoneMode = "utc8";
-  syncSettingsControls();
+  if (!await saveRoomSettings({ timeZoneMode: "utc8" }, true)) return;
   renderFeed(true);
-  void saveRoomSettings({ timeZoneMode: "utc8" }, true).then(() => pollOnce());
+  void pollOnce();
   showTransientHint("已切换为北京时间 (UTC+8)", 2200);
 };
 
-els.tzLocalBtn.onclick = () => {
+els.tzLocalBtn.onclick = async () => {
   if (timeZoneMode === "local") return;
-  timeZoneMode = "local";
-  syncSettingsControls();
+  if (!await saveRoomSettings({ timeZoneMode: "local" }, true)) return;
   renderFeed(true);
-  void saveRoomSettings({ timeZoneMode: "local" }, true).then(() => pollOnce());
+  void pollOnce();
   showTransientHint("已切换为系统本地时区", 2200);
 };
 
@@ -13135,30 +13408,26 @@ els.focusClaudeBtn.onclick = async () => {
 
 els.claudeEngineDesktopBtn.onclick = async () => {
   if (claudeEngine === "desktop") return;
-  claudeEngine = "desktop";
-  await saveRoomSettings({ claudeEngine: "desktop" }, true);
+  if (!await saveRoomSettings({ claudeEngine: "desktop" }, true)) return;
   showTransientHint("已切换为「Claude Desktop (App)」模式", 2400);
 };
 
 els.claudeEngineCliBtn.onclick = async () => {
   if (claudeEngine === "cli") return;
-  claudeEngine = "cli";
-  await saveRoomSettings({ claudeEngine: "cli" }, true);
+  if (!await saveRoomSettings({ claudeEngine: "cli" }, true)) return;
   showTransientHint("已切换为「Claude Code CLI (隔离后台)」模式", 2600);
 };
 
 els.codexEngineAppBtn.onclick = async () => {
   if (codexEngine === "app_server") return;
-  codexEngine = "app_server";
-  await saveRoomSettings({ codexEngine: "app_server" }, true);
+  if (!await saveRoomSettings({ codexEngine: "app_server" }, true)) return;
   showTransientHint("已切换为「Codex App-Server (常驻)」模式", 2400);
 };
 
 els.codexEngineCliBtn.onclick = async () => {
   if (codexEngine === "cli") return;
-  codexEngine = "cli";
-  await saveRoomSettings({ codexEngine: "cli" }, true);
-  showTransientHint("已切换为「Codex CLI (codex exec · 非 Fast)」模式", 2600);
+  if (!await saveRoomSettings({ codexEngine: "cli" }, true)) return;
+  showTransientHint("已切换为「Codex CLI (codex exec)」模式", 2600);
 };
 
 els.resetCodexCliBtn.onclick = async () => {
@@ -13185,15 +13454,13 @@ els.resetCodexCliBtn.onclick = async () => {
 
 els.claudePermReadonlyBtn.onclick = async () => {
   if (claudePermMode === "readonly_plan") return;
-  claudePermMode = "readonly_plan";
-  await saveRoomSettings({ claudePermMode: "readonly_plan" }, true);
+  if (!await saveRoomSettings({ claudePermMode: "readonly_plan" }, true)) return;
   showTransientHint("Claude 已切换为「仅只读规划」模式", 2400);
 };
 
 els.claudePermFullBtn.onclick = async () => {
   if (claudePermMode === "full_access") return;
-  claudePermMode = "full_access";
-  await saveRoomSettings({ claudePermMode: "full_access" }, true);
+  if (!await saveRoomSettings({ claudePermMode: "full_access" }, true)) return;
   showTransientHint("Claude 已解锁「全权限执行 (改代码+跑命令)」", 2600);
 };
 
@@ -13223,8 +13490,7 @@ els.newClaudeChatBtn.onclick = async () => {
 
 els.agEngineIdeBtn.onclick = async () => {
   if (agEngine === "ide_chat") return;
-  agEngine = "ide_chat";
-  await saveRoomSettings({ agEngine: "ide_chat" }, true);
+  if (!await saveRoomSettings({ agEngine: "ide_chat" }, true)) return;
   await pollCollabOnce(false);
   renderFeed(true);
   showTransientHint("已切换为「联动 IDE 主对话」模式", 2400);
@@ -13232,8 +13498,7 @@ els.agEngineIdeBtn.onclick = async () => {
 
 els.agEngineCliBtn.onclick = async () => {
   if (agEngine === "agy_cli") return;
-  agEngine = "agy_cli";
-  await saveRoomSettings({ agEngine: "agy_cli" }, true);
+  if (!await saveRoomSettings({ agEngine: "agy_cli" }, true)) return;
   renderFeed(true);
   showTransientHint("已切换为「内置 agy CLI」独立后台进程模式", 2400);
 };
@@ -13241,16 +13506,16 @@ els.agEngineCliBtn.onclick = async () => {
 els.agSessionSelect.onchange = () => {
   const nextCid = els.agSessionSelect.value;
   if (agEngine === "ide_chat") {
-    agIdeConversationId = nextCid;
-    void saveRoomSettings({ agEngine: "ide_chat", agIdeConversationId: nextCid }, true).then(async () => {
+    void saveRoomSettings({ agEngine: "ide_chat", agIdeConversationId: nextCid }, true).then(async (saved) => {
+      if (!saved) return;
       await pollCollabOnce(false);
       renderFeed(true);
       showTransientHint(nextCid ? "✓ 已绑定并实时同步该 IDE 本地对话" : "已解除 IDE 对话绑定", 2400);
     });
     return;
   }
-  agConversationId = nextCid;
-  void saveRoomSettings({ agConversationId: nextCid }, true).then(() => {
+  void saveRoomSettings({ agConversationId: nextCid }, true).then((saved) => {
+    if (!saved) return;
     showTransientHint(nextCid ? "已切换 Antigravity CLI 会话" : "下条消息将创建新 Antigravity CLI 会话", 2200);
   });
 };
@@ -13339,81 +13604,21 @@ function selectCommanderTarget(nextTarget: "antigravity" | "claude" | "codex" | 
   if (mode === "claude" && nextTarget === "codex") return;
   if (mode === "bridge" && nextTarget === "claude") return;
 
-  collabTarget = nextTarget;
   const patch: Record<string, unknown> = { defaultTarget: nextTarget };
-  let hint = "";
-
-  if (nextTarget === "antigravity") {
-    if (mode === "claude" && agExecutor !== "claude") {
-      agExecutor = "claude";
-      patch.agExecutor = "claude";
-    } else if (mode === "bridge" && agExecutor !== "codex") {
-      agExecutor = "codex";
-      patch.agExecutor = "codex";
+  if (nextTarget === "antigravity" && (mode === "claude" || mode === "bridge")) {
+    const executor = mode === "claude" ? "claude" : "codex";
+    if (agExecutor !== executor) patch.agExecutor = executor;
+  } else if ((nextTarget === "claude" && mode === "claude") || (nextTarget === "codex" && mode === "bridge")) {
+    const useRelay = fromTopPill && collabPipelineMode !== "auto_relay_ag" && collabPipelineMode !== "plan_then_ag";
+    if (useRelay || collabPipelineMode === "plan_then_exec" || collabPipelineMode === "auto_relay") {
+      patch.pipelineMode = "auto_relay_ag";
     }
-    hint =
-      mode === "claude"
-        ? "已切换：Antigravity 指挥 → Claude 执行"
-        : mode === "bridge"
-          ? "已切换：Antigravity 指挥 → Codex 实施"
-          : "已切换默认指挥端：Antigravity";
-  } else if (nextTarget === "claude") {
-    if (mode === "claude") {
-      if (
-        fromTopPill &&
-        collabPipelineMode !== "auto_relay_ag" &&
-        collabPipelineMode !== "plan_then_ag"
-      ) {
-        collabPipelineMode = "auto_relay_ag";
-        patch.pipelineMode = "auto_relay_ag";
-      } else if (collabPipelineMode === "plan_then_exec" || collabPipelineMode === "auto_relay") {
-        collabPipelineMode = "auto_relay_ag";
-        patch.pipelineMode = "auto_relay_ag";
-      }
-      hint =
-        collabPipelineMode === "auto_relay_ag"
-          ? "已切换：Claude 指挥 → 自动交 Antigravity 实施"
-          : collabPipelineMode === "plan_then_ag"
-            ? "已切换：Claude 指挥 → 确认交 Antigravity 实施"
-            : "已切换：直发 Claude（不自动转交）";
-    } else {
-      hint = "已切换默认发送对象：Claude";
-    }
-  } else if (nextTarget === "codex") {
-    if (mode === "bridge") {
-      if (
-        fromTopPill &&
-        collabPipelineMode !== "auto_relay_ag" &&
-        collabPipelineMode !== "plan_then_ag"
-      ) {
-        collabPipelineMode = "auto_relay_ag";
-        patch.pipelineMode = "auto_relay_ag";
-        if (!autoMentionAgOnCodexDone) {
-          autoMentionAgOnCodexDone = true;
-          patch.autoMentionAgOnCodexDone = true;
-        }
-      } else if (collabPipelineMode === "plan_then_exec" || collabPipelineMode === "auto_relay") {
-        collabPipelineMode = "auto_relay_ag";
-        patch.pipelineMode = "auto_relay_ag";
-      }
-      hint =
-        collabPipelineMode === "auto_relay_ag"
-          ? "已切换：Codex 指挥 → 自动交 Antigravity 实施"
-          : collabPipelineMode === "plan_then_ag"
-            ? "已切换：Codex 指挥 → 确认交 Antigravity 实施"
-            : "已切换：直发 Codex（支持实时插话）";
-    } else {
-      hint = "已切换默认发送对象：Codex";
-    }
-  } else if (nextTarget === "dot") {
-    hint = "已切换默认发送对象：OpenAI Dot（云端常驻）";
-  } else if (nextTarget === "gemini") {
-    hint = "已切换默认发送对象：Gemini（网页端直连）";
+    if (useRelay && mode === "bridge" && !autoMentionAgOnCodexDone) patch.autoMentionAgOnCodexDone = true;
   }
-
-  updateModeChrome();
-  void saveRoomSettings(patch, true).then(() => {
-    if (hint) showTransientHint(hint, 2600);
+  void saveRoomSettings(patch, true).then((saved) => {
+    if (!saved) return;
+    const handoff = nextTarget === "claude" || nextTarget === "codex" ? handoffHint(nextTarget) : "";
+    showTransientHint(`已切换默认发送对象：${dispatchTargetName(nextTarget)}${handoff}`, 2600);
   });
 }
 
@@ -13437,24 +13642,20 @@ function switchRoomCommander(nextCommander: "antigravity" | "claude" | "codex"):
   if (mode === "claude" && nextCommander === "codex") return;
   if (mode === "bridge" && nextCommander === "claude") return;
 
-  roomCommander = nextCommander;
-  collabTarget = nextCommander;
   const patch: Record<string, unknown> = {
     commander: nextCommander,
     defaultTarget: nextCommander,
   };
   if (agExecutor === nextCommander) {
-    agExecutor = mode === "claude" ? (nextCommander === "claude" ? "antigravity" : "claude")
+    patch.agExecutor = mode === "claude" ? (nextCommander === "claude" ? "antigravity" : "claude")
       : mode === "bridge" ? (nextCommander === "codex" ? "antigravity" : "codex")
       : "auto";
-    patch.agExecutor = agExecutor;
   }
 
-  updateModeChrome();
-  syncSettingsControls();
-  renderRouteTargetPopover();
   const cmdLabel = getCommanderDisplayName(nextCommander);
-  void saveRoomSettings(patch, true).then(async () => {
+  void saveRoomSettings(patch, true).then(async (saved) => {
+    if (!saved) return;
+    renderRouteTargetPopover();
     showTransientHint(`👑 已切换总指挥为：${cmdLabel}（默认发送对象与蜂群 @coordinator 已同步）`, 3000);
     try {
       await pollCollabOnce(false);
@@ -14057,29 +14258,28 @@ els.codexTopBadge.oncontextmenu = (ev) => {
 };
 
 els.agExecAgBtn.onclick = () => {
-  agExecutor = "antigravity";
-  void saveRoomSettings({ agExecutor: "antigravity" }, true).then(() => {
+  void saveRoomSettings({ agExecutor: "antigravity" }, true).then((saved) => {
+    if (!saved) return;
     showTransientHint(`${getCommanderDisplayName()} 默认执行端已设为：Antigravity`, 2200);
   });
 };
 
 els.agExecCodexBtn.onclick = () => {
-  agExecutor = "codex";
-  void saveRoomSettings({ agExecutor: "codex" }, true).then(() => {
+  void saveRoomSettings({ agExecutor: "codex" }, true).then((saved) => {
+    if (!saved) return;
     showTransientHint(`${getCommanderDisplayName()} 默认执行端已设为：Codex`, 2200);
   });
 };
 
 els.agExecClaudeBtn.onclick = () => {
-  agExecutor = "claude";
   const patch: Record<string, unknown> = { agExecutor: "claude" };
   let unlocked = false;
   if (claudePermMode === "readonly_plan") {
-    claudePermMode = "full_access";
     patch.claudePermMode = "full_access";
     unlocked = true;
   }
-  void saveRoomSettings(patch, true).then(() => {
+  void saveRoomSettings(patch, true).then((saved) => {
+    if (!saved) return;
     showTransientHint(
       unlocked
         ? `${getCommanderDisplayName()} 默认执行端已设为 Claude，并已自动解锁「全权限执行」`
@@ -14090,21 +14290,126 @@ els.agExecClaudeBtn.onclick = () => {
 };
 
 els.agExecAutoBtn.onclick = () => {
-  agExecutor = "auto";
-  void saveRoomSettings({ agExecutor: "auto" }, true).then(() => {
+  void saveRoomSettings({ agExecutor: "auto" }, true).then((saved) => {
+    if (!saved) return;
     showTransientHint(`${getCommanderDisplayName()} 已切换为：三端自由编排`, 2200);
   });
 };
 
-els.agOrchAutoBtn.onclick = () => {
-  agOrchestrateMode = "auto_orchestrate";
-  void saveRoomSettings({ agOrchestrateMode: "auto_orchestrate" });
-};
+const dispatchPolicyNames = { auto: "自动批准", critical: "派单前确认", step: "逐轮确认" } as const;
+type DispatchPolicy = keyof typeof dispatchPolicyNames;
+const policyButtons = { auto: els.agOrchAutoBtn, critical: els.agOrchConfirmBtn, step: els.agOrchStepBtn };
+const policyWrites = new Set<string>();
 
-els.agOrchConfirmBtn.onclick = () => {
-  agOrchestrateMode = "confirm_before_dispatch";
-  void saveRoomSettings({ agOrchestrateMode: "confirm_before_dispatch" });
-};
+function currentDispatchPolicy(): DispatchPolicy {
+  const policy = confirmedSettings?.dispatchPolicy;
+  if (policy === "auto" || policy === "critical" || policy === "step") return policy;
+  return agOrchestrateMode === "confirm_before_dispatch" ? "critical" : "auto";
+}
+
+function syncDispatchPolicy(): void {
+  const selected = currentDispatchPolicy();
+  const ready = confirmedSettings?.id === collabRoomId;
+  const saving = policyWrites.has(collabRoomId);
+  for (const [key, btn] of Object.entries(policyButtons)) {
+    const active = ready && key === selected;
+    btn.classList.toggle("active", active);
+    if (btn.getAttribute("aria-pressed") !== String(active)) btn.setAttribute("aria-pressed", String(active));
+    if (btn.disabled !== (!ready || saving)) btn.disabled = !ready || saving;
+  }
+  const details = {
+    auto: "新派单、添加成员、补位和重试会自动启动并消耗模型用量。规划完成后自动派发，仍由独立验收员复核。",
+    critical: "先规划再派发时分两次确认，第一次启动只读规划，第二次核对分工。直接派单只确认一次。",
+    step: "除派单确认外，规划、执行和验收成员每轮工作前也会请求确认。主动私聊及辅助成员除外。",
+  };
+  syncLabel(els.dispatchPolicyHint, !ready ? "正在读取频道设置…" : saving ? "正在保存…" :
+    `${getActiveRoomName()} · ${dispatchPolicyNames[selected]}。 ${details[selected]}`);
+}
+
+async function selectDispatchPolicy(next: DispatchPolicy): Promise<void> {
+  const rid = collabRoomId, generation = roomSelectionGeneration;
+  if (confirmedSettings?.id !== rid || policyWrites.has(rid) || next === currentDispatchPolicy()) return;
+  if (next === "auto" && !window.confirm(`为「${getActiveRoomName()}」启用自动批准？\n新派单、补位和重试会自动启动并消耗模型用量。已有待批卡保持不变，合入和推送仍需单独确认。`)) return;
+  if (!isCurrentRoom(rid, generation)) return;
+  policyWrites.add(rid);
+  syncDispatchPolicy();
+  try {
+    if (await saveRoomSettings({ dispatchPolicy: next }, true, rid, generation)) {
+      showTransientHint(`本频道已切换为${dispatchPolicyNames[next]}，已有待批卡保持不变。`, 3200);
+    }
+  } finally {
+    policyWrites.delete(rid);
+    if (collabRoomId === rid) syncDispatchPolicy();
+  }
+}
+
+for (const key of Object.keys(policyButtons) as DispatchPolicy[]) {
+  policyButtons[key].onclick = () => void selectDispatchPolicy(key);
+}
+
+const commitPolicyNames = { manual: "手动核对", auto: "自动提交", auto_review: "自动提交并送验" } as const;
+type CommitPolicy = keyof typeof commitPolicyNames;
+const commitWrites = new Set<string>();
+let dialogCommitField: HTMLElement | null = null;
+
+function currentCommitPolicy(): CommitPolicy | null {
+  const policy = confirmedSettings?.commitPolicy;
+  if (confirmedSettings?.id !== collabRoomId) return null;
+  return policy === "auto" || policy === "auto_review" || policy === "manual" ? policy : null;
+}
+
+function syncCommitPolicy(): void {
+  const selected = currentCommitPolicy(), saving = commitWrites.has(collabRoomId);
+  const description = selected === "auto_review" ? "提交后送原只读验收员，会消耗模型用量。" :
+    selected === "auto" ? "只提交到本席本地分支，交验需手动发起。" : "交接后，可逐席核对分支和文件再提交。";
+  const hint = !selected ? "正在读取本频道提交方式…" : saving ? "正在保存…" :
+    getActiveRoomName() + " · " + description + "仅限新执行轮次，已有改动不补交。不会自动合入或推送。";
+  for (const field of [els.workerCommitField, dialogCommitField]) {
+    if (!field) continue;
+    for (const btn of field.querySelectorAll<HTMLButtonElement>("button[data-commit-policy]")) {
+      const active = btn.dataset.commitPolicy === selected;
+      btn.classList.toggle("active", active);
+      if (btn.getAttribute("aria-pressed") !== String(active)) btn.setAttribute("aria-pressed", String(active));
+      if (btn.disabled !== (!selected || saving)) btn.disabled = !selected || saving;
+    }
+    syncLabel(field.querySelector<HTMLElement>(".settings-desc")!, hint);
+  }
+}
+
+async function selectCommitPolicy(next: CommitPolicy): Promise<void> {
+  const rid = collabRoomId, generation = roomSelectionGeneration, current = currentCommitPolicy();
+  if (!current || commitWrites.has(rid) || current === next) return;
+  const review = next === "auto_review" ? "提交后将送原独立验收员复核，会消耗模型用量。" : "交验仍需手动发起。";
+  if (next !== "manual" && !window.confirm("为「" + getActiveRoomName() + "」开启" + commitPolicyNames[next] +
+      "？\n仅处理新一轮执行员在干净独立工作树中交付的文件，提交到本席本地分支。" +
+      review + "\n已有改动不补交，不自动合入或推送。")) return;
+  if (!isCurrentRoom(rid, generation)) return;
+  commitWrites.add(rid);
+  syncCommitPolicy();
+  try {
+    if (await saveRoomSettings({commitPolicy:next}, true, rid, generation)) {
+      showTransientHint("本频道已切换为" + commitPolicyNames[next] + "，已有改动保持原样。", 3200);
+    }
+  } finally {
+    commitWrites.delete(rid);
+    if (collabRoomId === rid) syncCommitPolicy();
+  }
+}
+
+function bindCommitPolicy(field: HTMLElement): void {
+  for (const btn of field.querySelectorAll<HTMLButtonElement>("button[data-commit-policy]")) {
+    btn.onclick = () => void selectCommitPolicy(btn.dataset.commitPolicy as CommitPolicy);
+  }
+}
+bindCommitPolicy(els.workerCommitField);
+
+function createDialogCommitField(): HTMLElement {
+  dialogCommitField = els.workerCommitField.cloneNode(true) as HTMLElement;
+  dialogCommitField.removeAttribute("id");
+  bindCommitPolicy(dialogCommitField);
+  syncCommitPolicy();
+  return dialogCommitField;
+}
 
 els.agPermReadonlyBtn.onclick = () => {
   agPermMode = "readonly_commander";
@@ -14140,11 +14445,12 @@ els.pipelineSelect.onchange = () => {
 els.autoMentionAgToggleBtn.onclick = () => {
   autoMentionAgOnCodexDone = !autoMentionAgOnCodexDone;
   syncSettingsControls();
-  void saveRoomSettings({ autoMentionAgOnCodexDone }, true).then(() => {
+  void saveRoomSettings({ autoMentionAgOnCodexDone }, true).then((saved) => {
+    if (!saved) return;
     showTransientHint(
       autoMentionAgOnCodexDone
-        ? `已开启：执行端完成后将自动 @${getCommanderShortTag()} 验收`
-        : `已关闭自动验收（回复中显式 @${getCommanderShortTag()} 时仍会唤醒）`,
+        ? `已开启向 @${getCommanderShortTag()} 自动汇报进度`
+        : `已关闭自动汇报（显式 @${getCommanderShortTag()} 仍会唤醒指挥）`,
       2600
     );
   });
@@ -14154,7 +14460,8 @@ els.maxRelayHopsSelect.onchange = () => {
   const nextVal = Math.max(0, parseInt(els.maxRelayHopsSelect.value || "8", 10) || 0);
   maxRelayHops = nextVal;
   syncSettingsControls();
-  void saveRoomSettings({ maxRelayHops }, true).then(() => {
+  void saveRoomSettings({ maxRelayHops }, true).then((saved) => {
+    if (!saved) return;
     showTransientHint(
       maxRelayHops === 0
         ? "AI 自动接力上限已设为无上限"
@@ -14166,20 +14473,24 @@ els.maxRelayHopsSelect.onchange = () => {
 
 async function syncClaudeModelSetting(): Promise<void> {
   if (claudeEngine === "cli") {
-    await saveRoomSettings({ claudeModel, claudeEffort }, true);
+    if (!await saveRoomSettings({ claudeModel, claudeEffort }, true)) return;
     const lbl = [claudeModel || "默认模型", claudeEffort].filter(Boolean).join(" · ");
     showTransientHint(`Claude CLI 已设为 ${lbl}`, 2200);
     return;
   }
   els.claudeModelSelect.disabled = true;
   els.claudeEffortSelect.disabled = true;
+  const roomId = collabRoomId;
+  const generation = roomSelectionGeneration;
   try {
     const res = await callTool("collab_set_pipeline", {
       action: "set_claude_model",
-      roomId: collabRoomId,
+      roomId,
       claudeModel,
       claudeEffort,
     });
+    if (!isCurrentRoom(roomId, generation)) return;
+    if (res.ok !== true) throw new Error(String(res.error || "未确认 Claude 模型更新"));
     if (Array.isArray(res.rooms)) rooms = res.rooms as RoomSummary[];
     if (res.room && typeof res.room === "object") {
       applyRoomFields(res.room as Record<string, unknown>, false);
@@ -14187,8 +14498,8 @@ async function syncClaudeModelSetting(): Promise<void> {
     if (res.health) applyHealthBundle(res.health);
     updateModeChrome();
     const ca = res.claudeAction as Record<string, unknown> | undefined;
-    if (ca && ca.ok === false && ca.hint) {
-      showTransientHint(String(ca.hint), 4500);
+    if (ca && ca.ok === false) {
+      showTransientHint(String(ca.hint || ca.error || "Claude 模型切换失败"), 4500);
     } else if (!claudeModel && !claudeEffort) {
       showTransientHint("Claude 已设为跟随窗口当前", 2200);
     } else {
@@ -14196,7 +14507,11 @@ async function syncClaudeModelSetting(): Promise<void> {
       showTransientHint(`Claude 已切换为 ${label}`, 2600);
     }
   } catch (err) {
-    showTransientHint(`Claude 模型切换失败: ${String(err)}`, 4000);
+    if (isCurrentRoom(roomId, generation)) {
+      if (confirmedSettings?.id === roomId) applyRoomFields(confirmedSettings, false);
+      updateModeChrome();
+      showTransientHint(`Claude 模型切换失败: ${String(err)}`, 4000);
+    }
   } finally {
     els.claudeModelSelect.disabled = false;
     els.claudeEffortSelect.disabled = false;
@@ -14233,25 +14548,23 @@ function syncCodexServiceTierUi(): void {
     btn.classList.toggle("active", (btn.dataset.codexTier || "") === codexServiceTier);
   });
   if (els.codexServiceTierHint) {
-    const cfgTier = String((configDefaults as Record<string, string>).serviceTier || "").trim();
+    const cfgTier = (configDefaults.serviceTier || "").trim();
     const map: Record<string, string> = {
-      "": cfgTier ? `跟随 config.toml（当前 ${cfgTier}）` : "跟随 config.toml（默认标准）",
+      "": cfgTier ? `跟随 config.toml（当前 ${cfgTier}）` : "跟随 config.toml 或引擎默认档位",
       default: "当前：标准档位 (default)",
       flex: "当前：省额档位 (flex)",
       fast: "当前：⚡ Fast 快速档位（高消耗）",
       priority: "当前：⚡ Priority 优先档位（高消耗）",
     };
-    els.codexServiceTierHint.textContent = map[codexServiceTier] || `当前：${codexServiceTier}`;
+    syncLabel(els.codexServiceTierHint, map[codexServiceTier] || `当前：${codexServiceTier}`);
   }
 }
 
 if (els.codexServiceTierSeg) {
   els.codexServiceTierSeg.querySelectorAll<HTMLButtonElement>("[data-codex-tier]").forEach((btn) => {
-    btn.onclick = () => {
+    btn.onclick = async () => {
       const nextTier = (btn.dataset.codexTier || "").trim();
-      codexServiceTier = nextTier;
-      syncCodexServiceTierUi();
-      void saveRoomSettings({ codexServiceTier });
+      if (!await saveRoomSettings({ codexServiceTier: nextTier }, true)) return;
       showTransientHint(
         nextTier ? `✓ Codex 速度档位已切为 ${nextTier}` : "✓ Codex 速度档位已切为跟随 config.toml",
         2200
@@ -14265,34 +14578,35 @@ els.wakeModeToggleBtn.onclick = () => {
   void saveRoomSettings({ wakeMode });
 };
 
-els.swarmMaxWorkersSelect.onchange = () => {
+els.swarmMaxWorkersSelect.onchange = async () => {
   const v = Number(els.swarmMaxWorkersSelect.value);
-  if (Number.isFinite(v) && v >= 1) {
-    swarmMaxWorkers = Math.floor(v);
-    void saveRoomSettings({ swarmMaxWorkers });
-    showTransientHint(`单频道蜂群上限已设为 ${swarmMaxWorkers} 人`, 2000);
+  if (!Number.isInteger(v) || v < 1 || v > MAX_SWARM_SEATS) return syncSwarmCapacity();
+  if (await saveRoomSettings({ swarmMaxWorkers: v }, true)) {
+    showTransientHint(`本频道上限已设为 ${swarmMaxWorkers} 席，现有成员不变`, 2600);
+  } else {
+    syncSwarmCapacity();
   }
 };
 
-els.swarmAutoNarratorBtn.onclick = () => {
-  swarmAutoNarrator = !swarmAutoNarrator;
-  void saveRoomSettings({ swarmAutoNarrator });
+els.swarmAutoNarratorBtn.onclick = async () => {
+  if (!await saveRoomSettings({ swarmAutoNarrator: !swarmAutoNarrator }, true)) return;
   showTransientHint(swarmAutoNarrator ? "已开启自动挂载叙事员" : "已关闭自动挂载叙事员", 2000);
 };
 
-els.swarmAutoMonitorBtn.onclick = () => {
-  swarmAutoMonitor = !swarmAutoMonitor;
-  void saveRoomSettings({ swarmAutoMonitor });
+els.swarmAutoMonitorBtn.onclick = async () => {
+  if (!await saveRoomSettings({ swarmAutoMonitor: !swarmAutoMonitor }, true)) return;
   showTransientHint(swarmAutoMonitor ? "已开启自动挂载巡检员" : "已关闭自动挂载巡检员", 2000);
 };
 
 function defaultModelForVendor(v: string): string {
+  if (v === "api") return profileOptions[0]?.id || "";
   if (v === "antigravity") return DEFAULT_AG_MODEL;
   if (v === "claude") return "claude-opus-5-5";
   return "gpt-6.3-astra";
 }
 
 function getBlueprintModelOptionsForVendor(vendor: string): Array<{ id: string; label: string }> {
+  if (vendor === "api") return profileOptions;
   const v = (vendor || "").trim().toLowerCase();
   if (v === "antigravity") {
     const src = agModels.length ? agModels : FALLBACK_AG_MODELS;
@@ -14325,20 +14639,7 @@ function populateBlueprintModelSelect(
 ): void {
   const opts = getBlueprintModelOptionsForVendor(vendor);
   const val = (desiredModel || "").trim() || defaultModelForVendor(vendor);
-  sel.innerHTML = "";
-  for (const item of opts) {
-    const opt = document.createElement("option");
-    opt.value = item.id;
-    opt.textContent = item.label;
-    sel.appendChild(opt);
-  }
-  if (val && !opts.some((o) => o.id === val)) {
-    const customOpt = document.createElement("option");
-    customOpt.value = val;
-    customOpt.textContent = val;
-    sel.appendChild(customOpt);
-  }
-  sel.value = val;
+  syncSelectChoices(sel, opts, val);
 }
 
 function populateBlueprintEffortSelect(
@@ -14358,24 +14659,10 @@ function populateBlueprintEffortSelect(
     efforts = ["low", "medium", "high", "xhigh", "max"];
   }
   const cur = (desiredEffort || "").trim().toLowerCase();
-  sel.innerHTML = "";
-  const defOpt = document.createElement("option");
-  defOpt.value = "";
-  defOpt.textContent = "思考：跟随默认";
-  sel.appendChild(defOpt);
-  for (const eff of efforts) {
-    const opt = document.createElement("option");
-    opt.value = eff;
-    opt.textContent = EFFORT_LABELS[eff] || eff;
-    sel.appendChild(opt);
-  }
-  if (cur && !efforts.includes(cur)) {
-    const extra = document.createElement("option");
-    extra.value = cur;
-    extra.textContent = EFFORT_LABELS[cur] || cur;
-    sel.appendChild(extra);
-  }
-  sel.value = cur;
+  syncSelectChoices(sel, [
+    { id: "", label: "思考：跟随默认" },
+    ...efforts.map(id => ({ id, label: EFFORT_LABELS[id] || id })),
+  ], cur, EFFORT_LABELS[cur] || cur);
 }
 
 function refreshBlueprintModelSelects(): void {
@@ -14429,6 +14716,7 @@ function applySwarmBlueprintBundle(bundle: SwarmBlueprintBundle): void {
   els.bpImplVendor.value = implVendor;
   populateBlueprintModelSelect(els.bpImplModel, implVendor, bp.implementer?.model || "");
   populateBlueprintEffortSelect(els.bpImplEffort, implVendor, els.bpImplModel.value, bp.implementer?.effort || "");
+  countOptions(els.bpImplCount, n => `${n} 人并发`);
   els.bpImplCount.value = String(bp.implementer?.count || 2);
   els.bpImplWs.value = bp.implementer?.workspace || "share";
 
@@ -14444,6 +14732,7 @@ function applySwarmBlueprintBundle(bundle: SwarmBlueprintBundle): void {
   els.bpHelperVendor.value = helpVendor;
   populateBlueprintModelSelect(els.bpHelperModel, helpVendor, bp.helpers?.model || DEFAULT_AG_MODEL);
   populateBlueprintEffortSelect(els.bpHelperEffort, helpVendor, els.bpHelperModel.value, bp.helpers?.effort || "");
+  syncSwarmCapacity();
 }
 
 function collectBlueprintFromForm(presetOverride?: string): SwarmBlueprint {
@@ -14464,18 +14753,18 @@ function collectBlueprintFromForm(presetOverride?: string): SwarmBlueprint {
       effort: els.bpImplEffort.value || "",
       count: Number(els.bpImplCount.value) || 2,
       workspace: els.bpImplWs.value || "share",
-      permMode: "full_access",
+      permMode: cur?.implementer?.permMode || "full_access",
     },
     verifier: {
       enabled: els.bpVerifierEnabledBtn.classList.contains("active"),
       vendor: els.bpVerifierVendor.value,
       model: els.bpVerifierModel.value.trim() || defaultModelForVendor(els.bpVerifierVendor.value),
       effort: els.bpVerifierEffort.value || "",
-      workspace: "inherit",
+      workspace: cur?.verifier?.workspace || "inherit",
     },
     helpers: {
-      autoNarrator: swarmAutoNarrator,
-      autoMonitor: swarmAutoMonitor,
+      autoNarrator: typeof swarmAutoNarrator === "boolean" ? swarmAutoNarrator : cur?.helpers?.autoNarrator ?? true,
+      autoMonitor: typeof swarmAutoMonitor === "boolean" ? swarmAutoMonitor : cur?.helpers?.autoMonitor ?? true,
       vendor: els.bpHelperVendor.value,
       model: els.bpHelperModel.value.trim() || defaultModelForVendor(els.bpHelperVendor.value),
       effort: els.bpHelperEffort.value || "",
@@ -14483,59 +14772,48 @@ function collectBlueprintFromForm(presetOverride?: string): SwarmBlueprint {
   };
 }
 
-async function saveSwarmBlueprint(saveAsGlobal = false, toastMsg = "✓ 已更新本频道蜂群蓝图"): Promise<void> {
+let blueprintRequest = 0;
+
+async function updateSwarmBlueprint(patch: Record<string, unknown>, message: string): Promise<void> {
+  const roomId = collabRoomId;
+  const generation = roomSelectionGeneration;
+  const request = ++blueprintRequest;
+  const current = () => request === blueprintRequest && isCurrentRoom(roomId, generation);
   try {
-    const bp = collectBlueprintFromForm();
-    const res = await callTool("collab_set_pipeline", {
-      action: "save_swarm_blueprint",
-      roomId: collabRoomId,
-      swarmBlueprint: bp,
-      saveAsGlobal,
-    });
-    if (res.swarmBlueprint && typeof res.swarmBlueprint === "object") {
-      applySwarmBlueprintBundle(res.swarmBlueprint as SwarmBlueprintBundle);
+    const res = await callTool("collab_set_pipeline", { ...patch, roomId });
+    if (!current()) return;
+    const bundle = res.swarmBlueprint as SwarmBlueprintBundle | undefined;
+    if (res.ok !== true || !bundle?.effective) throw new Error(String(res.error || "后端未确认新蓝图"));
+    const requested = (patch.swarmBlueprint as SwarmBlueprint | undefined)?.implementer?.count;
+    swarmUi?.syncBlueprint(bundle);
+    if (requested && bundle.effective.implementer?.count !== requested) {
+      applySwarmBlueprintBundle(bundle);
+      throw new Error(`后端实际保存了 ${bundle.effective.implementer?.count} 名实施成员，请确认已重启新版后台。`);
     }
-    showTransientHint(toastMsg, 2200);
+    applySwarmBlueprintBundle(bundle);
+    showTransientHint(message, 2200);
   } catch (err) {
+    if (!current()) return;
+    if (swarmBlueprintBundle) applySwarmBlueprintBundle(swarmBlueprintBundle);
     showTransientHint(`保存蜂群蓝图失败: ${String(err)}`, 4000);
   }
 }
 
+function saveSwarmBlueprint(saveAsGlobal = false, toastMsg = "✓ 已更新本频道蜂群蓝图"): Promise<void> {
+  return updateSwarmBlueprint({
+    action: "save_swarm_blueprint", swarmBlueprint: collectBlueprintFromForm(), saveAsGlobal,
+  }, toastMsg);
+}
+
 document.querySelectorAll<HTMLButtonElement>(".bp-preset-chip[data-bp-preset]").forEach((btn) => {
-  btn.onclick = async () => {
-    const pid = btn.dataset.bpPreset || "trio_classic";
-    try {
-      const res = await callTool("collab_set_pipeline", {
-        action: "apply_swarm_preset",
-        roomId: collabRoomId,
-        swarmPreset: pid,
-        saveAsGlobal: false,
-      });
-      if (res.swarmBlueprint && typeof res.swarmBlueprint === "object") {
-        applySwarmBlueprintBundle(res.swarmBlueprint as SwarmBlueprintBundle);
-      }
-      showTransientHint(`✓ 已切换为「${btn.textContent}」蜂群蓝图`, 2200);
-    } catch (err) {
-      showTransientHint(`应用预设失败: ${String(err)}`, 4000);
-    }
-  };
+  btn.onclick = () => void updateSwarmBlueprint({
+    action: "apply_swarm_preset", swarmPreset: btn.dataset.bpPreset || "trio_classic", saveAsGlobal: false,
+  }, `✓ 已切换为「${btn.textContent}」蜂群蓝图`);
 });
 
 els.bpSaveGlobalBtn.onclick = () => void saveSwarmBlueprint(true, "✓ 已保存为全局默认蜂群蓝图（所有新频道自动继承）");
-els.bpResetGlobalBtn.onclick = async () => {
-  try {
-    const res = await callTool("collab_set_pipeline", {
-      action: "reset_swarm_blueprint",
-      roomId: collabRoomId,
-    });
-    if (res.swarmBlueprint && typeof res.swarmBlueprint === "object") {
-      applySwarmBlueprintBundle(res.swarmBlueprint as SwarmBlueprintBundle);
-    }
-    showTransientHint("✓ 已恢复跟随全局默认蜂群蓝图", 2200);
-  } catch (err) {
-    showTransientHint(`恢复失败: ${String(err)}`, 4000);
-  }
-};
+els.bpResetGlobalBtn.onclick = () =>
+  void updateSwarmBlueprint({ action: "reset_swarm_blueprint" }, "✓ 已恢复跟随全局默认蜂群蓝图");
 
 els.bpKickoffMeetingBtn.onclick = () => {
   els.bpKickoffMeetingBtn.classList.add("active");
@@ -14559,7 +14837,7 @@ els.bpVerifierEnabledBtn.onclick = () => {
   els.bpVerifierEnabledBtn.classList.toggle("active", next);
   els.bpVerifierEnabledBtn.textContent = next ? "开启" : "关闭";
   els.bpVerifierFields.classList.toggle("hidden", !next);
-  void saveSwarmBlueprint(false, next ? "✓ 已开启独立验收员" : "✓ 已关闭独立验收员");
+  void saveSwarmBlueprint(false, next ? "✓ 已开启自动分配独立验收员" : "已关闭自动分配，合入前须手动交给独立验收员");
 };
 els.bpPlannerVendor.onchange = () => {
   populateBlueprintModelSelect(els.bpPlannerModel, els.bpPlannerVendor.value, defaultModelForVendor(els.bpPlannerVendor.value));
@@ -14581,7 +14859,13 @@ els.bpHelperVendor.onchange = () => {
   populateBlueprintEffortSelect(els.bpHelperEffort, els.bpHelperVendor.value, els.bpHelperModel.value, "");
   void saveSwarmBlueprint(false);
 };
-els.bpImplCount.onchange = () => void saveSwarmBlueprint(false);
+els.bpImplCount.onchange = () => {
+  const count = Number(els.bpImplCount.value);
+  if (!Number.isInteger(count) || count < 1 || count > MAX_SWARM_SEATS) return;
+  void updateSwarmBlueprint({
+    action: "save_swarm_blueprint", swarmBlueprint: { preset: "custom", implementer: { count } }, saveAsGlobal: false,
+  }, `✓ 本频道蓝图已设为 ${count} 名实施成员`);
+};
 els.bpImplWs.onchange = () => void saveSwarmBlueprint(false);
 els.bpPlannerModel.onchange = () => {
   populateBlueprintEffortSelect(els.bpPlannerEffort, els.bpPlannerVendor.value, els.bpPlannerModel.value, els.bpPlannerEffort.value);
@@ -14686,10 +14970,9 @@ els.copyStandbyBtn.onclick = () => {
 async function handleSaveCwd(): Promise<void> {
   const nextCwd = els.cwdInput.value.trim();
   if (!nextCwd) return;
-  roomCwd = nextCwd;
   els.saveCwdBtn.disabled = true;
   try {
-    await saveRoomSettings({ cwd: roomCwd }, true);
+    if (!await saveRoomSettings({ cwd: nextCwd }, true)) return;
     els.cwdSavedHint.classList.remove("hidden");
     if (cwdSavedTimer) window.clearTimeout(cwdSavedTimer);
     cwdSavedTimer = window.setTimeout(() => {
@@ -14762,6 +15045,11 @@ async function refreshPluginServiceInfo(): Promise<void> {
 }
 
 async function hotReloadUiFromDisk(): Promise<void> {
+  // Standalone pages need a fresh bootstrap and UI intent after a backend restart.
+  if (STANDALONE_CFG) {
+    window.location.reload();
+    return;
+  }
   els.reloadUiBtn.disabled = true;
   const origLabel = els.reloadUiBtn.textContent || "↻ 热重载界面";
   els.reloadUiBtn.textContent = "正在加载最新界面…";
@@ -15200,8 +15488,16 @@ els.composerCard.addEventListener("drop", (ev) => {
 });
 
 els.sendBtn.onclick = () => void handleSend();
-els.promptInput.addEventListener("input", autoResizeComposer);
+els.promptInput.addEventListener("compositionstart", () => { composerComposing = true; });
+els.promptInput.addEventListener("compositionend", () => {
+  composerComposing = false;
+  autoResizeComposer();
+});
+els.promptInput.addEventListener("input", (ev) => {
+  if (!composerComposing && !(ev as InputEvent).isComposing) autoResizeComposer();
+});
 els.promptInput.addEventListener("keydown", (ev) => {
+  if (composerComposing || ev.isComposing || ev.keyCode === 229) return;
   if (ev.key === "Enter" && (ev.ctrlKey || ev.metaKey)) {
     ev.preventDefault();
     void handleSend();
@@ -15294,6 +15590,7 @@ function initGlobalTooltips(): void {
     }
     activeTarget = null;
     clearDescription();
+    if (!visible) return;
     visible = false;
     tipEl.classList.remove("visible");
     tipEl.classList.add("hidden");
@@ -15468,7 +15765,7 @@ function hideQuotaHoverCard(): void {
     window.clearTimeout(quotaHoverTimer);
     quotaHoverTimer = null;
   }
-  if (!quotaHoverCardEl) return;
+  if (!quotaHoverCardEl || quotaHoverCardEl.classList.contains("hidden")) return;
   quotaHoverCardEl.classList.remove("visible");
   quotaHoverCardEl.classList.add("hidden");
   quotaHoverCardEl.setAttribute("aria-hidden", "true");
@@ -15548,10 +15845,40 @@ async function boot(): Promise<void> {
   initTabStripScroll();
   initSettingsTabs();
   initDockAgents();
+  setupRoomHistory({
+    current: () => ({id: collabRoomId, name: getActiveRoomName()}),
+    rooms: () => rooms,
+    read: (roomId, history) => callTool("collab_read_room", {roomId, history}),
+  });
+  setupModels({
+    room: () => collabRoomId, call: args => callTool("collab_set_pipeline",args), hint: showTransientHint,
+    refresh: async () => {await pollCollabOnce(true);},
+    syncProfiles: () => {
+      for (const [vendor,model] of [[els.bpPlannerVendor,els.bpPlannerModel],[els.bpImplVendor,els.bpImplModel],
+        [els.bpVerifierVendor,els.bpVerifierModel],[els.bpHelperVendor,els.bpHelperModel]]) {
+        if (vendor.value === "api") populateBlueprintModelSelect(model, "api", model.value);
+      }
+    }
+  });
+  const terminal = setupTerminal({
+    room: () => collabRoomId,
+    call: args => callTool("collab_set_pipeline", args),
+    hint: showTransientHint,
+  });
+  document.getElementById("openTerminalBtn")!.onclick = () => terminal.open();
   gitPanelUi = new GitDiffPanelController(document.getElementById("gitDiffPane")!, {
     callTool,
     getRoomId: () => collabRoomId,
     showHint: showTransientHint,
+    insertFeedback(text: string, roomId: string) {
+      if (roomId !== collabRoomId || !text.trim()) return;
+      swarmUi?.setTab("chat");
+      els.promptInput.value += (els.promptInput.value ? "\n\n" : "") + text.trim();
+      autoResizeComposer();
+      els.promptInput.focus();
+      els.promptInput.setSelectionRange(els.promptInput.value.length, els.promptInput.value.length);
+      showTransientHint("反馈已加入草稿，请确认发送对象后发送。", 3200);
+    },
     refreshRoom: async () => {
       await pollCollabOnce(true);
     },
@@ -15559,6 +15886,34 @@ async function boot(): Promise<void> {
   swarmUi = new SwarmUiController({
     callTool,
     getRoomId: () => collabRoomId,
+    getRoomContext: () => ({
+      name: getActiveRoomName(), cwd: roomCwd, commander: getCommanderDisplayName(),
+      confirm: currentDispatchPolicy() !== "auto", policyLabel: dispatchPolicyNames[currentDispatchPolicy()],
+    }),
+    deliverNative: async (result, roomId) => {
+      if (roomId !== collabRoomId) throw new Error("频道已变更，请回到原频道重试。");
+      if (typeof result.terminalCommand === "string" && result.terminalCommand) {
+        if (!await terminal.open(result.terminalCommand)) throw new Error("未能打开本地终端，原生派群尚未启动。");
+        return "AG 原生派群命令已准备，请在终端确认。";
+      }
+      const prompt = String(result.idePrompt || "");
+      const bound = String(result.ideConversationId || "");
+      if (!result.deliverViaIdeHost || !prompt.startsWith("/swarm ") || bound !== agIdeConversationId) {
+        throw new Error("原生派群指令或 IDE 绑定已变更，已拦截。");
+      }
+      if (!hostCanSendMessage) throw new Error("宿主未开放 IDE 直发。请在本机独立窗口打开派群，使用 AG 原生模式。");
+      if ((!bound || getVerifiedOwnerIdeConvId() !== bound) &&
+          !window.confirm("尚未核实当前 IDE 对话与频道的绑定。确认在当前 Antigravity 对话发起原生 /swarm？")) {
+        throw new Error("已取消，原生蜂群未启动。");
+      }
+      await sendPromptToIdeHost(prompt, roomId, bound);
+      return "已送达 IDE，请在 Antigravity 确认原生蜂群是否启动。";
+    },
+    getSeatLimit: () => swarmMaxWorkers,
+    createDialogCommitField,
+    releaseDialogCommitField: () => { dialogCommitField = null; },
+    openSeatSettings: opener => openEngineFieldSettings(opener, els.swarmMaxWorkersSelect),
+    openPolicySettings: opener => openEngineFieldSettings(opener, els.agOrchestrateField),
     getDefaultVendor: () => (mode === "claude" ? "claude" : "codex"),
     showHint: showTransientHint,
     fetchImagePreview,
@@ -15571,7 +15926,6 @@ async function boot(): Promise<void> {
         els.promptInput.value = `${prefix}${cur}`;
       }
       autoResizeComposer();
-      updateRouteChip();
       els.promptInput.focus();
     },
     refreshRoom: async () => {
@@ -15654,7 +16008,7 @@ async function boot(): Promise<void> {
       const startMs = Number(el.dataset.liveStartMs || 0);
       if (startMs > 0) {
         const elapsed = formatElapsedDuration(Math.max(0, (now - startMs) / 1000));
-        el.textContent = el.classList.contains("sw-mem-time") ? elapsed.replaceAll(" ", "") : elapsed;
+        syncLabel(el, el.classList.contains("sw-mem-time") ? elapsed.replaceAll(" ", "") : elapsed);
       }
     }
     if (

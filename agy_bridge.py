@@ -137,9 +137,17 @@ def _fetch_agy_quota_sync() -> dict[str, Any] | None:
     return None
 
 
+def peek_agy_quota() -> dict[str, Any] | None:
+    """Read the last explicit quota result without scheduling a CLI probe."""
+    with _QUOTA_LOCK:
+        return dict(_CACHED_AG_QUOTA) if _CACHED_AG_QUOTA is not None else None
+
+
 def get_agy_quota_cached(force_refresh: bool = False, wait_sec: float = 0.0) -> dict[str, Any] | None:
     """Return cached Antigravity quota (5-min TTL) without blocking fast polling unless wait_sec > 0."""
     global _CACHED_AG_QUOTA, _AG_QUOTA_FETCHED_MONO, _AG_QUOTA_IN_FLIGHT
+    if os.environ.get("COLLAB_DESKTOP_HOME") and not force_refresh:
+        return peek_agy_quota()
     now_m = time.monotonic()
     need_fetch = False
     with _QUOTA_LOCK:
@@ -273,6 +281,8 @@ def list_agy_models(force_refresh: bool = False, blocking: bool = False) -> list
     with _MODELS_LOCK:
         if _CACHED_AG_MODELS is not None and not force_refresh:
             return [dict(m) for m in _CACHED_AG_MODELS]
+        if os.environ.get("COLLAB_DESKTOP_HOME") and not force_refresh:
+            return [dict(m) for m in FALLBACK_AG_MODELS]
         cached_snap = [dict(m) for m in _CACHED_AG_MODELS] if _CACHED_AG_MODELS is not None else None
         if not blocking:
             if not _AG_MODELS_IN_FLIGHT:
@@ -317,6 +327,20 @@ def _build_session_settings_json(perm_mode: str) -> tuple[str, bool]:
             ),
             True,
         )
+
+    if perm_mode == "readonly_worker":
+        # A worker only needs board access. Do not inherit commander-wide MCP or
+        # shell allowances, which can indirectly write to the project.
+        return json.dumps({
+            "modelProvider": None,
+            "agentMode": "auto",
+            "allowNonWorkspaceAccess": False,
+            "permissions": {
+                "allow": ["read_file(*)", "read_url(*)", "mcp(codex-app-bridge/hub_post_message)",
+                          "mcp(codex-app-bridge/hub_read_board)", "mcp(codex-app-bridge/hub_swarm_wait)"],
+                "deny": ["write_file(*)", "command(*)"],
+            },
+        }), False
 
     # Default: readonly_commander — hard-deny write_file(*) via Deny > Ask > Allow precedence.
     settings_obj = {
@@ -366,8 +390,8 @@ def _build_commander_prompt(
             "  1. 简单问答或纯只读分析可直接回复；凡涉及改代码、跑构建或测试的任务，先只读了解必要上下文，"
             "再调用 `director_dispatch_task(roomId=..., target=\"codex\"|\"claude\", prompt=..., wait=false)` 异步派单。\n"
             "  2. **严禁轮询或长时间等待**：派单返回后，向用户发 1~2 句简明派单说明并**立刻结束本轮休眠（零额度空耗）**；"
-            "不要反复调用 `director_get_team_state` 或 sleep！对方完成任务后，宿主会自动发 `@Antigravity` 将结果推送唤醒你继续验收。\n"
-            "  3. 当全部任务验收通过、准备向用户结项汇报时，回复中**不要**出现 `@codex` 或 `@claude`（避免误触发再次唤醒），让全员保持零消耗休眠。"
+            "不要反复调用 `director_get_team_state` 或 sleep！对方完成任务后，宿主会自动发 `@Antigravity` 将结果推送给你。你只负责调度与转述，验收由独立只读验收员负责。\n"
+            "  3. 当独立验收员确认全部任务通过、准备向用户汇报时，回复中**不要**出现 `@codex` 或 `@claude`（避免误触发再次唤醒），让全员保持零消耗休眠。"
         )
 
     if perm_mode == "readonly_commander":
@@ -526,11 +550,9 @@ class AgyRoomRunner:
         self._proc: subprocess.Popen[str] | None = None
         self._run_gen = 0
         self._resume_id = ""
+        self._active_session_id = ""
         self._stderr_tail: deque[str] = deque(maxlen=30)
 
-        # Cumulative usage counters for the current agy process
-        self._cum_usage = {"input_tokens": 0, "cache_read_tokens": 0, "output_tokens": 0}
-        self._last_step_cum_gross = 0
 
         # Active turn tracking
         self._running = False
@@ -560,8 +582,6 @@ class AgyRoomRunner:
         proc = self._proc
         self._proc = None
         self._resume_id = ""
-        self._cum_usage = {"input_tokens": 0, "cache_read_tokens": 0, "output_tokens": 0}
-        self._last_step_cum_gross = 0
         if proc is None or proc.poll() is not None:
             return
         try:
@@ -618,8 +638,7 @@ class AgyRoomRunner:
         proc = subprocess.Popen(cmd, **popen_kwargs)
         self._proc = proc
         self._resume_id = conv_id
-        self._cum_usage = {"input_tokens": 0, "cache_read_tokens": 0, "output_tokens": 0}
-        self._last_step_cum_gross = 0
+        self._active_session_id = conv_id
 
         threading.Thread(
             target=self._read_stdout_loop,
@@ -715,8 +734,11 @@ class AgyRoomRunner:
                 perm_mode = "full_access"
                 wrapped = (
                     f"[Antigravity 实施任务 · 频道 {self._room_id}]\n"
-                    "请直接在当前工作区按方案实施并验证；需要指挥端协助时仅请求方案或复核。\n\n" + prompt
+                    "请直接在当前工作区按方案实施并验证；需要指挥端协助时仅请求方案或协调，不请派单者验收。\n\n" + prompt
                 )
+            elif commander == "antigravity" and kind == "coordinate":
+                perm_mode = "readonly_commander"
+                wrapped = _build_commander_prompt(prompt, {**room, "agPermMode": perm_mode}, claude_online, bp_sum)
             elif commander == "antigravity" and kind not in ("plan", "review"):
                 perm_mode = str(room.get("agPermMode") or "readonly_commander")
                 wrapped = _build_commander_prompt(prompt, room, claude_online=claude_online, blueprint_summary=bp_sum)
@@ -882,6 +904,7 @@ class AgyRoomRunner:
         if etype == "init":
             conv_id = str(ev.get("conversation_id") or "").strip()
             if conv_id:
+                self._active_session_id = conv_id
                 title = self._active_prompt_title
                 model = self._active_model
                 cwd = self._active_cwd
@@ -1005,40 +1028,7 @@ class AgyRoomRunner:
             stderr_copy = list(self._stderr_tail)
             started_wall_ms = self._started_wall_ms
 
-            # Compute per-turn usage delta from session-cumulative result.usage (persisted across child restarts)
-            u = res.get("usage") if isinstance(res.get("usage"), dict) else {}
-            cum_in = int(u.get("input_tokens") or 0)
-            cum_cache = int(u.get("cache_read_tokens") or 0)
-            cum_out = int(u.get("output_tokens") or 0)
-            conv_id = str(res.get("conversation_id") or self._resume_id or "").strip()
-
-            if conv_id and (cum_in + cum_cache + cum_out) > 0:
-                try:
-                    gross_in, d_cache, d_out = self._hub.consume_ag_usage_delta(
-                        conv_id,
-                        room_id=self._room_id,
-                        model=model,
-                        cum_uncached_in=cum_in,
-                        cum_cache_read=cum_cache,
-                        cum_out=cum_out,
-                    )
-                except Exception:
-                    d_in = max(0, cum_in - self._cum_usage["input_tokens"])
-                    d_cache = max(0, cum_cache - self._cum_usage["cache_read_tokens"])
-                    d_out = max(0, cum_out - self._cum_usage["output_tokens"])
-                    gross_in = d_in + d_cache
-            else:
-                d_in = max(0, cum_in - self._cum_usage["input_tokens"])
-                d_cache = max(0, cum_cache - self._cum_usage["cache_read_tokens"])
-                d_out = max(0, cum_out - self._cum_usage["output_tokens"])
-                gross_in = d_in + d_cache
-
-            self._cum_usage = {
-                "input_tokens": max(self._cum_usage["input_tokens"], cum_in),
-                "cache_read_tokens": max(self._cum_usage["cache_read_tokens"], cum_cache),
-                "output_tokens": max(self._cum_usage["output_tokens"], cum_out),
-            }
-            self._last_step_cum_gross = max(self._last_step_cum_gross, cum_in + cum_cache)
+            conv_id = str(res.get("conversation_id") or self._active_session_id or self._resume_id or "").strip()
 
             remaining_parts: list[str] = []
             for idx in sorted(self._step_texts.keys()):
@@ -1073,23 +1063,20 @@ class AgyRoomRunner:
                 except Exception:
                     pass
 
-            if gross_in + d_out > 0:
-                eff_sec = gen_sec if gen_sec > 0.05 else float(res.get("duration_seconds") or 1.0)
-                dur_ms = max(250, int(eff_sec * 1000))
+            gross_in = 0
+            if isinstance(res.get("usage"), dict) and res["usage"]:
                 try:
-                    self._hub.record_token_ledger(
-                        room_id=self._room_id,
-                        task_id=task_id,
-                        provider="antigravity",
-                        model=model,
-                        input_tokens=gross_in,
-                        cached_input_tokens=d_cache,
-                        output_tokens=d_out,
-                        duration_ms=dur_ms,
-                        session_id=conv_id,
+                    try:
+                        eff_sec = gen_sec if gen_sec > 0.05 else float(res.get("duration_seconds") or 1.0)
+                        duration_ms = max(250, int(eff_sec * 1000))
+                    except (ValueError, TypeError, OverflowError):
+                        duration_ms = max(250, now_ms() - started_wall_ms) if started_wall_ms else 1000
+                    gross_in, _, _ = self._hub.record_ag_usage(
+                        conv_id, room_id=self._room_id, task_id=task_id, model=model,
+                        usage=res["usage"], duration_ms=duration_ms,
                     )
                 except Exception as exc:
-                    _log(f"record_token_ledger failed: {exc}")
+                    _log(f"record_ag_usage failed: {exc}")
 
             if ctx_toks > 0:
                 try:
@@ -1268,6 +1255,7 @@ class AgyRoomRunner:
                     "provider": "antigravity",
                     "model": self._active_model,
                     "turnId": self._active_task_id,
+                    "estimated": True,
                     "totalTokens": est_out,
                     "outputTokens": est_out,
                     "tokPerSec": rate,
